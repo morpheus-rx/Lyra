@@ -1,0 +1,3 @@
+| Date | Build | OS / desktop | GPU / driver | CPU / RAM | Settings | Where | Result |
+|---|---|---|---|---|---|---|---|
+| 2026-11-16 | fix/songbook-rmb 03ea172f (main 31f8d8be + this change; `v3.0.0-rc.4-192-g03ea172f`), a `dev_packs.py` pack over the base at e090cc48 | Windows 10 Pro 22H2 (19045), headless (offscreen, input through the control bridge) | RTX 4090 24 GB, 617.42 | Core i9-13900K, 32 GB | Defaults, no sound; `HOS_MENU_TRACE=1` | A copied save, adult Link in the Lost Woods; the ocarina taken out (d-pad left), then ZL held 300 game frames | Run m1130-fix-a: the song sheet open for the hold (312 frames) and closed at its end, as on main; the game closed normally. The bridge presses ZL itself: the mouse button is not in this run |
