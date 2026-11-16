@@ -1423,6 +1423,7 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
     if (cap_free_async_on() && !cap_shutting_down.load()) return destroy_buffer_later(buffer, alloc);
     destroy_buffer(buffer, alloc);
 }
+bool late_fix_buffer_pending(VkBuffer buffer);   // (below: unresolved cache obligations retain their capture)
 void cap_buf_retire(std::map<uint64_t, CapBuf>::iterator it) {
     cap_bytes -= it->second.size;
     cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
@@ -1923,7 +1924,17 @@ uint64_t memory_page_stamp(uint64_t gpu) {
 }
 
 bool memory_has_shadow(uint64_t guest, uint64_t n) {
-    if (!n || !shadow_n.load(std::memory_order_relaxed)) return false;
+    if (!n) return false;
+    if (captures_seen.load(std::memory_order_relaxed)) {
+        std::lock_guard lk(pools_mu);
+        for (uint64_t page = guest >> 12; page <= (guest + n - 1) >> 12; page++) {
+            const CapEntry e = cap_entry(page);
+            if (!e.gen || e.gen != page_gen(page)) continue;
+            const auto b = cap_bufs.find(e.gen);
+            if (b != cap_bufs.end() && b->second.map) return true;
+        }
+    }
+    if (!shadow_n.load(std::memory_order_relaxed)) return false;
     std::lock_guard lk(shadow_mu);
     for (uint64_t r = guest >> 21; r <= (guest + n - 1) >> 21; r++) {
         if (!shadow_regions.count((uint32_t)r)) continue;
@@ -1951,19 +1962,55 @@ bool overlay_off() {
 std::atomic<int64_t> st_overlaid{0}, st_differed{0};   // (pages read from the shadow; of them, ones guest memory had changed)
 
 const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch) {
-    if (!n || !shadow_n.load(std::memory_order_relaxed) || overlay_off()) return live;
-    std::lock_guard lk(shadow_mu);
+    if (!n || overlay_off()) return live;
+    // (normally live belongs to guest memory. An aliased input is saved before any overlay: scratch may be live itself)
+    std::vector<uint8_t> original;
+    const bool aliased = scratch.data() == live;
     bool any = false;
+    const auto begin_overlay = [&] {
+        if (any) return;
+        any = true;
+        if (aliased && original.empty()) {
+            original.assign(live, live + n);
+            live = original.data();
+        } else {
+            scratch.assign(live, live + n);
+        }
+    };
+    std::unique_lock lk(pools_mu, std::defer_lock);
+    // (late pages have no CPU texture shadow yet. Read their capture even after fix metadata was reaped)
+    if (captures_seen.load(std::memory_order_relaxed)) {
+        lk.lock();
+        for (uint64_t page = guest >> 12; page <= (guest + n - 1) >> 12; page++) {
+            const CapEntry e = cap_entry(page);
+            if (!e.gen || e.gen != page_gen(page)) continue;
+            const auto b = cap_bufs.find(e.gen);
+            if (b == cap_bufs.end() || !b->second.map) continue;
+            uint8_t* slot = (uint8_t*)b->second.map + (uint64_t)e.slot * 4096;
+            late_fix_cpu_read((uint32_t)page, b->second.buffer, slot);
+            if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
+            begin_overlay();
+            const uint64_t a = std::max(page << 12, guest), z = std::min((page + 1) << 12, guest + n);
+            std::memcpy(scratch.data() + (a - guest), slot + (a - (page << 12)), z - a);
+        }
+    }
+    // (older shadows survive capture retirement. A page a live capture serves above is not overlaid from its shadow, and
+    // shadow_mu is never held across a GPU wait: the existing lock order is pools_mu -> shadow_mu)
+    std::lock_guard sk(shadow_mu);
     for (uint64_t r = guest >> 21; r <= (guest + n - 1) >> 21; r++) {
         if (!shadow_regions.count((uint32_t)r)) continue;
         const uint64_t p0 = std::max(guest >> 12, r << 9), p1 = std::min((guest + n + 4095) >> 12, (r + 1) << 9);
         for (uint64_t p = p0; p < p1; p++) {
             auto it = shadow.find((uint32_t)p);
             if (it == shadow.end()) continue;
-            if (!any) {
-                any = true;
-                if (scratch.data() != live) scratch.assign(live, live + n);
+            if (lk.owns_lock()) {
+                const CapEntry e = cap_entry(p);
+                if (e.gen && e.gen == page_gen(p)) {
+                    const auto b = cap_bufs.find(e.gen);
+                    if (b != cap_bufs.end() && b->second.map) continue;
+                }
             }
+            begin_overlay();
             const uint64_t a = std::max(p << 12, guest), b = std::min((p + 1) << 12, guest + n);
             st_overlaid++;
             if (std::memcmp(scratch.data() + (a - guest), it->second.b.get() + (a - (p << 12)), b - a)) st_differed++;
@@ -2733,9 +2780,9 @@ int64_t memory_late_wait_ns() { return st_late_wait_ns.load(std::memory_order_re
 // write-backs recorded after the block was filled); their values: the pool's write-back shadow, which holds what each
 // write-back wrote. (Not the mirror: the GPU writes some of it through pointers no written binding covers, words no
 // write-back ever puts in guest memory: a newer float, or scratch.) Every reader of the buffer on the GPU (mirror_sync,
-// mirror_make) then reads what the wait gave. The other readers: the texture shadow forgets a fixed page (textures read
-// it from guest memory, as any page with no copy); a read of one on the CPU (memory_read_as_submitted: none measured) waits
-// and copies it again, and its fix is dropped. Pages written back whole (a pool with no shadow) take their
+// mirror_make) then reads what the wait gave. CPU readers, including texture uploads, cancel an unsubmitted fix and
+// retain the original wait/copy; submitted repairs and tables are immutable, so readers wait for the exact fixing part
+// and invalidate its capture bytes instead. Pages written back whole (a pool with no shadow) take their
 // words from a 4 KB snapshot each whole copy also writes (from the second time the page is late); a pool of 16 MB or less
 // is given a shadow instead. A capture waits when any of its late pages was written in place by the GPU, has no
 // stamps or snapshot yet (the first time it is found), or is late for an earlier capture whose fix is not recorded yet.
@@ -2983,12 +3030,13 @@ struct LatePage {   // (a page with fixes: until they are done, a read of it on 
     VkBuffer buffer = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
     uint8_t* slot = nullptr;
-    uint64_t nbytes = 0, late_value = 0, fix_value = 0;   // (fix_value: the recording that fixes it; 0: not recorded yet)
+    uint64_t offset = 0, late_value = 0, fix_value = 0;   // (fix_value: the recording that fixes it; 0: not recorded yet)
     uint64_t cap_value = 0;                                 // (its capture's value: the buffer kept under it, cap_bufs)
     size_t first = 0, n = 0;                                // (its fixes in late_fixes, then in fix_map)
     LateFix* fix_map = nullptr;
     VmaAllocation fix_alloc = nullptr;                      // (fix_map's table)
     uint64_t fix_part = 0, fix_end = 0;                     // (fix_part: the recording part it was recorded in; fix_end: the table's bytes up to its last fix)
+    bool submitted = false;   // (submission seals the table: readers wait for its exact recording)
 };
 std::unordered_map<uint32_t, LatePage> late_pages;
 // (pools_mu held; the slots all taken) the snapshots of pages not late for a whole copy in kSnapIdle recordings given back:
@@ -3067,18 +3115,22 @@ LateFixTable* late_fix_table_get(uint64_t bytes) {   // (a ring: one is taken ag
     return &t;
 }
 // (pools_mu held) the fixes of a capture's late pages, or false: it waits, as before
-bool late_fix_build(Capture& c) {
+bool late_fix_build(Capture& c, uint64_t value) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("late_fix_build");
 #endif
     st_lf_takes++;
-    if (!late_fix_pipe_ready() || !c.buffer) return false;
+    // (whole-value pins must follow every logical signal already queued, not merely the counter observed complete.
+    // Resumed old values and devices without independently waitable parts retain the real wait/copy)
+    if (!vk_recording_parts_available() || !c.buffer) return false;
+    const uint64_t completed = vk_timeline_completed(), pin = vk_retirement_value();
+    if (!pin || value < pin || value <= std::max(mem_completed, completed) || !late_fix_pipe_ready()) return false;
     VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     da.buffer = c.buffer;
     const VkDeviceAddress cap = vkGetBufferDeviceAddress(dev.device, &da);
     // (the GPU's progress now, not at the capture: the late pages are copied again below from guest memory, which has every
     // write-back done by now, as the wait's copy had; the fixes are for the ones not done yet)
-    const uint64_t D = std::max(c.late_done, vk_timeline_completed());
+    const uint64_t D = std::max(c.late_done, completed);
     late_built_mark = late_fixes.size();
     late_built.clear();
     static thread_local std::vector<uint8_t> copied;
@@ -3190,7 +3242,7 @@ bool late_fix_build(Capture& c) {
                 continue;
             }
             LatePage lp;
-            lp.buffer = c.buffer, lp.alloc = c.alloc, lp.slot = (uint8_t*)c.map + (uint64_t)i * 4096, lp.nbytes = c.nbytes;
+            lp.buffer = c.buffer, lp.alloc = c.alloc, lp.slot = (uint8_t*)c.map + (uint64_t)i * 4096, lp.offset = (uint64_t)i * 4096;
             lp.late_value = c.late_value, lp.first = first, lp.n = late_fixes.size() - first;
             lp.pool = p->lo, lp.shadow = p->shadow, lp.stamp_key = stamp_key, lp.stamp_buf = stamp_buf;
             pages.push_back({(uint32_t)pg, lp});
@@ -3217,12 +3269,12 @@ bool late_fix_build(Capture& c) {
 }
 void late_fix_reap();
 void late_fix_shadows_freed();   // (defined with the write-back's diff, where its freed shadows are known)
-bool late_fix_take(Capture& c) {   // (take_capture; pools_mu not held)
+bool late_fix_take(Capture& c, uint64_t value) {   // (take_capture; pools_mu not held)
     if (!late_fix_on()) return false;
     std::lock_guard lk(pools_mu);
     late_fix_shadows_freed();
     late_fix_reap();
-    return late_fix_build(c);
+    return late_fix_build(c, value);
 }
 // (pools_mu held) the last build's buffer kept with the captures, or not: then nothing reads it and its fixes go
 void late_fix_kept(bool kept, uint64_t value) {
@@ -3235,61 +3287,116 @@ void late_fix_kept(bool kept, uint64_t value) {
     for (uint32_t pg : late_built) late_pages.erase(pg);
     late_built.clear();
 }
-// (pools_mu held) a read on the CPU of a page in a capture's buffer whose late page has a fix: it reads what the GPU's copies
-// out of the buffer read. Fixed already: the buffer as the fix left it. Recorded in a submission before this one: that one
-// waited for, then the same. Recorded in an earlier part of this submission (parts go to the GPU while the later ones are
-// recorded: that part's fix may be running, or run after this read): that part waited for (it is submitted, so the wait
-// cannot be for work nobody sends), then the same, and nothing is written to the capture. A fix left to run over a page
-// copied again here would put the write-backs' words back over the words the game's thread wrote after they landed
-// (a race late_fix_cpu_read must not have). Not recorded yet, or recorded in this part (not submitted: the GPU has not
-// read its table): its fix dropped (the table's counts 0), and the page waits and is copied again. The same for
-// an earlier part that cannot be waited for: vk_part_wait says so only when the recordings have no timeline of their own or
-// RX_VK_PER_QUEUE_FENCES=0 (no device and no OS decides it), and then the table's counts are zeroed while the GPU may be
-// reading it: that is the race this way has, and the log's late-fix line counts those reads ("after the wait of an earlier
-// part" and "of them copied again, not waited for"). A wait that ran past kPartWaitGuard (a hang guard, logged) is not
-// repeated for that part
+// (pools_mu held; bytes already CPU-visible) Keep texture snapshots just as the ordinary capture-copy path does.
+// Repair metadata may disappear and the capture buffer may retire before that texture storage is uploaded again.
+void late_fix_texture_publish(uint32_t page, const LatePage& lp) {
+    if (!tex_capture_on()) return;
+    const CapEntry e = cap_entry(page);
+    if (!e.gen || e.gen != page_gen(page)) return;
+    const auto cap = cap_bufs.find(e.gen);
+    if (cap == cap_bufs.end() || cap->second.buffer != lp.buffer ||
+        (uint8_t*)cap->second.map + (uint64_t)e.slot * 4096 != lp.slot) return;
+    std::lock_guard sk(shadow_mu);
+    const uint64_t a = (uint64_t)page << 12;
+    const auto span = std::upper_bound(tex_merged.begin(), tex_merged.end(), a,
+                                      [](uint64_t value, const auto& range) { return value < range.first; });
+    if (span == tex_merged.begin() || std::prev(span)->second <= a) return;
+    if (shadow_n.load(std::memory_order_relaxed) >= kShadowMax && !shadow.count(page)) return;
+    ShadowPage& dst = shadow[page];
+    if (!dst.b) {
+        dst.b.reset(new uint8_t[4096]);
+        shadow_regions[page >> 9]++;
+        shadow_n++;
+    }
+    dst.seq = shadow_seq;
+    std::memcpy(dst.b.get(), lp.slot, 4096);
+}
+
+// (pools_mu held) A capture page's pending repair is final before its bytes are read. A repair the GPU has not read (its table
+// not submitted) is cancelled, and the page copied again from guest memory once its write-backs are done. A submitted repair
+// waits for its exact recording, for at most kPartWaitGuard (a hang guard, logged once per part). Past that wait, or when its
+// bytes cannot be made visible to the CPU, the page is copied again from guest memory, as it was before the repairs.
 constexpr uint64_t kPartWaitGuard = 5000000000ull;   // (ns)
+uint64_t late_part_wait_failed = 0;   // (the last recording that ran past the guard: later reads copy again without waiting for it)
 void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
     if (late_pages.empty()) return;
     const auto it = late_pages.find(page);
     if (it == late_pages.end() || it->second.buffer != buffer || it->second.slot != slot) return;
-    LatePage& lp = it->second;
-    static uint64_t part_wait_failed = 0;   // (a part waited for past the guard is not waited for again)
-    bool fixed = lp.fix_value && lp.fix_value <= mem_completed;   // (the buffer is as the fix left it)
+    const LatePage lp = it->second;
+    bool fixed = lp.fix_value && lp.fix_value <= mem_completed;
     if (fixed) st_lfx.rd_fixed++;
-    if (!fixed && lp.fix_value && lp.fix_value < mem_rec_value) vk_timeline_wait(lp.fix_value), fixed = true, st_lfx.rd_earlier_rec++;
-    if (!fixed && lp.fix_value && lp.fix_part && lp.fix_part != rec_part()) {   // (an earlier part of this recording)
-        const int waited = lp.fix_part == part_wait_failed ? 0 : vk_part_wait(lp.fix_part, kPartWaitGuard);
-        if (waited > 0) fixed = true, st_lf_part_waits++;
-        else {
+    if (!fixed && lp.submitted && lp.fix_value) {
+        if (lp.fix_part != late_part_wait_failed && vk_recording_part_wait(lp.fix_part, kPartWaitGuard)) {
+            fixed = true;
+            st_lf_part_waits++;
+        } else {
             st_lf_part_fell++;
-            if (waited == 0 && lp.fix_part != part_wait_failed) {
-                part_wait_failed = lp.fix_part;
-                logf("vk: late pages' fix: part %llu not done after %llu s: its pages are copied again", (unsigned long long)lp.fix_part,
+            if (lp.fix_part != late_part_wait_failed) {
+                late_part_wait_failed = lp.fix_part;
+                logf("vk: a capture repair's recording did not finish within %llu s; its pages are copied again from guest memory",
                      (unsigned long long)(kPartWaitGuard / 1000000000ull));
             }
         }
     }
-    if (fixed) {
-        invalidate_mapped(lp.alloc, lp.nbytes);
-    } else {
+    if (fixed && !invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096)) fixed = false;
+    if (!fixed) {
         if (!lp.fix_value) {
             st_lfx.rd_not_recorded++;
             for (size_t k = lp.first; k < lp.first + lp.n && k < late_fixes.size(); k++) late_fixes[k].count = 0;
         } else if (lp.fix_map) {
             if (lp.fix_part == rec_part()) st_lfx.rd_this_part++;
+            else st_lfx.rd_earlier_rec++;
             for (size_t k = 0; k < lp.n; k++) lp.fix_map[k].count = 0;
             flush_mapped(lp.fix_alloc, lp.fix_end);
         }
         vk_timeline_wait(lp.late_value);
         guarded_copy(slot, (uint8_t*)host->guest_base() + ((uint64_t)page << kPageShift), 4096);
-        flush_mapped(lp.alloc, lp.nbytes);
+        flush_mapped_range(lp.alloc, lp.offset, 4096);
     }
+    late_fix_texture_publish(page, lp);
     st_lf_cpu_reads++;
-    late_pages.erase(it);
+    const auto done = late_pages.find(page);
+    if (done != late_pages.end() && done->second.buffer == lp.buffer && done->second.slot == lp.slot &&
+        done->second.fix_part == lp.fix_part)
+        late_pages.erase(done);
 }
+
+void memory_recording_submitted(uint64_t part) {
+    if (!part) return;
+    std::lock_guard lk(pools_mu);
+    for (auto& [pg, lp] : late_pages)
+        if (lp.fix_part == part && lp.fix_value) lp.submitted = true;
+}
+
+namespace {
+bool late_fix_buffer_pending(VkBuffer buffer) {
+    for (const auto& [pg, lp] : late_pages)
+        if (lp.buffer == buffer) return true;
+    return false;
+}
+} // namespace
 // (pools_mu held) the stamps given back and the fixes known done, let go
 void late_fix_reap() {
+    bool deferred = false;
+    for (auto it = late_pages.begin(); it != late_pages.end();) {
+        const LatePage& lp = it->second;
+        if (!lp.submitted || lp.fix_value > mem_completed) { ++it; continue; }
+        // (reaping must not discard the only noncoherent-cache invalidation obligation)
+        // (logical and recording semaphore observations are not atomic. A zero-time miss is not an error or permission
+        // to publish bytes: retain metadata and source pins; a real CPU consumer performs the checked completion wait)
+        if (!vk_recording_part_wait(lp.fix_part, 0)) {
+            deferred = true;
+            ++it;
+            continue;
+        }
+        if (!invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096)) {   // (not visible to the CPU: copied again from guest memory, as before the repairs)
+            guarded_copy(lp.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
+            flush_mapped_range(lp.alloc, lp.offset, 4096);
+        }
+        late_fix_texture_publish(it->first, lp);
+        it = late_pages.erase(it);
+    }
+    if (deferred) return;
     static uint64_t reaps;
     if (++reaps % 64 == 0) {
         stamps_drop_unused();
@@ -3299,8 +3406,6 @@ void late_fix_reap() {
         destroy_buffer(dead_stamps.front().buf, dead_stamps.front().alloc);
         dead_stamps.pop_front();
     }
-    for (auto it = late_pages.begin(); it != late_pages.end();)
-        it = it->second.fix_value && it->second.fix_value <= mem_completed ? late_pages.erase(it) : std::next(it);
 }
 // (pools_mu held) the stamps' new blocks filled and the taken captures' fixes recorded, in the recording's uploads: right
 // before anything copies out of a capture's buffer on the GPU (mirror_sync, mirror_make) and before its write-back.
@@ -3310,6 +3415,23 @@ void late_fix_reap() {
 void late_fix_emit() {
     if (stamp_unfilled.empty() && late_fixes.empty()) return;
     late_built.clear();
+    const uint64_t pin = vk_retirement_value();
+    const bool pinned = vk_recording_parts_available() && rec_part() && pin && mem_rec_value >= pin &&
+                        mem_rec_value > std::max(mem_completed, vk_timeline_completed());
+    if (!pinned) {
+        // (an old-value continuation cannot pin a new GPU fill either. Drain unused/rebound stamp initializations by
+        // retiring their buffers after a future ordered signal, and let a later safe capture make fresh blocks)
+        for (uint64_t key : stamp_unfilled) {
+            const auto it = stamp_blocks.find(key);
+            if (it == stamp_blocks.end()) continue;
+            dead_stamps.push_back({it->second.buf, it->second.alloc, pin ? pin : UINT64_MAX});
+            stamp_bytes -= kStampBlock;
+            if (--stamp_pools[it->second.pool] <= 0) stamp_pools.erase(it->second.pool);
+            stamp_blocks.erase(it);
+        }
+        stamp_unfilled.clear();
+        if (late_fixes.empty()) return;
+    }
     VkCommandBuffer up = upload_command_buffer();   // (its full barrier: after the submissions before, their write-backs)
     for (uint64_t key : stamp_unfilled) {
         const auto it = stamp_blocks.find(key);
@@ -3325,7 +3447,7 @@ void late_fix_emit() {
             if (lp.fix_value) continue;
             const auto pi = imported.find(lp.pool);
             const Pool* p = pi != imported.end() ? &pi->second : nullptr;
-            bool ok = p && p->shadow == lp.shadow;
+            bool ok = pinned && p && p->shadow == lp.shadow;
             if (ok && lp.stamp_key != UINT64_MAX) {
                 const auto sb = stamp_blocks.find(lp.stamp_key);
                 ok = sb != stamp_blocks.end() && sb->second.buf == lp.stamp_buf && sb->second.shadow == lp.shadow;
@@ -3356,6 +3478,15 @@ void late_fix_emit() {
             vkCmdPushConstants(up, late_fix_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
             const uint32_t n = (uint32_t)late_fixes.size();
             vkCmdDispatch(up, std::min<uint32_t>(n, 65535u), (n + 65534u) / 65535u, 1);
+            VkMemoryBarrier2 host_read{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            host_read.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            host_read.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+            host_read.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+            host_read.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+            VkDependencyInfo visibility{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            visibility.memoryBarrierCount = 1;
+            visibility.pMemoryBarriers = &host_read;
+            vkCmdPipelineBarrier2(up, &visibility);
             for (auto& [pg, lp] : late_pages)
                 if (!lp.fix_value) {
                     lp.fix_value = mem_rec_value, lp.fix_map = (LateFix*)t->map + lp.first;
@@ -3374,7 +3505,8 @@ void late_fix_emit() {
             for (auto it = late_pages.begin(); it != late_pages.end();) {
                 if (it->second.fix_value != UINT64_MAX) { ++it; continue; }
                 guarded_copy(it->second.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
-                flush_mapped(it->second.alloc, it->second.nbytes);
+                flush_mapped_range(it->second.alloc, it->second.offset, 4096);
+                late_fix_texture_publish(it->first, it->second);
                 it = late_pages.erase(it);
             }
         }
@@ -3487,7 +3619,7 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     static thread_local std::vector<uint64_t> deferred_pv;   // (and the write-back each missed)
     deferred.clear(), deferred_pv.clear();
     if (c->late_value && c->map) {   // (the pages a submission still on the GPU writes back: see capture_make)
-      if (!(fixed = late_fix_take(*c))) {
+      if (!(fixed = late_fix_take(*c, value))) {
         uint64_t wait = c->late_value;
         if (late_defer_on() && c->late_pv.size() == c->late.size()) wait = late_defer_split(*c, deferred, deferred_pv);
         // (timed apart: the replay thread waits here for the GPU, the more often the fewer pools have a mirror. With
@@ -3519,7 +3651,8 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     while (!cap_bufs.empty()) {
         auto oldest = cap_bufs.begin();
         const bool over = cap_bufs.size() > kKeep || cap_bytes > kCapBytesMax;
-        if (!over || std::max(oldest->second.value, oldest->second.last_use) > completed) break;
+        if (!over || std::max(oldest->second.value, oldest->second.last_use) > completed ||
+            late_fix_buffer_pending(oldest->second.buffer)) break;
         cap_buf_retire(oldest);
     }
     uint64_t g = 0;
@@ -3531,7 +3664,10 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     static thread_local std::vector<uint8_t> late_index;   // (by index in pages: a late page the GPU fixes)
     if (fixed) {
         late_index.assign(c->pages.size(), 0);
-        for (uint32_t i : c->late) late_index[i] = 1;
+        for (uint32_t i : c->late)
+            if (const auto lp = late_pages.find(c->pages[i]); lp != late_pages.end() && lp->second.buffer == c->buffer &&
+                lp->second.slot == (uint8_t*)c->map + (uint64_t)i * 4096)
+                late_index[i] = 1;
     } else if (!deferred.empty()) {   // (a late page left to its reads, in the texture storage since the split)
         late_index.assign(c->pages.size(), 0);
         for (uint32_t i : deferred) late_index[i] = 1;

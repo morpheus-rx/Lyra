@@ -93,6 +93,8 @@ std::mutex rec_map_mu;
 uint64_t rec_part_next = 0;
 std::map<uint64_t,uint64_t> part_rec;
 std::condition_variable rec_map_cv;
+std::atomic<bool> rec_parts_failed{false};
+void memory_recording_submitted(uint64_t) {}   // (vk_memory.cpp: the part's capture repairs sealed; none here)
 std::atomic<bool> pend_held{false};
 std::multimap<uint64_t,uint64_t> value_rec;
 std::set<uint64_t> rec_open_values;

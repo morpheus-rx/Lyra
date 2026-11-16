@@ -684,6 +684,9 @@ bool flush_mapped_checked(VmaAllocation allocation, uint64_t size) {
 bool invalidate_mapped_checked(VmaAllocation allocation, uint64_t size) {
     return !size || vmaInvalidateAllocation(vma, allocation, 0, size) == VK_SUCCESS;
 }
+bool invalidate_mapped_range_checked(VmaAllocation allocation, uint64_t offset, uint64_t size) {
+    return !size || vmaInvalidateAllocation(vma, allocation, offset, size) == VK_SUCCESS;
+}
 void destroy_buffer(VkBuffer buffer, VmaAllocation allocation) {
     if (allocation) buffer_count(allocation, false);
     vmaDestroyBuffer(vma, buffer, allocation);

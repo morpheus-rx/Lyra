@@ -120,7 +120,7 @@ def check_source():
     if not take.index("captures.pop_front();") < take.index("capture_late_at_replay(*c);") < take.index("take_capture(std::move(c)"):
         raise SystemExit("FAIL: vk_memory.cpp: memory_take_capture() does not complete the late pages between the queue and the take")
     # (the pages found there keep their CPU words as submitted: not copied again from guest memory, fixed from late_done on)
-    build = block(memory, "bool late_fix_build(Capture& c) {")
+    build = block(memory, "bool late_fix_build(Capture& c, uint64_t value) {")
     need("vk_memory.cpp: late_fix_build()", build,
          ["c.late_done + 1 >= sb->second.since", "Dp = c.late_done, merged[i] = 1;", "if (copied[i] && !merged[i])",
           "(uint32_t)((end - a) / 4), (uint32_t)Dp});"])

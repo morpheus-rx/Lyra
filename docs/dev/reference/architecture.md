@@ -410,6 +410,14 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
 - **CPU reads of GPU-written mapped memory** take three steps: a copy-to-host-read barrier
   (`capture_host_read_barrier`), a wait on the owning fence or timeline value, and `invalidate_mapped` before the read.
   This covers screenshots, frame dumps and frame-log slots.
+- **A capture page the GPU repairs is final before the CPU reads it.** The late pages' fix (`late_fix_emit`,
+  `shaders/late_fix.comp`) is sealed when its part is submitted (`memory_recording_submitted`): its table is not
+  changed after that. A CPU read of such a page (a replay read or a texture upload) waits for that exact part
+  (`vk_recording_part_wait`, 5 s at most; the fix's dispatch is followed by a host-read barrier), then invalidates that
+  page only. A fix not submitted yet, a part that cannot be shown done (a failed submit of a recording, the wait run
+  out), or a page that cannot be invalidated is copied again from guest memory after its write-backs, as before the
+  fix. A capture buffer with such a page is not retired (`late_fix_buffer_pending`). `tests/test_late_fix_build.py`,
+  `tests/test_readback_part.py`.
 - **CPU writes to mapped memory are flushed before GPU use:** texture staging slices (aligned to
   `nonCoherentAtomSize`), UI texture uploads, and each recording's streams. Mapped memory need not be coherent.
 - **Per-frame constants live in the recording's upload stream** (FSR's included), never in a ring sized by CPU frames.

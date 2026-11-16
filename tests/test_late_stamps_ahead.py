@@ -110,7 +110,7 @@ def main():
     on = block(src, "bool late_stamps_ahead_on() {")
     around = block(src, "void stamp_blocks_around(Pool& p, uint64_t guest) {")
     need(on, "late_stamps_ahead_on", ['env_on_or("RX_VK_LATE_STAMPS_AHEAD", 1)'])
-    build = block(src, "bool late_fix_build(Capture& c) {")
+    build = block(src, "bool late_fix_build(Capture& c, uint64_t value) {")
     need(build, "late_fix_build", ["stamp_block_make(*p, a);\n                    if (late_stamps_ahead_on()) stamp_blocks_around(*p, a);\n                    fail(3);"])
     sw = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")
     need(sw, "switches.def", ["SW(RX_VK_LATE_STAMPS_AHEAD,"])

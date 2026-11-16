@@ -364,6 +364,8 @@ void memory_check_submit(uint64_t value);
 void memory_check_writer(int kind, uint64_t key);   // (before a memory_stamp_gpu: what writes, mem_check::Writer, and a program's key)
 /// The submission the replay records next (bindings note it: a pool's mirror is in use until it is done)
 void memory_recording_value(uint64_t value, uint64_t completed);
+/// A recording's commands and repair tables are immutable from this boundary, including held submissions.
+void memory_recording_submitted(uint64_t part);
 // (longshot) The recording being made, as vk_replay.cpp numbers them (Recording::part), and the newest of them in which
 // the GPU reads guest memory in place (a pool bound with no mirror, a mirror's dirty pages copied from guest memory, a
 // mirror made): a CPU read of GPU results that returned before such a part let the game write what that part still reads
@@ -395,6 +397,7 @@ void flush_mapped_range(VmaAllocation allocation, uint64_t offset, uint64_t size
 void invalidate_mapped(VmaAllocation allocation, uint64_t size);   // (the CPU is to read what the GPU wrote: a no-op in coherent memory)
 bool flush_mapped_checked(VmaAllocation allocation, uint64_t size);
 bool invalidate_mapped_checked(VmaAllocation allocation, uint64_t size);
+bool invalidate_mapped_range_checked(VmaAllocation allocation, uint64_t offset, uint64_t size);
 void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_stamp, and the pages noted)
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
@@ -467,13 +470,15 @@ bool memory_gpu_writes_any();
 bool uniform_snapshot_on();
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
+/// (vk_replay.cpp) A capture repair's recording part (Recording::part) done on the GPU: exact completion for capture bytes that
+/// are immutable once that part is sealed (memory_recording_submitted), not a guest-memory wait. False when it cannot be
+/// shown: no recordings' timeline, a failed submit of a recording, the part not known, or the wait ran out; timeout_ns 0
+/// asks without waiting or flushing
+bool vk_recording_parts_available();
+bool vk_recording_part_wait(uint64_t part, uint64_t timeout_ns);
 /// A future submission completion covering images retired during replay; zero: no safe value.
 uint64_t vk_retirement_value();
 void vk_timeline_wait(uint64_t v);
-/// (vk_replay.cpp) Waits (at most timeout_ns) for one part of a submission recorded so far (Recording::part, as memory_recording_part
-/// gives it) to be done on the GPU: 1 when it is, 0 when the wait ran out, -1 when that part cannot be waited for (the recordings
-/// have no timeline of their own, RX_VK_PER_QUEUE_FENCES=0, no part number, or the part is not known)
-int vk_part_wait(uint64_t part, uint64_t timeout_ns);
 uint64_t memory_generation();
 /// 1: a page of [guest, guest + size) was written after generation gen; 0: none was
 bool memory_written_since(uint64_t guest, uint64_t size, uint64_t gen);

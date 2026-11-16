@@ -175,6 +175,8 @@ void note_seq_sent(uint64_t seq) {
 bool wait_seq_submitted(uint64_t seq, uint64_t& timeout_ns) {
     return rec::wait_submitted([seq] { return rec_seq_sent.load(std::memory_order_acquire) >= seq; }, timeout_ns);
 }
+// A later timeline signal cannot prove that an earlier failed queue submission executed.
+std::atomic<bool> rec_parts_failed{false};   // (set by a failed submit of a recording; exact capture completion fails closed)
 std::vector<uint64_t> rec_open_values;      // (the submissions finished in the recording being made; replay_mu)
 std::mutex rec_map_mu;
 std::map<uint64_t, uint64_t> value_rec;     // submission value (or a recording's own) -> the recording that finished it
@@ -386,6 +388,7 @@ void queue_flush_locked() {   // (dev.present_mu held)
     VkSemaphoreSubmitInfo sparse_wait;   // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE)
     if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
     const VkResult res = submit_or_retry(si, VK_NULL_HANDLE);
+    if (res != VK_SUCCESS && pend.rec) rec_parts_failed.store(true, std::memory_order_release);
     static int failures;
     if (res != VK_SUCCESS && failures++ < 8) logf("vk: batched submit %llu failed (%d)", (unsigned long long)batch_next, (int)res);
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
@@ -1079,6 +1082,10 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
         signals[nsig].value = seq;
         signals[nsig].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         nsig++;
+        // (the capture repairs this part recorded sealed before any of its submits, held or handed to the recorder: from here
+        // their tables are not changed, and a CPU read of a repaired page waits for this part, vk_recording_part_wait. Here,
+        // under no queue or map lock: memory_recording_submitted takes pools_mu, which is held over those waits)
+        if (r.part) memory_recording_submitted(r.part);
         if (!batch_on()) map_recording();
     }
     si.signalSemaphoreInfoCount = nsig;
@@ -1114,6 +1121,7 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
     VkSemaphoreSubmitInfo sparse_wait;   // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE)
     if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
     const VkResult res = submit_or_retry(si, r.fence);
+    if (res != VK_SUCCESS && seq) rec_parts_failed.store(true, std::memory_order_release);
     r.submitted = res == VK_SUCCESS;
     static int failures;
     if (res != VK_SUCCESS && failures++ < 8) logf("vk: submit %llu failed (%d)", (unsigned long long)r.value, (int)res);
@@ -1169,6 +1177,7 @@ void part_submit(const PartSubmit& s) {
             VkSemaphoreSubmitInfo sparse_wait;   // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE)
             if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
             const VkResult res = submit_or_retry(si, r.fence);
+            if (res != VK_SUCCESS && s.seq) rec_parts_failed.store(true, std::memory_order_release);   // (before note_seq_sent below)
             r.submitted = res == VK_SUCCESS;
             static std::atomic<int> failures{0};
             if (res != VK_SUCCESS && failures++ < 8) logf("vk: submit %llu failed (%d)", (unsigned long long)r.value, (int)res);
@@ -4495,15 +4504,43 @@ bool texture_storage_any(uint64_t gpu, uint64_t size) { return tex_pages_any(gpu
 /// vk_memory.cpp's RX_VK_READBACK_EARLY, which is left off with it
 bool replay_render_thread_on() { return async_on(); }
 
-// (vk_internal.h) One part of a submission done on the GPU: the late pages' fix reads a page of the capture whose fix an earlier
-// part of this submission recorded (vk_memory.cpp, late_fix_cpu_read), after that part's fix has run
-int vk_part_wait(uint64_t part, uint64_t timeout_ns) {
+// (vk_internal.h) A capture repair's recording part done on the GPU, for a CPU read of a repaired capture page (vk_memory.cpp,
+// late_fix_cpu_read, late_fix_reap). The capture buffer and the repair table are not changed once the part is sealed
+// (memory_recording_submitted, in submit_recording), so unlike a guest-memory part wait (wait_recorded_part) this does not
+// depend on RX_VK_PER_QUEUE_FENCES: it needs the recordings' own timeline, a part known there, and no failed submit of a
+// recording (a later signal of that timeline cannot prove that an earlier failed submission ran). A sealed part is put where
+// the waiters find it at its submit, with RX_VK_BATCH once held: waited for, 250 ms at most, as wait_recorded_part does.
+// timeout_ns 0 (late_fix_reap, under pools_mu): the timeline's value only, no wait for the part, no flush and no queue lock
+bool vk_recording_parts_available() {
+    return rec_timeline != VK_NULL_HANDLE && !rec_parts_failed.load(std::memory_order_acquire);
+}
+bool vk_recording_part_wait(uint64_t part, uint64_t timeout_ns) {
 #ifdef TRACY_ENABLE
-    HT_WAIT(ht_w, "vk_part_wait");
+    HT_WAIT(ht_w, "vk_recording_part_wait");
 #endif
+    if (!vk_recording_parts_available() || !part) return false;
+    uint64_t seq = 0;
+    {
+        std::unique_lock mk(rec_map_mu);
+        const auto known = [&] {
+            const auto it = part_rec.find(part);
+            if (it == part_rec.end() || !it->second) return false;
+            seq = it->second;
+            return true;
+        };
+        if (!known()) {
+            if (!timeout_ns || (!part_rec.empty() && part_rec.rbegin()->first > part)) return false;   // (a newer part is in: this one will not come)
+            if (!rec_map_cv.wait_for(mk, std::chrono::milliseconds(250), known)) return false;
+        }
+    }
     int ok = 0;
-    if (!wait_recorded_part(part, timeout_ns, &ok)) return -1;
-    return ok ? 1 : 0;
+    if (!timeout_ns) {
+        uint64_t reached = 0;
+        ok = vkGetSemaphoreCounterValue(dev.device, rec_timeline, &reached) == VK_SUCCESS && reached >= seq;
+    } else {
+        wait_rec_seq(seq, timeout_ns, &ok);
+    }
+    return ok && !rec_parts_failed.load(std::memory_order_acquire);
 }
 
 // Called while replaying, including workers joined before the next signal is issued.
