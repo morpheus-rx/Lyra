@@ -362,7 +362,7 @@ static void hold_background_case(void) {
    clicks (host/display.c game_menu_press). The side buttons are no menu's, so they stay their controls' there, as a
    key does: Mouse 4 on A confirms a choice of the text box (Longshot #1306). Through the real read_input. */
 static void menu_side_case(void) {
-    const uint64_t a = 1ULL << B_A;
+    const uint64_t a = 1ULL << B_A, y = 1ULL << B_Y;
     const int tilt = 32767 * 35 / 100;
     front = controls_case = side_binds = 1;
     mouse_mode = 1;   /* (Native: the fake camera has the capture until mouse_let_go) */
@@ -391,8 +391,21 @@ static void menu_side_case(void) {
     game_menu_mouse = 1; packet(0, 0, 0, 0);
     held_keys[VK_XBUTTON1] = 0; packet(0, 0, 0, 0);
     held_keys[VK_XBUTTON1] = 1; packet(a, 0, 0, 0);
-    game_menu_mouse = 0; packet(0, 0, 0, 0);          /* the menu closed, the mouse still free: no longer A */
+    game_menu_mouse = 0; packet(a, 0, 0, 0);          /* the menu closed, the mouse still free: still the same press, as a key's */
     held_keys[VK_XBUTTON1] = 0; packet(0, 0, 0, 0);
+    held_keys[VK_XBUTTON1] = 1; packet(0, 0, 0, 0);   /* pressed with the mouse free: not the game's */
+    held_keys[VK_XBUTTON1] = 0; packet(0, 0, 0, 0);
+    /* held as the capture ends (the song sheet, shown while ZL is held, takes the mouse: Longshot #1130): the press stays
+       the control's until it is let go. The left button is Y here; a press made in the menu is its click, never Y */
+    mouse_let_go = game_menu_mouse = 0; packet(0, 0, 0, 0);
+    held_keys[VK_LBUTTON] = 1; packet(y, 0, 0, 0);
+    mouse_let_go = game_menu_mouse = 1; packet(y, 0, 0, 0);
+    packet(y, 0, 0, 0);
+    held_keys[VK_LBUTTON] = 0; packet(0, 0, 0, 0);
+    held_keys[VK_LBUTTON] = 1; packet(0, 0, 0, 0);
+    held_keys[VK_LBUTTON] = 0; packet(0, 0, 0, 0);
+    mouse_let_go = game_menu_mouse = 0; packet(0, 0, 0, 0);
+    mouse_let_go = 1;
     /* Mouse camera Off: the mouse is never the game's, in its menus neither */
     mouse_mode = 2; game_menu_mouse = 1; packet(0, 0, 0, 0);
     held_keys[VK_XBUTTON1] = 1; packet(0, 0, 0, 0);
