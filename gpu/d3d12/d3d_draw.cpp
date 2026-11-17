@@ -122,6 +122,32 @@ uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 
+// Buffers whose state the command lists change: the pools opened in place (storage buffers, indirect arguments) and the indirect
+// arguments' copies. A buffer's state decays to COMMON when the command list it was used in has run, and its first use in the
+// next promotes it without a barrier; a later use another way in the same list takes a transition, which also orders it after
+// the earlier one (a pass's stores before the copy of the arguments it wrote)
+struct BufferUse {
+    uint64_t list = ~0ull;   // (the flushes count of the list the state is of)
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+};
+std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
+
+void buffer_use(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+    BufferUse& u = buffer_uses[r];
+    if (u.list != flushes) u.list = flushes, u.state = D3D12_RESOURCE_STATE_COMMON;
+    if (u.state == to) return;
+    if (u.state != D3D12_RESOURCE_STATE_COMMON) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = u.state;
+        b.Transition.StateAfter = to;
+        l->ResourceBarrier(1, &b);
+    }
+    u.state = to;
+}
+
 // (RX_D3D12_LOG_DRAWS=<n>) the draws and dispatches recorded after the n-th present, RX_D3D12_LOG_DRAWS_MAX (400) at most: what
 // each binds, and why one is left out; the frame's targets, clears and texture copies between them (d3d_replay.cpp)
 std::atomic<int64_t> log_at{-2};   // (-2: not read yet)
@@ -521,10 +547,10 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
     return true;
 }
 
-/// A storage buffer's raw UAV at `at` (element k of descriptor d): a snapshot of the guest memory its address and size in the
-/// stage's banks name, from its 16-byte aligned base as the translated shader addresses it (HostTranslateInfo::min_ssbo_alignment),
-/// kStorageCap at most. What a shader stores into it stays there: guest memory and later passes do not see it (M3: the pools
-/// opened in place). false: none (a null view goes there)
+/// A storage buffer's raw UAV at `at` (element k of descriptor d): of the guest memory its address and size in the stage's banks
+/// name, from its 16-byte aligned base as the translated shader addresses it (HostTranslateInfo::min_ssbo_alignment). In place
+/// when its pool is opened so (inplace_buffer): what the shader stores reaches guest memory, later passes and the CPU. Otherwise a
+/// snapshot, kStorageCap at most, whose stores stay in it. false: none (a null view goes there)
 bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k,
                   D3D12_CPU_DESCRIPTOR_HANDLE at) {
     if (!storage.size) return false;
@@ -534,6 +560,30 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     if (!addr) return false;
     const uint64_t base = addr & ~15ull;
     uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);
+    {
+        const int64_t t0 = work_clock();
+        uint64_t offset = 0, avail = 0;
+        if (ID3D12Resource* in = inplace_buffer(base, &offset, &avail)) {
+            // (a size past its pool's end: to the end; a raw view's elements are at most 2^27)
+            const uint64_t words = std::min<uint64_t>(std::min(n, avail) / 4, 1ull << 27);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.FirstElement = offset / 4;
+            u.Buffer.NumElements = (UINT)std::max<uint64_t>(words, 1);
+            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            dev.dev->CreateUnorderedAccessView(in, nullptr, &u, at);
+            if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            work_add(kWorkInplace, work_clock() - t0, (int64_t)words * 4);
+            if (dlog) {
+                char b[120];
+                snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx in place%s;", d.cbuf_index, off, (unsigned long long)addr,
+                         (unsigned long long)size, d.is_written ? " written" : "");
+                *dlog += b;
+            }
+            return true;
+        }
+    }
     if (n > kStorageCap) {
         static int logged;
         if (logged++ < 8)
@@ -1369,7 +1419,51 @@ bool upscale_stub(const State& s) {
 }
 }  // namespace
 
-static bool dispatch_one(const State& s) {
+namespace {
+// (NOP_DISPATCH_INDIRECT) The group counts go to the GPU's dispatch and to the runtime data's counts (spirv_to_dxil's
+// NumWorkgroups), so each indirect dispatch copies the game's three words twice into a slot of a buffer of its own, which the
+// command signature reads: the root constants first, then the dispatch
+constexpr uint32_t kIndirectSlots = 256, kIndirectStride = 24;
+Ref<ID3D12Resource> indirect_args;
+Ref<ID3D12CommandSignature> dispatch_signature;
+uint32_t indirect_next = 0;
+
+bool indirect_ready() {
+    static bool tried;
+    if (tried) return dispatch_signature.get() != nullptr;
+    tried = true;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = (UINT64)kIndirectSlots * kIndirectStride;
+    rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(indirect_args.put())),
+                   "CreateCommittedResource (the indirect arguments)"))
+        return false;
+    D3D12_INDIRECT_ARGUMENT_DESC a[2]{};
+    a[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    a[0].Constant.RootParameterIndex = 1;   // (the runtime data: group_count_x, _y, _z first)
+    a[0].Constant.DestOffsetIn32BitValues = 0;
+    a[0].Constant.Num32BitValuesToSet = 3;
+    a[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC d{};
+    d.ByteStride = kIndirectStride;
+    d.NumArgumentDescs = 2;
+    d.pArgumentDescs = a;
+    if (!device_ok(dev.dev->CreateCommandSignature(&d, root_compute.get(), IID_PPV_ARGS(dispatch_signature.put())),
+                   "CreateCommandSignature (indirect dispatches)")) {
+        debug_messages();
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     if (!setup()) return left(st_other, "the draws' setup failed");
     const uint8_t no_types[8]{};
     const Program* p = program_for(s, true, no_types);
@@ -1382,7 +1476,11 @@ static bool dispatch_one(const State& s) {
     }
     log_dispatch(s, "runs");
     const uint32_t x = std::min(s.grid[0], 65535u), y = std::min(s.grid[1], 65535u), z = std::min(s.grid[2], 65535u);
-    if (!x || !y || !z) return left(st_other, "an empty grid");
+    if (!indirect && (!x || !y || !z)) return left(st_other, "an empty grid");
+    uint64_t arg_off = 0, arg_avail = 0;
+    ID3D12Resource* args = indirect ? inplace_buffer(indirect, &arg_off, &arg_avail) : nullptr;
+    if (indirect && (!args || arg_avail < 12)) return left(st_other, "its arguments are not in a pool opened in place");
+    if (indirect && !indirect_ready()) return left(st_other, "no indirect dispatches here");
     Tables tables[1];
     if (!take_all([&] { return program_tables(s, *p, tables); })) return left(st_other, "the rings (views)");
     ID3D12GraphicsCommandList* l = cmd();
@@ -1398,14 +1496,24 @@ static bool dispatch_one(const State& s) {
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_compute_runtime_data rt{};
-        rt.group_count_x = x, rt.group_count_y = y, rt.group_count_z = z;
+        if (!indirect) rt.group_count_x = x, rt.group_count_y = y, rt.group_count_z = z;   // (indirect: the signature's)
         uint32_t words[kRuntimeWords]{};
         static_assert(sizeof rt <= sizeof words, "the runtime data in its root constants");
         std::memcpy(words, &rt, sizeof rt);
         l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
     }
     set_tables(l, true, *p, tables);
-    l->Dispatch(x, y, z);
+    if (indirect) {
+        const uint64_t slot = (uint64_t)(indirect_next++ % kIndirectSlots) * kIndirectStride;
+        buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off, 12);
+        l->CopyBufferRegion(indirect_args.get(), slot + 12, args, arg_off, 12);
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
+    } else {
+        l->Dispatch(x, y, z);
+    }
     st_drawn++;
     return true;
 }
@@ -1419,6 +1527,17 @@ bool dispatch(const State& s) {
     logf("d3d12: dispatch %d: %s; program %llu, grid %ux%ux%u;%s", logged_draws++,
          ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, s.grid[0],
          s.grid[1], s.grid[2], tex.c_str());
+    return ok;
+}
+
+bool dispatch_indirect(const State& s, uint64_t addr) {
+    if (!logging_now()) return dispatch_one(s, addr);
+    std::string tex;
+    dlog = &tex, left_why = nullptr;
+    const bool ok = dispatch_one(s, addr);
+    dlog = nullptr;
+    logf("d3d12: dispatch %d (indirect): %s; program %llu;%s", logged_draws++,
+         ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, tex.c_str());
     return ok;
 }
 

@@ -63,7 +63,10 @@ void api_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const N
     finish();
     texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
 }
-void api_invalidate(uint64_t, uint64_t) {}   // (the GPU writes no guest memory itself yet: the retire thread does, in order)
+// (what a shader stores into a pool opened in place is in guest memory once the GPU passed it, which the game's wait before this
+// saw; the rest of what the GPU writes the retire thread writes, in order)
+void api_invalidate(uint64_t, uint64_t) {}
+int api_guest_imported(uint64_t lo, uint64_t hi) { return inplace_covers(lo, hi) ? 1 : 0; }
 void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
 void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
 uint64_t api_fence_q(uint64_t queue) { return fence_of(queue); }
@@ -94,6 +97,7 @@ const MkwVkRenderer table = {
     .nvn_read_texels = api_read_texels,
     .nvn_write_texels = api_write_texels,
     .nvn_invalidate = api_invalidate,
+    .guest_imported = api_guest_imported,
     .nvn_event_signal = api_event_signal,
     .nvn_submit_q = api_submit_q,
     .nvn_fence_q = api_fence_q,

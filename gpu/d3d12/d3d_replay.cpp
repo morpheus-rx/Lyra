@@ -333,9 +333,9 @@ void work_report() {
     if (!work.start) work.start = now;
     if (now - work.start < 5'000'000'000) return;
     if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.replay >= 1'000'000'000) {
-        static const char* const names[kWorkN] = {"programs translated",  "pipelines made",  "compute pipelines made",
-                                                  "waits for ring space", "storage snapshots", "texture uploads",
-                                                  "ASTC decodes"};
+        static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
+                                                  "waits for ring space", "storage snapshots", "storage buffers in place",
+                                                  "texture uploads",      "ASTC decodes"};
         char line[1600];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
@@ -513,9 +513,25 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:   // (M3)
         draws++;
         work.ops[h->op == NOP_DRAW_MESH ? kOpMesh : kOpIndirect]++;
-        if (draw_log_on())
-            logf("d3d12: %s draw, program %llu: left out%s", h->op == NOP_DRAW_MESH ? "a mesh" : "an indirect",
-                 (unsigned long long)q.s.prog.serial, q.render_enabled && !q.s.raster_discard ? "" : " (not drawn here either)");
+        if (draw_log_on()) {
+            // (what the draw asks for: a mesh draw's groups, or where its arguments are and what guest memory holds there now)
+            char what[160] = "";
+            if (h->op == NOP_DRAW_MESH) {
+                const auto m = payload_or_zero<nvn_p_draw_mesh>(h);
+                uint32_t g[3]{};
+                if (m.indirect) ub_read(m.indirect, g, sizeof g);
+                snprintf(what, sizeof what, " (kind %d: %s %d %d %d; max %d, stride %d%s)", m.kind,
+                         m.indirect ? "indirect, now" : "groups", m.indirect ? (int)g[0] : m.x, m.indirect ? (int)g[1] : m.y,
+                         m.indirect ? (int)g[2] : m.z, m.max, m.stride, m.count_addr ? ", a count" : "");
+            } else {
+                const auto d = payload_or_zero<nvn_p_draw_indirect>(h);
+                snprintf(what, sizeof what, " (%s, max %d, stride %d%s)", d.indexed ? "indexed" : "arrays", d.max, d.stride,
+                         d.count_addr ? ", a count" : "");
+            }
+            logf("d3d12: %s draw, program %llu: left out%s%s", h->op == NOP_DRAW_MESH ? "a mesh" : "an indirect",
+                 (unsigned long long)q.s.prog.serial, what,
+                 q.render_enabled && !q.s.raster_discard ? "" : " (not drawn here either)");
+        }
         if (q.render_enabled && !q.s.raster_discard) skipped++, work.ops[kOpLeftOut]++;
         break;
     case NOP_DISPATCH: {
@@ -526,11 +542,13 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         if (!dispatch(q.s)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
-    case NOP_DISPATCH_INDIRECT:   // (M3)
+    case NOP_DISPATCH_INDIRECT: {
         work.ops[kOpDispatchIndirect]++;
-        if (draw_log_on()) logf("d3d12: an indirect dispatch, program %llu: left out", (unsigned long long)q.s.prog.serial);
-        if (q.render_enabled) skipped++, work.ops[kOpLeftOut]++;
+        const auto d = payload_or_zero<nvn_p_dispatch_indirect>(h);
+        if (!q.render_enabled) break;
+        if (!d.addr || !dispatch_indirect(q.s, d.addr)) skipped++, work.ops[kOpLeftOut]++;
         break;
+    }
     case NOP_BARRIER:
         barrier();
         break;

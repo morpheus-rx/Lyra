@@ -372,8 +372,9 @@ Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {
     return best;
 }
 
-bool array_target(int target) {
-    return target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY;
+bool array_target(int target) {   // (a cube map's target is a 2D array of its faces, which its views draw into one at a time)
+    return target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY ||
+           target == NVN_TEXTURE_TARGET_CUBEMAP || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
 }
 uint32_t target_layers(const nvn_texdesc& d) {   // (the resource's: an array's layers, at most D3D12's 2048)
     return array_target(d.target) ? std::max(1u, std::min(d.depth, 2048u)) : 1;
@@ -399,8 +400,7 @@ Target* target_for(const nvn_tex* t) {
     const DXGI_FORMAT format = dxgi_format(t->d.format, &depth, &stencil);
     const int target = t->d.target;
     const bool flat = target == NVN_TEXTURE_TARGET_2D || target == NVN_TEXTURE_TARGET_RECTANGLE ||
-                      target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE ||
-                      target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY;
+                      target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || array_target(target);
     if (format == DXGI_FORMAT_UNKNOWN || !flat || dev.lost) {
         static int logged;
         if (logged++ < 32)

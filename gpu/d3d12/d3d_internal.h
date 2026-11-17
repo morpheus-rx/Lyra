@@ -246,6 +246,15 @@ uint64_t pool_end(uint64_t gpu);     // its end (0: none)
 /// Guest memory as the op stream's place sees it: the game's memory with the uniform buffer updates the GPU's timeline has not
 /// written yet on top (the snapshots of what the game wrote for its next frames already: later)
 void ub_read(uint64_t gpu, void* out, size_t n);
+/// (replay_mu) The buffer that holds guest memory at gpu in place (docs/d3d12.md section 5): its pool's pages opened as a heap of
+/// their own with one buffer placed over them, at the pool's first use. *offset: gpu's in the buffer; *avail: the bytes from gpu to
+/// its end. null: none (an address outside the game's pools or in a virtual pool's, or a pool that did not open). The buffer is
+/// in COMMON between command lists (a buffer's state decays there) and is promoted at its first use in one.
+/// RX_D3D12_NO_INPLACE=1: none
+ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail);
+/// (any thread) whether guest memory [lo, hi) is in a pool opened in place: the host keeps such pages committed when the game frees
+/// them (MkwVkRenderer.guest_imported), as a heap over decommitted pages would fault the GPU
+bool inplace_covers(uint64_t lo, uint64_t hi);
 /// (replay_mu) NOP_UPDATE_UB: n bytes the timeline writes at dst for fence value `value`, seen by ub_read until that value counts as
 /// replayed (the retire thread wrote them to memory by then)
 void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data);
@@ -285,7 +294,7 @@ void event_signal(uint64_t gpu, uint32_t value);
 /// Where the replay's time goes: what a game thread waits for while its submit is replayed. Each kind is timed where it is done
 /// (amount: its bytes, when it has some); the replay's runs as a whole in run(). Every 5 s that had new programs or pipelines, or
 /// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines)
-enum Work { kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkUpload, kWorkAstc, kWorkN };
+enum Work { kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkN };
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
 int64_t work_clock();   // (steady) nanoseconds
 

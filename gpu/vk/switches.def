@@ -307,6 +307,7 @@ SW(RX_D3D12_LOG_DRAWS_MAX, diag, int, "400", "How many draws and dispatches RX_D
 SW(RX_D3D12_LOG_SIGS, diag, bool, "off", "The Direct3D 12 back end logs each program's vertex outputs and fragment inputs as the DXIL has them (their registers), the first 200.")
 SW(RX_D3D12_LOG_TEXTURES, diag, bool, "off", "The Direct3D 12 back end logs each render target and sampled texture it makes: NVN format, size, levels, storage address.")
 SW(RX_D3D12_MESA, diag, string, "spirv_to_dxil.dll beside longshot_d3d12.dll, then the DLL search path", "The Direct3D 12 back end loads Mesa's spirv_to_dxil.dll from the folder (or the DLL) named.")
+SW(RX_D3D12_NO_INPLACE, kill, bool, "on: the game's memory pools are opened in place (their storage buffers read and written where they are)", "=1: storage buffers are copies of guest memory made at each draw, whose stores stay on the GPU (as before the pools were opened in place), for A/B tests.")
 SW(RX_D3D12_NO_UPSCALE_STUB, kill, bool, "on: a compute pass that does not translate and writes an image larger than what it samples is a linear upscale of it", "=1 leaves such passes out (the movie's upscale network: its output stays black).")
 SW(RX_NVN_TEXELS_LOG, diag, bool, "no logging", "Logs each WriteTexels/ReadTexels call with its data address, nonzero byte count and guest caller chain.")
 SW(RX_NVN_WATCH_AFTER, diag, int, "0 s: writes are reported from the start", "Reports watched WriteTexels-source writes only after that many seconds.")

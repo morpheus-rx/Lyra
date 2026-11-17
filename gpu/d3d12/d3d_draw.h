@@ -20,6 +20,9 @@ struct DrawArgs {
 bool draw(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a);
 /// A dispatch of the bound compute program (s.grid holds its group counts); false when left out
 bool dispatch(const State& s);
+/// A dispatch whose group counts the GPU reads at addr (NOP_DISPATCH_INDIRECT): from the pool opened in place there, so what an
+/// earlier pass wrote is what it takes. false: left out (the arguments are not in a pool opened in place)
+bool dispatch_indirect(const State& s, uint64_t addr);
 /// NOP_BARRIER: the GPU's work before it done with its writes before the work after it starts
 void barrier();
 bool draw_log_on();   // (RX_D3D12_LOG_DRAWS: the frame being logged is recorded now)

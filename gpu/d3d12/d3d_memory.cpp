@@ -9,6 +9,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <shared_mutex>
 
 namespace d3d {
@@ -190,6 +191,125 @@ void ub_read(uint64_t gpu, void* out, size_t n) {
         const uint64_t lo = std::max(gpu, o.dst), hi = std::min<uint64_t>(gpu + n, o.dst + o.data.size());
         if (lo < hi) std::memcpy(static_cast<uint8_t*>(out) + (lo - gpu), o.data.data() + (lo - o.dst), hi - lo);
     }
+}
+
+// ---------------------------------------------------------------- the pools opened in place
+
+// (docs/d3d12.md section 5; gpu/vk/vk_memory.cpp import_pool) A game pool's pages opened as a heap (ID3D12Device13::
+// OpenExistingHeapFromAddress1) with one buffer placed over them: the GPU reads and writes guest memory itself, so what a shader
+// stores reaches later passes, indirect arguments and the CPU, and nothing is copied for it. From the pool's start rounded down to
+// 64 KB (a buffer placed in an opened range needs that start) to its end rounded up; the pages there the game never touched are
+// only reserved, and are committed first (a range that reaches reserved pages does not open). Pools are opened whole (the game's
+// are a few hundred MB together; dxprobe: 7-27 ms for 256 MB) and never closed: a pool made again at the same start with a larger
+// size opens again, and the old one stays, as command lists may still use it
+namespace {
+
+struct Opened {
+    uint64_t lo = 0, hi = 0;   // guest addresses, 64 KB aligned
+    Ref<ID3D12Heap> heap;
+    Ref<ID3D12Resource> buf;
+};
+std::shared_mutex opened_mu;                       // (inplace_covers asks on the game's threads)
+std::map<uint64_t, Opened*> opened;                // (opened_mu) by the pool's start: the newest
+std::vector<std::unique_ptr<Opened>> opened_all;   // (opened_mu) every one, the replaced ones too
+std::map<uint64_t, uint64_t> open_refused;         // (replay_mu) pool start -> its end, when it did not open
+Ref<ID3D12Device13> dev13;
+bool dev13_tried = false;
+constexpr uint64_t kOpenAlign = 64 * 1024;
+
+/// The pages of [p, p + n) that are only reserved, committed (false: part of it is not in the guest window's reserve)
+bool commit_reserved(uint8_t* p, uint64_t n) {
+    for (uint8_t* q = p; q < p + n;) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(q, &mi, sizeof mi) != sizeof mi || mi.State == MEM_FREE) return false;
+        uint8_t* end = std::min(static_cast<uint8_t*>(mi.BaseAddress) + mi.RegionSize, p + n);
+        if (mi.State == MEM_RESERVE && !VirtualAlloc(q, (SIZE_T)(end - q), MEM_COMMIT, PAGE_READWRITE)) return false;
+        q = end;
+    }
+    return true;
+}
+
+/// The pool [lo, hi) opened (replay_mu held; null: it did not, and why is logged)
+Opened* open_pool(uint64_t lo, uint64_t hi) {
+    if (!dev13_tried) {
+        dev13_tried = true;
+        if (FAILED(dev.dev->QueryInterface(IID_PPV_ARGS(dev13.put()))))
+            logf("d3d12: no ID3D12Device13 in this runtime: guest memory is not opened in place, storage buffers are copies");
+    }
+    if (!dev13) return nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto o = std::make_unique<Opened>();
+    o->lo = lo & ~(kOpenAlign - 1);
+    o->hi = (hi + kOpenAlign - 1) & ~(kOpenAlign - 1);
+    uint8_t* p = host->guest_base() + o->lo;   // (below 1 TB a pool's GPU address is its guest address)
+    const char* why = nullptr;
+    HRESULT hr = S_OK;
+    if (!host->guest_base() || o->hi > host->guest_size()) why = "it is not in the guest window";
+    else if (!commit_reserved(p, o->hi - o->lo)) why = "its pages did not commit";
+    else if (FAILED(hr = dev13->OpenExistingHeapFromAddress1(p, (SIZE_T)(o->hi - o->lo), IID_PPV_ARGS(o->heap.put()))))
+        why = "OpenExistingHeapFromAddress1 refused it";
+    else {
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = o->hi - o->lo;
+        rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(hr = dev.dev->CreatePlacedResource(o->heap.get(), 0, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                      IID_PPV_ARGS(o->buf.put()))))
+            why = "no buffer could be placed in it";
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    static int told;
+    if (why) {
+        open_refused[lo] = hi;
+        if (told++ < 32)
+            logf("d3d12: pool %#llx (%.1f MB) is not opened in place: %s (%#lx); its storage buffers are copies",
+                 (unsigned long long)lo, (double)(hi - lo) / 1048576.0, why, (unsigned long)hr);
+        return nullptr;
+    }
+    if (told++ < 32)
+        logf("d3d12: pool %#llx (%.1f MB) opened in place in %.1f ms", (unsigned long long)lo, (double)(hi - lo) / 1048576.0, ms);
+    std::unique_lock lk(opened_mu);
+    Opened* raw = o.get();
+    opened[lo] = raw;
+    opened_all.push_back(std::move(o));
+    return raw;
+}
+
+}  // namespace
+
+ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) {
+    static const bool off = env_on("RX_D3D12_NO_INPLACE");
+    if (off || gpu >= kVirtualBase || dev.lost) return nullptr;
+    pools_refresh();
+    uint64_t lo, hi;
+    {
+        std::shared_lock lk(pools_mu);
+        const Pool* p = pool_of(gpu);
+        if (!p) return nullptr;
+        lo = p->lo, hi = p->hi;
+    }
+    Opened* o = nullptr;
+    {
+        std::shared_lock lk(opened_mu);
+        if (const auto it = opened.find(lo); it != opened.end() && it->second->hi >= hi) o = it->second;
+    }
+    if (!o) {
+        if (const auto it = open_refused.find(lo); it != open_refused.end() && it->second == hi) return nullptr;
+        if (!(o = open_pool(lo, hi))) return nullptr;
+    }
+    *offset = gpu - o->lo;
+    *avail = o->hi - gpu;
+    return o->buf.get();
+}
+
+bool inplace_covers(uint64_t lo, uint64_t hi) {
+    std::shared_lock lk(opened_mu);
+    for (const auto& o : opened_all)
+        if (lo < o->hi && o->lo < hi) return true;
+    return false;
 }
 
 void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data) {
