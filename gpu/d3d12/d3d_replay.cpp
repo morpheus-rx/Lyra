@@ -54,8 +54,8 @@ struct Queue {
     int64_t parked_ns = 0;        // (the host's clock) since when
     uint64_t last_value = 0;      // its last submit's fence value
     bool render_enabled = true;   // NOP_RENDER_ENABLE, NOP_RENDER_COND: clears and draws are left out while false
-    Target* color[8] = {};
-    Target* depth = nullptr;
+    Attachment color[8] = {};     // NOP_SET_RT's, through the game's views of them
+    Attachment depth;
     State s;                      // what its draws read: the bindings and the fixed-function state
 };
 
@@ -144,23 +144,25 @@ void report(const nvn_p_counter& c) {
 
 void clear_color(Queue& q, const nvn_p_clear_color& c) {
     if (!q.render_enabled || c.index < 0 || c.index >= 8) return;
-    Target* t = q.color[c.index];
+    const Attachment& a = q.color[c.index];
+    Target* t = a.t;
     if (!t || t->depth) return;
     if ((c.mask & 15) != 15) {   // (a clear of some channels is a draw: M2)
         masked_clears++;
         return;
     }
     target_state(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(t->view, c.rgba, 0, nullptr);
+    if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, c.rgba, 0, nullptr);
 }
 void clear_ds(Queue& q, const nvn_p_clear_ds& c) {
-    Target* t = q.depth;
+    Target* t = q.depth.t;
     if (!q.render_enabled || !t || !t->depth) return;
     const int flags = (c.depth_mask ? D3D12_CLEAR_FLAG_DEPTH : 0) | (c.stencil_mask && t->stencil ? D3D12_CLEAR_FLAG_STENCIL : 0);
     if (!flags) return;
     target_state(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (ID3D12GraphicsCommandList* l = cmd())
-        l->ClearDepthStencilView(t->view, (D3D12_CLEAR_FLAGS)flags, std::clamp(c.depth, 0.0f, 1.0f), (UINT8)c.stencil, 0, nullptr);
+        l->ClearDepthStencilView(q.depth.view, (D3D12_CLEAR_FLAGS)flags, std::clamp(c.depth, 0.0f, 1.0f), (UINT8)c.stencil, 0,
+                                 nullptr);
 }
 void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render condition: the Vulkan back end's either)
     Target* t = target_for(c.tex);
@@ -169,11 +171,13 @@ void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render conditi
         masked_clears++;
         return;
     }
+    const Attachment a = target_view(t, c.has_view ? &c.view : nullptr);
+    if (!a.t) return;
     float rgba[4];
     for (int i = 0; i < 4; i++) rgba[i] = c.is_uint ? (float)c.c.u[i] : c.c.f[i];
     const D3D12_RECT rect{c.r.xoffset, c.r.yoffset, c.r.xoffset + c.r.width, c.r.yoffset + c.r.height};
     target_state(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(t->view, rgba, 1, &rect);
+    if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, rgba, 1, &rect);
 }
 
 // The op stream's bindings and fixed-function state into s (gpu/vk/vk_replay.cpp, the same ops; what is not state, nothing)
@@ -301,8 +305,8 @@ void bind(State& s, const nvn_op_hdr* h) {
         }
         break;
     }
-    default:   // (the texture copies: next)
-        break;
+    case NOP_COPY_STRIDE: s.copy_stride = payload_or_zero<nvn_p_copy_stride>(h).stride; break;
+    default: break;
     }
 }
 
@@ -318,12 +322,18 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         if (const auto* c = payload<nvn_p_counter>(h)) report(*c);
         break;
     case NOP_COPY_B2B:
-        if (const auto* c = payload<nvn_p_copy_bb>(h); c && c->size)
+        if (const auto* c = payload<nvn_p_copy_bb>(h); c && c->size) {
+            if (draw_log_on())
+                logf("d3d12: buffer copy %#llx -> %#llx, %#llx bytes", (unsigned long long)c->src, (unsigned long long)c->dst,
+                     (unsigned long long)c->size);
             p.retire->ops.push_back({Deferred::copy, 0, c->dst, c->size, nullptr, c->src});
+        }
         break;
     case NOP_UPDATE_UB:
         if (const auto* u = payload<nvn_p_update_ub>(h)) {
             const uint64_t room = h->size - sizeof(nvn_op_hdr) - sizeof(nvn_p_update_ub);
+            if (draw_log_on())
+                logf("d3d12: uniform update %#llx, %#llx bytes", (unsigned long long)u->dst, (unsigned long long)u->size);
             if (const uint64_t n = std::min<uint64_t>(u->size, room)) {
                 p.retire->ops.push_back({Deferred::write, 0, u->dst, n, reinterpret_cast<const uint8_t*>(u + 1), 0});
                 ub_update(p.value, u->dst, n, u + 1);   // (the draws after it read it, before the GPU's timeline wrote it)
@@ -332,6 +342,8 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         break;
     case NOP_CLEAR_BUF:
         if (const auto* c = payload<nvn_p_clear_buf>(h); c && c->size) {
+            if (draw_log_on())
+                logf("d3d12: buffer clear %#llx, %#llx bytes to %#x", (unsigned long long)c->dst, (unsigned long long)c->size, c->value);
             if (c->size <= 256) fill_memory(c->dst, c->size, c->value);   // (as the Vulkan back end: small ones in stream order too)
             p.retire->ops.push_back({Deferred::fill, c->value, c->dst, c->size, nullptr, 0});
         }
@@ -351,8 +363,10 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         break;
     case NOP_SET_RT:
         if (const auto* s = payload<nvn_p_set_rt>(h)) {
-            for (int i = 0; i < 8; i++) q.color[i] = i < s->n && s->color[i] ? target_for(s->color[i]) : nullptr;
-            q.depth = s->depth ? target_for(s->depth) : nullptr;
+            for (int i = 0; i < 8; i++)
+                q.color[i] = i < s->n && s->color[i] ? target_view(target_for(s->color[i]), s->has_cview[i] ? &s->cview[i] : nullptr)
+                                                     : Attachment{};
+            q.depth = s->depth ? target_view(target_for(s->depth), s->has_dview ? &s->dview : nullptr) : Attachment{};
         }
         break;
     case NOP_CLEAR_COLOR:
@@ -363,6 +377,15 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         break;
     case NOP_CLEAR_TEX:
         if (const auto* c = payload<nvn_p_clear_tex>(h)) clear_tex(*c);
+        break;
+    case NOP_COPY_B2T:
+        if (const auto* c = payload<nvn_p_copy_bt>(h)) copy_b2t(*c, q.s.copy_stride);
+        break;
+    case NOP_COPY_T2B:
+        if (const auto* c = payload<nvn_p_copy_bt>(h)) copy_t2b(*c);
+        break;
+    case NOP_COPY_T2T:
+        if (const auto* c = payload<nvn_p_copy_tt>(h)) copy_t2t(*c);
         break;
     case NOP_DRAW: {
         draws++;
@@ -588,6 +611,7 @@ int64_t draws_recorded() { return draws.load(); }
 
 void submit(const uint64_t* handles, int n, uint64_t queue) {
     std::lock_guard<std::mutex> lk(replay_mu);
+    memory_collect_written();   // (what the CPU wrote before this submit: the textures its draws sample are uploaded again)
     Queue& q = queues[queue];
     auto r = std::make_unique<Retire>();
     r->value = push_value();

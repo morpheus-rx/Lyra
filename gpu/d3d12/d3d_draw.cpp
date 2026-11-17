@@ -8,7 +8,12 @@
 //    tables of their own, shared by every draw that has the same ones.
 //  - Constant buffers, vertex and index buffers: copies in an upload ring, made at the replay (uniform buffers through the
 //    updates the stream has not written to memory yet: d3d_memory.cpp ub_read). The pools opened in place come later.
-//  - Textures, texel buffers, images and storage buffers: null views for now (sampling: d3d_texture.cpp, next).
+//  - Textures: views of the render target or the uploaded texture d3d_texture.cpp gives for the handle (texture_srv); images:
+//    views of the render target at their address (texture_uav). Storage buffers: raw UAVs of snapshots of the guest memory they
+//    name, in a ring in the GPU upload heap (storage_view; what a shader stores there stays on the GPU). Texel buffers: null views
+//    for now.
+//  - A compute pass that does not run here and writes an image larger than what it samples (the movie's upscale network): a
+//    linear upscale in its place (upscale_stub, as the Vulkan back end's).
 //
 // Everything a draw takes from the rings it takes before it records anything: taking may send the open list to the GPU.
 #include "shader_recompiler/backend/spirv/emit_spirv.h"   // (the push block's layout)
@@ -20,10 +25,13 @@
 
 #include "spirv_to_dxil.h"   // (the runtime data's layout)
 
+#include "../vk/shaders/movie_upscale_comp_spv.h"   // (upscale_stub's shader, the Vulkan back end's)
+
 #include <algorithm>
 #include <cstring>
 #include <deque>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace d3d {
 namespace {
@@ -33,6 +41,8 @@ constexpr uint64_t kUploadBytes = 256ull << 20;   // the upload ring
 constexpr uint32_t kViews = 500000;               // shader-visible CBV / SRV / UAV descriptors
 constexpr uint32_t kSamplers = 2048;              // (the most a shader-visible sampler heap holds)
 constexpr uint64_t kMaxCopy = 64ull << 20;        // (a vertex or index buffer's copy, at most)
+constexpr uint64_t kStorageBytes = 64ull << 20;   // the storage ring: storage buffers' snapshots, in the GPU upload heap
+constexpr uint64_t kStorageCap = 1ull << 20;      // (a storage buffer's snapshot, at most)
 constexpr uint64_t kNone = ~0ull;
 constexpr UINT kTables = 4;                       // per stage: CBV, SRV, UAV, sampler (the root parameters from 2)
 // (view heap slot 0: a null raw UAV. Mesa lowers a SPIR-V pointer to ResourceDescriptorHeap[address >> 32] read at its low 32
@@ -90,8 +100,10 @@ struct Ring {
     }
 };
 
-Ring upload, views;
+Ring upload, views, storage;
 Ref<ID3D12Resource> upload_buf;
+Ref<ID3D12Resource> storage_buf;   // (GPU upload heap: the CPU writes it, the shaders read it through raw UAVs)
+uint8_t* storage_cpu = nullptr;
 uint8_t* upload_cpu = nullptr;
 D3D12_GPU_VIRTUAL_ADDRESS upload_va = 0;
 Ref<ID3D12DescriptorHeap> view_heap, samp_heap;
@@ -105,7 +117,31 @@ bool ready = false, given_up = false;
 uint64_t flushes = 0;          // (sends of the open list: the heaps and root signatures are set again on the next one)
 uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
 
-std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0};
+std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
+
+// (RX_D3D12_LOG_DRAWS=<n>) the draws and dispatches recorded after the n-th present, 400 at most: what each binds, and why one
+// is left out
+int64_t log_frame() {
+    static const int64_t n = [] {
+        const char* e = getenv("RX_D3D12_LOG_DRAWS");
+        return e && *e ? (int64_t)atoll(e) : (int64_t)-1;
+    }();
+    return n;
+}
+thread_local std::string* dlog;       // (while a draw or a dispatch is logged: its textures, as they were bound)
+thread_local const char* left_why;    // (why the last one was left out)
+int logged_draws;                     // (replay_mu)
+bool logging_now() {
+    if (log_frame() < 0 || logged_draws >= 400) return false;
+    int64_t p = 0;
+    frame_info(&p, nullptr, nullptr, nullptr);
+    return p == log_frame();
+}
+bool left(std::atomic<int64_t>& counter, const char* why) {
+    counter++;
+    left_why = why;
+    return false;
+}
 
 // (a slot of the view ring)
 D3D12_CPU_DESCRIPTOR_HANDLE view_at(uint64_t slot) { return {view_cpu.ptr + (SIZE_T)(slot + kReservedViews) * view_step}; }
@@ -201,6 +237,24 @@ bool setup() {
     if (!device_ok(upload_buf->Map(0, &none, reinterpret_cast<void**>(&upload_cpu)), "Map (the upload ring)")) return false;
     upload_va = upload_buf->GetGPUVirtualAddress();
     upload.size = kUploadBytes;
+    {   // (storage buffers: snapshots of the guest memory they name, which the shaders read through raw UAVs. A UAV needs a heap
+        // the GPU may write, and the GPU upload heap (resizable BAR) is one the CPU writes too. Without it they read 0)
+        D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16{};
+        if (SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof o16)) && o16.GPUUploadHeapSupported) {
+            D3D12_HEAP_PROPERTIES gp{};
+            gp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            D3D12_RESOURCE_DESC sd = rd;
+            sd.Width = kStorageBytes;
+            sd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (SUCCEEDED(dev.dev->CreateCommittedResource(&gp, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(storage_buf.put()))) &&
+                SUCCEEDED(storage_buf->Map(0, &none, reinterpret_cast<void**>(&storage_cpu))))
+                storage.size = kStorageBytes;
+            else
+                storage_buf.reset(), storage_cpu = nullptr;
+        }
+        if (!storage.size) logf("d3d12: draws: no GPU upload heap here: the shaders' storage buffers read 0");
+    }
 
     rd.Width = 256;
     if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
@@ -250,7 +304,8 @@ bool setup() {
     dev.dev->CreateRenderTargetView(nullptr, &nd, null_rtv);
     given_up = false;
     ready = true;
-    logf("d3d12: draws: a %llu MB upload ring, %u views, %u samplers", (unsigned long long)(kUploadBytes >> 20), kViews, kSamplers);
+    logf("d3d12: draws: a %llu MB upload ring, %u views, %u samplers; storage buffers: %s", (unsigned long long)(kUploadBytes >> 20),
+         kViews, kSamplers, storage.size ? "a 64 MB ring in the GPU upload heap" : "none");
     return true;
 }
 
@@ -346,8 +401,60 @@ void null_uav(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_UAV_DIMENSION dim, DXGI_FORM
     dev.dev->CreateUnorderedAccessView(nullptr, nullptr, &d, at);
 }
 
-/// A texture's view for the handle the draw binds (false: none, a null view goes there). Sampling comes with d3d_texture.cpp
-bool texture_view(const State&, uint32_t, const Shader::TextureDescriptor&, D3D12_CPU_DESCRIPTOR_HANDLE) { return false; }
+/// A texture's view for the handle the draw binds (false: none, a null view goes there): what d3d_texture.cpp holds for its
+/// registration, in the shader's dimension. Its upload, if it needs one, goes on the open list before the draw
+bool texture_view(const State&, uint32_t h, const Shader::TextureDescriptor& d, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    nvn_tex t;
+    nvn_view v;
+    bool has_view = false;
+    if (!texture_of((int)(h & 0xFFFFF), &t, &v, &has_view)) {
+        if (dlog) *dlog += " tex ?;";
+        return false;
+    }
+    const bool ok = texture_srv(&t, has_view ? &v : nullptr, srv_dimension(d.type, d.is_multisample), at);
+    if (dlog) {
+        char b[128];
+        snprintf(b, sizeof b, " tex %#llx %ux%u fmt %#x%s %s;", (unsigned long long)t.gpu, t.d.width, t.d.height, (unsigned)t.d.format,
+                 has_view && v.set_format ? " (view fmt)" : "", ok ? "ok" : "NULL");
+        *dlog += b;
+    }
+    return ok;
+}
+
+/// The DXGI format of an image format a shader names (Typeless: none, the texture's own)
+DXGI_FORMAT image_format(Shader::ImageFormat f) {
+    switch (f) {
+    case Shader::ImageFormat::R8_UINT: return DXGI_FORMAT_R8_UINT;
+    case Shader::ImageFormat::R8_SINT: return DXGI_FORMAT_R8_SINT;
+    case Shader::ImageFormat::R16_UINT: return DXGI_FORMAT_R16_UINT;
+    case Shader::ImageFormat::R16_SINT: return DXGI_FORMAT_R16_SINT;
+    case Shader::ImageFormat::R32_UINT: return DXGI_FORMAT_R32_UINT;
+    case Shader::ImageFormat::R32G32_UINT: return DXGI_FORMAT_R32G32_UINT;
+    case Shader::ImageFormat::R32G32B32A32_UINT: return DXGI_FORMAT_R32G32B32A32_UINT;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+/// A storage image's view for the handle the draw or dispatch binds (false: none, a null view goes there)
+bool image_view(uint32_t h, const Shader::ImageDescriptor& d, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    nvn_tex t;
+    nvn_view v;
+    bool has_view = false;
+    if (!texture_of((int)(h & 0xFFFFF), &t, &v, &has_view)) return false;
+    ImageUse u;
+    u.dim = uav_dimension(d.type);
+    u.as = image_format(d.format);
+    u.integer = d.is_integer;
+    u.written = d.is_written, u.read = d.is_read;
+    const bool ok = texture_uav(&t, has_view ? &v : nullptr, u, at);
+    if (dlog) {
+        char b[128];
+        snprintf(b, sizeof b, " img %#llx %ux%u fmt %#x %s;", (unsigned long long)t.gpu, t.d.width, t.d.height, (unsigned)t.d.format,
+                 ok ? "ok" : "NULL");
+        *dlog += b;
+    }
+    return ok;
+}
 
 /// One stage's descriptors: its CBV, SRV and UAV tables (one block of the view ring) and its sampler table
 struct Tables {
@@ -386,7 +493,58 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
         if (!p) return false;
         ub_read(u.addr, p, n);
         *size = (uint32_t)n;
+        if (dlog) {
+            float f[8]{};
+            ub_read(u.addr, f, std::min<uint64_t>(sizeof f, n));
+            char b[200];
+            snprintf(b, sizeof b, " s%d c%u %#llx+%#llx (%g %g %g %g %g %g %g %g);", st.nvn_stage, index, (unsigned long long)u.addr,
+                     (unsigned long long)u.size, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            *dlog += b;
+        }
         return true;
+    }
+    return true;
+}
+
+/// A storage buffer's raw UAV at `at` (element k of descriptor d): a snapshot of the guest memory its address and size in the
+/// stage's banks name, from its 16-byte aligned base as the translated shader addresses it (HostTranslateInfo::min_ssbo_alignment),
+/// kStorageCap at most. What a shader stores into it stays there: guest memory and later passes do not see it (M3: the pools
+/// opened in place). false: none (a null view goes there)
+bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k,
+                  D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    if (!storage.size) return false;
+    const uint32_t off = d.cbuf_offset + k * 16;
+    const uint64_t addr = stage_cbuf_word(s, st, d.cbuf_index, off) | (uint64_t)stage_cbuf_word(s, st, d.cbuf_index, off + 4) << 32;
+    const uint64_t size = stage_cbuf_word(s, st, d.cbuf_index, off + 8);
+    if (!addr) return false;
+    const uint64_t base = addr & ~15ull;
+    uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);
+    if (n > kStorageCap) {
+        static int logged;
+        if (logged++ < 8)
+            logf("d3d12: a storage buffer of %llu bytes is read as its first %llu", (unsigned long long)n,
+                 (unsigned long long)kStorageCap);
+        n = kStorageCap;
+    }
+    if (d.is_written) {
+        static int logged;
+        if (logged++ < 4) logf("d3d12: a shader writes a storage buffer: its stores stay on the GPU, in the snapshot it was given");
+    }
+    const uint64_t got = storage.alloc(n, 256);
+    if (got == kNone) return false;
+    ub_read(base, storage_cpu + got, n);   // (with the stream's uniform updates over it)
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.FirstElement = got / 4;
+    u.Buffer.NumElements = (UINT)(n / 4);
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    dev.dev->CreateUnorderedAccessView(storage_buf.get(), nullptr, &u, at);
+    if (dlog) {
+        char b[120];
+        snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx%s;", d.cbuf_index, off, (unsigned long long)addr, (unsigned long long)size,
+                 d.is_written ? " written" : "");
+        *dlog += b;
     }
     return true;
 }
@@ -467,16 +625,20 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         if (reg == Stage::kNoReg) continue;
         const auto& d = info.image_descriptors[i];
         for (uint32_t k = 0; k < d.count && reg + k < t->n[kUav]; k++) {
-            null_uav(view_at(uav0 + reg + k), uav_dimension(d.type), d.is_integer ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R8G8B8A8_UNORM,
-                     false);
+            const uint32_t h = handle_of(s, st, d, k);
+            const D3D12_CPU_DESCRIPTOR_HANDLE at = view_at(uav0 + reg + k);
+            if (!h || !image_view(h, d, at))
+                null_uav(at, uav_dimension(d.type), d.is_integer ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R8G8B8A8_UNORM, false);
             mark(uav0 + reg + k);
         }
     }
     for (size_t i = 0; i < info.storage_buffers_descriptors.size() && i < st.ssbo_reg.size(); i++) {
         const uint16_t reg = st.ssbo_reg[i];
         if (reg == Stage::kNoReg) continue;
-        for (uint32_t k = 0; k < std::max(1u, info.storage_buffers_descriptors[i].count) && reg + k < t->n[kUav]; k++) {
-            null_uav(view_at(uav0 + reg + k), D3D12_UAV_DIMENSION_BUFFER, DXGI_FORMAT_R32_TYPELESS, true);
+        const auto& d = info.storage_buffers_descriptors[i];
+        for (uint32_t k = 0; k < std::max(1u, d.count) && reg + k < t->n[kUav]; k++) {
+            const D3D12_CPU_DESCRIPTOR_HANDLE at = view_at(uav0 + reg + k);
+            if (!storage_view(s, st, d, k, at)) null_uav(at, D3D12_UAV_DIMENSION_BUFFER, DXGI_FORMAT_R32_TYPELESS, true);
             mark(uav0 + reg + k);
         }
     }
@@ -761,6 +923,14 @@ bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_
         ub_read(b.address, q, bytes);
         vbv[j].SizeInBytes = (UINT)bytes;
         vbv[j].StrideInBytes = vs.stride;
+        if (dlog) {
+            float f[6]{};
+            ub_read(b.address, f, std::min<uint64_t>(sizeof f, bytes));
+            char t[200];
+            snprintf(t, sizeof t, " vb%d %#llx+%#llx stride %u: %llu bytes (%g %g %g %g %g %g);", j, (unsigned long long)b.address,
+                     (unsigned long long)b.size, vs.stride, (unsigned long long)bytes, f[0], f[1], f[2], f[3], f[4], f[5]);
+            *dlog += t;
+        }
     }
     return true;
 }
@@ -772,11 +942,22 @@ void rings_flushed(uint64_t value) {
     if (!ready) return;
     upload.flushed(value);
     views.flushed(value);
+    storage.flushed(value);
 }
 
-bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs& a) {
-    if (!s.has_prog || a.count <= 0 || a.instances <= 0) return st_other++, false;
-    if (!setup()) return st_other++, false;
+uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset) {
+    if (!setup()) return nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    uint8_t* p = upload_take(n, align, &va);
+    if (!p) return nullptr;
+    *buffer = upload_buf.get();
+    *offset = va - upload_va;
+    return p;
+}
+
+static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {
+    if (!s.has_prog || a.count <= 0 || a.instances <= 0) return left(st_other, "no program, or nothing to draw");
+    if (!setup()) return left(st_other, "the draws' setup failed");
     // the targets
     DXGI_FORMAT rtv[8];
     uint8_t types[8]{};
@@ -791,27 +972,34 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
     };
     Target* ct[8]{};
     for (UINT i = 0; i < 8; i++) {
-        Target* t = color[i] && !color[i]->depth ? color[i] : nullptr;
+        Target* t = color[i].t && !color[i].t->depth ? color[i].t : nullptr;
+        for (UINT j = 0; t && j < i; j++)   // (a view at two slots: the later one left unattached, as the Vulkan back end's)
+            if (ct[j] && rtvh[j].ptr == color[i].view.ptr) t = nullptr;
         ct[i] = t;
-        rtv[i] = t ? t->format : DXGI_FORMAT_UNKNOWN;
-        rtvh[i] = t ? t->view : null_rtv;
+        rtv[i] = t ? color[i].format : DXGI_FORMAT_UNKNOWN;
+        rtvh[i] = t ? color[i].view : null_rtv;
         if (!t) continue;
         nrt = i + 1;
-        types[i] = color_type(t->format);
+        types[i] = color_type(color[i].format);
         take(t);
     }
     for (UINT i = 0; i < nrt; i++)   // (a gap: the null view, and the pipeline told its format)
         if (!ct[i]) rtv[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    Target* ds = depth && depth->depth ? depth : nullptr;
+    Target* ds = depth.t && depth.t->depth ? depth.t : nullptr;
     if (ds) take(ds);
-    if (!width || !height) return st_other++, false;
-    const DXGI_FORMAT dsv = ds ? ds->format : DXGI_FORMAT_UNKNOWN;
+    if (!width || !height) return left(st_other, "no target");
+    const DXGI_FORMAT dsv = ds ? depth.format : DXGI_FORMAT_UNKNOWN;
     // the program, the topology, the pipeline
     const Program* p = program_for(s, false, types);
-    if (!p || p->compute || p->stages.empty()) return st_no_program++, false;
+    if (!p || p->compute || p->stages.empty()) return left(st_no_program, "its program does not translate");
+    if (dlog) {
+        char b[48];
+        snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
+        *dlog += b;
+    }
     D3D_PRIMITIVE_TOPOLOGY topology;
     int drawn_as = a.prim;
-    if (!topology_of(a.prim, &topology, &drawn_as)) return st_other++, false;
+    if (!topology_of(a.prim, &topology, &drawn_as)) return left(st_other, "its primitive");
     const bool converted = drawn_as != a.prim && a.prim != NVN_DRAW_PRIMITIVE_QUAD_STRIP;
     const bool indexed = a.indexed || converted;
     // (the index buffer D3D12 reads: 16-bit for the game's 8- and 16-bit indices, 32-bit for its 32-bit ones and the made ones)
@@ -820,13 +1008,24 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
     fixed_state(s, drawn_as, indexed ? (wide ? 2 : 1) : -1, rtv, dsv, samples, &fx);
     InputLayout il;
     input_layout(s, p->vertex_inputs, &il);
+    if (dlog) {
+        for (UINT i = 0; i < il.n; i++) {
+            const D3D12_INPUT_ELEMENT_DESC& e = il.e[i];
+            nvn_va_st at;
+            std::memcpy(&at, &s.vattr[e.SemanticIndex & 15], sizeof at);
+            char b[120];
+            snprintf(b, sizeof b, " in%u fmt %#x -> DXGI %d slot %u +%u%s;", e.SemanticIndex, (unsigned)at.fmt, (int)e.Format,
+                     e.InputSlot, e.AlignedByteOffset, e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA ? " instanced" : "");
+            *dlog += b;
+        }
+    }
     ID3D12PipelineState* pso = graphics_pipeline(*p, fx, il, rtv, nrt, dsv, samples);
-    if (!pso) return st_no_pipeline++, false;
+    if (!pso) return left(st_no_pipeline, "no pipeline");
 
     // what it takes from the rings: indices, vertices, descriptors
     std::vector<uint32_t> indices, made;
     uint32_t largest = 0;
-    if (a.indexed && !read_indices(s, a, indices, &largest)) return st_other++, false;
+    if (a.indexed && !read_indices(s, a, indices, &largest)) return left(st_other, "its indices");
     if (converted) {
         if (!a.indexed) {   // (the draw's vertices, from its first: BaseVertexLocation puts it back)
             indices.resize((size_t)a.count);
@@ -834,7 +1033,7 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
             largest = (uint32_t)a.count - 1;
         }
         convert(a.prim, indices, made);
-        if (made.empty()) return st_other++, false;
+        if (made.empty()) return left(st_other, "no indices made");
     }
     const std::vector<uint32_t>& draw_indices = converted ? made : indices;
     const int64_t base = a.indexed ? a.base_vertex : a.first;   // (BaseVertexLocation, and the runtime data's first vertex)
@@ -847,14 +1046,14 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
         if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
         return upload_vertices(s, il.streams, a, last_vertex, vbv) && program_tables(s, *p, tables);
     });
-    if (!taken) return st_other++, false;
+    if (!taken) return left(st_other, "the rings (indices, vertices, views)");
 
     // the commands
     ID3D12GraphicsCommandList* l = cmd();
-    if (!l) return st_other++, false;
+    if (!l) return left(st_other, "no command list");
     for (UINT i = 0; i < nrt; i++)
-        if (ct[i]) target_state(ct[i], D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (ds) target_state(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (ct[i]) target_state(ct[i], D3D12_RESOURCE_STATE_RENDER_TARGET), ct[i]->drawn = true;
+    if (ds) target_state(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE), ds->drawn = true;
     set_heaps(l);
     if (graphics_root_at != flushes) {
         l->SetGraphicsRootSignature(root_graphics.get());
@@ -862,7 +1061,7 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
     }
     l->SetPipelineState(pso);
     l->IASetPrimitiveTopology(topology);
-    l->OMSetRenderTargets(nrt, nrt ? rtvh : nullptr, FALSE, ds ? &ds->view : nullptr);
+    l->OMSetRenderTargets(nrt, nrt ? rtvh : nullptr, FALSE, ds ? &depth.view : nullptr);
     D3D12_VIEWPORT vp[16];
     D3D12_RECT sc[16];
     {
@@ -925,19 +1124,205 @@ bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs&
     return true;
 }
 
-bool dispatch(const State& s) {
-    if (!setup()) return st_other++, false;
+bool draw(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {
+    if (!logging_now()) return draw_one(s, color, depth, a);
+    std::string tex;
+    dlog = &tex, left_why = nullptr;
+    const bool ok = draw_one(s, color, depth, a);
+    dlog = nullptr;
+    char line[3000];
+    int n = snprintf(line, sizeof line, "d3d12: draw %d: program %llu, prim %d, %d %s x%d;", logged_draws++,
+                     (unsigned long long)s.prog.serial, a.prim, a.count, a.indexed ? "indices" : "vertices", a.instances);
+    for (int i = 0; i < 8 && n < (int)sizeof line - 200; i++)
+        if (color[i].t)
+            n += snprintf(line + n, sizeof line - n, " c%d DXGI %d %ux%u;", i, (int)color[i].format, color[i].t->d.width,
+                          color[i].t->d.height);
+    if (depth.t) n += snprintf(line + n, sizeof line - n, " ds DXGI %d %ux%u;", (int)depth.format, depth.t->d.width, depth.t->d.height);
+    uint64_t dsw = 0;
+    std::memcpy(&dsw, &s.ds, std::min(sizeof dsw, sizeof s.ds));
+    n += snprintf(line + n, sizeof line - n,
+                  " viewport %g,%g %gx%g; scissor %d,%d %dx%d; blend %#x (%u %u %u %u), mask %#x; cull %u front %u; depth %llx;",
+                  s.viewport[0][0], s.viewport[0][1], s.viewport[0][2], s.viewport[0][3], s.scissor[0], s.scissor[1], s.scissor[2],
+                  s.scissor[3], (unsigned)s.color.blend_en, (unsigned)s.blend[0].src_rgb, (unsigned)s.blend[0].dst_rgb,
+                  (unsigned)s.blend[0].src_a, (unsigned)s.blend[0].dst_a, s.chmask.mask, (unsigned)s.poly.cull,
+                  (unsigned)s.poly.front, (unsigned long long)(dsw & 0xFFFFFF));
+    if (n < (int)sizeof line - 100)
+        snprintf(line + n, sizeof line - n, "%s -> %s", tex.c_str(), ok ? "drawn" : left_why ? left_why : "left out");
+    logf("%s", line);
+    return ok;
+}
+
+namespace {
+/// (RX_D3D12_LOG_DISPATCH) a compute program's first dispatch: whether it runs, its grid, and what it binds
+void log_dispatch(const State& s, const char* what) {
+    static const bool on = env_on("RX_D3D12_LOG_DISPATCH");
+    static std::unordered_set<uint64_t> seen;
+    if (!on || seen.size() >= 200 || !seen.insert(s.prog.serial).second) return;
+    char line[2000];
+    int n = snprintf(line, sizeof line, "d3d12: dispatch of program %llu (%s): grid %ux%ux%u;", (unsigned long long)s.prog.serial,
+                     what, s.grid[0], s.grid[1], s.grid[2]);
+    const auto desc = [&](const char* kind, int slot, uint64_t h) {
+        nvn_tex t;
+        nvn_view v;
+        bool hv = false;
+        if (!h || !texture_of((int)(h & 0xFFFFF), &t, &v, &hv) || n >= (int)sizeof line - 120) return;
+        n += snprintf(line + n, sizeof line - n, " %s%d %#llx %ux%ux%u fmt %#x%s;", kind, slot, (unsigned long long)t.gpu,
+                      t.d.width, t.d.height, t.d.depth, (unsigned)t.d.format, hv && v.set_format ? " (view fmt)" : "");
+    };
+    for (int i = 0; i < 32; i++) desc("img", i, s.img[5][i]);
+    for (int i = 0; i < 32; i++) desc("tex", i, s.tex[5][i]);
+    for (int i = 0; i < 16 && n < (int)sizeof line - 64; i++)
+        if (s.ssbo[5][i].addr) n += snprintf(line + n, sizeof line - n, " ssbo%d %llu bytes;", i, (unsigned long long)s.ssbo[5][i].size);
+    logf("%s", line);
+}
+
+// ---------------------------------------------------------------- the upscale stand-in
+
+// (gpu/vk/vk_draw.cpp upscale_stub and movie_upscale) OoT's movie upscaler is a network of compute passes over storage buffer
+// feature maps whose matrix multiplies do not translate here (DXIL has no cooperative matrices, and the Vulkan back end's
+// expansion of them needs waves of 32); its last pass writes the output image the frame is drawn over, black when it is left
+// out. A compute pass that does not run here and writes a storage image larger than the largest colour texture it samples (and
+// does not also write) is replaced by a linear upscale of that texture into the image (shaders/movie_upscale.comp): the frame at
+// its size, without the network's detail. RX_D3D12_NO_UPSCALE_STUB=1: left out
+struct Stub {
+    Program p;
+    Ref<ID3D12PipelineState> pso;
+    bool tried = false;
+} stub;
+
+const Program* stub_program() {
+    if (stub.tried) return stub.pso ? &stub.p : nullptr;
+    stub.tried = true;
+    std::string why;
+    if (!builtin_program(MOVIE_UPSCALE_COMP_SPV, sizeof MOVIE_UPSCALE_COMP_SPV / 4, stub.p, why)) {
+        logf("d3d12: the movie upscale stand-in does not translate: %s", why.c_str());
+        return nullptr;
+    }
+    const Stage& st = stub.p.stages[0];
+    if (st.count[kCbv] || st.count[kSrv] != 1 || st.count[kUav] != 1 || st.count[kSampler] != 1) {
+        logf("d3d12: the movie upscale stand-in's registers are not one texture, one image and one sampler (%u, %u, %u, %u)",
+             st.count[kCbv], st.count[kSrv], st.count[kUav], st.count[kSampler]);
+        return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root_compute.get();
+    d.CS = {st.dxil.data(), st.dxil.size()};
+    if (!device_ok(dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(stub.pso.put())), "CreateComputePipelineState (the movie "
+                                                                                          "upscale stand-in)")) {
+        debug_messages();
+        return nullptr;
+    }
+    return &stub.p;
+}
+
+bool upscale_stub(const State& s) {
+    static const bool off = env_on("RX_D3D12_NO_UPSCALE_STUB");
+    if (off) return false;
+    uint32_t ntex_slots = 0, nimg_slots = 0;   // (the program's own slots: later ones hold other passes' bindings)
+    cs_slot_counts(s, &ntex_slots, &nimg_slots);
+    ntex_slots = std::min(ntex_slots, 128u), nimg_slots = std::min(nimg_slots, 32u);
+    struct Bound {
+        nvn_tex t{};
+        nvn_view v{};
+        bool has_view = false;
+        uint64_t area = 0;
+    } in, out;
+    uint64_t img_gpu[32]{}, tex_gpu[128]{};
+    int nimg = 0, ntex = 0;
+    for (uint32_t i = 0; i < ntex_slots; i++) {   // (what the pass samples: an image it also samples is an input, not the output)
+        Bound b;
+        if (s.tex[5][i] && texture_of((int)(s.tex[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) tex_gpu[ntex++] = b.t.gpu;
+    }
+    for (uint32_t i = 0; i < nimg_slots; i++) {
+        Bound b;
+        if (!s.img[5][i] || !texture_of((int)(s.img[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) continue;
+        img_gpu[nimg++] = b.t.gpu;
+        if (std::find(tex_gpu, tex_gpu + ntex, b.t.gpu) != tex_gpu + ntex) continue;
+        b.area = (uint64_t)b.t.d.width * b.t.d.height;
+        if (b.t.d.depth <= 1 && b.area > out.area) out = b;
+    }
+    if (!out.area) return false;
+    for (uint32_t i = 0; i < ntex_slots; i++) {
+        Bound b;
+        if (!s.tex[5][i] || !texture_of((int)(s.tex[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) continue;
+        if (b.t.d.depth > 1 || b.t.d.target != out.t.d.target) continue;
+        if (std::find(img_gpu, img_gpu + nimg, b.t.gpu) != img_gpu + nimg) continue;   // (the network's own buffers)
+        b.area = (uint64_t)b.t.d.width * b.t.d.height;
+        if (b.area > in.area) in = b;
+    }
+    if (!in.area || out.area <= in.area) return false;
+    const Program* p = stub_program();
+    if (!p) return false;
+    Tables t;
+    const bool taken = take_all([&] {
+        t = Tables{};
+        t.n[kSrv] = t.n[kUav] = t.n[kSampler] = 1;
+        t.first = views.alloc(2, 1);
+        if (t.first == kNone) return false;
+        if (!texture_srv(&in.t, in.has_view ? &in.v : nullptr, D3D12_SRV_DIMENSION_TEXTURE2D, view_at(t.first))) return false;
+        ImageUse u;   // (shaders/movie_upscale.comp's rgba8 image: the output's of the RGBA8 family, sRGB written as UNORM)
+        u.as = DXGI_FORMAT_R8G8B8A8_UNORM;
+        u.written = true;
+        if (!texture_uav(&out.t, out.has_view ? &out.v : nullptr, u, view_at(t.first + 1))) return false;
+        D3D12_SAMPLER_DESC sd = default_sampler();
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sd.MaxLOD = 0.25f;
+        t.samplers = sampler_table(&sd, 1);
+        return true;
+    });
+    if (!taken) return false;
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return false;
+    set_heaps(l);
+    if (compute_root_at != flushes) {
+        l->SetComputeRootSignature(root_compute.get());
+        compute_root_at = flushes;
+    }
+    l->SetPipelineState(stub.pso.get());
+    const uint32_t w = std::max(1u, out.t.d.width), h = std::max(1u, out.t.d.height);
+    uint32_t push[kPushWords]{w, h};   // (pc.size)
+    l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
+    const uint32_t gx = (w + 7) / 8, gy = (h + 7) / 8;
+    {
+        dxil_spirv_compute_runtime_data rt{};
+        rt.group_count_x = gx, rt.group_count_y = gy, rt.group_count_z = 1;
+        uint32_t words[kRuntimeWords]{};
+        std::memcpy(words, &rt, sizeof rt);
+        l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
+    }
+    set_tables(l, true, *p, &t);
+    l->Dispatch(gx, gy, 1);
+    D3D12_RESOURCE_BARRIER b{};   // (its stores before what reads the image next)
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    l->ResourceBarrier(1, &b);
+    static bool told;
+    if (!told) {
+        told = true;
+        logf("d3d12: a compute pass that does not run here (the movie's upscale network) is a linear upscale of its input, "
+             "%ux%u to %ux%u", in.t.d.width, in.t.d.height, w, h);
+    }
+    return true;
+}
+}  // namespace
+
+static bool dispatch_one(const State& s) {
+    if (!setup()) return left(st_other, "the draws' setup failed");
     const uint8_t no_types[8]{};
     const Program* p = program_for(s, true, no_types);
-    if (!p || !p->compute || p->stages.empty()) return st_no_program++, false;
-    ID3D12PipelineState* pso = compute_pipeline(*p);
-    if (!pso) return st_no_pipeline++, false;
+    const bool translated = p && p->compute && !p->stages.empty();
+    ID3D12PipelineState* pso = translated ? compute_pipeline(*p) : nullptr;
+    if (!pso) {
+        log_dispatch(s, translated ? "no pipeline" : "not translated");
+        if (upscale_stub(s)) return st_drawn++, st_stubbed++, left_why = "the upscale stand-in", true;
+        return left(translated ? st_no_pipeline : st_no_program, translated ? "no pipeline" : "its program does not translate");
+    }
+    log_dispatch(s, "runs");
     const uint32_t x = std::min(s.grid[0], 65535u), y = std::min(s.grid[1], 65535u), z = std::min(s.grid[2], 65535u);
-    if (!x || !y || !z) return st_other++, false;
+    if (!x || !y || !z) return left(st_other, "an empty grid");
     Tables tables[1];
-    if (!take_all([&] { return program_tables(s, *p, tables); })) return st_other++, false;
+    if (!take_all([&] { return program_tables(s, *p, tables); })) return left(st_other, "the rings (views)");
     ID3D12GraphicsCommandList* l = cmd();
-    if (!l) return st_other++, false;
+    if (!l) return left(st_other, "no command list");
     set_heaps(l);
     if (compute_root_at != flushes) {
         l->SetComputeRootSignature(root_compute.get());
@@ -960,6 +1345,19 @@ bool dispatch(const State& s) {
     st_drawn++;
     return true;
 }
+
+bool dispatch(const State& s) {
+    if (!logging_now()) return dispatch_one(s);
+    std::string tex;
+    dlog = &tex, left_why = nullptr;
+    const bool ok = dispatch_one(s);
+    dlog = nullptr;
+    logf("d3d12: dispatch %d: program %llu, grid %ux%ux%u;%s -> %s", logged_draws++, (unsigned long long)s.prog.serial, s.grid[0],
+         s.grid[1], s.grid[2], tex.c_str(), ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out");
+    return ok;
+}
+
+bool draw_log_on() { return logging_now(); }
 
 void barrier() {
     ID3D12GraphicsCommandList* l = cmd();

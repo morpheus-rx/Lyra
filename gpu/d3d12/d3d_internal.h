@@ -115,6 +115,9 @@ void gpu_wait(uint64_t value);          // (any thread) until the GPU passed val
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
 void debug_messages();                  // (RX_D3D12_DEBUG) the debug layer's new messages into the log
 void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
+/// (d3d_draw.cpp) n bytes of the upload ring, aligned: where the CPU writes them, the ring's buffer and their offset in it; null when
+/// it has no room. Taking may send the open list to the GPU (cmd() opens another)
+uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset);
 
 // Render target and depth views, in CPU-only descriptor heaps
 struct ViewHeap {
@@ -127,22 +130,59 @@ struct ViewHeap {
 };
 extern ViewHeap rtv_heap, dsv_heap;
 
-// ---- d3d_texture.cpp: render targets (clears and presents: M1), and the CPU's texel copies ----
+// ---- d3d_texture.cpp: render targets, sampled textures, and the CPU's texel copies ----
 struct Target {
     uint64_t gpu = 0;
     nvn_texdesc d{};
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // (the views'; the resource is of its typeless family)
     bool depth = false, stencil = false;
     Ref<ID3D12Resource> res;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     D3D12_CPU_DESCRIPTOR_HANDLE view{};   // RTV or DSV of the whole first level
     uint64_t used = 0;                    // a use count: the newest at an address is the one a present takes
+    bool drawn = false;                   // a draw or a shader's store wrote it (else it was only cleared: the CPU's writes into it are taken)
+    bool uav = false;                     // made with unordered access (colour, one sample, a format with typed UAVs): a storage image
+    uint32_t upload_gen = 0;              // (the memory generation the CPU's writes were last taken at)
+    std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
 };
 DXGI_FORMAT dxgi_format(int nvn_format, bool* depth, bool* stencil);
 Target* target_for(const nvn_tex* t);   // the render target for a texture, made (cleared to 0) on first use; null: none
+/// A render target as a draw or a clear binds it: through the game's view of it (gpu/vk/vk_draw.cpp targets)
+struct Attachment {
+    Target* t = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE view{};        // RTV or DSV
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  // the view's
+};
+/// The view of a render target for an NVN view of it: another format of its family (an sRGB view of a UNORM target encodes what
+/// is drawn), or some of its layers; its own, the whole first level, for none. Each other view is made once
+Attachment target_view(Target* t, const nvn_view* v);
 void target_state(Target* t, D3D12_RESOURCE_STATES to);   // a transition barrier on the open list
 size_t target_count();
 uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a present or a shot copies; 0 others
+/// (replay_mu) An SRV at `at` of the texture a draw samples, in the shader's dimension: the render target at its address when there
+/// is one of its size and format family, else a texture of its own, uploaded from guest memory when new or written since. false:
+/// none (a null view goes there)
+bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at);
+/// How a shader uses a storage image
+struct ImageUse {
+    D3D12_UAV_DIMENSION dim = D3D12_UAV_DIMENSION_TEXTURE2D;
+    DXGI_FORMAT as = DXGI_FORMAT_UNKNOWN;   // the shader's image format (UNKNOWN: the view's or the texture's, sRGB as UNORM)
+    bool integer = false;                   // it reads and writes integers (a UNORM or float texture: its family's UINT format)
+    bool written = false, read = false;     // it stores to it, loads from it
+};
+/// (replay_mu) A UAV at `at` of the texture a shader binds as a storage image: the render target at its address, made when there
+/// is none, in UNORDERED_ACCESS. A store makes what the GPU wrote its content from then on; a new one a shader loads from starts
+/// as guest memory holds it. false: none (a null view goes there)
+bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_CPU_DESCRIPTOR_HANDLE at);
+void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int64_t* refused, int64_t* copies,
+                   int64_t* copies_skipped);
+// The op stream's texture copies (gpu/vk/vk_xfer.cpp), on the GPU, between the render targets and textures of their own that hold
+// the textures' texels; what the GPU wrote is a texture's content from then on (its storage's later CPU writes upload over it)
+/// (replay_mu) A buffer's rows into a texture's level, layers and region (stride: the game's copy stride; 0, the region's rows)
+void copy_b2t(const nvn_p_copy_bt& p, int64_t stride);
+void copy_t2b(const nvn_p_copy_bt& p);   // (replay_mu) not made yet: counted as left out
+/// (replay_mu) A texture's region into another's: a copy, or a multisampled one resolved (scaled or converting: left out)
+void copy_t2t(const nvn_p_copy_tt& p);
 void texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* data, uint64_t row,
             uint64_t img, bool write);
 
@@ -178,6 +218,7 @@ struct State {
     uint8_t cs_push[0x400]{};   // compute push constants (PushComputeConstants): c0 from 0x10
     uint32_t cs_push_n = 0;
     uint32_t grid[3]{};         // the dispatch being made (compute programs read it from c0)
+    int64_t copy_stride = 0;    // the buffer rows' stride of the copies that follow (NOP_COPY_STRIDE; 0: the region's rows)
 };
 
 // ---- d3d_bank.cpp: the pools' texture and sampler registrations, and the driver's constant banks (gpu/vk/vk_bank.cpp) ----
@@ -190,6 +231,8 @@ uint64_t registrations_generation();   // changes whenever a texture id may reso
 uint64_t sampler_generation();         // changes whenever a sampler id may resolve to other parameters
 /// The bound compute program's storage buffer table in c0 (its offset; count and where its c0 layout ends)
 uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_end);
+/// The bound compute program's own texture and image slots (later ones hold other passes' bindings)
+void cs_slot_counts(const State& s, uint32_t* tex, uint32_t* img);
 /// One word of a driver constant bank (c0 / c2) as the NVN driver lays it out for the bound state
 uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset);
 void driver_bank_fill(const State& s, int bank, int stage, uint8_t* d, uint32_t n);
@@ -206,6 +249,17 @@ void ub_read(uint64_t gpu, void* out, size_t n);
 /// (replay_mu) NOP_UPDATE_UB: n bytes the timeline writes at dst for fence value `value`, seen by ub_read until that value counts as
 /// replayed (the retire thread wrote them to memory by then)
 void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data);
+/// (replay_mu) The pages the CPU wrote since the last collection (the host's soft write watch) stamped with a new generation: each
+/// submit, before its replay
+void memory_collect_written();
+uint32_t memory_generation();   // (replay_mu) the newest collection's generation
+/// (replay_mu) Whether the CPU wrote a page of [guest, guest + size) in a collection after generation gen
+bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen);
+/// (replay_mu) The same for storage at a GPU address: from 1 TB a virtual pool's, each 64 KiB page through its mapping now
+bool storage_written_since(uint64_t gpu, uint64_t size, uint32_t gen);
+/// Where the virtual pool pages of [gpu, gpu + size) are mapped now, as one number (0 below 1 TB: the guest's own addresses)
+uint64_t storage_mapping(uint64_t gpu, uint64_t size);
+uint32_t vmap_generation();   // changes with every mapping of a virtual pool's pages (0: the host does not say)
 
 // ---- d3d_replay.cpp: the op stream, the fences, the queues' waits ----
 extern std::mutex replay_mu;   // submits, presents and CPU signals, one at a time (the Vulkan back end's sync_order_mu)

@@ -325,6 +325,14 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         debug_messages();
         presents.store(number);
+        if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
+            int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;
+            texture_stats(&made, &uploads, &mb, &not_sampled, &copies, &copies_left);
+            logf("d3d12: %lld presents: %lld draws seen, %lld left out; textures: %lld made, %lld uploads (%lld MB), %lld views "
+                 "not made; copies: %lld made, %lld left out", (long long)number, (long long)draws_recorded(),
+                 (long long)draws_skipped(), (long long)made, (long long)uploads, (long long)mb, (long long)not_sampled,
+                 (long long)copies, (long long)copies_left);
+        }
         shown_w = (int)(picture ? r.w : sw_w), shown_h = (int)(picture ? r.h : sw_h);
         retire_add(value, gpu, std::move(after));
         static bool said;

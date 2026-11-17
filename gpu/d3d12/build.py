@@ -7,9 +7,10 @@ only. scripts/dev_build.py d3d12 runs it through the PC's job queue and checks t
 packages, for the SPIR-V headers (default RX_CPM, set there too).
 
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
-built as the Vulkan back end builds them (nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp. The
-back end's own objects go to DIR/obj. An object is compiled again when its source, a header it may include or its flags
-are newer than it: a change to this script that leaves the translator's flags alone does not compile its 163 files again.
+and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
+(nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp. The back end's own objects go to DIR/obj. An
+object is compiled again when its source, a header it may include or its flags are newer than it: a change to this script
+that leaves the translator's flags alone does not compile its 165 files again.
 """
 import argparse
 import concurrent.futures
@@ -65,12 +66,23 @@ def own_sources():
     return sorted(os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".cpp"))
 
 
+SUYU_TEXTURES = os.path.join(GPU, "third_party", "suyu", "video_core", "textures")
+
+
 def translator_sources():
+    """The translator, and suyu's unswizzle and ASTC decoder (the textures' uploads), as nx2/build.py vk_sources has them"""
     out = []
     for sub in ("eden", os.path.join("sirit", "src")):
         for d, _, files in os.walk(os.path.join(VK, sub)):
             out += [os.path.join(d, f) for f in files if f.endswith(".cpp")]
+    out += [os.path.join(SUYU_TEXTURES, f) for f in ("decoders.cpp", "astc.cpp")]
     return sorted(out)
+
+
+def tp_name(src):
+    """A translator object's name: its path under gpu/vk (suyu's, under gpu), with _ for the separators"""
+    under = os.path.relpath(src, VK)
+    return (under if not under.startswith("..") else os.path.relpath(src, GPU)).replace(os.sep, "_")
 
 
 def tree(*roots, ends=(".h", ".hpp", ".inc", ".def")):
@@ -80,7 +92,7 @@ def tree(*roots, ends=(".h", ".hpp", ".inc", ".def")):
 def translator_headers(spirv_headers):
     return tree(os.path.join(VK, "eden"), os.path.join(VK, "sirit"), os.path.join(VK, "compat"), os.path.join(GPU, "compat"),
                 os.path.join(GPU, "third_party", "suyu", "common"), os.path.join(GPU, "third_party", "suyu", "shader_recompiler"),
-                os.path.join(spirv_headers, "include"))
+                os.path.join(GPU, "third_party", "suyu", "video_core"), os.path.join(spirv_headers, "include"))
 
 
 def own_headers(spirv_headers):
@@ -88,6 +100,7 @@ def own_headers(spirv_headers):
     include, the vendored ones, and the translator's"""
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
     out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def")]
+    out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
     return out + tree(DX_HEADERS, MESA_HEADERS) + translator_headers(spirv_headers)
 
@@ -139,7 +152,7 @@ def main():
     jobs, objs = [], []
     sets = ((own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), lambda s: os.path.basename(s)),
             (translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers),
-             lambda s: os.path.relpath(s, VK).replace(os.sep, "_")))
+             tp_name))
     for srcs, d, flags, deps, name in sets:
         newest = max([os.path.getmtime(h) for h in deps if os.path.exists(h)] + [flags_stamp(os.path.join(d, "flags.txt"), flags)])
         for src in srcs:

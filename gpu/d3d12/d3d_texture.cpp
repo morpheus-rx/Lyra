@@ -1,13 +1,33 @@
-// (longshot) The Direct3D 12 back end's textures. M1 (docs/d3d12.md, section 10): the render targets that clears and presents
-// use, one D3D12 texture for each NVN texture description at an address, made cleared to 0 as the Vulkan back end's start; and
-// the CPU's texel copies (ReadTexels, WriteTexels), which read and write the texture's storage in guest memory as the Vulkan
-// back end does (gpu/vk/vk_texture.cpp texture_read_texels). Sampling, uploads and views come with draws (M2).
+// (longshot) The Direct3D 12 back end's textures (docs/d3d12.md, sections 5 and 8):
+//
+//  - Render targets: one D3D12 texture for each NVN texture description at an address that clears, draws and presents use, made
+//    cleared to 0 as the Vulkan back end's start. The resource is of its format's typeless family and the views name the format:
+//    a texture drawn as UNORM and sampled as sRGB is the same texels. Of one sample in a format with typed UAVs it is made with
+//    unordered access too: a storage image a shader binds is the render target at its address (texture_uav).
+//  - Sampled textures: the render target at the texture's address when there is one of its size and format family (what the GPU
+//    drew is the content: gpu/vk/vk_texture.cpp, one image per storage); else a texture of its own, uploaded from guest memory
+//    when first sampled and again when the CPU wrote its storage since (d3d_memory.cpp's page generations). Block linear storage
+//    is unswizzled on the CPU (suyu's UnswizzleTexture: the Switch 2's GOB), ASTC decoded to RGBA8 (suyu's decoder), and
+//    3-component formats widened to 4. A render target the GPU only cleared takes the CPU's writes into it (font caches).
+//  - The op stream's texture copies (gpu/vk/vk_xfer.cpp): a buffer's rows into a texture, a texture into another, on the GPU
+//    between the resources above; what the GPU wrote is a texture's content from then on.
+//  - The CPU's texel copies (ReadTexels, WriteTexels), which read and write the texture's storage in guest memory as the Vulkan
+//    back end does (gpu/vk/vk_texture.cpp texture_read_texels).
 #include "d3d_internal.h"
 
+#include <span>
+
+#include "common/common_types.h"
+#include "video_core/textures/astc.h"
+#include "video_core/textures/decoders.h"
+
 #include <algorithm>
+#include <cstring>
 #include <unordered_map>
 
 namespace d3d {
+
+// ---------------------------------------------------------------- formats
 
 // The DXGI format a render target of an NVN format has; UNKNOWN for formats with none here yet
 DXGI_FORMAT dxgi_format(int f, bool* depth, bool* stencil) {
@@ -62,6 +82,275 @@ uint32_t format_bytes(DXGI_FORMAT f) {
 }
 
 namespace {
+
+/// The typeless format a format's views share (its own when it has none): a resource made in it takes views of any of them
+DXGI_FORMAT family(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT:
+        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+        return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT:
+    case DXGI_FORMAT_R32G32B32A32_SINT:
+        return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT:
+        return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+        return DXGI_FORMAT_R8_TYPELESS;
+    case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+        return DXGI_FORMAT_R16_TYPELESS;
+    case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT:
+    case DXGI_FORMAT_R32_SINT:
+        return DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R8G8_SINT:
+        return DXGI_FORMAT_R8G8_TYPELESS;
+    case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+    case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+        return DXGI_FORMAT_R16G16_TYPELESS;
+    case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        return DXGI_FORMAT_R32G32_TYPELESS;
+    case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return DXGI_FORMAT_R24G8_TYPELESS;
+    case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return DXGI_FORMAT_R32G8X24_TYPELESS;
+    case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: return DXGI_FORMAT_BC1_TYPELESS;
+    case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB: return DXGI_FORMAT_BC2_TYPELESS;
+    case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: return DXGI_FORMAT_BC3_TYPELESS;
+    case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM: return DXGI_FORMAT_BC4_TYPELESS;
+    case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM: return DXGI_FORMAT_BC5_TYPELESS;
+    case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16: return DXGI_FORMAT_BC6H_TYPELESS;
+    case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB: return DXGI_FORMAT_BC7_TYPELESS;
+    default: return f;
+    }
+}
+
+/// How a sampled texture of an NVN format is held (gpu/vk/vk_formats.cpp vk_format, bit for bit): the resource's format (the
+/// family), the view's, and what an upload does to the texels
+struct SampleFormat {
+    DXGI_FORMAT res = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
+    uint8_t widen = 0;        // bytes a texel of a 3-component format the upload widens to 4 components (3: to 4, 12: to 16)
+    bool astc = false;        // decoded to RGBA8 on upload
+    bool swap_rb = false;     // the DXGI format's R and B are the NVN format's B and R: swapped in the view's mapping
+    bool alpha_one = false;   // no alpha in the format: A reads 1 (the X formats; the Vulkan back end's view swizzle)
+    bool depth = false;       // (no upload: what the GPU draws is its content)
+};
+
+SampleFormat sample_format(int f) {
+    SampleFormat s;
+    const auto as = [&s](DXGI_FORMAT view) {
+        s.view = view, s.res = family(view);
+        return s;
+    };
+    if (f >= 0x79 && f <= 0x94) {   // (ASTC: the 14 block sizes, then their sRGB twins)
+        s.astc = true;
+        return as(f >= 0x87 ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+    switch (f) {
+    case NVN_FORMAT_R8: return as(DXGI_FORMAT_R8_UNORM);
+    case NVN_FORMAT_R8SN: return as(DXGI_FORMAT_R8_SNORM);
+    case NVN_FORMAT_R8UI: return as(DXGI_FORMAT_R8_UINT);
+    case NVN_FORMAT_R8I: return as(DXGI_FORMAT_R8_SINT);
+    case NVN_FORMAT_R16F: return as(DXGI_FORMAT_R16_FLOAT);
+    case NVN_FORMAT_R16: return as(DXGI_FORMAT_R16_UNORM);
+    case NVN_FORMAT_R16SN: return as(DXGI_FORMAT_R16_SNORM);
+    case NVN_FORMAT_R16UI: return as(DXGI_FORMAT_R16_UINT);
+    case NVN_FORMAT_R16I: return as(DXGI_FORMAT_R16_SINT);
+    case NVN_FORMAT_R32F: return as(DXGI_FORMAT_R32_FLOAT);
+    case NVN_FORMAT_R32UI: return as(DXGI_FORMAT_R32_UINT);
+    case NVN_FORMAT_R32I: return as(DXGI_FORMAT_R32_SINT);
+    case NVN_FORMAT_RG8: return as(DXGI_FORMAT_R8G8_UNORM);
+    case NVN_FORMAT_RG8SN: return as(DXGI_FORMAT_R8G8_SNORM);
+    case NVN_FORMAT_RG8UI: return as(DXGI_FORMAT_R8G8_UINT);
+    case NVN_FORMAT_RG8I: return as(DXGI_FORMAT_R8G8_SINT);
+    case NVN_FORMAT_RG16F: return as(DXGI_FORMAT_R16G16_FLOAT);
+    case NVN_FORMAT_RG16: return as(DXGI_FORMAT_R16G16_UNORM);
+    case NVN_FORMAT_RG16SN: return as(DXGI_FORMAT_R16G16_SNORM);
+    case NVN_FORMAT_RG16UI: return as(DXGI_FORMAT_R16G16_UINT);
+    case NVN_FORMAT_RG16I: return as(DXGI_FORMAT_R16G16_SINT);
+    case NVN_FORMAT_RG32F: return as(DXGI_FORMAT_R32G32_FLOAT);
+    case NVN_FORMAT_RG32UI: return as(DXGI_FORMAT_R32G32_UINT);
+    case NVN_FORMAT_RG32I: return as(DXGI_FORMAT_R32G32_SINT);
+    case NVN_FORMAT_RGB32F: s.widen = 12, s.alpha_one = true; return as(DXGI_FORMAT_R32G32B32A32_FLOAT);
+    case NVN_FORMAT_RGB8: s.widen = 3, s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_UNORM);
+    case NVN_FORMAT_RGB8SN: s.widen = 3, s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_SNORM);
+    case NVN_FORMAT_RGB8UI: s.widen = 3, s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_UINT);
+    case NVN_FORMAT_RGB8I: s.widen = 3, s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_SINT);
+    case NVN_FORMAT_RGBX8: s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_UNORM);
+    case NVN_FORMAT_RGBX8SN: s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_SNORM);
+    case NVN_FORMAT_RGBX8UI: s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_UINT);
+    case NVN_FORMAT_RGBX8I: s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_SINT);
+    case NVN_FORMAT_RGBX8_SRGB: s.alpha_one = true; return as(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    case NVN_FORMAT_RGBA8: return as(DXGI_FORMAT_R8G8B8A8_UNORM);
+    case NVN_FORMAT_RGBA8SN: return as(DXGI_FORMAT_R8G8B8A8_SNORM);
+    case NVN_FORMAT_RGBA8UI: return as(DXGI_FORMAT_R8G8B8A8_UINT);
+    case NVN_FORMAT_RGBA8I: return as(DXGI_FORMAT_R8G8B8A8_SINT);
+    case NVN_FORMAT_RGBA8_SRGB: return as(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    case NVN_FORMAT_RGBX16F: s.alpha_one = true; return as(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    case NVN_FORMAT_RGBX16: s.alpha_one = true; return as(DXGI_FORMAT_R16G16B16A16_UNORM);
+    case NVN_FORMAT_RGBX16SN: s.alpha_one = true; return as(DXGI_FORMAT_R16G16B16A16_SNORM);
+    case NVN_FORMAT_RGBX16UI: s.alpha_one = true; return as(DXGI_FORMAT_R16G16B16A16_UINT);
+    case NVN_FORMAT_RGBX16I: s.alpha_one = true; return as(DXGI_FORMAT_R16G16B16A16_SINT);
+    case NVN_FORMAT_RGBA16F: return as(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    case NVN_FORMAT_RGBA16: return as(DXGI_FORMAT_R16G16B16A16_UNORM);
+    case NVN_FORMAT_RGBA16SN: return as(DXGI_FORMAT_R16G16B16A16_SNORM);
+    case NVN_FORMAT_RGBA16UI: return as(DXGI_FORMAT_R16G16B16A16_UINT);
+    case NVN_FORMAT_RGBA16I: return as(DXGI_FORMAT_R16G16B16A16_SINT);
+    case NVN_FORMAT_RGBX32F: s.alpha_one = true; return as(DXGI_FORMAT_R32G32B32A32_FLOAT);
+    case NVN_FORMAT_RGBX32UI: s.alpha_one = true; return as(DXGI_FORMAT_R32G32B32A32_UINT);
+    case NVN_FORMAT_RGBX32I: s.alpha_one = true; return as(DXGI_FORMAT_R32G32B32A32_SINT);
+    case NVN_FORMAT_RGBA32F: return as(DXGI_FORMAT_R32G32B32A32_FLOAT);
+    case NVN_FORMAT_RGBA32UI: return as(DXGI_FORMAT_R32G32B32A32_UINT);
+    case NVN_FORMAT_RGBA32I: return as(DXGI_FORMAT_R32G32B32A32_SINT);
+    case NVN_FORMAT_RGB10A2: return as(DXGI_FORMAT_R10G10B10A2_UNORM);       // (A2B10G10R10_PACK32: the same bits)
+    case NVN_FORMAT_RGB10A2UI: return as(DXGI_FORMAT_R10G10B10A2_UINT);
+    case NVN_FORMAT_R11G11B10F: return as(DXGI_FORMAT_R11G11B10_FLOAT);      // (B10G11R11_UFLOAT_PACK32)
+    case NVN_FORMAT_RGB9E5F: return as(DXGI_FORMAT_R9G9B9E5_SHAREDEXP);      // (E5B9G9R9_UFLOAT_PACK32)
+    case NVN_FORMAT_RGBA4: s.swap_rb = true; return as(DXGI_FORMAT_B4G4R4A4_UNORM);   // (A4B4G4R4_PACK16: R in bits 0-3)
+    case NVN_FORMAT_RGB5A1: return as(DXGI_FORMAT_B5G5R5A1_UNORM);           // (A1R5G5B5_PACK16: the same bits)
+    case NVN_FORMAT_RGB565: s.swap_rb = true; return as(DXGI_FORMAT_B5G6R5_UNORM);    // (B5G6R5_PACK16: R in bits 0-4)
+    case NVN_FORMAT_BGR565: return as(DXGI_FORMAT_B5G6R5_UNORM);             // (R5G6B5_PACK16: the same bits)
+    case NVN_FORMAT_BGR5A1: return as(DXGI_FORMAT_B5G5R5A1_UNORM);           // (as its render targets, dxgi_format)
+    case NVN_FORMAT_BGRX8: s.alpha_one = true; return as(DXGI_FORMAT_B8G8R8A8_UNORM);
+    case NVN_FORMAT_BGRX8_SRGB: s.alpha_one = true; return as(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    case NVN_FORMAT_BGRA8: return as(DXGI_FORMAT_B8G8R8A8_UNORM);
+    case NVN_FORMAT_BGRA8_SRGB: return as(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    case NVN_FORMAT_RGB_DXT1: s.alpha_one = true; return as(DXGI_FORMAT_BC1_UNORM);
+    case NVN_FORMAT_RGB_DXT1_SRGB: s.alpha_one = true; return as(DXGI_FORMAT_BC1_UNORM_SRGB);
+    case NVN_FORMAT_RGBA_DXT1: return as(DXGI_FORMAT_BC1_UNORM);
+    case NVN_FORMAT_RGBA_DXT1_SRGB: return as(DXGI_FORMAT_BC1_UNORM_SRGB);
+    case NVN_FORMAT_RGBA_DXT3: return as(DXGI_FORMAT_BC2_UNORM);
+    case NVN_FORMAT_RGBA_DXT3_SRGB: return as(DXGI_FORMAT_BC2_UNORM_SRGB);
+    case NVN_FORMAT_RGBA_DXT5: return as(DXGI_FORMAT_BC3_UNORM);
+    case NVN_FORMAT_RGBA_DXT5_SRGB: return as(DXGI_FORMAT_BC3_UNORM_SRGB);
+    case NVN_FORMAT_RGTC1_UNORM: return as(DXGI_FORMAT_BC4_UNORM);
+    case NVN_FORMAT_RGTC1_SNORM: return as(DXGI_FORMAT_BC4_SNORM);
+    case NVN_FORMAT_RGTC2_UNORM: return as(DXGI_FORMAT_BC5_UNORM);
+    case NVN_FORMAT_RGTC2_SNORM: return as(DXGI_FORMAT_BC5_SNORM);
+    case NVN_FORMAT_BPTC_UNORM: return as(DXGI_FORMAT_BC7_UNORM);
+    case NVN_FORMAT_BPTC_UNORM_SRGB: return as(DXGI_FORMAT_BC7_UNORM_SRGB);
+    case NVN_FORMAT_BPTC_SFLOAT: return as(DXGI_FORMAT_BC6H_SF16);
+    case NVN_FORMAT_BPTC_UFLOAT: return as(DXGI_FORMAT_BC6H_UF16);
+    case NVN_FORMAT_DEPTH16: s.depth = true; return as(DXGI_FORMAT_R16_UNORM);
+    case NVN_FORMAT_DEPTH32F: s.depth = true; return as(DXGI_FORMAT_R32_FLOAT);
+    case NVN_FORMAT_DEPTH24: case NVN_FORMAT_DEPTH24_STENCIL8: s.depth = true; return as(DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+    case NVN_FORMAT_DEPTH32F_STENCIL8: s.depth = true; return as(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+    default: return s;   // (the stencil-only format, the ones the Vulkan back end leaves out too)
+    }
+}
+
+/// The view's component mapping: the texture's swizzle, or the view's (gpu/vk/vk_texture.cpp texture_view)
+UINT mapping(const nvn_texdesc& d, const nvn_view* v, const SampleFormat& f) {
+    unsigned sw[4] = {d.swizzle_r, d.swizzle_g, d.swizzle_b, d.swizzle_a};
+    if (v && v->set_swizzle)
+        for (int i = 0; i < 4; i++) sw[i] = v->swz[i];
+    const auto component = [&f](unsigned s) -> UINT {
+        switch (s) {
+        case NVN_TEXTURE_SWIZZLE_ZERO: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+        case NVN_TEXTURE_SWIZZLE_ONE: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+        case NVN_TEXTURE_SWIZZLE_R: return f.swap_rb ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2
+                                                     : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        case NVN_TEXTURE_SWIZZLE_G: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
+        case NVN_TEXTURE_SWIZZLE_B: return f.swap_rb ? D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0
+                                                     : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+        case NVN_TEXTURE_SWIZZLE_A: return f.alpha_one ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1
+                                                       : D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
+        default: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+        }
+    };
+    return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(component(sw[0]), component(sw[1]), component(sw[2]), component(sw[3]));
+}
+
+constexpr D3D12_RESOURCE_STATES kSampled =
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+void transition(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES to) {
+    if (!res || state == to) return;
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!c) return;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = res;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = state;
+    b.Transition.StateAfter = to;
+    c->ResourceBarrier(1, &b);
+    state = to;
+}
+
+/// The format a storage image of a view format is written in: an sRGB one's UNORM twin (no UAV takes sRGB; the NVN driver's stores
+/// do not encode either), UNKNOWN for the formats no UAV takes
+DXGI_FORMAT uav_format(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        return DXGI_FORMAT_UNKNOWN;
+    default:
+        switch (family(f)) {
+        case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC7_TYPELESS:
+            return DXGI_FORMAT_UNKNOWN;
+        default: return f;
+        }
+    }
+}
+
+/// The unsigned integer format of a family (what an integer shader's image of a UNORM or float texture is viewed as)
+DXGI_FORMAT integer_of(DXGI_FORMAT fam) {
+    switch (fam) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UINT;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_UINT;
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_UINT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UINT;
+    case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UINT;
+    case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UINT;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_UINT;
+    case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UINT;
+    case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_UINT;
+    case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_UINT;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+bool is_integer(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SINT: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SINT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+    case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SINT: case DXGI_FORMAT_R16G16_UINT: case DXGI_FORMAT_R16G16_SINT:
+    case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        return true;
+    default: return false;
+    }
+}
+
+/// What a format's UAVs do on this device: 1 a typed UAV, 2 its stores, 4 its loads (CheckFeatureSupport, asked once a format)
+enum : uint32_t { kUavView = 1, kUavStore = 2, kUavLoad = 4 };
+uint32_t uav_support(DXGI_FORMAT f) {
+    static std::unordered_map<int, uint32_t> known;
+    if (f == DXGI_FORMAT_UNKNOWN) return 0;
+    if (const auto it = known.find((int)f); it != known.end()) return it->second;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{f, D3D12_FORMAT_SUPPORT1_NONE, D3D12_FORMAT_SUPPORT2_NONE};
+    uint32_t r = 0;
+    if (SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs))) {
+        if (fs.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) r |= kUavView;
+        if (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) r |= kUavStore;
+        if (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) r |= kUavLoad;
+    }
+    return known[(int)f] = r;
+}
+
+// ---------------------------------------------------------------- render targets
+
 std::unordered_map<uint64_t, std::vector<std::unique_ptr<Target>>> targets;   // (by storage address)
 size_t n_targets;
 uint64_t use_count;
@@ -70,22 +359,32 @@ bool same(const nvn_texdesc& a, const nvn_texdesc& b) {
     return a.target == b.target && a.format == b.format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
            std::max(a.samples, 1) == std::max(b.samples, 1);
 }
+
+/// The render target that holds a sampled texture's texels: the newest at its address of its size, samples and format family
+Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {
+    const auto it = targets.find(t->gpu);
+    if (it == targets.end()) return nullptr;
+    Target* best = nullptr;
+    for (auto& x : it->second)
+        if (x->d.width == t->d.width && x->d.height == t->d.height && std::max(x->d.samples, 1) == std::max(t->d.samples, 1) &&
+            family(x->format) == fam && (!best || x->used > best->used))
+            best = x.get();
+    return best;
+}
+
+bool array_target(int target) {
+    return target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY;
+}
+uint32_t target_layers(const nvn_texdesc& d) {   // (the resource's: an array's layers, at most D3D12's 2048)
+    return array_target(d.target) ? std::max(1u, std::min(d.depth, 2048u)) : 1;
+}
+
 }  // namespace
 
 size_t target_count() { return n_targets; }
 
 void target_state(Target* t, D3D12_RESOURCE_STATES to) {
-    if (!t || t->state == to) return;
-    ID3D12GraphicsCommandList* c = cmd();
-    if (!c) return;
-    D3D12_RESOURCE_BARRIER b{};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition.pResource = t->res.get();
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = t->state;
-    b.Transition.StateAfter = to;
-    c->ResourceBarrier(1, &b);
-    t->state = to;
+    if (t) transition(t->res.get(), t->state, to);
 }
 
 Target* target_for(const nvn_tex* t) {
@@ -119,38 +418,834 @@ Target* target_for(const nvn_tex* t) {
     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     rd.Width = t->d.width;
     rd.Height = t->d.height;
-    const bool array = target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY;
-    rd.DepthOrArraySize = (UINT16)(array ? std::max(1u, std::min(t->d.depth, 2048u)) : 1);
-    rd.MipLevels = 1;   // (the first level: what clears and presents use in M1)
-    rd.Format = format;
-    rd.SampleDesc.Count = (UINT)std::max(t->d.samples, 1);
+    const bool array = array_target(target);
+    rd.DepthOrArraySize = (UINT16)target_layers(t->d);
+    rd.MipLevels = 1;   // (the first level: what clears, draws and presents use)
+    rd.Format = family(format);
+    const UINT samples = (UINT)std::max(t->d.samples, 1);
+    rd.SampleDesc.Count = samples;
     rd.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    // (colour of one sample in a format with typed UAVs: a storage image too, which any compute pass may write; the Vulkan back
+    // end's images of one sample take storage use the same way, gpu/vk/vk_texture.cpp)
+    if (!depth && samples == 1 && (uav_support(uav_format(format)) & kUavView)) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_CLEAR_VALUE cv{};
     cv.Format = format;
     x->state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, x->state, &cv, IID_PPV_ARGS(x->res.put())),
-                   "CreateCommittedResource (a render target)"))
-        return nullptr;
+    HRESULT hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, x->state, &cv, IID_PPV_ARGS(x->res.put()));
+    if (FAILED(hr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dev.lost) {   // (refused with it: without)
+        static int logged;
+        if (logged++ < 8)
+            logf("d3d12: a render target (DXGI %d, %ux%u) is not made with unordered access (%#lx): no storage image of it", (int)format,
+                 t->d.width, t->d.height, (unsigned long)hr);
+        rd.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, x->state, &cv, IID_PPV_ARGS(x->res.put()));
+    }
+    if (!device_ok(hr, "CreateCommittedResource (a render target)")) return nullptr;
+    x->uav = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     ID3D12GraphicsCommandList* c = cmd();
     if (depth) {
         if (!dsv_heap.alloc(&x->view)) return nullptr;
-        dev.dev->CreateDepthStencilView(x->res.get(), nullptr, x->view);
+        D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = format;
+        if (samples > 1 && array)
+            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY, dv.Texture2DMSArray.ArraySize = rd.DepthOrArraySize;
+        else if (samples > 1) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        else if (array) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dev.dev->CreateDepthStencilView(x->res.get(), &dv, x->view);
         if (c)
             c->ClearDepthStencilView(x->view, (D3D12_CLEAR_FLAGS)(D3D12_CLEAR_FLAG_DEPTH | (stencil ? D3D12_CLEAR_FLAG_STENCIL : 0)),
                                      0.0f, 0, 0, nullptr);
     } else {
         if (!rtv_heap.alloc(&x->view)) return nullptr;
-        dev.dev->CreateRenderTargetView(x->res.get(), nullptr, x->view);
+        D3D12_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = format;
+        if (samples > 1 && array)
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY, rv.Texture2DMSArray.ArraySize = rd.DepthOrArraySize;
+        else if (samples > 1) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+        else if (array) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev.dev->CreateRenderTargetView(x->res.get(), &rv, x->view);
         const float zero[4] = {0, 0, 0, 0};
         if (c) c->ClearRenderTargetView(x->view, zero, 0, nullptr);
     }
     x->used = ++use_count;
+    x->upload_gen = memory_generation();   // (what the CPU writes into it from here on is taken while no draw wrote it)
+    static const bool log_new = env_on("RX_D3D12_LOG_TEXTURES");
+    if (log_new)
+        logf("d3d12: render target: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u samples at %#llx", t->d.format, (int)format,
+             target, t->d.width, t->d.height, rd.DepthOrArraySize, samples, (unsigned long long)t->gpu);
     n_targets++;
     at.push_back(std::move(x));
     return at.back().get();
 }
+
+Attachment target_view(Target* t, const nvn_view* v) {
+    Attachment a;
+    if (!t) return a;
+    a.t = t, a.view = t->view, a.format = t->format;
+    if (!v) return a;
+    if (v->set_levels && v->base_level > 0) {   // (a target holds its first level only)
+        static int logged;
+        if (logged++ < 8)
+            logf("d3d12: a view of level %u of a render target (%ux%u): what is drawn into it is left out", v->base_level,
+                 t->d.width, t->d.height);
+        return Attachment{};
+    }
+    DXGI_FORMAT f = t->format;
+    if (v->set_format && v->format != t->d.format) {
+        bool depth = false, stencil = false;
+        const DXGI_FORMAT vf = dxgi_format(v->format, &depth, &stencil);
+        if (vf != DXGI_FORMAT_UNKNOWN && depth == t->depth && family(vf) == family(t->format)) f = vf;
+        else {
+            static int logged;
+            if (logged++ < 8)
+                logf("d3d12: a view of a render target (DXGI %d, %ux%u) as NVN format %#x (DXGI %d): drawn in the target's own format",
+                     (int)t->format, t->d.width, t->d.height, v->format, (int)vf);
+        }
+    }
+    const uint32_t layers = target_layers(t->d);
+    uint32_t first = 0, count = layers;
+    if (v->set_layers) {
+        first = std::min<uint32_t>(v->min_layer, layers - 1);
+        count = v->nlayers ? std::clamp<uint32_t>(v->nlayers, 1, layers - first) : layers - first;
+    }
+    if (f == t->format && first == 0 && count == layers) return a;
+    const uint64_t key = (uint64_t)f | (uint64_t)first << 16 | (uint64_t)count << 32;
+    for (const auto& [k, h] : t->views)
+        if (k == key) return a.view = h, a.format = f, a;
+    D3D12_CPU_DESCRIPTOR_HANDLE h{};
+    if (!(t->depth ? dsv_heap : rtv_heap).alloc(&h)) {
+        static int logged;
+        if (logged++ < 4) logf("d3d12: no room for another render target view: the target's own is used");
+        return a;
+    }
+    const bool array = array_target(t->d.target), ms = std::max(t->d.samples, 1) > 1;
+    if (t->depth) {
+        D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+        dv.Format = f;
+        if (ms && array)
+            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY, dv.Texture2DMSArray.FirstArraySlice = first,
+            dv.Texture2DMSArray.ArraySize = count;
+        else if (ms) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        else if (array)
+            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.FirstArraySlice = first,
+            dv.Texture2DArray.ArraySize = count;
+        else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        dev.dev->CreateDepthStencilView(t->res.get(), &dv, h);
+    } else {
+        D3D12_RENDER_TARGET_VIEW_DESC rv{};
+        rv.Format = f;
+        if (ms && array)
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY, rv.Texture2DMSArray.FirstArraySlice = first,
+            rv.Texture2DMSArray.ArraySize = count;
+        else if (ms) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
+        else if (array)
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.FirstArraySlice = first,
+            rv.Texture2DArray.ArraySize = count;
+        else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        dev.dev->CreateRenderTargetView(t->res.get(), &rv, h);
+    }
+    t->views.emplace_back(key, h);
+    static const bool log_views = env_on("RX_D3D12_LOG_TEXTURES");
+    static int logged;
+    if (log_views && logged++ < 24)
+        logf("d3d12: render target view: DXGI %d of a DXGI %d target (%ux%u), layers %u+%u", (int)f, (int)t->format, t->d.width,
+             t->d.height, first, count);
+    a.view = h, a.format = f;
+    return a;
+}
+
+// ---------------------------------------------------------------- sampled textures
+
+namespace {
+
+/// A texture of its own, for sampled textures no render target holds (gpu/vk/vk_texture.cpp's image key: storage, shape,
+/// layout and format family; a cube map and a 2D array of its layers are one, as are sRGB and UNORM)
+struct Key {
+    uint64_t gpu;
+    uint32_t target, width, height, depth, levels, samples, layout;
+    DXGI_FORMAT fam;
+    bool operator==(const Key& o) const { return !std::memcmp(this, &o, sizeof *this); }
+};
+struct KeyHash {
+    size_t operator()(const Key& k) const {
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&k);
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        return (size_t)h;
+    }
+};
+struct Tex {
+    nvn_texdesc d{};
+    nvn_texlayout L{};
+    uint64_t gpu = 0;
+    SampleFormat f{};
+    Ref<ID3D12Resource> res;   // (null: none could be made; asked again, it is not tried again)
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
+    uint32_t levels = 1, layers = 1;   // (the resource's; a 3D texture's slices are its one layer's)
+    uint32_t upload_gen = 0;           // (the memory generation it was last uploaded at)
+    uint32_t checked_gen = 0;          // (the generation its storage was last checked at: once a collection)
+    uint64_t mapping = 0;              // (a virtual pool's: where its pages were mapped at the upload, storage_mapping)
+    uint32_t vmap_seen = 0;            // (the mappings' generation that was last checked)
+    uint64_t gpu_wrote = 0;            // (when the GPU last copied into it, as use_count counts: newer than a target's use, it is current)
+    bool uploaded = false;
+};
+std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
+std::atomic<int64_t> st_textures{0}, st_uploads{0}, st_upload_bytes{0}, st_refused{0};   // (api_stats reads them)
+int unaligned_blocks = -1;   // (D3D12_OPTIONS8: a block-compressed texture's size other than whole blocks)
+
+Key key_of(const nvn_tex* t, DXGI_FORMAT fam) {
+    Key k;
+    std::memset(&k, 0, sizeof k);   // (the padding too: compared and hashed as bytes)
+    k.gpu = t->gpu;
+    k.target = (uint32_t)t->d.target;
+    if (k.target == NVN_TEXTURE_TARGET_CUBEMAP || k.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) k.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    if (k.target == NVN_TEXTURE_TARGET_RECTANGLE) k.target = NVN_TEXTURE_TARGET_2D;
+    k.width = t->d.width, k.height = t->d.height;
+    k.depth = t->d.target == NVN_TEXTURE_TARGET_3D ? t->d.depth : t->L.layers;
+    k.levels = std::max(1u, t->d.levels);
+    k.samples = (uint32_t)std::max(t->d.samples, 1);
+    k.layout = nvn_tex_is_linear(&t->d) ? 0x80000000u | (t->d.stride ? t->d.stride : host->tex_linear_stride(&t->d))
+                                        : t->L.tileH | t->L.tileD << 4;
+    k.fam = fam;
+    return k;
+}
+
+/// A level's shape in the storage (gpu/vk/vk_texture.cpp level_geo)
+struct LevelGeo {
+    uint64_t offset;            // from the storage's start
+    uint32_t w, h, d;           // texels
+    uint32_t tw, th, td;        // blocks
+    unsigned tile_h, tile_d;    // block height / depth (log2 GOBs)
+    uint64_t swizzled;          // bytes of one layer of it in the storage
+};
+LevelGeo level_geo(const nvn_texdesc& d, int bw, int bh, int bpb, uint32_t level) {
+    LevelGeo g{};
+    g.offset = host->tex_level_offset(&d, level);
+    const bool one_d = d.target == NVN_TEXTURE_TARGET_1D || d.target == NVN_TEXTURE_TARGET_1D_ARRAY;
+    const uint32_t w0 = std::max(1u, d.width), h0 = one_d ? 1 : std::max(1u, d.height);
+    const uint32_t d0 = d.target == NVN_TEXTURE_TARGET_3D ? std::max(1u, d.depth) : 1;
+    g.w = std::max(1u, w0 >> level), g.h = std::max(1u, h0 >> level), g.d = std::max(1u, d0 >> level);
+    g.tw = (g.w + bw - 1) / bw, g.th = (g.h + bh - 1) / bh, g.td = g.d;
+    host->tex_level_tiles(&d, level, &g.tile_h, &g.tile_d);
+    const uint64_t gobs_x = ((uint64_t)g.tw * bpb + 63) / 64;
+    const uint64_t rows_y = (g.th + (8ull << g.tile_h) - 1) >> (3 + g.tile_h);
+    const uint64_t slices = (g.td + (1ull << g.tile_d) - 1) >> g.tile_d;
+    g.swizzled = gobs_x * rows_y * slices * (512ull << (g.tile_h + g.tile_d));
+    return g;
+}
+
+/// n bytes of guest memory from gpu, of which the texture's storage holds the first `held` (zero past them, and where nothing is
+/// mapped): in place when they are all there, else a copy in scratch
+const uint8_t* guest_span(uint64_t gpu, uint64_t n, uint64_t held, std::vector<uint8_t>& scratch) {
+    uint64_t avail = 0;
+    if (held >= n)
+        if (const uint8_t* p = host->gpu_ptr(gpu, &avail); p && avail >= n) return p;
+    scratch.assign(n, 0);
+    const uint64_t k = std::min(n, held);
+    for (uint64_t at = 0; at < k; at += 0x10000) host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, k - at));
+    return scratch.data();
+}
+
+/// The texels of a texture's storage in guest memory into res, through the upload ring: its first `levels` levels of each of its
+/// `layers` layers (a 3D texture's slices are in its one layer). res is in COPY_DEST. false: the ring had no room
+bool upload_texels(ID3D12Resource* res, uint64_t gpu, const nvn_texdesc& d, const nvn_texlayout& L, const SampleFormat& f,
+                   uint32_t levels, uint32_t layers) {
+    int bw = 1, bh = 1;
+    const int bpb = host->fmt_bpb(d.format, &bw, &bh);
+    if (bpb <= 0 || bw <= 0 || bh <= 0) return false;
+    const bool linear = nvn_tex_is_linear(&d);
+    const uint32_t stride = linear ? (d.stride ? d.stride : host->tex_linear_stride(&d)) : 0;
+    const D3D12_RESOURCE_DESC rd = desc_of(res);
+    std::vector<uint8_t> scratch, blocks, out;
+    for (uint32_t level = 0; level < levels; level++) {
+        const LevelGeo g = level_geo(d, bw, bh, bpb, level);
+        for (uint32_t layer = 0; layer < layers; layer++) {
+            const uint64_t from = g.offset + (uint64_t)layer * L.layer_size;
+            const uint64_t block_bytes = (uint64_t)g.tw * g.th * g.td * bpb;
+            if (!block_bytes || block_bytes > (1ull << 30)) continue;
+            blocks.assign(block_bytes, 0);
+            if (from < L.size) {
+                if (linear) {   // (rows at the storage's stride)
+                    const uint64_t row = (uint64_t)g.tw * bpb;
+                    const uint8_t* src = guest_span(gpu + from, (uint64_t)stride * (g.th - 1) + row, L.size - from, scratch);
+                    for (uint32_t y = 0; y < g.th; y++) std::memcpy(blocks.data() + y * row, src + (uint64_t)y * stride, row);
+                } else {
+                    const uint8_t* src = guest_span(gpu + from, g.swizzled, L.size - from, scratch);
+                    Tegra::Texture::UnswizzleTexture(std::span<uint8_t>(blocks.data(), block_bytes),
+                                                     std::span<const uint8_t>(src, g.swizzled), (uint32_t)bpb, g.tw, g.th, g.td,
+                                                     g.tile_h, g.tile_d, 1);
+                }
+            }
+            const uint8_t* data = blocks.data();
+            uint64_t row_bytes = (uint64_t)g.tw * bpb;   // (a row of blocks, as data holds it)
+            uint32_t rows = g.th;
+            if (f.astc) {
+                out.assign((uint64_t)g.w * g.h * g.d * 4, 0);
+                Tegra::Texture::ASTC::DecompressSerial(std::span<const uint8_t>(blocks.data(), block_bytes), g.w, g.h, g.d,
+                                                       (uint32_t)bw, (uint32_t)bh, std::span<uint8_t>(out.data(), out.size()));
+                data = out.data(), row_bytes = (uint64_t)g.w * 4, rows = g.h;
+            } else if (f.widen) {
+                const uint32_t to = f.widen == 3 ? 4 : 16;
+                const uint64_t n = (uint64_t)g.tw * g.th * g.td;
+                out.assign(n * to, 0);
+                for (uint64_t i = 0; i < n; i++) std::memcpy(out.data() + i * to, blocks.data() + i * f.widen, f.widen);
+                data = out.data(), row_bytes = (uint64_t)g.tw * to;
+            }
+            // (where D3D12 wants the subresource's rows: GetCopyableFootprints' row pitch and alignment)
+            const UINT sub = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? level : level + layer * rd.MipLevels;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+            UINT nrows = 0;
+            UINT64 row_size = 0, bytes = 0;
+            dev.dev->GetCopyableFootprints(&rd, sub, 1, 0, &fp, &nrows, &row_size, &bytes);
+            if (!bytes || bytes == ~0ull) continue;
+            ID3D12Resource* buf = nullptr;
+            uint64_t off = 0;
+            uint8_t* p = ring_upload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &buf, &off);
+            if (!p) return false;
+            const uint64_t n = std::min<uint64_t>(row_bytes, row_size);
+            for (UINT z = 0; z < fp.Footprint.Depth; z++)
+                for (UINT y = 0; y < nrows; y++) {
+                    uint8_t* to = p + ((uint64_t)z * nrows + y) * fp.Footprint.RowPitch;
+                    const bool have = y < rows && z < g.td;
+                    if (have) std::memcpy(to, data + ((uint64_t)z * rows + y) * row_bytes, n);
+                    if (!have || n < row_size) std::memset(to + (have ? n : 0), 0, row_size - (have ? n : 0));
+                }
+            fp.Offset = off;
+            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+            dst.pResource = res;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = sub;
+            src.pResource = buf;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint = fp;
+            if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);   // (after the ring's take)
+            st_upload_bytes += (int64_t)bytes;
+        }
+    }
+    return true;
+}
+
+/// A texture's resource made (null: none; logged)
+Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slot) {
+    slot = std::make_unique<Tex>();
+    Tex* x = slot.get();
+    x->d = t->d, x->L = t->L, x->gpu = t->gpu, x->f = f;
+    int bw = 1, bh = 1;
+    const int bpb = host->fmt_bpb(t->d.format, &bw, &bh);
+    const int target = t->d.target;
+    const char* why = nullptr;
+    D3D12_RESOURCE_DESC rd{};
+    uint32_t w = std::max(1u, t->d.width), h = std::max(1u, t->d.height), depth = 1;
+    uint32_t layers = std::max(1u, t->L.layers);
+    switch (target) {
+    case NVN_TEXTURE_TARGET_1D: case NVN_TEXTURE_TARGET_1D_ARRAY: rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE1D, h = 1; break;
+    case NVN_TEXTURE_TARGET_3D: rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D, depth = std::max(1u, t->d.depth), layers = 1; break;
+    case NVN_TEXTURE_TARGET_2D_MULTISAMPLE: case NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY: why = "multisampled (only drawn ones)"; break;
+    default: rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; break;
+    }
+    if (bpb <= 0) why = "no block size";
+    else if (f.depth) why = "a depth format (only drawn ones)";
+    else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max({w, h, depth}) > 2048
+                                                                : w > 16384 || h > 16384 || layers > 2048)
+        why = "larger than D3D12's textures";
+    if (why) {
+        static int logged;
+        if (logged++ < 32)
+            logf("d3d12: a sampled texture (NVN format %#x, target %d, %ux%ux%u) is left out: %s", t->d.format, target,
+                 t->d.width, t->d.height, t->d.depth, why);
+        st_refused++;
+        return nullptr;
+    }
+    if (bw > 1 && !f.astc) {   // (block-compressed: a size of whole blocks, unless the device takes others)
+        if (unaligned_blocks < 0) {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS8 o8{};
+            unaligned_blocks = SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, &o8, sizeof o8)) &&
+                               o8.UnalignedBlockTexturesSupported;
+            logf("d3d12: block-compressed textures of sizes other than whole blocks: %s",
+                 unaligned_blocks ? "taken as they are" : "rounded up (their last blocks' texels sample past the edge)");
+        }
+        if (!unaligned_blocks) w = (w + bw - 1) / bw * bw, h = (h + bh - 1) / bh * bh;
+    }
+    uint32_t full = 1;   // (the most levels a texture of its size has)
+    for (uint32_t m = std::max({w, h, depth}); m > 1; m >>= 1) full++;
+    const uint32_t levels = std::min(std::max(1u, t->d.levels), full);
+    rd.Width = w;
+    rd.Height = h;
+    rd.DepthOrArraySize = (UINT16)(rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? depth : layers);
+    rd.MipLevels = (UINT16)levels;
+    rd.Format = f.res;
+    rd.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(x->res.put())),
+                   "CreateCommittedResource (a sampled texture)")) {
+        static int logged;
+        if (logged++ < 32)
+            logf("d3d12: (that texture: NVN format %#x as DXGI %d, target %d, %ux%ux%u, %u levels)", t->d.format, (int)f.res, target,
+                 w, h, rd.DepthOrArraySize, levels);
+        st_refused++;
+        return nullptr;
+    }
+    x->levels = levels;
+    x->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : layers;
+    st_textures++;
+    static const bool log_new = env_on("RX_D3D12_LOG_TEXTURES");
+    if (log_new)
+        logf("d3d12: texture: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u levels%s at %#llx", t->d.format, (int)f.view,
+             target, w, h, rd.DepthOrArraySize, levels, nvn_tex_is_linear(&t->d) ? ", linear" : "", (unsigned long long)t->gpu);
+    return x;
+}
+
+/// An SRV of res at `at`: the view's levels and layers of it, in the shader's dimension. false: that dimension does not fit res
+bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view* v, D3D12_SRV_DIMENSION dim,
+              D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    const D3D12_RESOURCE_DESC rd = desc_of(res);
+    const bool ms = rd.SampleDesc.Count > 1, flat = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    const uint32_t levels = std::max<uint32_t>(1, rd.MipLevels);
+    const uint32_t layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : std::max<uint32_t>(1, rd.DepthOrArraySize);
+    const uint32_t level0 = std::min<uint32_t>(v && v->set_levels ? v->base_level : 0, levels - 1);
+    const uint32_t nlevels = std::clamp<uint32_t>(v && v->set_levels && v->nlevels ? v->nlevels : levels - level0, 1, levels - level0);
+    const uint32_t layer0 = std::min<uint32_t>(v && v->set_layers ? v->min_layer : 0, layers - 1);
+    const uint32_t nlayers = std::clamp<uint32_t>(v && v->set_layers && v->nlayers ? v->nlayers : layers - layer0, 1, layers - layer0);
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format = format;
+    d.ViewDimension = dim;
+    d.Shader4ComponentMapping = map;
+    switch (dim) {
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) return false;
+        d.Texture1D.MostDetailedMip = level0, d.Texture1D.MipLevels = nlevels;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) return false;
+        d.Texture1DArray.MostDetailedMip = level0, d.Texture1DArray.MipLevels = nlevels;
+        d.Texture1DArray.FirstArraySlice = layer0, d.Texture1DArray.ArraySize = nlayers;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2D:   // (a 2D view takes the first layer: a later one needs an array view the shader has not)
+        if (!flat || ms) return false;
+        d.Texture2D.MostDetailedMip = level0, d.Texture2D.MipLevels = nlevels;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        if (!flat || ms) return false;
+        d.Texture2DArray.MostDetailedMip = level0, d.Texture2DArray.MipLevels = nlevels;
+        d.Texture2DArray.FirstArraySlice = layer0, d.Texture2DArray.ArraySize = nlayers;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+        if (!flat || !ms) return false;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+        if (!flat || !ms) return false;
+        d.Texture2DMSArray.FirstArraySlice = layer0, d.Texture2DMSArray.ArraySize = nlayers;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D:
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
+        d.Texture3D.MostDetailedMip = level0, d.Texture3D.MipLevels = nlevels;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE:   // (from the first layer: a cube view has no first layer of its own)
+        if (!flat || ms || layers < 6) return false;
+        d.TextureCube.MostDetailedMip = level0, d.TextureCube.MipLevels = nlevels;
+        break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+        if (!flat || ms || layer0 + 6 > layers) return false;
+        d.TextureCubeArray.MostDetailedMip = level0, d.TextureCubeArray.MipLevels = nlevels;
+        d.TextureCubeArray.First2DArrayFace = layer0;
+        d.TextureCubeArray.NumCubes = std::max(1u, std::min(nlayers, layers - layer0) / 6);
+        break;
+    default: return false;
+    }
+    dev.dev->CreateShaderResourceView(res, &d, at);
+    return true;
+}
+
+/// A texture of its own brought up to date with guest memory: uploaded when new, when the CPU wrote its storage since, or when a
+/// virtual pool's pages under it were mapped elsewhere. false: the ring had no room
+bool tex_refresh(Tex* x) {
+    const uint32_t gen = memory_generation();
+    bool stale = !x->uploaded;
+    if (!stale && x->checked_gen != gen) {
+        x->checked_gen = gen;
+        stale = storage_written_since(x->gpu, x->L.size, x->upload_gen);
+    }
+    if (!stale && x->mapping) {   // (a virtual pool's pages mapped elsewhere since: other memory at its address)
+        const uint32_t vg = vmap_generation();
+        if (vg != x->vmap_seen) x->vmap_seen = vg, stale = storage_mapping(x->gpu, x->L.size) != x->mapping;
+    }
+    if (!stale) return true;
+    transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!upload_texels(x->res.get(), x->gpu, x->d, x->L, x->f, x->levels, x->layers)) return false;
+    x->uploaded = true;
+    x->upload_gen = x->checked_gen = gen;
+    x->mapping = storage_mapping(x->gpu, x->L.size);
+    x->vmap_seen = vmap_generation();
+    st_uploads++;
+    return true;
+}
+
+/// A render target the GPU only cleared takes what the CPU wrote into its storage since (the Vulkan back end's font caches)
+void target_refresh(Target* rt, const nvn_tex* t, const SampleFormat& tf) {
+    if (rt->drawn || rt->depth || !storage_written_since(t->gpu, t->L.size, rt->upload_gen)) return;
+    target_state(rt, D3D12_RESOURCE_STATE_COPY_DEST);
+    const D3D12_RESOURCE_DESC rd = desc_of(rt->res.get());
+    if (upload_texels(rt->res.get(), t->gpu, t->d, t->L, tf, 1, rd.DepthOrArraySize)) rt->upload_gen = memory_generation();
+    st_uploads++;
+}
+
+void refused(const char* why, const nvn_tex* t, D3D12_SRV_DIMENSION dim) {
+    st_refused++;
+    static int logged;
+    if (logged++ < 32)
+        logf("d3d12: a sampled texture (NVN format %#x, target %d, %ux%u at %#llx) is not sampled as dimension %d: %s", t->d.format,
+             t->d.target, t->d.width, t->d.height, (unsigned long long)t->gpu, (int)dim, why);
+}
+
+}  // namespace
+
+bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
+    const SampleFormat tf = sample_format(t->d.format);
+    if (tf.view == DXGI_FORMAT_UNKNOWN) {
+        static uint8_t seen[256];
+        if (t->d.format >= 0 && t->d.format < 256 && seen[t->d.format]++ < 1)
+            logf("d3d12: NVN format %#x has no DXGI format here: its textures are not sampled", t->d.format);
+        st_refused++;
+        return false;
+    }
+    // (a view in another format of the family: that format; one outside it, the texture's own)
+    SampleFormat vf = v && v->set_format ? sample_format(v->format) : tf;
+    if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;
+    const UINT map = mapping(t->d, v, vf);
+    if (Target* rt = target_sampled(t, tf.res)) {
+        target_refresh(rt, t, tf);
+        target_state(rt, kSampled);
+        if (make_srv(rt->res.get(), vf.view, map, v, dim, at)) return true;
+        refused("a render target there", t, dim);
+        return false;
+    }
+    const Key key = key_of(t, tf.res);
+    if (const auto it = targets.find(t->gpu); it != targets.end() && !it->second.empty()) {
+        // (render targets of other shapes hold its storage: it reads as zero, as the Vulkan back end's, until the CPU writes it
+        // or the GPU copies into it after them: the movie's luma, in the virtual pool the title menu draws its labels in)
+        const Target* newest = nullptr;
+        for (const auto& y : it->second)
+            if (!newest || y->used > newest->used) newest = y.get();
+        const auto had = sampled.find(key);
+        const bool copied_since = had != sampled.end() && had->second && had->second->gpu_wrote > newest->used;
+        if (!copied_since && !storage_written_since(t->gpu, t->L.size, newest->upload_gen)) {
+            refused("render targets of another shape or format there", t, dim);
+            return false;
+        }
+    }
+    auto& slot = sampled[key];
+    Tex* x = slot ? slot.get() : tex_make(t, tf, slot);
+    if (!x || !x->res || !tex_refresh(x)) return false;
+    transition(x->res.get(), x->state, kSampled);
+    if (make_srv(x->res.get(), vf.view, map, v, dim, at)) return true;
+    refused("its shape", t, dim);
+    return false;
+}
+
+bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
+    const SampleFormat tf = sample_format(t->d.format);
+    SampleFormat vf = v && v->set_format ? sample_format(v->format) : tf;
+    if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;
+    // (the shader's own format when it names one; else the view's, as integers when the shader reads integers)
+    DXGI_FORMAT f = u.as != DXGI_FORMAT_UNKNOWN ? u.as : uav_format(vf.view);
+    if (u.as == DXGI_FORMAT_UNKNOWN && u.integer && f != DXGI_FORMAT_UNKNOWN && !is_integer(f)) f = integer_of(tf.res);
+    const uint32_t sup = uav_support(f);
+    const uint32_t layer0 = v && v->set_layers ? v->min_layer : 0;
+    const char* why = nullptr;
+    if (tf.view == DXGI_FORMAT_UNKNOWN || tf.depth || tf.astc || tf.widen || tf.swap_rb) why = "its format";
+    else if (f == DXGI_FORMAT_UNKNOWN || family(f) != tf.res) why = "the shader's image format is not of its format's family";
+    else if (!(sup & kUavView) || (u.written && !(sup & kUavStore)) || (u.read && !(sup & kUavLoad)))
+        why = "no typed UAV of that format here";
+    else if (u.dim != D3D12_UAV_DIMENSION_TEXTURE2D && u.dim != D3D12_UAV_DIMENSION_TEXTURE2DARRAY) why = "a dimension other than 2D";
+    else if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D && layer0) why = "a 2D view of a later layer";
+    else if (std::max(t->d.samples, 1) > 1) why = "multisampled";
+    else if (v && v->set_levels && v->base_level > 0) why = "a level past the first";
+    Target* x = nullptr;
+    bool fresh = false;
+    if (!why) {
+        x = target_sampled(t, tf.res);
+        if (!x) {
+            const size_t before = n_targets;
+            x = target_for(t);
+            fresh = x && n_targets != before;
+        }
+        if (!x) why = "no render target of it";
+        else if (!x->uav) why = "its render target has no unordered access";
+    }
+    if (why) {
+        static int logged;
+        if (logged++ < 32)
+            logf("d3d12: a storage image (NVN format %#x, target %d, %ux%u at %#llx; the shader's format %d, dimension %d) is not "
+                 "bound: %s", t->d.format, t->d.target, t->d.width, t->d.height, (unsigned long long)t->gpu, (int)f, (int)u.dim, why);
+        st_refused++;
+        return false;
+    }
+    // (a new one the shader loads from, or one only cleared that the CPU wrote since: guest memory's texels first)
+    if (fresh && u.read) {
+        target_state(x, D3D12_RESOURCE_STATE_COPY_DEST);
+        const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
+        if (upload_texels(x->res.get(), t->gpu, t->d, t->L, tf, 1, rd.DepthOrArraySize)) x->upload_gen = memory_generation();
+        st_uploads++;
+    } else {
+        target_refresh(x, t, tf);
+    }
+    target_state(x, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (u.written) x->drawn = true, x->used = ++use_count;
+    const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
+    const uint32_t layers = std::max<uint32_t>(1, rd.DepthOrArraySize);
+    const uint32_t first = std::min(layer0, layers - 1);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+    d.Format = f;
+    if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D) {   // (the first layer: as make_srv's 2D views)
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    } else {
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        d.Texture2DArray.FirstArraySlice = first;
+        d.Texture2DArray.ArraySize =
+            std::clamp<uint32_t>(v && v->set_layers && v->nlayers ? v->nlayers : layers - first, 1, layers - first);
+    }
+    dev.dev->CreateUnorderedAccessView(x->res.get(), nullptr, &d, at);
+    return true;
+}
+
+// ---------------------------------------------------------------- the op stream's texture copies
+
+namespace {
+
+std::atomic<int64_t> st_copies{0}, st_copies_skipped{0};
+
+/// A copy left out: counted, and the first few of each kind logged
+void skipped(int kind, const char* why, const nvn_tex* t) {
+    static int logged[8];
+    st_copies_skipped++;
+    if (kind < 0 || kind >= 8 || logged[kind]++ >= 4) return;
+    logf("d3d12: a texture copy is left out: %s (NVN format %#x, target %d, %ux%u x%u at %#llx)", why, t ? t->d.format : 0,
+         t ? t->d.target : 0, t ? t->d.width : 0, t ? t->d.height : 0, t ? t->L.layers : 0,
+         (unsigned long long)(t ? t->gpu : 0));
+}
+
+/// One side of a copy: its level, layers (or a 3D texture's slices) and region in texels (gpu/vk/vk_xfer.cpp resolve)
+struct Side {
+    uint32_t level = 0, layer = 0, layers = 1;
+    uint32_t x = 0, y = 0, z = 0, w = 0, h = 0, d = 1;
+    uint32_t lw = 1, lh = 1;   // (the level's size)
+    int bw = 1, bh = 1, bpb = 0;
+    bool vol = false;
+    uint32_t images() const { return vol ? d : layers; }
+};
+
+bool side_of(const nvn_tex* t, const nvn_view* v, const NVNcopyRegion& r, Side& s) {
+    s.bpb = host->fmt_bpb(t->d.format, &s.bw, &s.bh);
+    if (s.bpb <= 0 || s.bw <= 0 || s.bh <= 0 || r.xoffset < 0 || r.yoffset < 0 || r.zoffset < 0) return false;
+    const nvn_texdesc& d = t->d;
+    s.vol = d.target == NVN_TEXTURE_TARGET_3D;
+    const bool one_d = d.target == NVN_TEXTURE_TARGET_1D || d.target == NVN_TEXTURE_TARGET_1D_ARRAY;
+    s.level = v && v->set_levels ? v->base_level : 0;
+    s.lw = std::max(1u, d.width >> s.level), s.lh = one_d ? 1 : std::max(1u, d.height >> s.level);
+    const uint32_t ld = s.vol ? std::max(1u, d.depth >> s.level) : 1;
+    s.x = (uint32_t)r.xoffset, s.y = (uint32_t)r.yoffset;
+    if (s.x >= s.lw || s.y >= s.lh) return false;
+    s.w = std::min<uint32_t>(r.width > 0 ? (uint32_t)r.width : s.lw - s.x, s.lw - s.x);
+    s.h = std::min<uint32_t>(r.height > 0 ? (uint32_t)r.height : s.lh - s.y, s.lh - s.y);
+    const uint32_t count = (uint32_t)std::max(1, r.depth);
+    if (s.vol) {
+        s.z = (uint32_t)r.zoffset;
+        if (s.z >= ld) return false;
+        s.d = std::min(count, ld - s.z), s.layer = 0, s.layers = 1;
+    } else {
+        const uint64_t first = (uint64_t)(v && v->set_layers ? v->min_layer : 0) + (uint64_t)r.zoffset;
+        const uint32_t n = std::max(1u, t->L.layers);
+        if (first >= n) return false;
+        s.layer = (uint32_t)first, s.layers = std::min<uint32_t>(count, n - s.layer);
+    }
+    return s.w && s.h && !(s.x % (uint32_t)s.bw) && !(s.y % (uint32_t)s.bh);
+}
+
+/// Whether a copy writes all of a texture of one level and one layer (a new one is not uploaded first)
+bool writes_all(const nvn_tex* t, const Side& s) {
+    return std::max(1u, t->d.levels) == 1 && std::max(1u, t->L.layers) == 1 && !s.vol && !s.x && !s.y && s.w == s.lw && s.h == s.lh;
+}
+
+/// The resource that holds a texture's texels for a copy: the render target at its address of its size and format family, else
+/// its texture of its own, made and brought up to date with guest memory (unless the copy writes all of it)
+struct Held {
+    ID3D12Resource* res = nullptr;
+    Target* target = nullptr;
+    Tex* tex = nullptr;
+    SampleFormat f;
+    D3D12_RESOURCE_DESC rd{};
+    void state(D3D12_RESOURCE_STATES to) {
+        if (target) target_state(target, to);
+        else if (tex) transition(tex->res.get(), tex->state, to);
+    }
+    /// What the GPU wrote is its content: a render target counts as drawn, a texture of its own takes the CPU's writes into its
+    /// storage only from now on
+    void written() {
+        if (target) {
+            target->drawn = true, target->used = ++use_count;
+        } else if (tex) {
+            tex->gpu_wrote = ++use_count;
+            tex->upload_gen = tex->checked_gen = memory_generation();
+            tex->mapping = storage_mapping(tex->gpu, tex->L.size), tex->vmap_seen = vmap_generation();
+        }
+    }
+    UINT sub(const Side& s, uint32_t k) const {   // (the k-th image's subresource)
+        return s.vol ? s.level : s.level + (s.layer + k) * rd.MipLevels;
+    }
+};
+
+bool held_for(const nvn_tex* t, bool all, Held& h) {
+    h = Held{};
+    h.f = sample_format(t->d.format);
+    if (h.f.view == DXGI_FORMAT_UNKNOWN) return false;
+    if (Target* rt = target_sampled(t, h.f.res)) {
+        target_refresh(rt, t, h.f);
+        h.target = rt, h.res = rt->res.get();
+    } else {
+        auto& slot = sampled[key_of(t, h.f.res)];
+        Tex* x = slot ? slot.get() : tex_make(t, h.f, slot);
+        if (!x || !x->res) return false;
+        if (all && !x->uploaded) {
+            x->uploaded = true;
+            x->upload_gen = x->checked_gen = memory_generation();
+            x->mapping = storage_mapping(x->gpu, x->L.size), x->vmap_seen = vmap_generation();
+        } else if (!tex_refresh(x)) {
+            return false;
+        }
+        h.tex = x, h.res = x->res.get();
+    }
+    h.rd = desc_of(h.res);
+    return true;
+}
+
+}  // namespace
+
+void copy_b2t(const nvn_p_copy_bt& p, int64_t stride) {
+    const nvn_tex* t = p.tex;
+    if (!t || !t->gpu || !p.buf || dev.lost) return;
+    Side s;
+    if (!side_of(t, p.has_view ? &p.view : nullptr, p.r, s)) return skipped(0, "a buffer-to-texture region outside its texture", t);
+    const uint32_t wb = (s.w + s.bw - 1) / s.bw, hb = (s.h + s.bh - 1) / s.bh;
+    const uint64_t packed = (uint64_t)wb * s.bpb, row = stride > 0 ? (uint64_t)stride : packed;
+    if (row < packed) return skipped(1, "a buffer-to-texture copy's stride is shorter than its rows", t);
+    Held h;
+    if (!held_for(t, writes_all(t, s), h)) return skipped(2, "a buffer-to-texture copy into a texture there is none of", t);
+    if (h.f.depth || (h.target && h.target->depth)) return skipped(3, "a buffer-to-texture copy into a depth texture", t);
+    if (s.level >= h.rd.MipLevels || (!s.vol && s.layer + s.layers > h.rd.DepthOrArraySize))
+        return skipped(4, "a buffer-to-texture copy into a level or layer its texture here has not", t);
+    // (the rows as the resource holds them: ASTC decoded to RGBA8, 3 components widened to 4, else the blocks as they are)
+    const uint32_t to = h.f.widen == 3 ? 4 : h.f.widen ? 16 : 0;
+    const uint64_t out_row = h.f.astc ? (uint64_t)s.w * 4 : h.f.widen ? (uint64_t)wb * to : packed;
+    const uint32_t out_rows = h.f.astc ? s.h : hb;
+    const uint64_t pitch = (out_row + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(uint64_t)(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    const uint64_t span = row * (hb - 1) + packed;
+    std::vector<uint8_t> scratch, blocks, conv;
+    h.state(D3D12_RESOURCE_STATE_COPY_DEST);
+    for (uint32_t k = 0; k < s.images(); k++) {
+        const uint8_t* src = guest_span(p.buf + (uint64_t)k * hb * row, span, span, scratch);
+        const uint8_t* data = src;
+        uint64_t data_row = row;
+        if (h.f.astc) {
+            blocks.resize((size_t)(packed * hb));
+            for (uint32_t y = 0; y < hb; y++) std::memcpy(blocks.data() + y * packed, src + y * row, packed);
+            conv.assign((size_t)s.w * s.h * 4, 0);
+            Tegra::Texture::ASTC::DecompressSerial(std::span<const uint8_t>(blocks.data(), blocks.size()), s.w, s.h, 1,
+                                                   (uint32_t)s.bw, (uint32_t)s.bh, std::span<uint8_t>(conv.data(), conv.size()));
+            data = conv.data(), data_row = out_row;
+        } else if (h.f.widen) {
+            conv.assign((size_t)(out_row * hb), 0);
+            for (uint32_t y = 0; y < hb; y++)
+                for (uint32_t x = 0; x < wb; x++)
+                    std::memcpy(conv.data() + y * out_row + (uint64_t)x * to, src + y * row + (uint64_t)x * h.f.widen, h.f.widen);
+            data = conv.data(), data_row = out_row;
+        }
+        ID3D12Resource* buf = nullptr;
+        uint64_t off = 0;
+        uint8_t* q = ring_upload(pitch * out_rows, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &buf, &off);
+        if (!q) return skipped(5, "the upload ring has no room for a buffer-to-texture copy", t);
+        for (uint32_t y = 0; y < out_rows; y++) std::memcpy(q + y * pitch, data + y * data_row, out_row);
+        D3D12_TEXTURE_COPY_LOCATION dst{}, from{};
+        dst.pResource = h.res;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = h.sub(s, k);
+        from.pResource = buf;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Offset = off;
+        from.PlacedFootprint.Footprint = {h.rd.Format, h.f.astc ? s.w : wb * (uint32_t)s.bw, h.f.astc ? s.h : hb * (uint32_t)s.bh, 1,
+                                          (UINT)pitch};
+        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, s.x, s.y, s.vol ? s.z + k : 0, &from, nullptr);
+    }
+    h.written();
+    st_copies++;
+}
+
+void copy_t2b(const nvn_p_copy_bt& p) {   // (M3: the GPU's texels into guest memory once the GPU wrote them)
+    skipped(6, "a texture-to-buffer copy (not made yet)", p.tex);
+}
+
+void copy_t2t(const nvn_p_copy_tt& p) {
+    if (!p.src || !p.dst || !p.src->gpu || !p.dst->gpu || dev.lost) return;
+    Side s, d;
+    if (!side_of(p.src, p.has_sv ? &p.sv : nullptr, p.sr, s) || !side_of(p.dst, p.has_dv ? &p.dv : nullptr, p.dr, d))
+        return skipped(0, "a texture-to-texture region outside its texture", p.dst);
+    Held hs, hd;
+    if (!held_for(p.src, false, hs)) return skipped(2, "a texture-to-texture copy from a texture there is none of", p.src);
+    if (!held_for(p.dst, writes_all(p.dst, d) && s.w == d.w && s.h == d.h, hd))
+        return skipped(2, "a texture-to-texture copy into a texture there is none of", p.dst);
+    if (s.level >= hs.rd.MipLevels || d.level >= hd.rd.MipLevels)
+        return skipped(4, "a texture-to-texture copy of a level its texture here has not", p.dst);
+    const auto room = [](const Side& x, const Held& h) -> uint32_t {   // (the images the resource has from the side's first)
+        return x.vol ? 1u : (uint32_t)h.rd.DepthOrArraySize - std::min<uint32_t>(x.layer, h.rd.DepthOrArraySize);
+    };
+    const uint32_t n = std::min<uint32_t>({s.images(), d.images(), room(s, hs), room(d, hd)});
+    if (hs.res == hd.res && s.level == d.level && s.layer == d.layer) return skipped(7, "a texture copy within one subresource", p.dst);
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!c || !n) return;
+    const bool same_size = s.w == d.w && s.h == d.h && s.d == d.d;
+    const UINT ss = hs.rd.SampleDesc.Count, ds = hd.rd.SampleDesc.Count;
+    if (ss > 1 && ds == 1) {   // (a resolve: of whole subresources of one size)
+        if (!same_size || s.x || s.y || d.x || d.y || s.w != s.lw || s.h != s.lh || family(hs.f.view) != family(hd.f.view))
+            return skipped(7, "a resolve of part of a texture or into another size or format", p.dst);
+        hs.state(D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        hd.state(D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        for (uint32_t k = 0; k < n; k++) c->ResolveSubresource(hd.res, hd.sub(d, k), hs.res, hs.sub(s, k), hd.f.view);
+    } else if (same_size && ss == ds && hs.rd.Format == hd.rd.Format && (ss == 1 || (!s.x && !s.y && s.w == s.lw && s.h == s.lh))) {
+        hs.state(D3D12_RESOURCE_STATE_COPY_SOURCE);
+        hd.state(D3D12_RESOURCE_STATE_COPY_DEST);
+        for (uint32_t k = 0; k < n; k++) {
+            D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+            to.pResource = hd.res, to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, to.SubresourceIndex = hd.sub(d, k);
+            from.pResource = hs.res, from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, from.SubresourceIndex = hs.sub(s, k);
+            const uint32_t sz = s.vol ? s.z : 0;
+            const D3D12_BOX box{s.x, s.y, sz, s.x + s.w, s.y + s.h, sz + s.d};
+            c->CopyTextureRegion(&to, d.x, d.y, d.vol ? d.z : 0, &from, ss > 1 ? nullptr : &box);
+        }
+    } else {   // (scaled, converting, or between formats of other families: a blit, M3)
+        return skipped(7, "a scaled or converting texture-to-texture copy (not made yet)", p.dst);
+    }
+    hd.written();
+    st_copies++;
+}
+
+void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int64_t* refused_n, int64_t* copies,
+                   int64_t* copies_skipped) {
+    if (textures) *textures = st_textures;
+    if (uploads) *uploads = st_uploads;
+    if (upload_mb) *upload_mb = st_upload_bytes >> 20;
+    if (refused_n) *refused_n = st_refused;
+    if (copies) *copies = st_copies;
+    if (copies_skipped) *copies_skipped = st_copies_skipped;
+}
+
+// ---------------------------------------------------------------- the CPU's texel copies
 
 // ReadTexels / WriteTexels: the CPU's copy of a region of a texture's storage in guest memory (block linear: the Switch 2's
 // GOB swizzle; or pitch linear). As gpu/vk/vk_texture.cpp texture_read_texels, with the host's layout functions.

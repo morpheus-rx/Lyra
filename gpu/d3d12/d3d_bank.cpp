@@ -192,6 +192,11 @@ uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_en
     return l.ssbo_at();
 }
 
+void cs_slot_counts(const State& s, uint32_t* tex, uint32_t* img) {
+    const CsLayout l = cs_layout(s);
+    *tex = l.tex, *img = l.img;
+}
+
 uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset) {
     if (stage < 0 || stage >= kNvnStages || offset + 4 > kBankBytes || (offset & 3)) return 0;
     auto lo = [](uint64_t v) { return (uint32_t)v; };

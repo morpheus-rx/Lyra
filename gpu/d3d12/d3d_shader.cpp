@@ -368,6 +368,19 @@ struct Translation {
     Shader::IR::Program program;
 };
 
+/// (RX_D3D12_IR=<folder>) a stage's Eden IR, as it is emitted, written to <folder>/ir_<program key>_<stage>.txt
+void dump_ir(uint64_t key, const char* stage, const Shader::IR::Program& prog) {
+    static const char* dir = getenv("RX_D3D12_IR");
+    if (!dir || !*dir) return;
+    char path[600];
+    snprintf(path, sizeof path, "%s/ir_%016llx_%s.txt", dir, (unsigned long long)key, stage);
+    if (FILE* f = fopen(path, "w")) {
+        const std::string text = Shader::IR::DumpProgram(prog);
+        fwrite(text.data(), 1, text.size(), f);
+        fclose(f);
+    }
+}
+
 std::unique_ptr<Translation> translate(Env& env, bool graphics) {
     auto t = std::make_unique<Translation>();
     Shader::Maxwell::Flow::CFG cfg{env, t->pools.flow_blocks,
@@ -868,6 +881,7 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
             auto t = translate(env, false);
             questions += env.questions;
             if (t->program.info.uses_cooperative_matrix) throw std::runtime_error("a network on cooperative matrices (left out)");
+            dump_ir(p.key, "compute", t->program);
             Shader::Backend::Bindings bindings{};
             Shader::RuntimeInfo rt{};
             const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, t->program, bindings);
@@ -891,6 +905,8 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                 questions += fs_env.questions;
             }
             trim_outputs(vs->program, fs ? &fs->program : nullptr);
+            dump_ir(p.key, "vertex", vs->program);
+            if (fs) dump_ir(p.key, "fragment", fs->program);
             Shader::RuntimeInfo vrt{};
             Shader::RuntimeInfo frt{};
             if (!vs->program.info.stores[Shader::IR::Attribute::PointSize]) vrt.fixed_state_point_size = 1.0f;
@@ -984,6 +1000,19 @@ Shader::AttributeType attribute_type_of(uint32_t vattr) {
             return (a.fmt - NVN_FORMAT_R8_UI2F) & 1 ? Shader::AttributeType::SignedScaled : Shader::AttributeType::UnsignedScaled;
         return Shader::AttributeType::Float;
     }
+}
+
+bool builtin_program(const uint32_t* spirv, size_t words, Program& p, std::string& why) {
+    std::vector<uint32_t> w(spirv, spirv + words);
+    p = Program{};
+    p.compute = true;
+    p.stages.resize(1);
+    Stage& st = p.stages[0];
+    st.nvn_stage = 5;
+    Rebound rb;
+    if (!rebind(w, rb, why)) return false;
+    std::memcpy(st.count, rb.count, sizeof st.count);
+    return to_dxil(w, DXIL_SPIRV_SHADER_COMPUTE, st, why);
 }
 
 uint32_t stage_cbuf_word(const State& s, const Stage& st, uint32_t index, uint32_t offset) {

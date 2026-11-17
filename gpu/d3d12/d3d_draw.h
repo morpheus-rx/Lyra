@@ -17,11 +17,12 @@ struct DrawArgs {
 };
 
 /// The draw for the bound state into the bound targets; false when it is left out (the caller counts it)
-bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs& a);
+bool draw(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a);
 /// A dispatch of the bound compute program (s.grid holds its group counts); false when left out
 bool dispatch(const State& s);
 /// NOP_BARRIER: the GPU's work before it done with its writes before the work after it starts
 void barrier();
+bool draw_log_on();   // (RX_D3D12_LOG_DRAWS: the frame being logged is recorded now)
 /// (frame_info, the log) draws made, and those left out by why
 void draw_stats(int64_t* drawn, int64_t* no_program, int64_t* no_pipeline, int64_t* other);
 

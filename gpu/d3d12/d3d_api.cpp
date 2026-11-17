@@ -29,7 +29,7 @@ int api_start(void* hwnd) {
     }
     replay_start();
     started = true;
-    logf("d3d12: started on %s (M2: draws with the programs translated to DXIL; textures not sampled yet)", dev.name.c_str());
+    logf("d3d12: started on %s (M2: draws with the programs translated to DXIL, sampled textures)", dev.name.c_str());
     return 1;
 }
 void api_resize(int width, int height) { present_resize(width, height); }

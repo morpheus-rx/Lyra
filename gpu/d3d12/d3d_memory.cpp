@@ -1,10 +1,13 @@
 // (longshot) The Direct3D 12 back end's view of the game's memory (docs/d3d12.md, section 5): the memory pools the game made, as
-// host/nvdrv.c lists them. For M2 the GPU reads what it draws with from copies (d3d_draw.cpp's upload ring); the pools opened in
-// place (OpenExistingHeapFromAddress1, which dxprobe measured) come with the storage buffers.
+// host/nvdrv.c lists them, and which of their pages the CPU wrote when (the soft write watch: what a texture's upload checks).
+// A virtual pool's pages (GPU addresses from 1 TB) are checked through where each is mapped now. For M2 the GPU reads what it
+// draws with from copies (d3d_draw.cpp's upload ring); the pools opened in place (OpenExistingHeapFromAddress1, which dxprobe
+// measured) come with the storage buffers.
 #include "d3d_internal.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <shared_mutex>
 
@@ -73,7 +76,91 @@ void prune() {
     for (const Overlay& o : overlays) ub_lo = std::min(ub_lo, o.dst), ub_hi = std::max(ub_hi, o.dst + o.data.size());
 }
 
+// The CPU's writes to guest memory, page by page (gpu/vk/vk_memory.cpp memory_collect_written, without its submit-time captures):
+// each page the collection finds written is stamped with that collection's generation, and each 2 MB region with the newest of
+// its pages', which lets a check skip a large texture's clean regions without looking at their pages. 0: never written. All of it
+// under replay_mu: submits collect, draws check
+constexpr uint64_t kPageShift = 12, kChunkPages = 1u << 16, kRegionPages = 512, kPages = 1ull << 27;   // (512 GB of guest space)
+std::vector<std::unique_ptr<uint32_t[]>> gen_chunks;   // (kPages / kChunkPages, each made when a page in it is first stamped)
+std::vector<uint32_t> region_gen;
+uint32_t gen_now = 1;
+bool watch_absent = false;   // (the host has no write watch: what the CPU writes after a texture's first upload is not seen)
+
+void stamp_page(uint64_t p, uint32_t g) {
+    if (p >= kPages) return;
+    if (gen_chunks.empty()) gen_chunks.resize(kPages / kChunkPages), region_gen.assign(kPages / kRegionPages, 0);
+    auto& c = gen_chunks[p / kChunkPages];
+    if (!c) {
+        c.reset(new uint32_t[kChunkPages]);
+        std::fill(c.get(), c.get() + kChunkPages, 0u);
+    }
+    c[p % kChunkPages] = g;
+    region_gen[p / kRegionPages] = g;
+}
+
 }  // namespace
+
+void memory_collect_written() {
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t* pages = nullptr;
+    const int64_t n = host->collect_written(&pages);
+    if (n < 0 && !watch_absent) {
+        watch_absent = true;
+        logf("d3d12: the host has no write watch: textures are uploaded once, and what the CPU writes into them later is not seen");
+    }
+    if (n > 0) {
+        const uint32_t g = ++gen_now;
+        for (int64_t i = 0; i < n; i++) stamp_page(pages[i], g);
+    }
+    if (pages) host->free_pages(pages);
+    static double ms;
+    static int64_t calls, found;
+    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    found += std::max<int64_t>(n, 0);
+    if (++calls % 600 == 0) {   // (what the collection costs a submit)
+        logf("d3d12: the CPU's writes collected: %.2f ms a submit, %.1f pages", ms / 600, found / 600.0);
+        ms = 0, found = 0;
+    }
+}
+
+uint32_t memory_generation() { return gen_now; }
+
+bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen) {
+    if (!size || gen_chunks.empty()) return false;
+    const uint64_t p0 = guest >> kPageShift, p1 = std::min((guest + size - 1) >> kPageShift, kPages - 1);
+    for (uint64_t r = p0 / kRegionPages; r <= p1 / kRegionPages && r < region_gen.size(); r++) {
+        if (region_gen[r] <= gen) continue;
+        const uint64_t a = std::max(p0, r * kRegionPages), b = std::min(p1, r * kRegionPages + kRegionPages - 1);
+        const auto& c = gen_chunks[a / kChunkPages];   // (a region is within one chunk)
+        if (!c) continue;
+        for (uint64_t p = a; p <= b; p++)
+            if (c[p % kChunkPages] > gen) return true;
+    }
+    return false;
+}
+
+// (GPU addresses from 1 TB are NVN's virtual pools': host/nvn_native.c VBASE, each 64 KiB page mapped to guest memory of its own,
+// and mapped again as the game moves sparse textures and its transient render targets)
+constexpr uint64_t kVirtualBase = 1ull << 40, kVirtualPage = 0x10000;
+
+bool storage_written_since(uint64_t gpu, uint64_t size, uint32_t gen) {
+    if (gpu < kVirtualBase) return memory_written_since(gpu, size, gen);
+    for (uint64_t at = gpu; at < gpu + size;) {
+        const uint64_t next = std::min((at & ~(kVirtualPage - 1)) + kVirtualPage, gpu + size);
+        if (const uint64_t g = host->gpu_guest(at); g && memory_written_since(g, next - at, gen)) return true;
+        at = next;
+    }
+    return false;
+}
+
+uint64_t storage_mapping(uint64_t gpu, uint64_t size) {
+    if (gpu < kVirtualBase || !size) return 0;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t at = gpu & ~(kVirtualPage - 1); at < gpu + size; at += kVirtualPage) h = (h ^ host->gpu_guest(at)) * 0x100000001b3ull;
+    return h;
+}
+
+uint32_t vmap_generation() { return host->vmap_generation ? host->vmap_generation() : 0; }
 
 uint64_t pool_start(uint64_t gpu) {
     pools_refresh();
@@ -90,7 +177,12 @@ uint64_t pool_end(uint64_t gpu) {
 }
 
 void ub_read(uint64_t gpu, void* out, size_t n) {
-    if (!host->gpu_read(gpu, out, n)) std::memset(out, 0, n);
+    if (!host->gpu_read(gpu, out, n)) {
+        std::memset(out, 0, n);
+        static int logged;
+        if (logged++ < 16)
+            logf("d3d12: a read of %zu bytes at %#llx for the GPU is not all mapped: zeros", n, (unsigned long long)gpu);
+    }
     std::lock_guard<std::mutex> g(ub_mu);
     if (overlays.empty() || gpu >= ub_hi || gpu + n <= ub_lo) return;
     prune();
