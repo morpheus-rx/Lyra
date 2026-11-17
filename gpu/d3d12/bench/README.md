@@ -1,6 +1,6 @@
 # D3D12 shader-route bench
 
-The measurement behind the D3D12 back end's choice of shader route. It takes a sample of the game's programs
+The measurement behind the shader route in [docs/d3d12.md](../../../docs/d3d12.md) (§3). It takes a sample of the game's programs
 from the Vulkan back end's program cache, turns their SPIR-V into DXIL by two routes and times D3D12 pipeline creation on this
 PC's GPU:
 
