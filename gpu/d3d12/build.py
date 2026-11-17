@@ -1,10 +1,15 @@
 """Builds longshot_d3d12.dll, the Direct3D 12 back end (docs/d3d12.md), with llvm-mingw: Windows only. Python's standard library
 only. scripts/dev_build.py d3d12 runs it through the PC's job queue and checks the DLL's export.
 
-    python -I gpu/d3d12/build.py --out DIR [--mingw DIR] [--jobs N]
+    python -I gpu/d3d12/build.py --out DIR [--mingw DIR] [--cpm DIR] [--jobs N]
 
---mingw: the llvm-mingw folder (default LONGSHOT_MINGW, which scripts/dev_build.py's environment sets). The objects go to
-DIR/obj; one is compiled again when its source, a header it may include or this script is newer than it.
+--mingw: the llvm-mingw folder (default LONGSHOT_MINGW, which scripts/dev_build.py's environment sets). --cpm: the CPM
+packages, for the SPIR-V headers (default RX_CPM, set there too).
+
+The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
+built as the Vulkan back end builds them (nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp. The
+back end's own objects go to DIR/obj. An object is compiled again when its source, a header it may include or its flags
+are newer than it: a change to this script that leaves the translator's flags alone does not compile its 163 files again.
 """
 import argparse
 import concurrent.futures
@@ -15,33 +20,101 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+GPU = os.path.join(ROOT, "gpu")
+VK = os.path.join(GPU, "vk")
 DLL = "longshot_d3d12.dll"
 TARGET = ["--target=x86_64-w64-mingw32"]
 # (Microsoft's D3D12 headers, third_party/directx-headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's)
 DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
-FLAGS = TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS,
-                  "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
-                  "-Wall", "-Wno-missing-field-initializers", "-Wno-unused-function"]
+# (Mesa's spirv_to_dxil interface: the DLL is loaded at run time, nothing of Mesa's is linked)
+MESA_HEADERS = os.path.join(ROOT, "third_party", "mesa-spirv-to-dxil", "include")
+# (what Eden's code takes for granted, which newer C++ libraries bring in by themselves: nx2/build.py's vflags, issue 48)
+FORCED = ["-include", "algorithm", "-include", "cstdio", "-include", "cstdlib", "-include", "cstring", "-include", "functional",
+          "-include", "string", "-include", "vector"]
+
+
+def translator_includes(spirv_headers):
+    """The translator's include folders, in nx2/build.py's order (Eden's recompiler before suyu's root: suyu has its own
+    shader_recompiler/ headers, of another layout)"""
+    return [os.path.join(VK, "compat"), os.path.join(GPU, "compat"), os.path.join(VK, "eden"),
+            os.path.join(GPU, "third_party", "suyu"), os.path.join(VK, "sirit", "include"), os.path.join(VK, "sirit", "src"),
+            os.path.join(spirv_headers, "include"), os.path.join(spirv_headers, "include", "spirv", "unified1")]
+
+
+def tp_flags(spirv_headers):
+    """The translator's flags: the Vulkan back end's tp_vflags, without the Vulkan, VMA and back-end folders it does not read"""
+    return TARGET + ["-march=x86-64-v3", "-ffp-contract=off"] + FORCED + [
+        "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-DVK_NO_PROTOTYPES", "-DMKWVK_BUILDING", "-DMKWVK_INCLUDES=2"] + \
+        ["-I" + d for d in translator_includes(spirv_headers)]
+
+
+def own_flags(spirv_headers):
+    """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off)"""
+    return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS] + \
+        [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
+        "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
+        "-Wall", "-Wno-missing-field-initializers", "-Wno-unused-function"]
+
+
 # (its C++ runtime inside, as the Vulkan back end's: no DLLs of the toolchain beside the game)
 LINK = TARGET + ["-fuse-ld=lld", "-static", "-shared"]
 LIBS = ["-ld3d12", "-ldxgi", "-ldxguid", "-luser32", "-lole32"]
 
 
-def sources():
+def own_sources():
     return sorted(os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".cpp"))
 
 
-def headers():
-    """What an object depends on besides its source: this folder's headers, and the seam's and the shared ones they include"""
+def translator_sources():
+    out = []
+    for sub in ("eden", os.path.join("sirit", "src")):
+        for d, _, files in os.walk(os.path.join(VK, sub)):
+            out += [os.path.join(d, f) for f in files if f.endswith(".cpp")]
+    return sorted(out)
+
+
+def tree(*roots, ends=(".h", ".hpp", ".inc", ".def")):
+    return [os.path.join(d, f) for r in roots for d, _, fs in os.walk(r) for f in fs if f.endswith(ends)]
+
+
+def translator_headers(spirv_headers):
+    return tree(os.path.join(VK, "eden"), os.path.join(VK, "sirit"), os.path.join(VK, "compat"), os.path.join(GPU, "compat"),
+                os.path.join(GPU, "third_party", "suyu", "common"), os.path.join(GPU, "third_party", "suyu", "shader_recompiler"),
+                os.path.join(spirv_headers, "include"))
+
+
+def own_headers(spirv_headers):
+    """What the back end's objects depend on besides their sources: this folder's headers, the seam's and the shared ones they
+    include, the vendored ones, and the translator's"""
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
-    out += [os.path.join(ROOT, "gpu", "vk", f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def")]
-    out += [os.path.join(ROOT, "gpu", "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
-    out += [os.path.join(d, f) for d, _, fs in os.walk(DX_HEADERS) for f in fs]
-    return out + [os.path.abspath(__file__)]
+    out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def")]
+    out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
+    return out + tree(DX_HEADERS, MESA_HEADERS) + translator_headers(spirv_headers)
 
 
-def compile_one(cxx, src, obj):
-    r = subprocess.run([cxx] + FLAGS + ["-c", src, "-o", obj], capture_output=True, text=True, encoding="utf-8", errors="replace")
+def flags_stamp(path, flags):
+    """A file with the flags in it, written again (so newer) only when they change: what the objects made with them depend on,
+    in place of this script"""
+    text = "\n".join(flags) + "\n"
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == text:
+                return os.path.getmtime(path)
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return os.path.getmtime(path)
+
+
+def cpm_package(cpm, name):
+    """The newest version of a CPM package (nx2/build.py cpm_package), or None"""
+    d = os.path.join(cpm, name)
+    return os.path.join(d, sorted(os.listdir(d))[-1]) if os.path.isdir(d) and os.listdir(d) else None
+
+
+def compile_one(cxx, src, obj, flags):
+    r = subprocess.run([cxx] + flags + ["-c", src, "-o", obj], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return src, r.returncode, (r.stdout + r.stderr).strip()
 
 
@@ -49,6 +122,7 @@ def main():
     p = argparse.ArgumentParser(description="Builds longshot_d3d12.dll (docs/d3d12.md)")
     p.add_argument("--out", required=True, help="the folder for the DLL (its objects go to obj/ in it)")
     p.add_argument("--mingw", default=os.environ.get("LONGSHOT_MINGW", ""), help="the llvm-mingw folder")
+    p.add_argument("--cpm", default=os.environ.get("RX_CPM", ""), help="the CPM packages (the SPIR-V headers)")
     p.add_argument("--jobs", type=int, default=0)
     a = p.parse_args()
     if not a.mingw:
@@ -56,15 +130,23 @@ def main():
     cxx = os.path.join(a.mingw, "bin", "clang++.exe" if os.name == "nt" else "clang++")
     if not os.path.isfile(cxx):
         sys.exit("build.py: %s not found" % cxx)
+    spirv_headers = cpm_package(a.cpm, "spirv-headers") if a.cpm else None
+    if not spirv_headers:
+        sys.exit("build.py: no SPIR-V headers: --cpm <folder> with spirv-headers in it, or RX_CPM (python -I scripts/dev_build.py env)")
     obj_dir = os.path.join(a.out, "obj")
-    os.makedirs(obj_dir, exist_ok=True)
-    newest_header = max(os.path.getmtime(h) for h in headers() if os.path.exists(h))
+    tp_dir = os.path.join(obj_dir, "tp")
+    os.makedirs(tp_dir, exist_ok=True)
     jobs, objs = [], []
-    for src in sources():
-        obj = os.path.join(obj_dir, os.path.splitext(os.path.basename(src))[0] + ".o")
-        objs.append(obj)
-        if not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(src), newest_header):
-            jobs.append((src, obj))
+    sets = ((own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), lambda s: os.path.basename(s)),
+            (translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers),
+             lambda s: os.path.relpath(s, VK).replace(os.sep, "_")))
+    for srcs, d, flags, deps, name in sets:
+        newest = max([os.path.getmtime(h) for h in deps if os.path.exists(h)] + [flags_stamp(os.path.join(d, "flags.txt"), flags)])
+        for src in srcs:
+            obj = os.path.join(d, os.path.splitext(name(src))[0] + ".o")
+            objs.append(obj)
+            if not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(src), newest):
+                jobs.append((src, obj, flags))
     t = time.time()
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs or os.cpu_count() or 4) as pool:
@@ -77,7 +159,11 @@ def main():
     if failed:
         return 1
     dll = os.path.join(a.out, DLL)
-    r = subprocess.run([cxx] + LINK + ["-o", dll + ".new"] + objs + LIBS, capture_output=True, text=True, encoding="utf-8",
+    # (the objects in a response file: 170 paths are past what a Windows command line holds when the folder is deep)
+    rsp = os.path.join(obj_dir, "objects.rsp")
+    with open(rsp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs) + "\n")
+    r = subprocess.run([cxx] + LINK + ["-o", dll + ".new", "@" + rsp] + LIBS, capture_output=True, text=True, encoding="utf-8",
                        errors="replace")
     if r.returncode:
         print((r.stdout + r.stderr).strip()[-4000:], flush=True)

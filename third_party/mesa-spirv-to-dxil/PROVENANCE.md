@@ -1,0 +1,24 @@
+# mesa-spirv-to-dxil
+
+The interface of Mesa's SPIR-V to DXIL compiler, `spirv_to_dxil`: two headers, MIT-licensed (their own notices,
+Copyright © Microsoft Corporation), from <https://gitlab.freedesktop.org/mesa/mesa>, tag `mesa-26.2.6`.
+
+- `include/spirv_to_dxil.h`: upstream's `src/microsoft/spirv_to_dxil/spirv_to_dxil.h`
+  (<https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.2.6/src/microsoft/spirv_to_dxil/spirv_to_dxil.h>, SHA-256
+  `4dacf223f3a4345c9823ed7e3f0f91aa8b5ed48f253358c138832310a1ff3659`)
+- `include/dxil_versions.h`: upstream's `src/microsoft/compiler/dxil_versions.h`
+  (<https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-26.2.6/src/microsoft/compiler/dxil_versions.h>, SHA-256
+  `501b1ae18005185e00d1007dc624e9a72f0f5d6ca8c43bf60f82e5cf38d64e14`)
+
+Unmodified, in one folder (`spirv_to_dxil.h` includes `"dxil_versions.h"` by name). No `upstream:` line, so
+`check_third_party.py --upstream` skips this part: the two files are checked by their SHA-256 above.
+
+Used by the Direct3D 12 back end (`gpu/d3d12/d3d_shader.cpp`, docs/d3d12.md §3): it loads `spirv_to_dxil.dll` at run
+time (LoadLibrary, GetProcAddress) and calls it through these declarations. Nothing of Mesa's is linked into the game or
+shipped with it; the DLL is mesa-dist-win's build of the same tag (`spirv_to_dxil.dll` of
+`mesa3d-26.2.6-release-msvc.7z`), placed beside the game for development. The bench (`gpu/d3d12/bench`) measured that
+route against the others.
+
+Nothing in this folder is edited. A change belongs in a new folder with its own note, per `CONTRIBUTING.md`.
+
+tree-sha256: 561202c19b2c5ceb81b6067240fffc5e060d000bfca25365b331c9ba2000316b
