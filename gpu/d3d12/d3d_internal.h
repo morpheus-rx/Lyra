@@ -285,8 +285,8 @@ void program_released(const nvn_prog* p);   // (any thread) the game freed a pro
 // ---- d3d_memory.cpp: the game's memory pools as the GPU sees them ----
 uint64_t pool_start(uint64_t gpu);   // the start of the memory pool gpu is in (0: none)
 uint64_t pool_end(uint64_t gpu);     // its end (0: none)
-/// Guest memory as the op stream's place sees it: the game's memory with the uniform buffer updates the GPU's timeline has not
-/// written yet on top (the snapshots of what the game wrote for its next frames already: later)
+/// (replay_mu) Guest memory as the op stream's place sees it: the game's memory with the uniform buffer updates the GPU's
+/// timeline has not written yet on top (the snapshots of what the game wrote for its next frames already: later)
 void ub_read(uint64_t gpu, void* out, size_t n);
 /// (replay_mu) The buffer that holds guest memory at gpu in place (docs/d3d12.md section 5): its pool's pages opened as a heap of
 /// their own with one buffer placed over them, at the pool's first use. *offset: gpu's in the buffer; *avail: the bytes from gpu to

@@ -40,6 +40,11 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 - **The rings** (at the end of that line): what the upload, view, storage and bounce rings handed out in those 5 s, the
   waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heap's resets. A ring
   that waits makes the replay and the GPU run in turn.
+- **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([cpu-profile.md](cpu-profile.md#regenerating-it)),
+  writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
+  its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
+  submitting threads (`sead::MainThread` at the save). A locked instruction draws more samples than its time: the lock
+  `ub_read` took had a tenth of the replay thread's samples, and taking it out saved 3 % of its time.
 
 ### 2.2 What a frame draws
 

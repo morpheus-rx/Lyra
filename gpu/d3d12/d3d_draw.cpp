@@ -1332,24 +1332,26 @@ uint8_t color_type(DXGI_FORMAT f) {
     }
 }
 
-/// The draw's indices as the game's buffer has them (u8 and u16 widened), and the largest one (a restart index not counted)
-bool read_indices(const State& s, const DrawArgs& a, std::vector<uint32_t>& out, uint32_t* largest) {
+/// The draw's indices as the game's buffer has them (u8 and u16 widened), and the largest and least ones (a restart index not
+/// counted; 0 and 0 when there is no other)
+bool read_indices(const State& s, const DrawArgs& a, std::vector<uint32_t>& out, uint32_t* largest, uint32_t* least) {
     const uint32_t unit = a.itype == 0 ? 1 : a.itype == 1 ? 2 : 4;
     if (!a.ibuf || (uint64_t)a.count * unit > kMaxCopy) return false;
     std::vector<uint8_t> raw((size_t)a.count * unit);
     ub_read(a.ibuf, raw.data(), raw.size());
     out.resize((size_t)a.count);
     const uint32_t restart = s.restart ? s.restart_index : ~0u;
-    uint32_t top = 0;
+    uint32_t top = 0, bottom = ~0u;
     for (size_t i = 0; i < out.size(); i++) {
         uint32_t v;
         if (unit == 1) v = raw[i];
         else if (unit == 2) v = (uint32_t)raw[2 * i] | (uint32_t)raw[2 * i + 1] << 8;
         else std::memcpy(&v, raw.data() + 4 * i, 4);
         out[i] = v;
-        if (v != restart) top = std::max(top, v);
+        if (v != restart) top = std::max(top, v), bottom = std::min(bottom, v);
     }
     *largest = top;
+    *least = bottom == ~0u ? 0 : bottom;
     return true;
 }
 
@@ -1404,9 +1406,32 @@ bool upload_indices(const std::vector<uint32_t>& in, bool wide, uint32_t restart
     return true;
 }
 
-/// The vertex streams the input layout reads, copied into the upload ring from their start: a stream per vertex up to the last
-/// vertex the draw reads, one per instance up to its last instance's element (the bound range and kMaxCopy the most)
-bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_t last_vertex, D3D12_VERTEX_BUFFER_VIEW vbv[16]) {
+/// What a draw reads of a vertex stream: `bytes` from `from` in the stream's buffer. A stream per vertex from the first vertex
+/// the draw reads to its last (the draw's base moves back by first_vertex: draw_one), one per instance from its start to its
+/// last instance's element; within the bound size (0: unbounded) and kMaxCopy. reach: past an element's start, what its
+/// attributes read. bytes 0: nothing of it
+struct StreamCopy {
+    uint64_t from, bytes;
+};
+StreamCopy stream_copy(uint32_t stride, uint32_t divisor, uint32_t reach, int64_t first_vertex, int64_t last_vertex,
+                       int64_t base_instance, int64_t instances, uint64_t bound) {
+    uint64_t from = 0, elems;
+    if (divisor) {
+        elems = (uint64_t)std::max<int64_t>(base_instance, 0) + (uint64_t)(std::max<int64_t>(instances, 1) - 1) / divisor + 1;
+    } else {
+        const int64_t last = std::max<int64_t>(last_vertex, 0), first = std::clamp<int64_t>(first_vertex, 0, last);
+        from = (uint64_t)first * stride;
+        elems = (uint64_t)(last - first) + 1;
+    }
+    uint64_t bytes = (elems - 1) * stride + std::max<uint64_t>(reach, stride);
+    if (bound) bytes = from < bound ? std::min(bytes, bound - from) : 0;
+    return {from, std::min(bytes, kMaxCopy)};
+}
+
+/// The vertex streams the input layout reads, copied into the upload ring (stream_copy). Copied from their start, the streams
+/// per vertex cost 7.5 times what the draws read at the save: the game draws from large buffers by their base vertex
+bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_t first_vertex, int64_t last_vertex,
+                     D3D12_VERTEX_BUFFER_VIEW vbv[16]) {
     for (int j = 0; j < 16; j++) {
         vbv[j] = {};
         if (!(streams >> j & 1)) continue;
@@ -1418,23 +1443,21 @@ bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_
             std::memcpy(&at, &s.vattr[i], sizeof at);
             if ((int)at.stream == j) reach = std::max<uint32_t>(reach, at.offset + 16);
         }
-        const uint64_t elems = vs.divisor ? (uint64_t)std::max(a.base_instance, 0) + (uint64_t)(a.instances - 1) / vs.divisor + 1
-                                          : (uint64_t)std::max<int64_t>(last_vertex, 0) + 1;
-        uint64_t bytes = (elems - 1) * vs.stride + std::max<uint64_t>(reach, vs.stride);
-        if (b.size) bytes = std::min<uint64_t>(bytes, b.size);
-        bytes = std::min(bytes, kMaxCopy);
+        const StreamCopy c = stream_copy(vs.stride, vs.divisor, reach, first_vertex, last_vertex, a.base_instance, a.instances, b.size);
+        const uint64_t bytes = c.bytes;
         if (!b.address || !bytes) continue;
         uint8_t* q = upload_take(bytes, 256, &vbv[j].BufferLocation);
         if (!q) return false;
-        ub_read(b.address, q, bytes);
+        ub_read(b.address + c.from, q, bytes);
         vbv[j].SizeInBytes = (UINT)bytes;
         vbv[j].StrideInBytes = vs.stride;
         if (dlog) {
             float f[6]{};
-            ub_read(b.address, f, std::min<uint64_t>(sizeof f, bytes));
-            char t[200];
-            snprintf(t, sizeof t, " vb%d %#llx+%#llx stride %u: %llu bytes (%g %g %g %g %g %g);", j, (unsigned long long)b.address,
-                     (unsigned long long)b.size, vs.stride, (unsigned long long)bytes, f[0], f[1], f[2], f[3], f[4], f[5]);
+            ub_read(b.address + c.from, f, std::min<uint64_t>(sizeof f, bytes));
+            char t[220];
+            snprintf(t, sizeof t, " vb%d %#llx+%#llx stride %u: %llu bytes from +%#llx (%g %g %g %g %g %g);", j,
+                     (unsigned long long)b.address, (unsigned long long)b.size, vs.stride, (unsigned long long)bytes,
+                     (unsigned long long)c.from, f[0], f[1], f[2], f[3], f[4], f[5]);
             *dlog += t;
         }
     }
@@ -1650,13 +1673,13 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
 
     // what it takes from the rings: indices, vertices, descriptors
     std::vector<uint32_t> indices, made;
-    uint32_t largest = 0;
-    if (a.indexed && !read_indices(s, a, indices, &largest)) return left(st_other, "its indices");
+    uint32_t largest = 0, least = 0;
+    if (a.indexed && !read_indices(s, a, indices, &largest, &least)) return left(st_other, "its indices");
     if (converted) {
         if (!a.indexed) {   // (the draw's vertices, from its first: BaseVertexLocation puts it back)
             indices.resize((size_t)a.count);
             for (int i = 0; i < a.count; i++) indices[(size_t)i] = (uint32_t)i;
-            largest = (uint32_t)a.count - 1;
+            largest = (uint32_t)a.count - 1, least = 0;
         }
         convert(a.prim, indices, made);
         if (made.empty()) return left(st_other, "no indices made");
@@ -1664,13 +1687,17 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     const std::vector<uint32_t>& draw_indices = converted ? made : indices;
     const int64_t base = a.indexed ? a.base_vertex : a.first;   // (BaseVertexLocation, and the runtime data's first vertex)
     const int64_t last_vertex = indexed ? base + (int64_t)largest : (int64_t)a.first + a.count - 1;
+    // (the streams per vertex are copied from the first vertex the draw reads, and the draw's base moves back by as much: the
+    // vertex stage's index is SV_VertexID, which no base moves, plus the runtime data's first vertex, the base still)
+    const int64_t first_vertex =
+        std::clamp<int64_t>(indexed ? base + (int64_t)least : (int64_t)a.first, 0, std::max<int64_t>(last_vertex, 0));
     const uint32_t restart = s.restart && !converted ? s.restart_index : ~0u;
     D3D12_INDEX_BUFFER_VIEW ibv{};
     D3D12_VERTEX_BUFFER_VIEW vbv[16]{};
     Tables tables[2];
     const bool taken = take_all([&] {
         if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
-        return upload_vertices(s, il.streams, a, last_vertex, vbv) && program_tables(s, *p, tables);
+        return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
     });
     if (!taken) return left(st_other, "the rings (indices, vertices, views)");
 
@@ -1720,10 +1747,9 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     if (count_blocks && !blocks_copied) blocks_copy(l, 0);
     if (indexed) {
         l->IASetIndexBuffer(&ibv);
-        l->DrawIndexedInstanced((UINT)draw_indices.size(), (UINT)a.instances, 0, (INT)(converted && !a.indexed ? a.first : a.base_vertex),
-                                (UINT)a.base_instance);
+        l->DrawIndexedInstanced((UINT)draw_indices.size(), (UINT)a.instances, 0, (INT)(base - first_vertex), (UINT)a.base_instance);
     } else {
-        l->DrawInstanced((UINT)a.count, (UINT)a.instances, (UINT)a.first, (UINT)a.base_instance);
+        l->DrawInstanced((UINT)a.count, (UINT)a.instances, (UINT)(a.first - first_vertex), (UINT)a.base_instance);
     }
     if (count_blocks) blocks_copy(l, 1), blocks_copied = true, blocks_number = logged_draws;
     st_drawn++;

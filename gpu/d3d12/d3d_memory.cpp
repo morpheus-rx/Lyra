@@ -63,12 +63,13 @@ struct Overlay {
     uint64_t value, dst;
     std::vector<uint8_t> data;   // (a copy: the record it came from goes once its value is replayed)
 };
-std::mutex ub_mu;
-std::vector<Overlay> overlays;      // (ub_mu) in the replay's order
-uint64_t ub_lo = ~0ull, ub_hi = 0;  // (ub_mu) what the live ones cover
-uint64_t pruned_at = 0;             // (ub_mu) the replayed value they were last pruned at
+// (replay_mu, as everything that reads or updates them: no lock of their own. The draws read their constant words through
+// ub_read 4 bytes at a time, and its lock took about a tenth of the replay thread's time at the save)
+std::vector<Overlay> overlays;      // (replay_mu) in the replay's order
+uint64_t ub_lo = ~0ull, ub_hi = 0;  // (replay_mu) what the live ones cover
+uint64_t pruned_at = 0;             // (replay_mu) the replayed value they were last pruned at
 
-/// Those in memory now gone (ub_mu held)
+/// Those in memory now gone
 void prune() {
     const uint64_t done = replayed_now();
     if (done == pruned_at) return;
@@ -186,7 +187,6 @@ void ub_read(uint64_t gpu, void* out, size_t n) {
         if (logged++ < 16)
             logf("d3d12: a read of %zu bytes at %#llx for the GPU is not all mapped: zeros", n, (unsigned long long)gpu);
     }
-    std::lock_guard<std::mutex> g(ub_mu);
     if (overlays.empty() || gpu >= ub_hi || gpu + n <= ub_lo) return;
     prune();
     for (const Overlay& o : overlays) {
@@ -378,7 +378,6 @@ bool inplace_covers(uint64_t lo, uint64_t hi) {
 void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data) {
     if (!n || !data) return;
     const uint8_t* b = static_cast<const uint8_t*>(data);
-    std::lock_guard<std::mutex> g(ub_mu);
     prune();
     overlays.push_back({value, dst, std::vector<uint8_t>(b, b + n)});
     ub_lo = std::min(ub_lo, dst), ub_hi = std::max(ub_hi, dst + n);
