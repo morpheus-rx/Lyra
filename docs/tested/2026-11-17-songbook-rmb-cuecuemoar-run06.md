@@ -1,0 +1,3 @@
+| Date | Build | OS / desktop | GPU / driver | CPU / RAM | Settings | Where | Result |
+|---|---|---|---|---|---|---|---|
+| 2026-11-17 | fix/songbook-rmb b9a472ef (main 54ef5ca3 + this change; `v3.0.0-rc.6-6-gb9a472ef`), a `dev_packs.py` pack over the base at e090cc48 | Windows 10 Pro 22H2 (19045), a window or fullscreen: unknown; played by hand with a mouse | RTX 4090 24 GB, 617.42 | Core i9-13900K, 32 GB | Defaults (ZL on Z and the right mouse button, Mouse camera As the stick); other settings unknown | A copied save, adult Link in the Lost Woods; the ocarina taken out, the right mouse button held | Run by hand (cuecuemoar): the song sheet stayed open while the right button was held. No log kept |
