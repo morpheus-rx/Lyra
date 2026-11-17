@@ -1,0 +1,28 @@
+// (longshot) The Direct3D 12 back end's draws and dispatches (d3d_draw.cpp, docs/d3d12.md section 4): what the replay asks of
+// them. Everything here runs under replay_mu, on the open command list.
+#pragma once
+
+#include "d3d_internal.h"
+
+namespace d3d {
+
+/// A draw as the op stream gives it (NOP_DRAW, NOP_DRAW_IDX)
+struct DrawArgs {
+    int prim = 0;          // NVNdrawPrimitive
+    bool indexed = false;
+    int itype = 0;         // NVNindexType: 0 u8, 1 u16, 2 u32
+    int first = 0, count = 0;
+    int base_vertex = 0, base_instance = 0, instances = 1;
+    uint64_t ibuf = 0;     // the index buffer's GPU address
+};
+
+/// The draw for the bound state into the bound targets; false when it is left out (the caller counts it)
+bool draw(const State& s, Target* const color[8], Target* depth, const DrawArgs& a);
+/// A dispatch of the bound compute program (s.grid holds its group counts); false when left out
+bool dispatch(const State& s);
+/// NOP_BARRIER: the GPU's work before it done with its writes before the work after it starts
+void barrier();
+/// (frame_info, the log) draws made, and those left out by why
+void draw_stats(int64_t* drawn, int64_t* no_program, int64_t* no_pipeline, int64_t* other);
+
+}  // namespace d3d

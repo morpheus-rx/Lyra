@@ -8,7 +8,7 @@
 //  - What the GPU's timeline writes to memory (event signals, buffer updates, copies and fills) is written once the GPU passed
 //    the work before it, by the retire thread, in fence order; then the fence value counts as replayed. Counter reports and
 //    render conditions are read and written in stream order, as the Vulkan back end does (the game gates clears with them).
-#include "d3d_internal.h"
+#include "d3d_draw.h"
 
 #include <algorithm>
 #include <chrono>
@@ -56,6 +56,7 @@ struct Queue {
     bool render_enabled = true;   // NOP_RENDER_ENABLE, NOP_RENDER_COND: clears and draws are left out while false
     Target* color[8] = {};
     Target* depth = nullptr;
+    State s;                      // what its draws read: the bindings and the fixed-function state
 };
 
 std::unordered_map<uint64_t, Queue> queues;      // (replay_mu) by the host's queue (its nvn_queue's address; 0: nvn_submit)
@@ -79,6 +80,14 @@ std::condition_variable_any watch_cv;            // (replay_mu) a queue parked: 
 template <class T>
 const T* payload(const nvn_op_hdr* h) {
     return h->size >= sizeof(nvn_op_hdr) + sizeof(T) ? reinterpret_cast<const T*>(h + 1) : nullptr;
+}
+/// A record's payload as T: the bytes it has, the rest 0 (a state record may be shorter than its struct: the viewports, the
+/// handles; gpu/vk/vk_replay.cpp payload)
+template <class T>
+T payload_or_zero(const nvn_op_hdr* h) {
+    T v{};
+    std::memcpy(&v, h + 1, std::min(sizeof v, (size_t)h->size - sizeof(nvn_op_hdr)));
+    return v;
 }
 
 uint32_t read32(uint64_t gpu) {
@@ -167,6 +176,136 @@ void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render conditi
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(t->view, rgba, 1, &rect);
 }
 
+// The op stream's bindings and fixed-function state into s (gpu/vk/vk_replay.cpp, the same ops; what is not state, nothing)
+void bind(State& s, const nvn_op_hdr* h) {
+    switch (h->op) {
+    case NOP_VIEWPORTS: {
+        const auto v = payload_or_zero<nvn_p_viewports>(h);
+        for (int i = 0; i < v.n && i < 16 && v.first >= 0 && v.first + i < 16; i++) std::memcpy(s.viewport[v.first + i], v.v[i], 16);
+        break;
+    }
+    case NOP_SCISSOR: {
+        const auto c = payload_or_zero<nvn_p_scissor>(h);
+        s.scissor[0] = c.x, s.scissor[1] = c.y, s.scissor[2] = c.w, s.scissor[3] = c.h;
+        break;
+    }
+    case NOP_DEPTH_RANGE: {
+        const auto d = payload_or_zero<nvn_p_depth_range>(h);
+        s.depth_near = d.n, s.depth_far = d.f;
+        break;
+    }
+    case NOP_BIND_PROGRAM: {
+        const auto b = payload_or_zero<nvn_p_bind_program>(h);
+        const bool same = b.prog && s.has_prog ? std::memcmp(&s.prog, b.prog, sizeof s.prog) == 0 : !b.prog && !s.has_prog;
+        if (!same) s.bind_gen++;
+        if (b.prog) s.prog = *b.prog;
+        s.has_prog = b.prog != nullptr && b.prog->nstage > 0;
+        break;
+    }
+    case NOP_BIND_STATE: {
+        const auto b = payload_or_zero<nvn_p_bind_state>(h);
+        switch (b.kind) {
+        case 0: {
+            nvn_blend_st st;
+            std::memcpy(&st, b.bytes, sizeof st);
+            s.blend[st.target & 7] = st;
+            break;
+        }
+        case 1: std::memcpy(&s.color, b.bytes, sizeof s.color); break;
+        case 2: std::memcpy(&s.chmask, b.bytes, sizeof s.chmask); break;
+        case 3: std::memcpy(&s.ms, b.bytes, sizeof s.ms); break;
+        case 4: std::memcpy(&s.poly, b.bytes, sizeof s.poly); break;
+        case 5: std::memcpy(&s.ds, b.bytes, sizeof s.ds); break;
+        default: break;
+        }
+        break;
+    }
+    case NOP_BIND_VATTR: {
+        const auto v = payload_or_zero<nvn_p_bind_vattr>(h);
+        std::memset(s.vattr, 0, sizeof s.vattr);
+        for (int i = 0; i < v.n && i < 16; i++) s.vattr[i] = v.st[i];
+        s.nvattr = std::clamp(v.n, 0, 16);
+        break;
+    }
+    case NOP_BIND_VSTREAM: {
+        const auto v = payload_or_zero<nvn_p_bind_vstream>(h);
+        for (int i = 0; i < v.n && i < 16; i++) s.vstream[i] = v.st[i];
+        break;
+    }
+    case NOP_BIND_VBUF: {
+        const auto v = payload_or_zero<nvn_p_bind_vbuf>(h);
+        for (int i = 0; i < v.n && i < 16 && v.first >= 0 && v.first + i < 16; i++) s.vbuf[v.first + i] = v.r[i];
+        break;
+    }
+    case NOP_BIND_BUFS: {
+        const auto b = payload_or_zero<nvn_p_bind_bufs>(h);
+        for (int i = 0; i < b.n && i < 16; i++) {
+            const int index = b.first + i;
+            if (b.stage < 0 || b.stage >= kNvnStages || index < 0 || index >= 16) continue;
+            nvn_p_bind_buf& u = (b.ssbo ? s.ssbo : s.ubo)[b.stage][index];
+            if (u.addr != b.r[i].address || u.size != b.r[i].size) s.bind_gen++;
+            u.stage = b.stage, u.index = index, u.addr = b.r[i].address, u.size = b.r[i].size;
+        }
+        break;
+    }
+    case NOP_BIND_UBO: case NOP_BIND_SSBO: {
+        const auto b = payload_or_zero<nvn_p_bind_buf>(h);
+        if (b.stage < 0 || b.stage >= kNvnStages || b.index < 0 || b.index >= 16) break;
+        nvn_p_bind_buf& u = (h->op == NOP_BIND_UBO ? s.ubo : s.ssbo)[b.stage][b.index];
+        if (u.addr != b.addr || u.size != b.size) s.bind_gen++;
+        u = b;
+        break;
+    }
+    case NOP_BIND_TEX: case NOP_BIND_SAMP: case NOP_BIND_IMG: {
+        const auto b = payload_or_zero<nvn_p_bind_handles>(h);
+        if (b.stage < 0 || b.stage >= kNvnStages || b.first < 0) break;
+        uint64_t* to = h->op == NOP_BIND_TEX ? s.tex[b.stage] : h->op == NOP_BIND_SAMP ? s.samp[b.stage] : s.img[b.stage];
+        const int lim = h->op == NOP_BIND_IMG ? 32 : 128;
+        const int n = std::max(0, std::min({b.n, 32, lim - b.first}));
+        if (std::memcmp(to + b.first, b.h, (size_t)n * 8) != 0) s.bind_gen++;
+        std::memcpy(to + b.first, b.h, (size_t)n * 8);
+        break;
+    }
+    case NOP_STENCIL: {
+        const auto st = payload_or_zero<nvn_p_stencil>(h);
+        for (int f = 0; f < 2; f++) {
+            if (!(st.face & (1 << f))) continue;
+            if (st.which == 0) s.stencil_value_mask[f] = (uint32_t)st.value_mask;
+            else if (st.which == 1) s.stencil_mask[f] = (uint32_t)st.mask;
+            else s.stencil_ref[f] = (uint32_t)st.ref;
+        }
+        break;
+    }
+    case NOP_POLY_OFFSET: {
+        const auto o = payload_or_zero<nvn_p_poly_offset>(h);
+        s.poly_offset[0] = o.factor, s.poly_offset[1] = o.units, s.poly_offset[2] = o.clamp;
+        break;
+    }
+    case NOP_BLEND_COLOR: std::memcpy(s.blend_color, payload_or_zero<nvn_p_blend_color>(h).rgba, 16); break;
+    case NOP_PRIMITIVE_RESTART: {
+        const auto r = payload_or_zero<nvn_p_restart>(h);
+        s.restart = r.enable != 0, s.restart_index = (uint32_t)r.index;
+        break;
+    }
+    case NOP_DEPTH_CLAMP: s.depth_clamp = payload_or_zero<nvn_p_flag>(h).value != 0; break;
+    case NOP_RASTER_DISCARD: s.raster_discard = payload_or_zero<nvn_p_flag>(h).value != 0; break;
+    case NOP_SET_TEX_POOL: case NOP_SET_SAMP_POOL: s.bind_gen++; break;
+    case NOP_PUSH_CONST: {   // (compute push constants: d3d_bank.cpp serves them from c0)
+        const auto u = payload_or_zero<nvn_p_push_const>(h);
+        const size_t avail = h->size - sizeof(nvn_op_hdr);
+        if (u.size && avail >= sizeof u && u.size <= avail - sizeof u && (uint64_t)u.offset + u.size <= sizeof s.cs_push) {
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(h + 1) + sizeof u;
+            std::memcpy(s.cs_push + u.offset, src, u.size);
+            s.cs_push_n = std::max<uint32_t>(s.cs_push_n, u.offset + u.size);
+            s.bind_gen++;
+        }
+        break;
+    }
+    default:   // (the texture copies: next)
+        break;
+    }
+}
+
 void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     switch (h->op) {
     case NOP_SIGNAL_EVENT:
@@ -185,8 +324,10 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     case NOP_UPDATE_UB:
         if (const auto* u = payload<nvn_p_update_ub>(h)) {
             const uint64_t room = h->size - sizeof(nvn_op_hdr) - sizeof(nvn_p_update_ub);
-            if (const uint64_t n = std::min<uint64_t>(u->size, room))
+            if (const uint64_t n = std::min<uint64_t>(u->size, room)) {
                 p.retire->ops.push_back({Deferred::write, 0, u->dst, n, reinterpret_cast<const uint8_t*>(u + 1), 0});
+                ub_update(p.value, u->dst, n, u + 1);   // (the draws after it read it, before the GPU's timeline wrote it)
+            }
         }
         break;
     case NOP_CLEAR_BUF:
@@ -223,14 +364,44 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     case NOP_CLEAR_TEX:
         if (const auto* c = payload<nvn_p_clear_tex>(h)) clear_tex(*c);
         break;
-    case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:
+    case NOP_DRAW: {
         draws++;
-        skipped++;
+        const auto d = payload_or_zero<nvn_p_draw>(h);
+        if (!q.render_enabled || q.s.raster_discard) break;
+        DrawArgs a;
+        a.prim = d.prim, a.first = d.first, a.count = d.count, a.base_instance = d.base_instance, a.instances = d.instances;
+        if (!draw(q.s, q.color, q.depth, a)) skipped++;
         break;
-    case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT:
-        skipped++;
+    }
+    case NOP_DRAW_IDX: {
+        draws++;
+        const auto d = payload_or_zero<nvn_p_draw_idx>(h);
+        if (!q.render_enabled || q.s.raster_discard) break;
+        DrawArgs a;
+        a.prim = d.prim, a.indexed = true, a.itype = d.itype, a.count = d.count, a.base_vertex = d.base_vertex;
+        a.base_instance = d.base_instance, a.instances = d.instances, a.ibuf = d.ibuf;
+        if (!draw(q.s, q.color, q.depth, a)) skipped++;
         break;
-    default:   // (state for draws, and the texture copies: M2)
+    }
+    case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:   // (M3)
+        draws++;
+        if (q.render_enabled && !q.s.raster_discard) skipped++;
+        break;
+    case NOP_DISPATCH: {
+        const auto d = payload_or_zero<nvn_p_dispatch>(h);
+        if (!q.render_enabled) break;
+        q.s.grid[0] = (uint32_t)d.x, q.s.grid[1] = (uint32_t)d.y, q.s.grid[2] = (uint32_t)d.z;
+        if (!dispatch(q.s)) skipped++;
+        break;
+    }
+    case NOP_DISPATCH_INDIRECT:   // (M3)
+        if (q.render_enabled) skipped++;
+        break;
+    case NOP_BARRIER:
+        barrier();
+        break;
+    default:
+        bind(q.s, h);
         break;
     }
 }

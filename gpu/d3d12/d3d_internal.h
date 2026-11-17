@@ -114,6 +114,7 @@ uint64_t cmd_flush();                   // the open list executed, if any: the t
 void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
 void debug_messages();                  // (RX_D3D12_DEBUG) the debug layer's new messages into the log
+void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
 
 // Render target and depth views, in CPU-only descriptor heaps
 struct ViewHeap {
@@ -193,12 +194,18 @@ uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_en
 uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset);
 void driver_bank_fill(const State& s, int bank, int stage, uint8_t* d, uint32_t n);
 
+// ---- d3d_shader.cpp (d3d_shader.h has the rest; it needs Eden's headers first) ----
+void program_released(const nvn_prog* p);   // (any thread) the game freed a program: its translations go
+
 // ---- d3d_memory.cpp: the game's memory pools as the GPU sees them ----
 uint64_t pool_start(uint64_t gpu);   // the start of the memory pool gpu is in (0: none)
 uint64_t pool_end(uint64_t gpu);     // its end (0: none)
-/// Guest memory as the op stream's place sees it (the uniform buffers' snapshots, where the game may have written its next
-/// frames already): for now the game's memory
+/// Guest memory as the op stream's place sees it: the game's memory with the uniform buffer updates the GPU's timeline has not
+/// written yet on top (the snapshots of what the game wrote for its next frames already: later)
 void ub_read(uint64_t gpu, void* out, size_t n);
+/// (replay_mu) NOP_UPDATE_UB: n bytes the timeline writes at dst for fence value `value`, seen by ub_read until that value counts as
+/// replayed (the retire thread wrote them to memory by then)
+void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data);
 
 // ---- d3d_replay.cpp: the op stream, the fences, the queues' waits ----
 extern std::mutex replay_mu;   // submits, presents and CPU signals, one at a time (the Vulkan back end's sync_order_mu)

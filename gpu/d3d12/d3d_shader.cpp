@@ -404,9 +404,10 @@ struct Rebound {
     uint16_t count[kClasses]{};
 };
 
-/// Each descriptor variable's Binding rewritten to a register of its class, from 0, an array taking as many as it has elements;
-/// variables of one binding (Eden's typed views of one buffer) keep sharing one. A combined texture's sampler register is its
-/// texture register: textures take the first SRV registers, so both count the same
+/// Each descriptor variable's Binding rewritten to a register of its class, from 0, an array taking as many as it has elements,
+/// and its DescriptorSet to the class's space (kClassSpace); variables of one binding (Eden's typed views of one buffer) keep
+/// sharing one. A combined texture's sampler register is its texture register: textures take the first SRV registers, so both
+/// count the same
 bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
     enum : uint32_t {
         OpDecorate = 71, OpVariable = 59, OpTypePointer = 32, OpTypeArray = 28, OpTypeRuntimeArray = 29, OpConstant = 43,
@@ -421,12 +422,14 @@ bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
     std::unordered_map<uint32_t, uint32_t> constants;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> vars;   // id -> pointer type, storage class
     std::vector<std::pair<uint32_t, size_t>> bindings;                  // (id, word index of the Binding literal)
+    std::unordered_map<uint32_t, size_t> sets;                          // id -> word index of the DescriptorSet literal
     for (size_t i = 5; i < w.size();) {
         const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
         if (!n || i + n > w.size()) return why = "SPIR-V cut short", false;
         switch (op) {
         case OpDecorate:
             if (n >= 4 && w[i + 2] == DecBinding) bindings.push_back({w[i + 1], i + 3});
+            if (n >= 4 && w[i + 2] == DecDescriptorSet) sets[w[i + 1]] = i + 3;
             break;
         case OpVariable:
             if (n >= 4) vars[w[i + 2]] = {w[i + 1], w[i + 3]};
@@ -460,6 +463,7 @@ bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
         bool tex;
         uint32_t count;
         size_t at;
+        size_t set_at;    // (its DescriptorSet literal)
     };
     std::vector<Desc> descs;
     for (const auto& [id, at] : bindings) {
@@ -478,7 +482,9 @@ bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
         }
         const auto ti = types.find(t);
         const uint32_t sc = v->second.second;
-        Desc d{w[at], kCbv, false, count, at};
+        const auto set = sets.find(id);
+        if (set == sets.end()) return why = "a descriptor has no DescriptorSet", false;
+        Desc d{w[at], kCbv, false, count, at, set->second};
         if (sc == ScUniform) d.cls = kCbv;
         else if (sc == ScStorageBuffer) d.cls = kUav;
         else if (sc == ScUniformConstant && ti != types.end() && ti->second.op == OpTypeSampledImage) d.cls = kSrv, d.tex = true;
@@ -503,6 +509,7 @@ bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
             if (d.tex) out.count[kSampler] = out.count[kSrv];
         }
         w[d.at] = it->second;
+        w[d.set_at] = kClassSpace[d.cls];
     }
     return true;
 }
@@ -715,7 +722,7 @@ bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, 
             st.runtime_data = true;
             continue;
         }
-        if (r.space != 0 || r.upper >= st.count[r.cls]) {
+        if (r.space != kClassSpace[r.cls] || r.upper >= st.count[r.cls]) {
             char b[160];
             snprintf(b, sizeof b, "the DXIL binds class %u space %u registers %u..%u, past the %u given", r.cls, r.space, r.lower,
                      r.upper, st.count[r.cls]);

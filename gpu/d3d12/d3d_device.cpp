@@ -219,6 +219,7 @@ uint64_t cmd_flush() {
             if (device_ok(dev.queue->Signal(dev.fence.get(), dev.signaled + 1), "ID3D12CommandQueue::Signal")) dev.signaled++;
         }
         s->done_at = dev.signaled;
+        rings_flushed(dev.signaled);
         debug_messages();
     }
     return dev.signaled;

@@ -5,7 +5,7 @@
 //
 // The members left null are the ones the host checks for null (host/rx_backend.c): no options or settings of its own yet (a
 // non-null option() that answers 0 would turn the game's options off: the host asks it for the volume, the mouse, rumble...).
-#include "d3d_internal.h"
+#include "d3d_draw.h"
 
 #include "../vk/switches.h"
 
@@ -29,14 +29,13 @@ int api_start(void* hwnd) {
     }
     replay_start();
     started = true;
-    logf("d3d12: started on %s (M1: the op stream's CPU-visible operations, clears and presents; nothing is drawn yet)",
-         dev.name.c_str());
+    logf("d3d12: started on %s (M2: draws with the programs translated to DXIL; textures not sampled yet)", dev.name.c_str());
     return 1;
 }
 void api_resize(int width, int height) { present_resize(width, height); }
 const char* api_describe() { return description.c_str(); }
 void api_stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
-    if (draws) *draws = 0;
+    draw_stats(draws, nullptr, nullptr, nullptr);
     if (skipped) *skipped = draws_skipped();
     if (pipelines) *pipelines = 0;
 }
@@ -48,11 +47,11 @@ int api_wait(uint64_t fence, uint64_t timeout_ns) { return wait_for(fence, timeo
 void api_wait_writebacks_reading(const void*, uint64_t) {}   // (nothing the GPU drew is written back yet)
 void api_finish() { finish(); }
 void api_present(const nvn_tex* t, const int crop[4]) { present(t, crop); }
-void api_register_texture(int, const nvn_tex*, const nvn_view*) {}   // (sampling: M2)
-void api_register_sampler(int, const nvn_samp_par*) {}
+void api_register_texture(int id, const nvn_tex* t, const nvn_view* v) { register_texture(id, t, v); }
+void api_register_sampler(int id, const nvn_samp_par* p) { register_sampler(id, p); }
 void api_set_texture_pool_size(int) {}
 void api_texture_released(const nvn_tex*) {}
-void api_program_released(const nvn_prog*) {}
+void api_program_released(const nvn_prog* p) { program_released(p); }
 // (ReadTexels, WriteTexels: the CPU's copies, after what the GPU's timeline writes before them, as the Vulkan back end)
 void api_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst, uint64_t row,
                      uint64_t img) {

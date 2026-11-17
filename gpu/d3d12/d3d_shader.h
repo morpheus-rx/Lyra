@@ -4,8 +4,8 @@
 //
 // Registers: each stage's descriptors get registers of their own class, from 0 and none overlapping (Eden gives a Vulkan binding
 // to an array as a whole, and spirv_to_dxil takes a binding for a register: the overlaps that failed 6 fragment stages in the
-// measurements). A combined texture's sampler takes the same number as its texture. The push block is b0 in space 30, Mesa's
-// runtime data b0 in space 31 (the root signature's root constants).
+// measurements), each class in a register space of its own (kClassSpace). A combined texture's sampler takes the same number
+// as its texture. The push block is b0 in space 30, Mesa's runtime data b0 in space 31 (the root signature's root constants).
 #pragma once
 
 // (Eden's headers before windows.h, whose macros name some of its identifiers)
@@ -18,6 +18,10 @@ namespace d3d {
 
 enum RegClass : uint8_t { kCbv, kSrv, kUav, kSampler, kClasses };
 constexpr uint32_t kPushSpace = 30, kRuntimeSpace = 31;
+/// Each class's register space: the descriptor set its variables get (spirv_to_dxil takes the set for the space). One space for
+/// all crashed Mesa's spirv_to_dxil (mesa-26.2.6) on a vertex stage with a uniform buffer and a storage buffer at the same set
+/// and binding, as registers of two classes from 0 are. A combined texture's sampler is in its texture's space
+constexpr uint32_t kClassSpace[kClasses] = {0, 1, 2, 1};   // CBV, SRV, UAV, sampler
 constexpr uint32_t kPushWords = 24;   // (Eden's push block: rescaling or render area, page table, mesh words; 88 bytes at most)
 
 struct Stage {
