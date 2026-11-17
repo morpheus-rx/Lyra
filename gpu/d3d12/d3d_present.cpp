@@ -281,8 +281,8 @@ void present_resize(int, int) {}   // (DXGI stretches the buffers to the window:
 void present(const nvn_tex* t, const int crop[4]) {
     if (waitable) WaitForSingleObjectEx(waitable, 1000, TRUE);   // (at most two frames queued: the swapchain's latency)
     {
-        std::lock_guard<std::mutex> lk(replay_mu);
-        force_parked();   // (as the Vulkan back end: a queue stopped at a wait goes on at a present)
+        std::unique_lock<std::mutex> lk(replay_mu);
+        present_hold(lk);   // (as the Vulkan back end: a queue stopped at a wait is waited for, then goes on at a present)
         const uint64_t value = push_value();
         present_anchor();
         const int64_t number = presents.load() + 1;
@@ -296,6 +296,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             r = mkwvk::present_source_rect(src->d.width, src->d.height, crop);
         const DXGI_FORMAT family = src ? swap_format_for(src->format) : DXGI_FORMAT_UNKNOWN;
         const bool picture = src && r.w && r.h && family != DXGI_FORMAT_UNKNOWN;
+        diag_pass(Pass::present);
         if (swap && !dev.lost) {
             if (picture && (r.w != sw_w || r.h != sw_h || family != sw_format)) swap_resize(r.w, r.h, family);
             const UINT i = swap->GetCurrentBackBufferIndex();
@@ -321,6 +322,18 @@ void present(const nvn_tex* t, const int crop[4]) {
             }
         }
         std::function<void()> after = picture ? shots_take(src, r, number) : nullptr;
+        if (number - 1 == draw_log_frame()) {   // (RX_D3D12_DUMP_TARGETS: the logged frame's targets, as it left them)
+            if (std::function<void()> dumped = targets_dump(number - 1))
+                after = [shots = std::move(after), dumped = std::move(dumped)] {
+                    if (shots) shots();
+                    dumped();
+                };
+            if (std::function<void()> logged = draw_log_after())   // (its indirect mesh draws' arguments)
+                after = [before = std::move(after), logged = std::move(logged)] {
+                    if (before) before();
+                    logged();
+                };
+        }
         const uint64_t gpu = cmd_flush();
         if (swap && !dev.lost) {
             const HRESULT hr = swap->Present(0, 0);
@@ -334,6 +347,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             draw_log_present(number, d - last);
             last = d;
         }
+        diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
         if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
             int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;
             texture_stats(&made, &uploads, &mb, &not_sampled, &copies, &copies_left);

@@ -4,11 +4,15 @@
 //
 //  - A submit is replayed on the thread that submits, under one lock with presents and the CPU's event signals.
 //  - A NOP_WAIT_EVENT that does not hold stops its queue there (parked); the queue's later submits wait behind it. It goes on
-//    when a submit or a CPU signal makes the wait hold, at a present, after 3 ms of a fence wait, or after 50 ms stopped.
+//    when a submit or a CPU signal makes the wait hold, at a present (held for that first, RX_D3D12_HOLD_MS at most:
+//    present_hold), after 3 ms of a fence wait that needs its work (wait_for), or after 50 ms stopped (held on while a thread
+//    of the game's waits for the GPU: overdue).
 //  - What the GPU's timeline writes to memory (event signals, buffer updates, copies and fills) is written once the GPU passed
 //    the work before it, by the retire thread, in fence order; then the fence value counts as replayed. Counter reports and
 //    render conditions are read and written in stream order, as the Vulkan back end does (the game gates clears with them).
 #include "d3d_draw.h"
+
+#include "../vk/hold_gpu.h"   // (the Vulkan back end's rule for queues stopped past hold_ms: overdue)
 
 #include <algorithm>
 #include <chrono>
@@ -52,6 +56,7 @@ struct Queue {
     std::deque<Pending> pending;
     bool parked = false;          // stopped at a NOP_WAIT_EVENT that does not hold
     int64_t parked_ns = 0;        // (the host's clock) since when
+    int64_t held_at = 0;          // (overdue) the parked_ns of the stop it was last held on past 50 ms in
     uint64_t last_value = 0;      // its last submit's fence value
     bool render_enabled = true;   // NOP_RENDER_ENABLE, NOP_RENDER_COND: clears and draws are left out while false
     Attachment color[8] = {};     // NOP_SET_RT's, through the game's views of them
@@ -68,6 +73,17 @@ std::atomic<int64_t> draws{0};                   // draws recorded (the control 
 std::atomic<int64_t> skipped{0};                 // draws and dispatches left out (M1 draws none)
 std::atomic<int64_t> masked_clears{0};
 std::atomic<int64_t> forced_waits{0};
+// (replay_mu) what makes a queue go past a wait that does not hold now (forced_by's index): a present, a fence wait that needs
+// the stopped work, the time it stopped for (settle)
+enum ForceWhy { why_present, why_wait, why_time, why_count };
+int force_why = why_time;
+std::atomic<int64_t> forced_by[why_count];
+std::atomic<uint64_t> stopped_min{UINT64_MAX};   // (replay_mu writes) the oldest submit a queue is stopped in: its fence value
+std::atomic<int> gpu_waiters{0};                 // the game's threads in a fence wait that needs none of the stopped work
+std::atomic<int64_t> gpu_wait_seen{0};           // (host->now_ns) when such a wait last ended
+std::atomic<int64_t> held_for_gpu{0}, held_for_gpu_forced{0};
+std::condition_variable unparked_cv;   // (replay_mu) a parked queue went on
+std::atomic<int64_t> held_presents{0}, held_forced{0}, held_ns{0};
 uint64_t ts_anchor_ns;                           // (replay_mu) the last present's time: counter reports scale from it
 
 std::mutex retire_mu;
@@ -151,7 +167,8 @@ void clear_color(Queue& q, const nvn_p_clear_color& c) {
         masked_clears++;
         return;
     }
-    target_state(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    target_level_state(t, a.level, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    t->e5 = false;
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, c.rgba, 0, nullptr);
 }
 void clear_ds(Queue& q, const nvn_p_clear_ds& c) {
@@ -159,7 +176,7 @@ void clear_ds(Queue& q, const nvn_p_clear_ds& c) {
     if (!q.render_enabled || !t || !t->depth) return;
     const int flags = (c.depth_mask ? D3D12_CLEAR_FLAG_DEPTH : 0) | (c.stencil_mask && t->stencil ? D3D12_CLEAR_FLAG_STENCIL : 0);
     if (!flags) return;
-    target_state(t, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    target_level_state(t, q.depth.level, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (ID3D12GraphicsCommandList* l = cmd())
         l->ClearDepthStencilView(q.depth.view, (D3D12_CLEAR_FLAGS)flags, std::clamp(c.depth, 0.0f, 1.0f), (UINT8)c.stencil, 0,
                                  nullptr);
@@ -176,7 +193,8 @@ void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render conditi
     float rgba[4];
     for (int i = 0; i < 4; i++) rgba[i] = c.is_uint ? (float)c.c.u[i] : c.c.f[i];
     const D3D12_RECT rect{c.r.xoffset, c.r.yoffset, c.r.xoffset + c.r.width, c.r.yoffset + c.r.height};
-    target_state(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    target_level_state(t, a.level, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    t->e5 = false;
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, rgba, 1, &rect);
 }
 
@@ -439,6 +457,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
             if (draw_log_on())
                 logf("d3d12: clear c%d to (%g %g %g %g) mask %#x%s", c->index, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3],
                      (unsigned)c->mask, q.render_enabled ? "" : " (render condition: off)");
+            diag_draws(q.color, q.depth);   // (a clear of the bound targets: the draws' pass)
             clear_color(q, *c);
         }
         break;
@@ -447,6 +466,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
             if (draw_log_on())
                 logf("d3d12: clear ds to %g / %d (masks %d %d)%s", c->depth, (int)c->stencil, (int)c->depth_mask,
                      (int)c->stencil_mask, q.render_enabled ? "" : " (render condition: off)");
+            diag_draws(q.color, q.depth);
             clear_ds(q, *c);
         }
         break;
@@ -458,6 +478,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
                 logf("d3d12: clear texture %s to (%g %g %g %g) mask %#x", tex_name(c->tex, b, sizeof b), c->c.f[0], c->c.f[1],
                      c->c.f[2], c->c.f[3], (unsigned)c->mask);
             }
+            diag_pass(Pass::copies);
             clear_tex(*c);
         }
         break;
@@ -467,6 +488,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
                 char b[160];
                 logf("d3d12: copy buffer %#llx -> texture %s", (unsigned long long)c->buf, tex_name(c->tex, b, sizeof b));
             }
+            diag_pass(Pass::copies);
             copy_b2t(*c, q.s.copy_stride);
         }
         break;
@@ -476,6 +498,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
                 char b[160];
                 logf("d3d12: copy texture %s -> buffer %#llx (left out)", tex_name(c->tex, b, sizeof b), (unsigned long long)c->buf);
             }
+            diag_pass(Pass::copies);
             copy_t2b(*c);
         }
         break;
@@ -486,6 +509,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
                 logf("d3d12: copy texture %s (%dx%d) -> %s (%dx%d)", tex_name(c->src, a, sizeof a), (int)c->sr.width,
                      (int)c->sr.height, tex_name(c->dst, b, sizeof b), (int)c->dr.width, (int)c->dr.height);
             }
+            diag_pass(Pass::copies);
             copy_t2t(*c);
         }
         break;
@@ -496,6 +520,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         if (!q.render_enabled || q.s.raster_discard) break;
         DrawArgs a;
         a.prim = d.prim, a.first = d.first, a.count = d.count, a.base_instance = d.base_instance, a.instances = d.instances;
+        diag_draws(q.color, q.depth);
         if (!draw(q.s, q.color, q.depth, a)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
@@ -507,6 +532,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         DrawArgs a;
         a.prim = d.prim, a.indexed = true, a.itype = d.itype, a.count = d.count, a.base_vertex = d.base_vertex;
         a.base_instance = d.base_instance, a.instances = d.instances, a.ibuf = d.ibuf;
+        diag_draws(q.color, q.depth);
         if (!draw(q.s, q.color, q.depth, a)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
@@ -518,6 +544,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         MeshArgs m;
         m.kind = d.kind, m.x = d.x, m.y = d.y, m.z = d.z, m.max = d.max, m.stride = d.stride;
         m.indirect = d.indirect, m.count_addr = d.count_addr;
+        diag_draws(q.color, q.depth);
         if (!draw_mesh(q.s, q.color, q.depth, m)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
@@ -571,8 +598,12 @@ bool replay(Queue& q, Pending& p, bool force) {
                         p.off = off;
                         return false;
                     }
+                    forced_by[force_why]++;
                     if (forced_waits++ < 20)
-                        logf("d3d12: a queue's wait for an event (mode %u, %u) went on without it", w->mode, w->value);
+                        logf("d3d12: a queue's wait for an event (mode %u, %u) went on without it (%s)", w->mode, w->value,
+                             force_why == why_present ? "at a present"
+                             : force_why == why_wait  ? "a fence wait needed its work"
+                                                      : "stopped too long");
                 }
                 force = false;
             } else {
@@ -593,6 +624,14 @@ void retired_ready(Retire* r, uint64_t gpu) {
     retire_cv.notify_one();
 }
 
+// (replay_mu) stopped_min, after a queue stopped or went on
+void stopped_update() {
+    uint64_t m = UINT64_MAX;
+    for (auto& [key, q] : queues)
+        if (q.parked && !q.pending.empty()) m = std::min(m, q.pending.front().value);
+    stopped_min = m;
+}
+
 // (replay_mu) a queue's submits replayed as far as they go; false when it stopped at a wait
 bool run(Queue& q, bool force) {
     struct Timed {
@@ -607,6 +646,7 @@ bool run(Queue& q, bool force) {
             if (!q.parked) {
                 q.parked = true;
                 parked_count++;
+                stopped_update();
                 watch_cv.notify_all();
             }
             if (!q.parked_ns || moved || force) q.parked_ns = host->now_ns();
@@ -617,6 +657,8 @@ bool run(Queue& q, bool force) {
             q.parked = false;
             q.parked_ns = 0;
             parked_count--;
+            stopped_update();
+            unparked_cv.notify_all();
         }
         retired_ready(p.retire, cmd_flush());
         q.pending.pop_front();
@@ -632,27 +674,62 @@ bool step(Queue& q, bool force) {
            (!q.pending.empty() && (q.pending.front().at != at || q.pending.front().off != off));
 }
 
-// (replay_mu) the parked queues whose waits hold go on, and one stopped 50 ms goes on past its wait (the Vulkan back end's
-// hold_ms)
+// doc: docs/d3d12.md#6-sync
+// (replay_mu) whether a queue stopped at a wait goes past it now: after 50 ms stopped (the Vulkan back end's hold_ms), but held
+// on while a thread of the game's waits for the GPU on work that needs none of the stopped work, and for 50 ms after it,
+// RX_D3D12_HOLD_GPU_MS (1000) at most since it stopped: the Vulkan back end's rule (gpu/vk/hold_gpu.h). OoT's main thread waits
+// once a frame for the frame before's last fence and signals the event the new frame's work waits for after that wait; with
+// the GPU slower than 50 ms over that work, the new frame's work went on before the game wrote its data.
+// RX_D3D12_HOLD_GPU_MS=0: on at 50 ms, as before
+bool overdue(Queue& q, int64_t now) {
+    static const double most_ms = getenv("RX_D3D12_HOLD_GPU_MS") ? atof(getenv("RX_D3D12_HOLD_GPU_MS")) : 1000.0;
+    const double held_ms = (now - q.parked_ns) / 1e6, since_ms = (now - std::max(q.parked_ns, gpu_wait_seen.load())) / 1e6;
+    switch (mkwvk::hold_gpu::choose(most_ms > 0, gpu_waiters.load() > 0, held_ms, since_ms, 50.0, std::max(most_ms, 50.0))) {
+    case mkwvk::hold_gpu::Choice::Wait: return false;
+    case mkwvk::hold_gpu::Choice::Hold:
+        if (q.held_at != q.parked_ns) {
+            q.held_at = q.parked_ns;
+            const int64_t n = ++held_for_gpu;
+            if (n <= 8 || n % 50 == 0)
+                logf("d3d12: queues stopped at a wait held on past 50 ms while a thread waits for the GPU: %lld times so far "
+                     "(%lld of them made to go at %.0f ms)",
+                     (long long)n, (long long)held_for_gpu_forced.load(), std::max(most_ms, 50.0));
+        }
+        return false;
+    case mkwvk::hold_gpu::Choice::Force: break;
+    }
+    if (q.held_at == q.parked_ns) held_for_gpu_forced++;
+    q.held_at = 0;
+    return true;
+}
+
+// (replay_mu) the parked queues whose waits hold go on, and one overdue goes on past its wait
 void settle() {
     for (bool progress = true; progress && parked_count > 0;) {
         progress = false;
         const int64_t now = host->now_ns();
-        for (auto& [key, q] : queues)
-            if (q.parked && !q.pending.empty() && step(q, now - q.parked_ns >= 50'000'000)) progress = true;
+        for (auto& [key, q] : queues) {
+            if (!q.parked || q.pending.empty()) continue;
+            const bool force = overdue(q, now);
+            const int why = force_why;
+            if (force) force_why = why_time;
+            if (step(q, force)) progress = true;
+            force_why = why;
+        }
     }
 }
 
 // (replay_mu) every parked queue on, as the Vulkan back end's drain: those whose waits hold first; when all of them wait, the
-// one with the oldest submit goes past its wait, and again, until none is parked
-void drain() {
+// one with the oldest submit goes past its wait, and again, until none is parked (upto: none stopped in a submit up to that
+// fence value)
+void drain(uint64_t upto = UINT64_MAX) {
     for (;;) {
         settle();
         Queue* oldest = nullptr;
         for (auto& [key, q] : queues)
             if (q.parked && !q.pending.empty() && (!oldest || q.pending.front().value < oldest->pending.front().value))
                 oldest = &q;
-        if (!oldest) return;
+        if (!oldest || oldest->pending.front().value > upto) return;
         run(*oldest, true);
     }
 }
@@ -736,6 +813,39 @@ void retire_add(uint64_t value, uint64_t gpu, std::function<void()> after) {
 void force_parked() {
     if (parked_count > 0) drain();
 }
+
+// doc: docs/d3d12.md#6-sync
+// (the presenting thread, replay_mu held by lk) A present that comes while a queue is stopped at a wait is held until the
+// stopped queues go on, RX_D3D12_HOLD_MS (50) at most, replay_mu let go meanwhile; then any still stopped go on past their waits.
+// OoT submits a frame's work behind a wait for an event it signals once the frame's data is all written (the scene buffer: its
+// camera, its light grid), and presents before that signal about every other frame. Forced on at the present, that work was
+// replayed without the data: the culling's camera at its default (0, 1.5, 3), nothing in the shadow maps, the frame dark. The
+// Vulkan back end's held present (vk_replay.cpp). RX_D3D12_HOLD_MS=0: forced on at once, as before
+void present_hold(std::unique_lock<std::mutex>& lk) {
+    static const int hold_ms = getenv("RX_D3D12_HOLD_MS") ? std::max(0, atoi(getenv("RX_D3D12_HOLD_MS"))) : 50;
+    static int64_t presents = 0;
+    if (++presents % 300 == 0)
+        logf("d3d12: waits for an event gone past without their signal: %lld at presents, %lld in fence waits that needed "
+             "the stopped work, %lld stopped too long; queues held on past 50 ms while a thread waited for the GPU: %lld "
+             "(%lld of them made to go at the bound)",
+             (long long)forced_by[why_present].load(), (long long)forced_by[why_wait].load(),
+             (long long)forced_by[why_time].load(), (long long)held_for_gpu.load(), (long long)held_for_gpu_forced.load());
+    if (parked_count > 0 && hold_ms > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool went = unparked_cv.wait_for(lk, std::chrono::milliseconds(hold_ms), [] { return parked_count <= 0; });
+        const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        const int64_t n = ++held_presents;
+        held_ns += ns;
+        if (!went) held_forced++;
+        if (n <= 4 || n % 600 == 0)
+            logf("d3d12: presents held for a queue stopped at a wait: %lld so far, %.2f ms each on average, %lld of them past %d ms "
+                 "(its queue then forced on)",
+                 (long long)n, held_ns.load() / 1e6 / (double)n, (long long)held_forced.load(), hold_ms);
+    }
+    force_why = why_present;
+    force_parked();
+    force_why = why_time;
+}
 void present_anchor() { ts_anchor_ns = host->ticks() * 32; }
 int64_t draws_skipped() { return skipped.load(); }
 int64_t draws_recorded() { return draws.load(); }
@@ -780,23 +890,48 @@ uint64_t fence_of(uint64_t queue) {
 uint64_t pushed_now() { return pushed.load(); }
 uint64_t replayed_now() { return completed.load(); }
 
+// doc: docs/d3d12.md#6-sync
+// A thread of the game's waiting for a fence value. A queue stopped at a wait holds back the fence values after its stopped
+// submit (one timeline, retired in order): a wait for one of them, one that needs the stopped work, makes the queues stopped in
+// submits up to its fence go past their waits after 3 ms, as the Vulkan back end's (RX_VK_WAIT_HOLD_US). A wait that needs
+// none of it just waits, counted in gpu_waiters (overdue holds the stopped queues meanwhile): OoT's main thread waits for the
+// frame before's last fence while the new frame's work is stopped for the signal it makes after that wait. Made to go there,
+// that work was replayed before the game wrote its camera: the culling's camera at its default, the shadow maps empty, the
+// frame dark
 int wait_for(uint64_t fence, uint64_t timeout_ns) {
     if (fence == 0 || completed.load() >= fence) return 1;
     if (!timeout_ns) return 0;
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
     uint64_t forced_at = 0;
+    struct Waiter {   // (in gpu_waiters while its fence needs none of the stopped work and it is not a poll)
+        bool in = false;
+        void set(bool v) {
+            if (v == in) return;
+            in = v;
+            if (v) {
+                gpu_waiters++;
+            } else {
+                gpu_wait_seen = host->now_ns();
+                gpu_waiters--;
+            }
+        }
+        ~Waiter() { set(false); }
+    } waiter;
     std::unique_lock<std::mutex> lk(done_mu);
     for (;;) {
         if (completed.load() >= fence) return 1;
         const uint64_t waited = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count();
         if (waited >= timeout_ns) return 0;
-        if (parked_count.load() > 0 && waited - forced_at >= 3'000'000) {
-            // (a queue stopped at a wait holds the fence back: it goes on past it, as the Vulkan back end's after 3 ms)
+        const bool needs = stopped_min.load() <= fence;
+        waiter.set(!needs && timeout_ns > 1'000'000);
+        if (needs && waited - forced_at >= 3'000'000) {
             lk.unlock();
             {
                 std::lock_guard<std::mutex> g(replay_mu);
-                force_parked();
+                force_why = why_wait;
+                drain(fence);
+                force_why = why_time;
             }
             forced_at = waited;
             lk.lock();

@@ -57,6 +57,7 @@ inline D3D12_RESOURCE_DESC desc_of(ID3D12Resource* res) {
 }
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void log_long(const std::string& text);   // logf of a line longer than the host keeps: in pieces
 bool env_on(const char* name);           // set, and not "0"
 int env_int(const char* name, int otherwise);
 std::string narrow(const wchar_t* text);  // UTF-16 to UTF-8
@@ -89,6 +90,7 @@ struct Device {
     Ref<IDXGIFactory6> factory;
     Ref<IDXGIAdapter1> adapter;
     Ref<ID3D12Device> dev;
+    Ref<ID3D12Device10> dev10;   // (caps.relaxed_casting) CreateCommittedResource3: render targets castable to other formats
     Ref<ID3D12CommandQueue> queue;
     Ref<ID3D12Fence> fence;      // the queue's timeline: each execution signals the next value
     Ref<ID3D12InfoQueue> info;   // (RX_D3D12_DEBUG) the debug layer's messages
@@ -105,19 +107,44 @@ struct Device {
         bool fp64 = false, fp16 = false, int64 = false, int64_atomics = false;
         bool vp_rt_index_any = false;      // SV_ViewportArrayIndex / SV_RenderTargetArrayIndex from any stage
         uint32_t wave_min = 0, wave_max = 0;
+        bool relaxed_casting = false;      // RelaxedFormatCastingSupported, with ID3D12Device10: castable render targets (target_for)
     } caps;
 };
 extern Device dev;
 bool device_create();                   // (mkwvk_init) false when there is no usable D3D12 device
 ID3D12GraphicsCommandList* cmd();       // the open command list (one is opened when none is); null once the device is lost
+ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none is open (none is opened)
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
 void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
-void debug_messages();                  // (RX_D3D12_DEBUG) the debug layer's new messages into the log
 void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
 /// (d3d_draw.cpp) n bytes of the upload ring, aligned: where the CPU writes them, the ring's buffer and their offset in it; null when
 /// it has no room. Taking may send the open list to the GPU (cmd() opens another)
 uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset);
+
+// ---- d3d_diag.cpp: the debug layer, DRED, names, the passes' markers and GPU times, the capture tools (docs/d3d12-tools.md).
+//      Each is off unless a switch asks for it, but DRED and names ----
+int debug_level();                      // RX_D3D12_DEBUG: 0 off, 1 the debug layer, 2 with GPU-based validation
+void diag_before_device();              // (device_create) the capture tools, the debug layer and DRED's settings, before the device
+void diag_device_made();                // (device_create) the info queue, the markers' and timers' switches, the queue's names
+void dred_report();                     // (device_ok) a removed device: what DRED kept of the GPU's last work
+void debug_messages();                  // (RX_D3D12_DEBUG without the info queue's callback) the stored messages into the log
+void name_object(ID3D12Object* o, const char* fmt, ...) __attribute__((format(printf, 2, 3)));   // its debug name, UTF-8
+/// The replay's passes (gpu/vk's render passes, as near as D3D12 has them): draws to one set of targets, then dispatches, copies,
+/// the present's copy. Each is a PIX event when markers are on, and timed with RX_D3D12_GPU_TIMES
+enum class Pass : uint8_t { none, draws, dispatches, copies, present };
+extern int markers;                     // RX_D3D12_MARKERS: 0 none, 1 the passes, 2 each draw and dispatch as well
+extern bool pass_tracking;              // markers or GPU times are on: the replay says where its passes begin
+struct Attachment;
+void diag_draws(const Attachment color[8], const Attachment& depth);   // (replay_mu) draws or clears to these targets follow
+void diag_pass(Pass kind);              // (replay_mu) work of this kind follows (not draws, nor dispatches)
+/// (replay_mu) a dispatch of this program follows on the open list: its own pass, so that the GPU times split by program
+void diag_dispatch(const char* what, uint64_t key);
+void diag_mark(const char* text);       // (replay_mu, markers 2) a marker on the open list
+void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list
+void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`
+/// (replay_mu, after each present) the frame ended: the GPU times read and reported, the draw log's frame's captures begun or ended
+void diag_present(int64_t number, int64_t logged);
 
 // Render target and depth views, in CPU-only descriptor heaps
 struct ViewHeap {
@@ -137,11 +164,15 @@ struct Target {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // (the views'; the resource is of its typeless family)
     bool depth = false, stencil = false;
     Ref<ID3D12Resource> res;
-    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t levels = 1;   // the resource's: the texture's, which views draw into one at a time (a mip chain made by draws)
+    // each level's state (all its layers'): a level drawn while the one before it is sampled, as a chain of mips is made
+    std::vector<D3D12_RESOURCE_STATES> level_states;
     D3D12_CPU_DESCRIPTOR_HANDLE view{};   // RTV or DSV of the whole first level
     uint64_t used = 0;                    // a use count: the newest at an address is the one a present takes
     bool drawn = false;                   // a draw or a shader's store wrote it (else it was only cleared: the CPU's writes into it are taken)
     bool uav = false;                     // made with unordered access (colour, one sample, a format with typed UAVs): a storage image
+    bool castable = false;                // (caps.relaxed_casting) also viewed as R32_UINT (R11G11B10F: and R9G9B9E5): target_for
+    bool e5 = false;                      // its texels are RGB9E5 bits a shader stored as integers (texture_uav): sampled as RGB9E5
     uint32_t upload_gen = 0;              // (the memory generation the CPU's writes were last taken at)
     std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
 };
@@ -152,12 +183,23 @@ struct Attachment {
     Target* t = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE view{};        // RTV or DSV
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;  // the view's
+    uint32_t level = 0;                        // the level it draws into
 };
 /// The view of a render target for an NVN view of it: another format of its family (an sRGB view of a UNORM target encodes what
-/// is drawn), or some of its layers; its own, the whole first level, for none. Each other view is made once
+/// is drawn), some of its layers, or another level; its own, the whole first level, for none. Each other view is made once
 Attachment target_view(Target* t, const nvn_view* v);
-void target_state(Target* t, D3D12_RESOURCE_STATES to);   // a transition barrier on the open list
+void target_state(Target* t, D3D12_RESOURCE_STATES to);   // transition barriers on the open list: all its levels
+/// The same for `count` of its levels from `first` (all their layers): the others keep theirs
+void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to);
+/// The levels a view of a texture of `levels` levels takes: its own range, within them, or all of them
+void view_levels(uint32_t levels, const nvn_view* v, uint32_t* first, uint32_t* count);
 size_t target_count();
+/// (replay_mu, at the present that ends the draw log's frame: RX_D3D12_DUMP_TARGETS) the frame's targets copied into readback
+/// buffers on the open list; what writes their files once the GPU is done (a retire's after). null: nothing to write
+std::function<void()> targets_dump(int64_t present);
+/// (replay_mu, after the draw log's frame's draw `number`: RX_D3D12_DUMP_AFTER) its colour targets copied out as it left them
+/// (each one's level drawn, all its layers), written with the frame's targets
+void dump_after(int64_t number, uint64_t key, const Attachment color[8]);
 uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a present or a shot copies; 0 others
 /// (replay_mu) An SRV at `at` of the texture a draw samples, in the shader's dimension: the render target at its address when there
 /// is one of its size and format family, else a texture of its own, uploaded from guest memory when new or written since. false:
@@ -252,6 +294,31 @@ void ub_read(uint64_t gpu, void* out, size_t n);
 /// in COMMON between command lists (a buffer's state decays there) and is promoted at its first use in one.
 /// RX_D3D12_NO_INPLACE=1: none
 ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail);
+/// (replay_mu) the game's pools in the page table's windows opened in place, those that came since the last call: the page table
+/// reaches them all
+void pools_open_all();
+/// (d3d_draw.cpp) guest memory's page table: its entries (null: there is none); a raw view of `bytes` of buf from `offset`, at a
+/// slot of its own, for entries to point into (its heap index; -1: none, the slots are used up or there is no table); views made
+uint64_t* page_table();
+int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes);
+int64_t page_views_used();
+/// (RX_D3D12_BLOCKS) the program whose shader counts the threads that start each block of its entry point (0: none); the pointer,
+/// as Mesa reads one, to the first word of the buffer it counts into (d3d_draw.cpp; 0: there is none); the blocks' label ids in
+/// their words' order, as d3d_shader.cpp patched them in (none yet: empty)
+uint64_t blocks_key();
+uint64_t blocks_base();
+std::vector<uint32_t> blocks_labels();
+constexpr uint32_t kBlocksCounted = 65536 - 128;   // (the blocks' words; after them, a word per wave width, 0-127)
+/// (RX_D3D12_PROBE) the values stored, kProbeThreads words each, kProbeUnset where a thread stored none; the pointer to the first,
+/// as Mesa reads one (0: no buffer); the probes as d3d_shader.cpp placed them, in their slots' order (kind 'u', 'i', 'f' or 'b';
+/// 0: not placed)
+constexpr uint32_t kProbeThreads = 16384, kProbesMax = 16, kProbeUnset = 0xDEADBEEFu;
+struct Probe {
+    uint32_t id;
+    char kind;
+};
+uint64_t probe_base();
+std::vector<Probe> blocks_probes();
 /// (any thread) whether guest memory [lo, hi) is in a pool opened in place: the host keeps such pages committed when the game frees
 /// them (MkwVkRenderer.guest_imported), as a heap over decommitted pages would fault the GPU
 bool inplace_covers(uint64_t lo, uint64_t hi);
@@ -278,6 +345,8 @@ uint64_t push_value();         // (replay_mu) the next fence value: one a submit
 // before value retired, then value counts as replayed
 void retire_add(uint64_t value, uint64_t gpu, std::function<void()> after);
 void force_parked();           // (replay_mu) a queue stopped at a wait goes on past it (a present, a long wait)
+/// (replay_mu, held by lk) a present: the queues stopped at a wait go on, held for first (RX_D3D12_HOLD_MS), then forced
+void present_hold(std::unique_lock<std::mutex>& lk);
 void present_anchor();         // (replay_mu) the counters' timestamps are scaled from this present on
 int64_t draws_skipped();
 int64_t draws_recorded();   // (draws seen in the op stream, drawn or not: frame_info)

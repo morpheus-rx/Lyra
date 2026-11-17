@@ -870,23 +870,420 @@ bool still_valid(const State& s, const Program& p) {
     return true;
 }
 
+/// Whether the SPIR-V has an atomic instruction on a storage buffer: through a pointer of the StorageBuffer or
+/// PhysicalStorageBuffer class (not shared memory's, not an image's). d3d_draw.cpp storage_view runs such a dispatch's written
+/// storage buffers from GPU memory
+bool storage_atomics(const std::vector<uint32_t>& w) {
+    enum : uint32_t {
+        OpTypePointer = 32, OpFunctionParameter = 55, OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+        OpPtrAccessChain = 67, OpInBoundsPtrAccessChain = 70, OpCopyObject = 83, OpSelect = 169, OpPhi = 245,
+        OpAtomicStore = 228, OpAtomicXor = 242, OpAtomicFlagTestAndSet = 318, OpAtomicFlagClear = 319, OpAtomicFMinEXT = 5614,
+        OpAtomicFMaxEXT = 5615, OpAtomicFAddEXT = 6035, ScStorageBuffer = 12, ScPhysicalStorageBuffer = 5349,
+    };
+    std::unordered_set<uint32_t> types, pointers;   // (pointer types of those classes; the values of them)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) break;
+        const uint32_t* a = &w[i + 1];
+        switch (op) {
+        case OpTypePointer:
+            if (n >= 3 && (a[1] == ScStorageBuffer || a[1] == ScPhysicalStorageBuffer)) types.insert(a[0]);
+            break;
+        case OpFunctionParameter: case OpVariable: case OpAccessChain: case OpInBoundsAccessChain: case OpPtrAccessChain:
+        case OpInBoundsPtrAccessChain: case OpCopyObject: case OpSelect: case OpPhi:
+            if (n >= 3 && types.count(a[0])) pointers.insert(a[1]);
+            break;
+        default:
+            if ((op >= OpAtomicStore && op <= OpAtomicXor) || op == OpAtomicFlagTestAndSet || op == OpAtomicFlagClear ||
+                op == OpAtomicFMinEXT || op == OpAtomicFMaxEXT || op == OpAtomicFAddEXT) {
+                // (the pointer: a store's or a flag clear's first operand, else the one after the result's type and id)
+                const uint32_t at = op == OpAtomicStore || op == OpAtomicFlagClear ? 0 : 2;
+                if (n > at + 1 && pointers.count(a[at])) return true;
+            }
+        }
+        i += n;
+    }
+    return false;
+}
+
+std::mutex blocks_mu;
+std::vector<uint32_t> blocks_labels_now;   // (RX_D3D12_BLOCKS: the patched program's, blocks_labels)
+std::vector<Probe> blocks_probes_now;      // (RX_D3D12_PROBE: its probes, blocks_probes)
+
+/// RX_D3D12_BLOCKS: each block of the entry point's function adds 1 to its own word of a buffer as a thread starts it, through a
+/// pointer Mesa reads as its view (`base`, d3d_draw.cpp blocks_base: the k-th block's word at base + 4k, kBlocksCounted at most).
+/// The counting goes after the block's label, its phis and the function's variables. And each thread adds 1 to the word of its
+/// wave's width (SubgroupSize), kBlocksCounted + width: the widths the driver ran the program at. labels: the blocks' label ids,
+/// in their words' order.
+/// RX_D3D12_PROBE (probe_ids, kProbesMax at most): each of those 32-bit values (unsigned, signed, float or bool, as its bits; a
+/// bool as 0 or 1) is stored as it is made, at probes_at + 4 * (its slot * kProbeThreads + the thread's index), the index being
+/// the value index_id names (an unsigned one, made before them). probes: the slots, their ids and kinds (0: not placed: no such
+/// value, not 32-bit, or made before the index). False (why): a module this does not patch, left as it was
+bool blocks_patch(std::vector<uint32_t>& w, uint64_t base, uint64_t probes_at, uint32_t index_id,
+                  const std::vector<uint32_t>& probe_ids, std::vector<uint32_t>& labels, std::vector<Probe>& probes,
+                  std::string& why) {
+    enum : uint32_t {
+        OpLine = 8, OpMemoryModel = 14, OpEntryPoint = 15, OpCapability = 17, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22,
+        OpTypePointer = 32, OpConstant = 43, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62,
+        OpDecorate = 71, OpUConvert = 113, OpConvertUToPtr = 120, OpBitcast = 124, OpIAdd = 128, OpSelect = 169,
+        OpShiftLeftLogical = 196, OpAtomicIAdd = 234, OpPhi = 245, OpLabel = 248, OpNoLine = 317, CapGroupNonUniform = 61,
+        ScInput = 1, DecBuiltIn = 11, BuiltInSubgroupSize = 36, MaAligned = 2, AmPhysicalStorageBuffer64 = 5348,
+        ScPhysicalStorageBuffer = 5349,
+    };
+    if (w.size() < 5) return why = "no module", false;
+    uint32_t bound = w[3], t_uint = 0, t_ulong = 0, t_ptr = 0, t_in = 0, entry = 0, addressing = 0, width_var = 0;
+    size_t functions = 0, entry_at = 0, annotations = 0;   // (word indices: the first OpFunction, the OpEntryPoint, the first
+    bool group_cap = false;                                 // decoration or type, where a decoration may go)
+    std::unordered_map<uint32_t, char> kinds;   // (the 32-bit scalar types and bool: 'u', 'i', 'f', 'b')
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        const uint32_t* a = &w[i + 1];
+        if (op == OpCapability && n == 2 && a[0] == CapGroupNonUniform)
+            group_cap = true;
+        else if (op == OpMemoryModel && n >= 3)
+            addressing = a[0];
+        else if (op == OpEntryPoint && n >= 3 && !entry)
+            entry = a[1], entry_at = i;
+        else if (op == OpDecorate && n == 4 && a[1] == DecBuiltIn && a[2] == BuiltInSubgroupSize)
+            width_var = a[0];
+        else if (op == OpTypeBool && n == 2)
+            kinds[a[0]] = 'b';
+        else if (op == OpTypeFloat && n >= 3 && a[1] == 32)
+            kinds[a[0]] = 'f';
+        else if (op == OpTypeInt && n == 4 && a[1] == 32)
+            kinds[a[0]] = a[2] ? 'i' : 'u', t_uint = a[2] ? t_uint : a[0];
+        else if (op == OpTypeInt && n == 4 && a[1] == 64 && a[2] == 0)
+            t_ulong = a[0];
+        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScPhysicalStorageBuffer)
+            t_ptr = a[0];
+        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScInput)
+            t_in = a[0];
+        else if (op == OpFunction && !functions)
+            functions = i;
+        if (!annotations && (op == OpDecorate || (op >= 19 && op <= 39)))   // (a decoration, or a type: OpTypeVoid to OpTypePipe)
+            annotations = i;
+        i += n;
+    }
+    if (addressing != AmPhysicalStorageBuffer64) return why = "not PhysicalStorageBuffer64 addressing", false;
+    if (!t_uint || !t_ulong || !entry || !functions || !annotations)
+        return why = "no 32-bit or 64-bit unsigned integer type, or no entry point", false;
+    auto inst = [](std::vector<uint32_t>& v, uint32_t op, std::initializer_list<uint32_t> args) {
+        v.push_back(((uint32_t)args.size() + 1) << 16 | op);
+        v.insert(v.end(), args.begin(), args.end());
+    };
+    std::vector<uint32_t> decls, body, decorations;
+    if (!t_ptr) t_ptr = bound++, inst(decls, OpTypePointer, {t_ptr, ScPhysicalStorageBuffer, t_uint});
+    const uint32_t c_zero = bound++, c_one = bound++, c_two = bound++, c_widths = bound++;
+    inst(decls, OpConstant, {t_uint, c_zero, 0});
+    inst(decls, OpConstant, {t_uint, c_one, 1});   // (1: also the Device scope)
+    inst(decls, OpConstant, {t_uint, c_two, 2});
+    const uint64_t widths_at = base + 4 * (uint64_t)kBlocksCounted;
+    inst(decls, OpConstant, {t_ulong, c_widths, (uint32_t)widths_at, (uint32_t)(widths_at >> 32)});
+    const bool new_width_var = !width_var;
+    if (new_width_var) {   // (the SubgroupSize input, in the entry point's interface)
+        if (!t_in) t_in = bound++, inst(decls, OpTypePointer, {t_in, ScInput, t_uint});
+        width_var = bound++;
+        inst(decls, OpVariable, {t_in, width_var, ScInput});
+        inst(decorations, OpDecorate, {width_var, DecBuiltIn, BuiltInSubgroupSize});
+    }
+    probes.clear();
+    if (probes_at && index_id)
+        for (uint32_t id : probe_ids)
+            if (probes.size() < kProbesMax) probes.push_back({id, 0});
+    auto store_probe = [&](size_t slot) {
+        uint32_t v = probes[slot].id;
+        const char kind = probes[slot].kind;
+        if (kind == 'f' || kind == 'i') {
+            const uint32_t b = bound++;
+            inst(body, OpBitcast, {t_uint, b, v});
+            v = b;
+        } else if (kind == 'b') {
+            const uint32_t b = bound++;
+            inst(body, OpSelect, {t_uint, b, v, c_one, c_zero});
+            v = b;
+        }
+        const uint64_t at = probes_at + 4ull * slot * kProbeThreads;
+        const uint32_t c_at = bound++, t64 = bound++, off = bound++, addr = bound++, ptr = bound++;
+        inst(decls, OpConstant, {t_ulong, c_at, (uint32_t)at, (uint32_t)(at >> 32)});
+        inst(body, OpUConvert, {t_ulong, t64, index_id});
+        inst(body, OpShiftLeftLogical, {t_ulong, off, t64, c_two});
+        inst(body, OpIAdd, {t_ulong, addr, c_at, off});
+        inst(body, OpConvertUToPtr, {t_ptr, ptr, addr});
+        inst(body, OpStore, {ptr, v, MaAligned, 4});
+    };
+    labels.clear();
+    std::vector<size_t> after_phis;   // (probes the open block's phis make: stored after them)
+    bool in_entry = false, first_block = false, block_open = false, index_made = false;
+    uint32_t label = 0;
+    for (size_t i = functions; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        if (op == OpFunction) in_entry = n >= 3 && w[i + 2] == entry, first_block = in_entry;
+        if (in_entry && block_open && op != OpPhi && op != OpVariable && op != OpLine && op != OpNoLine) {
+            block_open = false;   // (the block's count, after its label, phis and variables)
+            const uint64_t at = base + 4 * labels.size();
+            const uint32_t c_at = bound++, ptr = bound++, old = bound++;
+            inst(decls, OpConstant, {t_ulong, c_at, (uint32_t)at, (uint32_t)(at >> 32)});
+            inst(body, OpConvertUToPtr, {t_ptr, ptr, c_at});
+            inst(body, OpAtomicIAdd, {t_uint, old, ptr, c_one, c_zero, c_one});
+            labels.push_back(label);
+            if (first_block) {   // (the wave's width: its word)
+                first_block = false;
+                const uint32_t v = bound++, v64 = bound++, off = bound++, addr = bound++, wptr = bound++, wold = bound++;
+                inst(body, OpLoad, {t_uint, v, width_var});
+                inst(body, OpUConvert, {t_ulong, v64, v});
+                inst(body, OpShiftLeftLogical, {t_ulong, off, v64, c_two});
+                inst(body, OpIAdd, {t_ulong, addr, c_widths, off});
+                inst(body, OpConvertUToPtr, {t_ptr, wptr, addr});
+                inst(body, OpAtomicIAdd, {t_uint, wold, wptr, c_one, c_zero, c_one});
+            }
+            for (size_t k : after_phis) store_probe(k);
+            after_phis.clear();
+        }
+        body.insert(body.end(), w.begin() + i, w.begin() + i + n);
+        const uint32_t* a = &w[i + 1];
+        i += n;
+        if (op == OpFunctionEnd) in_entry = false;
+        if (!in_entry) continue;
+        if (op == OpLabel) {
+            if (labels.size() >= kBlocksCounted) return why = "more blocks than the buffer counts", false;
+            label = a[0], block_open = true;
+            continue;
+        }
+        if (n < 3) continue;
+        const auto kind = kinds.find(a[0]);   // (a value of a probed kind: its result type, then its id)
+        if (kind == kinds.end()) continue;
+        if (a[1] == index_id) index_made = kind->second == 'u';
+        for (size_t k = 0; k < probes.size(); k++) {
+            if (probes[k].id != a[1] || probes[k].kind || !index_made) continue;
+            probes[k].kind = kind->second;
+            if (op == OpPhi)
+                after_phis.push_back(k);
+            else
+                store_probe(k);
+        }
+    }
+    if (labels.empty()) return why = "no blocks in the entry point", false;
+    std::vector<uint32_t> out(w.begin(), w.begin() + 5);
+    if (!group_cap) inst(out, OpCapability, {CapGroupNonUniform});
+    for (size_t i = 5; i < functions;) {
+        const uint32_t n = w[i] >> 16;
+        if (i == annotations) out.insert(out.end(), decorations.begin(), decorations.end());
+        if (i == entry_at && new_width_var) {   // (the interface lists the new input)
+            out.push_back((n + 1) << 16 | OpEntryPoint);
+            out.insert(out.end(), w.begin() + i + 1, w.begin() + i + n);
+            out.push_back(width_var);
+        } else {
+            out.insert(out.end(), w.begin() + i, w.begin() + i + n);
+        }
+        i += n;
+    }
+    out.insert(out.end(), decls.begin(), decls.end());
+    out.insert(out.end(), body.begin(), body.end());
+    out[3] = bound;
+    w = std::move(out);
+    return true;
+}
+
+/// RX_D3D12_BLOCKS_NAN (with RX_D3D12_BLOCKS): a fragment stage's NaN finder. Each instruction of the entry point that makes a
+/// 32-bit float (or a vector of them) is followed by a check: the first one in the thread's path to make a NaN or an infinity
+/// has its slot kept in a function variable, and at each return the thread adds 1 to that slot's word (base + 4 * slot), the
+/// word after the last slot for a thread that made none. labels: the instructions' result ids by slot, then 0 (none). False
+/// (why): a module this does not patch, left as it was
+bool nan_patch(std::vector<uint32_t>& w, uint64_t base, std::vector<uint32_t>& labels, std::string& why) {
+    enum : uint32_t {
+        OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpConstant = 43,
+        OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpEntryPoint = 15, OpMemoryModel = 14,
+        OpCompositeExtract = 81, OpUConvert = 113, OpConvertUToPtr = 120, OpIAdd = 128, OpIsNan = 156, OpIsInf = 157,
+        OpLogicalOr = 166, OpLogicalAnd = 167, OpSelect = 169, OpIEqual = 170, OpShiftLeftLogical = 196, OpAtomicIAdd = 234,
+        OpPhi = 245, OpLabel = 248, OpReturn = 253, OpReturnValue = 254, OpLine = 8, OpNoLine = 317,
+        ScFunction = 7, ScPhysicalStorageBuffer = 5349, AmPhysicalStorageBuffer64 = 5348, MaAligned = 2,
+    };
+    if (w.size() < 5) return why = "no module", false;
+    uint32_t bound = w[3], t_uint = 0, t_ulong = 0, t_bool = 0, t_float = 0, t_ptr = 0, t_fn = 0, entry = 0, addressing = 0;
+    std::unordered_map<uint32_t, uint32_t> fvec;   // (float vector types: their sizes)
+    size_t functions = 0;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        const uint32_t* a = &w[i + 1];
+        if (op == OpMemoryModel && n >= 3) addressing = a[0];
+        else if (op == OpEntryPoint && n >= 3 && !entry) entry = a[1];
+        else if (op == OpTypeBool && n == 2) t_bool = a[0];
+        else if (op == OpTypeFloat && n >= 3 && a[1] == 32) t_float = a[0];
+        else if (op == OpTypeInt && n == 4 && a[1] == 32 && a[2] == 0) t_uint = a[0];
+        else if (op == OpTypeInt && n == 4 && a[1] == 64 && a[2] == 0) t_ulong = a[0];
+        else if (op == OpTypeVector && n == 4 && t_float && a[1] == t_float) fvec[a[0]] = a[2];
+        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScPhysicalStorageBuffer) t_ptr = a[0];
+        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScFunction) t_fn = a[0];
+        else if (op == OpFunction && !functions) functions = i;
+        i += n;
+    }
+    if (addressing != AmPhysicalStorageBuffer64) return why = "not PhysicalStorageBuffer64 addressing", false;
+    if (!t_uint || !t_ulong || !t_float || !entry || !functions) return why = "no 32-bit float or unsigned type, or no entry", false;
+    auto inst = [](std::vector<uint32_t>& v, uint32_t op, std::initializer_list<uint32_t> args) {
+        v.push_back(((uint32_t)args.size() + 1) << 16 | op);
+        v.insert(v.end(), args.begin(), args.end());
+    };
+    std::vector<uint32_t> decls, body;
+    if (!t_bool) t_bool = bound++, inst(decls, OpTypeBool, {t_bool});
+    if (!t_ptr) t_ptr = bound++, inst(decls, 32, {t_ptr, ScPhysicalStorageBuffer, t_uint});
+    if (!t_fn) t_fn = bound++, inst(decls, 32, {t_fn, ScFunction, t_uint});
+    const uint32_t c_zero = bound++, c_one = bound++, c_two = bound++, c_unset = bound++, c_base = bound++;
+    inst(decls, OpConstant, {t_uint, c_zero, 0});
+    inst(decls, OpConstant, {t_uint, c_one, 1});
+    inst(decls, OpConstant, {t_uint, c_two, 2});
+    inst(decls, OpConstant, {t_uint, c_unset, 0xFFFFFFFFu});
+    inst(decls, OpConstant, {t_ulong, c_base, (uint32_t)base, (uint32_t)(base >> 32)});
+    const uint32_t first = bound++, c_none = bound++;
+    labels.clear();
+    auto check = [&](uint32_t type, uint32_t value) {   // (the value's slot kept if it is the thread's first bad one)
+        if (labels.size() + 1 >= kBlocksCounted) return;
+        uint32_t bad = 0;
+        const uint32_t comps = type == t_float ? 1 : fvec[type];
+        for (uint32_t c = 0; c < comps; c++) {
+            uint32_t v = value;
+            if (type != t_float) v = bound++, inst(body, OpCompositeExtract, {t_float, v, value, c});
+            const uint32_t isnan = bound++, isinf = bound++, either = bound++;
+            inst(body, OpIsNan, {t_bool, isnan, v});
+            inst(body, OpIsInf, {t_bool, isinf, v});
+            inst(body, OpLogicalOr, {t_bool, either, isnan, isinf});
+            if (bad) {
+                const uint32_t b = bound++;
+                inst(body, OpLogicalOr, {t_bool, b, bad, either});
+                bad = b;
+            } else {
+                bad = either;
+            }
+        }
+        const uint32_t c_slot = bound++, cur = bound++, unset = bound++, take = bound++, now = bound++;
+        inst(decls, OpConstant, {t_uint, c_slot, (uint32_t)labels.size()});
+        labels.push_back(value);
+        inst(body, OpLoad, {t_uint, cur, first});
+        inst(body, OpIEqual, {t_bool, unset, cur, c_unset});
+        inst(body, OpLogicalAnd, {t_bool, take, bad, unset});
+        inst(body, OpSelect, {t_uint, now, take, c_slot, cur});
+        inst(body, OpStore, {first, now});
+    };
+    std::vector<std::pair<uint32_t, uint32_t>> after_phis;
+    bool in_entry = false, first_block = false, block_open = false;
+    for (size_t i = functions; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        const uint32_t* a = &w[i + 1];
+        if (op == OpFunction) in_entry = n >= 3 && w[i + 2] == entry, first_block = in_entry;
+        if (in_entry && block_open && op != OpPhi && op != OpLine && op != OpNoLine && !(first_block && op == OpVariable)) {
+            block_open = false;
+            if (first_block) {   // (the variable: the first block's, before its first other instruction; set to none)
+                first_block = false;
+                inst(body, OpVariable, {t_fn, first, ScFunction, c_unset});
+            }
+            for (const auto& [t, v] : after_phis) check(t, v);
+            after_phis.clear();
+        }
+        if (in_entry && (op == OpReturn || op == OpReturnValue)) {   // (the thread's slot counted; c_none made at the end)
+            const uint32_t f = bound++, none = bound++, slot = bound++, s64 = bound++, off = bound++, addr = bound++,
+                           ptr = bound++, old = bound++;
+            inst(body, OpLoad, {t_uint, f, first});
+            inst(body, OpIEqual, {t_bool, none, f, c_unset});
+            inst(body, OpSelect, {t_uint, slot, none, c_none, f});
+            inst(body, OpUConvert, {t_ulong, s64, slot});
+            inst(body, OpShiftLeftLogical, {t_ulong, off, s64, c_two});
+            inst(body, OpIAdd, {t_ulong, addr, c_base, off});
+            inst(body, OpConvertUToPtr, {t_ptr, ptr, addr});
+            inst(body, OpAtomicIAdd, {t_uint, old, ptr, c_one, c_zero, c_one});
+        }
+        body.insert(body.end(), w.begin() + i, w.begin() + i + n);
+        i += n;
+        if (op == OpFunctionEnd) in_entry = false;
+        if (!in_entry) continue;
+        if (op == OpLabel) {
+            block_open = true;
+            continue;
+        }
+        if (n < 3 || !(a[0] == t_float || fvec.count(a[0]))) continue;
+        if (op == OpPhi) after_phis.push_back({a[0], a[1]});
+        else if (op != OpVariable) check(a[0], a[1]);
+    }
+    if (labels.empty()) return why = "no float values in the entry point", false;
+    labels.push_back(0);   // (the none slot)
+    inst(decls, OpConstant, {t_uint, c_none, (uint32_t)labels.size() - 1});
+    std::vector<uint32_t> out(w.begin(), w.begin() + functions);
+    out.insert(out.end(), decls.begin(), decls.end());
+    out.insert(out.end(), body.begin(), body.end());
+    out[3] = bound;
+    w = std::move(out);
+    (void)MaAligned;
+    return true;
+}
+
 /// One stage's SPIR-V to a Stage: registers, DXIL
+thread_local uint64_t dump_key;   // (RX_D3D12_DUMP_SPV: the key of the program being translated, the draw log's "key")
+
 bool finish_stage(std::vector<uint32_t> spirv, dxil_spirv_shader_stage stage, const Shader::Info& info, Stage& st, std::string& why) {
     Rebound rb;
     if (!rebind(spirv, rb, why)) return false;
     std::memcpy(st.count, rb.count, sizeof st.count);
     registers_of(info, rb, st);
+    st.storage_atomics = storage_atomics(spirv);
     if (const char* dir = getenv("RX_D3D12_DUMP_SPV")) {   // (RX_D3D12_DUMP_SPV=<folder>: each stage's SPIR-V, registers given)
         char path[600];
-        snprintf(path, sizeof path, "%s/%016llx_%d.spv", dir, (unsigned long long)hash_bytes(spirv.data(), spirv.size() * 4),
-                 (int)stage);
+        snprintf(path, sizeof path, "%s/%016llx_%d_%016llx.spv", dir, (unsigned long long)dump_key, (int)stage,
+                 (unsigned long long)hash_bytes(spirv.data(), spirv.size() * 4));
         if (FILE* f = fopen(path, "wb")) fwrite(spirv.data(), 4, spirv.size(), f), fclose(f);
     }
-    return to_dxil(spirv, stage, st, why);
+    if (const uint64_t base = blocks_base(); base && dump_key == blocks_key()) {   // (RX_D3D12_BLOCKS; after the dump: it is the
+        std::vector<uint32_t> labels;                                              // shader as it was)
+        std::vector<Probe> probes;
+        std::string not_why;
+        uint32_t index_id = 0;   // (RX_D3D12_PROBE=<index id>:<id>,<id>,...)
+        std::vector<uint32_t> ids;
+        if (const char* e = getenv("RX_D3D12_PROBE"); e && probe_base()) {
+            char* end = nullptr;
+            index_id = (uint32_t)strtoul(e, &end, 10);
+            while (end && (*end == ':' || *end == ',')) {
+                const char* q = end + 1;
+                const uint32_t id = (uint32_t)strtoul(q, &end, 10);
+                if (end == q) break;
+                ids.push_back(id);
+            }
+        }
+        // (RX_D3D12_BLOCKS_NAN=1: the fragment stage's NaN finder instead, and no other stage patched)
+        static const bool nan_find = env_on("RX_D3D12_BLOCKS_NAN");
+        if (nan_find && stage != DXIL_SPIRV_SHADER_FRAGMENT) {
+        } else if (nan_find ? nan_patch(spirv, base, labels, not_why)
+                            : blocks_patch(spirv, base, probe_base(), index_id, ids, labels, probes, not_why)) {
+            std::string placed;
+            for (const Probe& pr : probes) {
+                char t[40];
+                snprintf(t, sizeof t, " %u (%s)", pr.id, pr.kind == 'u' ? "unsigned" : pr.kind == 'i' ? "signed" :
+                         pr.kind == 'f' ? "float" : pr.kind == 'b' ? "bool" : "not placed");
+                placed += t;
+            }
+            logf("d3d12: shaders: RX_D3D12_BLOCKS: program %016llx's stage %d counts the threads that start each of its %zu blocks%s%s",
+                 (unsigned long long)dump_key, (int)stage, labels.size(), probes.empty() ? "" : "; probes:", placed.c_str());
+            std::lock_guard<std::mutex> g(blocks_mu);
+            blocks_labels_now = std::move(labels);
+            blocks_probes_now = std::move(probes);
+        } else {
+            logf("d3d12: shaders: RX_D3D12_BLOCKS: program %016llx's stage %d is not counted: %s", (unsigned long long)dump_key,
+                 (int)stage, not_why.c_str());
+        }
+    }
+    if (!to_dxil(spirv, stage, st, why)) return false;
+    if (const char* dir = getenv("RX_D3D12_DUMP_DXIL")) {   // (RX_D3D12_DUMP_DXIL=<folder>: the DXIL, named as its SPIR-V's dump)
+        char path[600];
+        snprintf(path, sizeof path, "%s/%016llx_%d_%016llx.dxil", dir, (unsigned long long)dump_key, (int)stage,
+                 (unsigned long long)hash_bytes(spirv.data(), spirv.size() * 4));
+        if (FILE* f = fopen(path, "wb")) fwrite(st.dxil.data(), 1, st.dxil.size(), f), fclose(f);
+    }
+    return true;
 }
 
 void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc, const Code* csc, const uint8_t color_types[8]) {
     const auto t0 = std::chrono::steady_clock::now();
+    dump_key = p.key;
     translator_init();
     std::string why;
     try {
@@ -1032,6 +1429,7 @@ constexpr u32 kMeshLayout = static_cast<u32>(Shader::Backend::SPIRV::MeshFallbac
 /// leaves a vertex stage's (D3D12 links the two by their registers)
 void translate_mesh_into(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const Code* fsc,
                          const uint8_t color_types[8]) {
+    dump_key = p.key;
     const auto t0 = std::chrono::steady_clock::now();
     translator_init();
     using Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY;
@@ -1323,6 +1721,16 @@ void program_released(const nvn_prog* p) {
 void shader_stats(int64_t* translated, int64_t* failed) {
     if (translated) *translated = st_translated.load();
     if (failed) *failed = st_failed.load();
+}
+
+std::vector<uint32_t> blocks_labels() {
+    std::lock_guard<std::mutex> g(blocks_mu);
+    return blocks_labels_now;
+}
+
+std::vector<Probe> blocks_probes() {
+    std::lock_guard<std::mutex> g(blocks_mu);
+    return blocks_probes_now;
 }
 
 }  // namespace d3d

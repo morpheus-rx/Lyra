@@ -14,6 +14,7 @@
 //  - The CPU's texel copies (ReadTexels, WriteTexels), which read and write the texture's storage in guest memory as the Vulkan
 //    back end does (gpu/vk/vk_texture.cpp texture_read_texels).
 #include "d3d_internal.h"
+#include "d3d_draw.h"
 
 #include <span>
 
@@ -22,8 +23,11 @@
 #include "video_core/textures/decoders.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace d3d {
 
@@ -305,6 +309,12 @@ DXGI_FORMAT uav_format(DXGI_FORMAT f) {
     }
 }
 
+/// Whether a render target of that family is made castable to R32_UINT (and an R11G11B10F one to R9G9B9E5_SHAREDEXP too) when it
+/// takes storage and the device casts: target_for
+bool castable_family(DXGI_FORMAT fam) {
+    return fam == DXGI_FORMAT_R11G11B10_FLOAT || fam == DXGI_FORMAT_R8G8B8A8_TYPELESS;
+}
+
 /// The unsigned integer format of a family (what an integer shader's image of a UNORM or float texture is viewed as)
 DXGI_FORMAT integer_of(DXGI_FORMAT fam) {
     switch (fam) {
@@ -393,10 +403,77 @@ uint32_t res_layers(const D3D12_RESOURCE_DESC& rd) {
 
 }  // namespace
 
+// RX_D3D12_DUMP_TARGETS=<folder>: the render targets and storage images the draw log's frame used (drawn into, cleared,
+// sampled, stored to or copied), each one's first level as the frame left it, written to the folder as DDS files
+// (<present>_<address>_<width>x<height>x<layers>_<DXGI format>.dds) once the GPU is done: what each pass made, to look at
+// offline. Multisampled ones and those over 64 MB are left out, and 1 GB in all
+namespace {
+std::unordered_set<const Target*> dump_set;   // (replay_mu) the frame's targets
+const char* dump_dir() {
+    static const char* dir = [] {
+        const char* e = getenv("RX_D3D12_DUMP_TARGETS");
+        return e && *e ? e : nullptr;
+    }();
+    return dir;
+}
+void dump_note(const Target* t) {
+    if (dump_dir() && draw_log_on()) dump_set.insert(t);
+}
+}  // namespace
+
 size_t target_count() { return n_targets; }
 
+void view_levels(uint32_t levels, const nvn_view* v, uint32_t* first, uint32_t* count) {
+    levels = std::max(1u, levels);
+    *first = std::min<uint32_t>(v && v->set_levels ? v->base_level : 0, levels - 1);
+    *count = std::clamp<uint32_t>(v && v->set_levels && v->nlevels ? v->nlevels : levels - *first, 1, levels - *first);
+}
+
+void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to) {
+    if (!t || !t->res || t->level_states.empty()) return;
+    dump_note(t);   // (RX_D3D12_DUMP_TARGETS)
+    std::vector<D3D12_RESOURCE_STATES>& st = t->level_states;
+    const uint32_t n = (uint32_t)st.size();
+    first = std::min(first, n - 1);
+    count = std::min(count, n - first);
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!c) return;
+    // (all its levels asked while they agree: one barrier for the whole resource)
+    if (first == 0 && count == n && std::all_of(st.begin(), st.end(), [&](D3D12_RESOURCE_STATES s) { return s == st[0]; })) {
+        if (st[0] != to) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = t->res.get();
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = st[0];
+            b.Transition.StateAfter = to;
+            c->ResourceBarrier(1, &b);
+        }
+        std::fill(st.begin(), st.end(), to);
+        return;
+    }
+    // (else each subresource of those levels: every layer, and a depth-stencil format's stencil plane too)
+    const uint32_t layers = res_layers(desc_of(t->res.get())), planes = t->stencil ? 2 : 1;
+    std::vector<D3D12_RESOURCE_BARRIER> bs;
+    for (uint32_t m = first; m < first + count; m++) {
+        if (st[m] == to) continue;
+        for (uint32_t p = 0; p < planes; p++)
+            for (uint32_t a = 0; a < layers; a++) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition.pResource = t->res.get();
+                b.Transition.Subresource = m + a * n + p * n * layers;   // (D3D12CalcSubresource)
+                b.Transition.StateBefore = st[m];
+                b.Transition.StateAfter = to;
+                bs.push_back(b);
+            }
+        st[m] = to;
+    }
+    if (!bs.empty()) c->ResourceBarrier((UINT)bs.size(), bs.data());
+}
+
 void target_state(Target* t, D3D12_RESOURCE_STATES to) {
-    if (t) transition(t->res.get(), t->state, to);
+    target_level_state(t, 0, ~0u, to);
 }
 
 Target* target_for(const nvn_tex* t) {
@@ -433,9 +510,14 @@ Target* target_for(const nvn_tex* t) {
     rd.Height = t->d.height;
     const bool array = array_target(target);
     rd.DepthOrArraySize = (UINT16)target_slices(t->d);
-    rd.MipLevels = 1;   // (the first level: what clears, draws and presents use)
-    rd.Format = family(format);
     const UINT samples = (UINT)std::max(t->d.samples, 1);
+    // (the texture's levels: clears, draws and presents take the first, views of the others draw a chain of mips into them, as the
+    // ambient light's cube maps and the bloom's chain are made)
+    uint32_t full = 1;
+    for (uint32_t m = std::max({t->d.width, t->d.height, volume ? t->d.depth : 1u}); m > 1; m >>= 1) full++;
+    x->levels = samples > 1 ? 1 : std::clamp<uint32_t>(t->d.levels, 1, full);
+    rd.MipLevels = (UINT16)x->levels;
+    rd.Format = family(format);
     rd.SampleDesc.Count = samples;
     rd.Flags = depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     // (colour of one sample in a format with typed UAVs: a storage image too, which any compute pass may write; the Vulkan back
@@ -445,17 +527,48 @@ Target* target_for(const nvn_tex* t) {
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_CLEAR_VALUE cv{};
     cv.Format = format;
-    x->state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    HRESULT hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, x->state, &cv, IID_PPV_ARGS(x->res.put()));
+    const D3D12_RESOURCE_STATES initial = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    // (an R11G11B10F or RGBA8 one that takes storage, with relaxed format casting: also viewed as R32_UINT, and the R11G11B10F one
+    // as R9G9B9E5_SHAREDEXP. The pass before OoT's gameplay upscaler stores its input over the scene's target as RGB9E5 integers,
+    // which the upscaler samples as RGB9E5, and the pass before it packs integers into an RGBA8 image: without these views both
+    // stores were left out, and the upscale stand-in read the scene as if it were that encoded input, squared it, and the frame
+    // came out a fifth as bright. The Vulkan back end's images are mutable to the formats of their size class:
+    // gpu/vk/vk_texture.cpp. Made in the COMMON layout: the only one legacy barriers take a texture from (the debug layer's 1350),
+    // then to RENDER_TARGET for its first clear)
+    HRESULT hr = E_FAIL;
+    if (dev.caps.relaxed_casting && samples == 1 && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && castable_family(rd.Format)) {
+        // (a list names every format the resource is viewed in, its own family's too: the debug layer refuses any other view)
+        static const DXGI_FORMAT r11[] = {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+        static const DXGI_FORMAT rgba8[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UINT,
+                                            DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R8G8B8A8_SINT,   DXGI_FORMAT_R32_UINT};
+        const bool is_r11 = rd.Format == DXGI_FORMAT_R11G11B10_FLOAT;
+        const DXGI_FORMAT* casts = is_r11 ? r11 : rgba8;
+        const UINT32 ncasts = is_r11 ? (UINT32)std::size(r11) : (UINT32)std::size(rgba8);
+        D3D12_RESOURCE_DESC1 rd1{};
+        rd1.Dimension = rd.Dimension, rd1.Alignment = rd.Alignment, rd1.Width = rd.Width, rd1.Height = rd.Height;
+        rd1.DepthOrArraySize = rd.DepthOrArraySize, rd1.MipLevels = rd.MipLevels, rd1.Format = rd.Format;
+        rd1.SampleDesc = rd.SampleDesc, rd1.Layout = rd.Layout, rd1.Flags = rd.Flags;
+        hr = dev.dev10->CreateCommittedResource3(&hp, D3D12_HEAP_FLAG_NONE, &rd1, D3D12_BARRIER_LAYOUT_COMMON, &cv, nullptr,
+                                                 ncasts, casts, IID_PPV_ARGS(x->res.put()));
+        x->castable = SUCCEEDED(hr);
+        static int logged;
+        if (FAILED(hr) && !dev.lost && logged++ < 4)   // (made as any other then)
+            logf("d3d12: a render target (DXGI %d, %ux%u) is not made castable (%#lx): no 32-bit integer stores into it", (int)format,
+                 t->d.width, t->d.height, (unsigned long)hr);
+    }
+    if (!x->castable) hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
     if (FAILED(hr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dev.lost) {   // (refused with it: without)
         static int logged;
         if (logged++ < 8)
             logf("d3d12: a render target (DXGI %d, %ux%u) is not made with unordered access (%#lx): no storage image of it", (int)format,
                  t->d.width, t->d.height, (unsigned long)hr);
         rd.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, x->state, &cv, IID_PPV_ARGS(x->res.put()));
+        hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
     }
     if (!device_ok(hr, "CreateCommittedResource (a render target)")) return nullptr;
+    name_object(x->res.get(), "target %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, t->d.width, t->d.height, t->d.depth,
+                (unsigned)t->d.format);
+    x->level_states.assign(x->levels, x->castable ? D3D12_RESOURCE_STATE_COMMON : initial);
     x->uav = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     ID3D12GraphicsCommandList* c = cmd();
     if (depth) {
@@ -483,6 +596,7 @@ Target* target_for(const nvn_tex* t) {
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         dev.dev->CreateRenderTargetView(x->res.get(), &rv, x->view);
         const float zero[4] = {0, 0, 0, 0};
+        if (c && x->castable) target_state(x.get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (c) c->ClearRenderTargetView(x->view, zero, 0, nullptr);
     }
     x->used = ++use_count;
@@ -501,10 +615,11 @@ Attachment target_view(Target* t, const nvn_view* v) {
     if (!t) return a;
     a.t = t, a.view = t->view, a.format = t->format;
     if (!v) return a;
-    if (v->set_levels && v->base_level > 0) {   // (a target holds its first level only)
+    const uint32_t level = v->set_levels ? v->base_level : 0;   // (the view's first level: the one drawn into)
+    if (level >= t->levels) {
         static int logged;
         if (logged++ < 8)
-            logf("d3d12: a view of level %u of a render target (%ux%u): what is drawn into it is left out", v->base_level,
+            logf("d3d12: a view of level %u of a render target of %u (%ux%u): what is drawn into it is left out", level, t->levels,
                  t->d.width, t->d.height);
         return Attachment{};
     }
@@ -520,14 +635,17 @@ Attachment target_view(Target* t, const nvn_view* v) {
                      (int)t->format, t->d.width, t->d.height, v->format, (int)vf);
         }
     }
-    const uint32_t layers = target_slices(t->d);
+    const bool volume = t->d.target == NVN_TEXTURE_TARGET_3D;
+    // (a 3D target's slices at that level: half as many a level down)
+    const uint32_t layers = volume ? std::max(1u, target_slices(t->d) >> level) : target_slices(t->d);
     uint32_t first = 0, count = layers;
     if (v->set_layers) {
         first = std::min<uint32_t>(v->min_layer, layers - 1);
         count = v->nlayers ? std::clamp<uint32_t>(v->nlayers, 1, layers - first) : layers - first;
     }
-    if (f == t->format && first == 0 && count == layers) return a;
-    const uint64_t key = (uint64_t)f | (uint64_t)first << 16 | (uint64_t)count << 32;
+    if (f == t->format && first == 0 && count == layers && level == 0) return a;
+    a.level = level;
+    const uint64_t key = (uint64_t)f | (uint64_t)first << 16 | (uint64_t)count << 32 | (uint64_t)level << 48;
     for (const auto& [k, h] : t->views)
         if (k == key) return a.view = h, a.format = f, a;
     D3D12_CPU_DESCRIPTOR_HANDLE h{};
@@ -545,9 +663,9 @@ Attachment target_view(Target* t, const nvn_view* v) {
             dv.Texture2DMSArray.ArraySize = count;
         else if (ms) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
         else if (array)
-            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.FirstArraySlice = first,
-            dv.Texture2DArray.ArraySize = count;
-        else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.MipSlice = level,
+            dv.Texture2DArray.FirstArraySlice = first, dv.Texture2DArray.ArraySize = count;
+        else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D, dv.Texture2D.MipSlice = level;
         dev.dev->CreateDepthStencilView(t->res.get(), &dv, h);
     } else {
         D3D12_RENDER_TARGET_VIEW_DESC rv{};
@@ -557,19 +675,20 @@ Attachment target_view(Target* t, const nvn_view* v) {
             rv.Texture2DMSArray.ArraySize = count;
         else if (ms) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
         else if (array)
-            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.FirstArraySlice = first,
-            rv.Texture2DArray.ArraySize = count;
-        else if (t->d.target == NVN_TEXTURE_TARGET_3D)
-            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.FirstWSlice = first, rv.Texture3D.WSize = count;
-        else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.MipSlice = level,
+            rv.Texture2DArray.FirstArraySlice = first, rv.Texture2DArray.ArraySize = count;
+        else if (volume)
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.MipSlice = level, rv.Texture3D.FirstWSlice = first,
+            rv.Texture3D.WSize = count;
+        else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, rv.Texture2D.MipSlice = level;
         dev.dev->CreateRenderTargetView(t->res.get(), &rv, h);
     }
     t->views.emplace_back(key, h);
     static const bool log_views = env_on("RX_D3D12_LOG_TEXTURES");
     static int logged;
     if (log_views && logged++ < 24)
-        logf("d3d12: render target view: DXGI %d of a DXGI %d target (%ux%u), layers %u+%u", (int)f, (int)t->format, t->d.width,
-             t->d.height, first, count);
+        logf("d3d12: render target view: DXGI %d of a DXGI %d target (%ux%u), level %u, layers %u+%u", (int)f, (int)t->format,
+             t->d.width, t->d.height, level, first, count);
     a.view = h, a.format = f;
     return a;
 }
@@ -770,7 +889,10 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     default: rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; break;
     }
     if (bpb <= 0) why = "no block size";
-    else if (f.depth) why = "a depth format (only drawn ones)";
+    // (a depth texture no draw made: D16 and D32F storage holds the texels as R16_UNORM and R32_FLOAT read them, uploaded as the
+    // Vulkan back end uploads them; the packed depth-stencil formats only as drawn)
+    else if (f.depth && f.view != DXGI_FORMAT_R16_UNORM && f.view != DXGI_FORMAT_R32_FLOAT)
+        why = "a packed depth-stencil format (only drawn ones)";
     else if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max({w, h, depth}) > 2048
                                                                 : w > 16384 || h > 16384 || layers > 2048)
         why = "larger than D3D12's textures";
@@ -813,6 +935,8 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
         st_refused++;
         return nullptr;
     }
+    name_object(x->res.get(), "texture %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, w, h, rd.DepthOrArraySize,
+                (unsigned)t->d.format);
     x->levels = levels;
     x->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : layers;
     st_textures++;
@@ -884,6 +1008,42 @@ bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view*
     return true;
 }
 
+/// Whether a big texture's storage (32 MB and more) is all zero, read where it is on a few threads, stopping at the first byte that
+/// is not; false when it is smaller, or not in guest memory in one piece (gpu/vk/vk_texture.cpp upload_all_zero)
+bool storage_all_zero(uint64_t gpu, uint64_t size) {
+    if (size < (32ull << 20)) return false;
+    uint64_t avail = 0;
+    const uint8_t* p = host->gpu_ptr(gpu, &avail);
+    if (!p || avail < size) return false;
+    const int64_t t0 = work_clock();
+    std::atomic<bool> found{false};
+    const unsigned n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+    const auto part = [&](unsigned k) {
+        const uint64_t lo = size * k / n & ~7ull, hi = k + 1 == n ? size : size * (k + 1) / n & ~7ull;
+        for (uint64_t at = lo; at < hi && !found.load(std::memory_order_relaxed); at += 65536) {
+            const uint64_t end = std::min(hi, at + 65536);
+            uint64_t acc = 0, i = at;
+            for (; i + 8 <= end; i += 8) {
+                uint64_t w;
+                std::memcpy(&w, p + i, 8);
+                acc |= w;
+            }
+            for (; i < end; i++) acc |= p[i];
+            if (acc) found.store(true, std::memory_order_relaxed);
+        }
+    };
+    std::vector<std::thread> th;
+    for (unsigned k = 1; k < n; k++) th.emplace_back(part, k);
+    part(0);
+    for (auto& t : th) t.join();
+    static int told;
+    if (told++ < 8)
+        logf("d3d12: a texture's storage of %llu MB is %s (checked in %.1f ms)", (unsigned long long)(size >> 20),
+             found.load() ? "not all zero: uploaded" : "all zero: not uploaded, a new resource holds zeros",
+             (double)(work_clock() - t0) / 1e6);
+    return !found.load();
+}
+
 /// A texture of its own brought up to date with guest memory: uploaded when new, when the CPU wrote its storage since, or when a
 /// virtual pool's pages under it were mapped elsewhere. false: the ring had no room
 bool tex_refresh(Tex* x) {
@@ -898,8 +1058,12 @@ bool tex_refresh(Tex* x) {
         if (vg != x->vmap_seen) x->vmap_seen = vg, stale = storage_mapping(x->gpu, x->L.size) != x->mapping;
     }
     if (!stale) return true;
-    transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (!upload_texels(x->res.get(), x->gpu, x->d, x->L, x->f, x->levels, x->layers)) return false;
+    // (a new one of all-zero storage: the committed resource is zero already. The 12288 x 12288 D16 shadow map's 288 MB, fresh
+    // and zero, are more than the upload ring holds)
+    if (x->uploaded || !storage_all_zero(x->gpu, x->L.size)) {
+        transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!upload_texels(x->res.get(), x->gpu, x->d, x->L, x->f, x->levels, x->layers)) return false;
+    }
     x->uploaded = true;
     x->upload_gen = x->checked_gen = gen;
     x->mapping = storage_mapping(x->gpu, x->L.size);
@@ -929,10 +1093,20 @@ void refused(const char* why, const nvn_tex* t, D3D12_SRV_DIMENSION dim) {
 
 bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
-    if (t->d.format == NVN_FORMAT_RGB9E5F) {   // (what a shader stored as RGB9E5 is kept as R11G11B10F: texture_uav)
+    if (t->d.format == NVN_FORMAT_RGB9E5F) {   // (what a shader stored as RGB9E5 is kept in an R11G11B10F target: texture_uav)
         nvn_tex kept = *t;
         kept.d.format = NVN_FORMAT_R11G11B10F;
-        if (target_sampled(&kept, family(DXGI_FORMAT_R11G11B10_FLOAT))) return texture_srv(&kept, v, dim, at);
+        if (Target* rt = target_sampled(&kept, family(DXGI_FORMAT_R11G11B10_FLOAT))) {
+            if (!rt->e5 || !rt->castable) return texture_srv(&kept, v, dim, at);   // (floats stored there: as R11G11B10F)
+            // (RGB9E5 bits a shader stored as integers: sampled as RGB9E5, through its castable view)
+            uint32_t level0, nlevels;
+            view_levels(rt->levels, v, &level0, &nlevels);
+            target_level_state(rt, level0, nlevels, kSampled);
+            if (make_srv(rt->res.get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping(t->d, v, sample_format(t->d.format)), v, dim, at))
+                return true;
+            refused("a render target there, as RGB9E5", t, dim);
+            return false;
+        }
     }
     const SampleFormat tf = sample_format(t->d.format);
     if (tf.view == DXGI_FORMAT_UNKNOWN) {
@@ -948,7 +1122,9 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
     const UINT map = mapping(t->d, v, vf);
     if (Target* rt = target_sampled(t, tf.res)) {
         target_refresh(rt, t, tf);
-        target_state(rt, kSampled);
+        uint32_t level0, nlevels;   // (only the levels it samples: another may be drawn into meanwhile, the next of a chain)
+        view_levels(rt->levels, v, &level0, &nlevels);
+        target_level_state(rt, level0, nlevels, kSampled);
         if (make_srv(rt->res.get(), vf.view, map, v, dim, at)) return true;
         refused("a render target there", t, dim);
         return false;
@@ -981,8 +1157,11 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     // (D3D12 has no RGB9E5 UAV: a storage image of it is kept as R11G11B10F, as the Vulkan back end keeps it in a B10G11R11 image
     // (gpu/vk/vk_draw.cpp upscale_stub): the gameplay upscale network's input, which the pass before it stores as RGB9E5 over the
     // scene's R11G11B10F target. What samples it as RGB9E5 then reads that, texture_srv)
+    // (one a shader stores integers to, its RGB9E5 bits packed: as R32_UINT through the R11G11B10F target's castable view, sampled
+    // back as RGB9E5 by texture_srv)
     nvn_tex kept;
-    if (t->d.format == NVN_FORMAT_RGB9E5F && u.as == DXGI_FORMAT_UNKNOWN) {
+    const bool e5_bits = t->d.format == NVN_FORMAT_RGB9E5F && (u.integer || u.as == DXGI_FORMAT_R32_UINT);
+    if (t->d.format == NVN_FORMAT_RGB9E5F && (u.as == DXGI_FORMAT_UNKNOWN || e5_bits)) {
         kept = *t;
         kept.d.format = NVN_FORMAT_R11G11B10F;
         t = &kept;
@@ -993,11 +1172,15 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     // (the shader's own format when it names one; else the view's, as integers when the shader reads integers)
     DXGI_FORMAT f = u.as != DXGI_FORMAT_UNKNOWN ? u.as : uav_format(vf.view);
     if (u.as == DXGI_FORMAT_UNKNOWN && u.integer && f != DXGI_FORMAT_UNKNOWN && !is_integer(f)) f = integer_of(tf.res);
+    if (e5_bits) f = DXGI_FORMAT_R32_UINT;
+    // (32-bit integers into a target of another format of 32 bits: through its castable R32_UINT view, target_for)
+    const bool cast_u32 = f == DXGI_FORMAT_R32_UINT && family(f) != tf.res && castable_family(tf.res);
     const uint32_t sup = uav_support(f);
     const uint32_t layer0 = v && v->set_layers ? v->min_layer : 0;
     const char* why = nullptr;
     if (tf.view == DXGI_FORMAT_UNKNOWN || tf.depth || tf.astc || tf.widen || tf.swap_rb) why = "its format";
-    else if (f == DXGI_FORMAT_UNKNOWN || family(f) != tf.res) why = "the shader's image format is not of its format's family";
+    else if (!cast_u32 && (f == DXGI_FORMAT_UNKNOWN || family(f) != tf.res))
+        why = "the shader's image format is not of its format's family";
     else if (!(sup & kUavView) || (u.written && !(sup & kUavStore)) || (u.read && !(sup & kUavLoad)))
         why = "no typed UAV of that format here";
     else if (u.dim != D3D12_UAV_DIMENSION_TEXTURE2D && u.dim != D3D12_UAV_DIMENSION_TEXTURE2DARRAY &&
@@ -1007,7 +1190,7 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
         why = "a 3D image of a texture that is not 3D, or the reverse";
     else if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D && layer0) why = "a 2D view of a later layer";
     else if (std::max(t->d.samples, 1) > 1) why = "multisampled";
-    else if (v && v->set_levels && v->base_level > 0) why = "a level past the first";
+    const uint32_t level = v && v->set_levels ? v->base_level : 0;   // (the view's first level: the one stored to)
     Target* x = nullptr;
     bool fresh = false;
     if (!why) {
@@ -1019,6 +1202,8 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
         }
         if (!x) why = "no render target of it";
         else if (!x->uav) why = "its render target has no unordered access";
+        else if (cast_u32 && !x->castable) why = "32-bit integers into another format, and its render target is not castable";
+        else if (level >= x->levels) why = "a level past its render target's";
     }
     if (why) {
         static int logged;
@@ -1037,21 +1222,24 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     } else {
         target_refresh(x, t, tf);
     }
-    target_state(x, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    if (u.written) x->drawn = true, x->used = ++use_count;
+    target_level_state(x, level, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);   // (its level only: a chain samples the one before)
+    if (u.written) x->drawn = true, x->used = ++use_count, x->e5 = e5_bits;
     const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
     const uint32_t layers = res_layers(rd);
     const uint32_t first = std::min(layer0, layers - 1);
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = f;
-    if (u.dim == D3D12_UAV_DIMENSION_TEXTURE3D) {   // (all its slices)
+    if (u.dim == D3D12_UAV_DIMENSION_TEXTURE3D) {   // (all its slices at that level)
         if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
-        d.Texture3D.WSize = rd.DepthOrArraySize;
+        d.Texture3D.MipSlice = level;
+        d.Texture3D.WSize = std::max(1u, (uint32_t)rd.DepthOrArraySize >> level);
     } else if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D) {   // (the first layer: as make_srv's 2D views)
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        d.Texture2D.MipSlice = level;
     } else {
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        d.Texture2DArray.MipSlice = level;
         d.Texture2DArray.FirstArraySlice = first;
         d.Texture2DArray.ArraySize =
             std::clamp<uint32_t>(v && v->set_layers && v->nlayers ? v->nlayers : layers - first, 1, layers - first);
@@ -1134,7 +1322,7 @@ struct Held {
     /// storage only from now on
     void written() {
         if (target) {
-            target->drawn = true, target->used = ++use_count;
+            target->drawn = true, target->used = ++use_count, target->e5 = false;
         } else if (tex) {
             tex->gpu_wrote = ++use_count;
             tex->upload_gen = tex->checked_gen = memory_generation();
@@ -1344,6 +1532,272 @@ void texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegi
             }
         }
     }
+}
+
+// ---------------------------------------------------------------- RX_D3D12_DUMP_TARGETS
+
+namespace {
+struct Dumped {
+    Ref<ID3D12Resource> rb;
+    std::string path;
+    D3D12_RESOURCE_DESC rd{};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fp;
+    std::vector<UINT> rows;
+    std::vector<UINT64> row_bytes;
+    UINT64 size = 0;
+};
+
+/// The format a dump's file names: a depth format's as a colour format of its bits (its first plane's)
+DXGI_FORMAT dump_format(DXGI_FORMAT view) {
+    switch (view) {
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    default: return view;
+    }
+}
+
+/// A DDS file (its DX10 header) of a dump's layers, their rows without the copy's padding
+bool write_dds(const Dumped& d, const uint8_t* base) {
+    const bool volume = d.rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    uint32_t h[1 + 31 + 5]{};
+    std::memcpy(&h[0], "DDS ", 4);
+    h[1] = 124;                                                 // (dwSize)
+    h[2] = 0x1 | 0x2 | 0x4 | 0x1000 | (volume ? 0x800000 : 0);  // (caps, height, width, pixel format, depth)
+    h[3] = d.rd.Height;
+    h[4] = (uint32_t)d.rd.Width;
+    h[5] = d.row_bytes.empty() ? 0 : (uint32_t)d.row_bytes[0];
+    h[6] = volume ? d.rd.DepthOrArraySize : 0;
+    h[7] = 1;                                                   // (one level)
+    h[19] = 32;                                                 // (the pixel format: a DX10 header follows)
+    h[20] = 0x4;
+    std::memcpy(&h[21], "DX10", 4);
+    h[27] = 0x1000 | (volume ? 0x8 : 0);
+    h[28] = volume ? 0x200000 : 0;
+    h[32] = (uint32_t)d.format;                                 // (DX10: format, dimension, flags, layers)
+    h[33] = volume ? 4 : 3;
+    h[35] = volume ? 1 : (uint32_t)d.fp.size();
+    FILE* f = _wfopen(widen(d.path.c_str()).c_str(), L"wb");
+    if (!f) return false;
+    fwrite(h, 1, sizeof h, f);
+    for (size_t a = 0; a < d.fp.size(); a++) {
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = d.fp[a];
+        for (UINT z = 0; z < fp.Footprint.Depth; z++)
+            for (UINT r = 0; r < d.rows[a]; r++)
+                fwrite(base + fp.Offset + ((UINT64)z * d.rows[a] + r) * fp.Footprint.RowPitch, 1, (size_t)d.row_bytes[a], f);
+    }
+    const bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+}  // namespace
+
+// RX_D3D12_DUMP_AFTER=<draw>[-<draw>[/<step>]] or <program key, 16 hex digits>,...: with RX_D3D12_DUMP_TARGETS, also the colour
+// targets of those draws of the logged frame (numbers as its log has them; a key: every draw of that program) as each left them,
+// <present>_after<draw>_c<i>_<address>_<width>x<height>x<layers>_<DXGI format>.dds: what a pass made of a target drawn into
+// again later, which the frame's end shows only as the last pass left it. 512 MB in all
+namespace {
+std::vector<std::unique_ptr<Dumped>> after_out;   // (replay_mu) copied, written with the frame's targets
+uint64_t after_total;
+
+struct AfterWanted {
+    std::vector<std::array<int64_t, 3>> ranges;   // (first, last, step)
+    std::vector<uint64_t> keys;
+};
+const AfterWanted& after_wanted() {
+    static const AfterWanted w = [] {
+        AfterWanted a;
+        const char* e = getenv("RX_D3D12_DUMP_AFTER");
+        for (const char* q = e ? e : ""; *q;) {
+            const char* end = q;
+            while (*end && *end != ',') end++;
+            const std::string item(q, end);
+            q = *end ? end + 1 : end;
+            if (item.size() == 16) {
+                a.keys.push_back(strtoull(item.c_str(), nullptr, 16));
+                continue;
+            }
+            const int64_t first = atoll(item.c_str());
+            const size_t dash = item.find('-'), slash = item.find('/');
+            const int64_t last = dash != std::string::npos ? atoll(item.c_str() + dash + 1) : first;
+            const int64_t step = slash != std::string::npos ? std::max<int64_t>(1, atoll(item.c_str() + slash + 1)) : 1;
+            if (!item.empty()) a.ranges.push_back({first, last, step});
+        }
+        return a;
+    }();
+    return w;
+}
+
+/// A readback buffer of `x`'s level `level`, all its layers (a volume's slices at that level), copied on the open list: null when
+/// it can't be (multisampled, too big, out of room)
+std::unique_ptr<Dumped> copy_level(Target* x, uint32_t level, uint64_t room) {
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!c || !x || !x->res) return nullptr;
+    auto dp = std::make_unique<Dumped>();
+    Dumped& d = *dp;
+    const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
+    level = std::min<uint32_t>(level, std::max<uint32_t>(1, rd.MipLevels) - 1);
+    const UINT layers = res_layers(rd);
+    d.fp.resize(layers), d.rows.resize(layers), d.row_bytes.resize(layers);
+    UINT64 at = 0;
+    bool ok = rd.SampleDesc.Count == 1;
+    for (UINT a = 0; ok && a < layers; a++) {
+        UINT64 bytes = 0;
+        dev.dev->GetCopyableFootprints(&rd, level + a * rd.MipLevels, 1, at, &d.fp[a], &d.rows[a], &d.row_bytes[a], &bytes);
+        ok = bytes != ~0ull;
+        at = (at + bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+    }
+    if (!ok || at > (64ull << 20) || at > room) return nullptr;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = at;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(d.rb.put())),
+                   "CreateCommittedResource (RX_D3D12_DUMP_AFTER)"))
+        return nullptr;
+    target_state(x, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (UINT a = 0; a < layers; a++) {
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = d.rb.get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = d.fp[a];
+        from.pResource = x->res.get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.SubresourceIndex = level + a * rd.MipLevels;
+        c->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    d.rd = rd;   // (the file's header: the level's size)
+    d.rd.Width = std::max<UINT64>(1, rd.Width >> level);
+    d.rd.Height = std::max<UINT>(1, rd.Height >> level);
+    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) d.rd.DepthOrArraySize = (UINT16)std::max(1, rd.DepthOrArraySize >> level);
+    d.format = dump_format(x->format);
+    d.size = at;
+    return dp;
+}
+}  // namespace
+
+void dump_after(int64_t number, uint64_t key, const Attachment color[8]) {
+    const AfterWanted& w = after_wanted();
+    if (!dump_dir() || (w.ranges.empty() && w.keys.empty())) return;
+    bool want = std::find(w.keys.begin(), w.keys.end(), key) != w.keys.end();
+    for (const auto& [first, last, step] : w.ranges)
+        want |= number >= first && number <= last && (number - first) % step == 0;
+    if (!want) return;
+    for (int i = 0; i < 8; i++) {
+        Target* x = color[i].t;
+        if (!x) continue;
+        std::unique_ptr<Dumped> d = copy_level(x, color[i].level, (512ull << 20) - std::min(after_total, 512ull << 20));
+        if (!d) {
+            static int told;
+            if (told++ < 8) logf("d3d12: RX_D3D12_DUMP_AFTER: draw %lld's c%d left out (too big, or out of room)", (long long)number, i);
+            continue;
+        }
+        char name[160];
+        snprintf(name, sizeof name, "after%05lld_c%d_%llx_%llux%ux%u_%d.dds", (long long)number, i, (unsigned long long)x->gpu,
+                 (unsigned long long)d->rd.Width, d->rd.Height, (unsigned)d->rd.DepthOrArraySize, (int)d->format);
+        d->path = name;
+        after_total += d->size;
+        after_out.push_back(std::move(d));
+    }
+}
+
+std::function<void()> targets_dump(int64_t present) {
+    const char* dir = dump_dir();
+    if (!dir || (dump_set.empty() && after_out.empty())) return nullptr;
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!c) return nullptr;
+    auto out = std::make_shared<std::vector<std::unique_ptr<Dumped>>>();
+    uint64_t total = 0, left = 0;
+    for (auto& [address, list] : targets)
+        for (auto& x : list) {
+            if (!dump_set.count(x.get()) || !x->res) continue;
+            auto dp = std::make_unique<Dumped>();
+            Dumped& d = *dp;
+            d.rd = desc_of(x->res.get());
+            const UINT layers = res_layers(d.rd);
+            d.fp.resize(layers), d.rows.resize(layers), d.row_bytes.resize(layers);
+            UINT64 at = 0;
+            bool ok = d.rd.SampleDesc.Count == 1;
+            for (UINT a = 0; ok && a < layers; a++) {   // (each layer's first level: subresources a level count apart)
+                UINT64 bytes = 0;
+                dev.dev->GetCopyableFootprints(&d.rd, a * d.rd.MipLevels, 1, at, &d.fp[a], &d.rows[a], &d.row_bytes[a], &bytes);
+                ok = bytes != ~0ull;
+                at = (at + bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+            }
+            if (!ok || at > (64ull << 20) || total + at > (1ull << 30)) {
+                left++;
+                continue;
+            }
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = at;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                            IID_PPV_ARGS(d.rb.put())),
+                           "CreateCommittedResource (RX_D3D12_DUMP_TARGETS)")) {
+                left++;
+                continue;
+            }
+            target_state(x.get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (UINT a = 0; a < layers; a++) {
+                D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+                to.pResource = d.rb.get();
+                to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                to.PlacedFootprint = d.fp[a];
+                from.pResource = x->res.get();
+                from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                from.SubresourceIndex = a * d.rd.MipLevels;
+                c->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            }
+            d.format = dump_format(x->format);
+            d.size = at;
+            char name[160];
+            snprintf(name, sizeof name, "/%lld_%llx_%llux%ux%u_%d.dds", (long long)present, (unsigned long long)x->gpu,
+                     (unsigned long long)d.rd.Width, d.rd.Height, (unsigned)d.rd.DepthOrArraySize, (int)d.format);
+            d.path = std::string(dir) + name;
+            total += at;
+            out->push_back(std::move(dp));
+        }
+    dump_set.clear();
+    logf("d3d12: RX_D3D12_DUMP_TARGETS: the frame's %zu targets are copied out (%llu MB), %llu left out", out->size(),
+         (unsigned long long)(total >> 20), (unsigned long long)left);
+    if (!after_out.empty())
+        logf("d3d12: RX_D3D12_DUMP_AFTER: %zu copies after its draws (%llu MB)", after_out.size(),
+             (unsigned long long)(after_total >> 20));
+    for (auto& d : after_out) {   // (RX_D3D12_DUMP_AFTER's, copied as their draws left them)
+        d->path = std::string(dir) + "/" + std::to_string(present) + "_" + d->path;
+        out->push_back(std::move(d));
+    }
+    after_out.clear(), after_total = 0;
+    return [out] {
+        std::thread([out] {
+            size_t written = 0;
+            for (const auto& dp : *out) {
+                const Dumped& d = *dp;
+                void* p = nullptr;
+                const D3D12_RANGE whole{0, (SIZE_T)d.size};
+                if (FAILED(d.rb->Map(0, &whole, &p)) || !p) continue;
+                written += write_dds(d, static_cast<const uint8_t*>(p)) ? 1 : 0;
+                const D3D12_RANGE none{0, 0};
+                d.rb->Unmap(0, &none);
+            }
+            logf("d3d12: RX_D3D12_DUMP_TARGETS: %zu of %zu files written", written, out->size());
+        }).detach();
+    };
 }
 
 }  // namespace d3d

@@ -40,6 +40,11 @@ bool draw_log_on();   // (RX_D3D12_LOG_DRAWS: the frame being logged is recorded
 /// (d3d_present.cpp, each present) RX_D3D12_LOG_DRAWS_BUSY=<draws>: the draw log takes the frame five presents after the first one
 /// that recorded that many draws
 void draw_log_present(int64_t number, int64_t frame_draws);
+/// The present the draw log's frame follows; -1 while there is none
+int64_t draw_log_frame();
+/// (d3d_present.cpp, the logged frame's present) what to log once the GPU ran the frame: its indirect mesh draws' arguments as
+/// the GPU left them in guest memory (null: none)
+std::function<void()> draw_log_after();
 /// (frame_info, the log) draws made, and those left out by why
 void draw_stats(int64_t* drawn, int64_t* no_program, int64_t* no_pipeline, int64_t* other);
 

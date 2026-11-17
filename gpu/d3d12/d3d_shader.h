@@ -36,6 +36,7 @@ struct Stage {
     uint16_t count[kClasses]{};   // registers used, by class: what its tables cover
     bool push = false;            // it reads the push block
     bool runtime_data = false;    // it reads Mesa's runtime data
+    bool storage_atomics = false; // it has atomics on storage buffers (Eden's float adds among them: compare-and-swap loops)
 };
 
 struct Program {

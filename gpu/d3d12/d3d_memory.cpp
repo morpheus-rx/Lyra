@@ -5,6 +5,8 @@
 // measured) come with the storage buffers.
 #include "d3d_internal.h"
 
+#include "../vk/page_table_census.h"   // (the page table's windows, as the shaders read it)
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -229,6 +231,32 @@ bool commit_reserved(uint8_t* p, uint64_t n) {
     return true;
 }
 
+/// The pool [lo, hi), opened as o, in guest memory's page table (d3d_draw.cpp page_table): each 4 KB page of it in the table's
+/// windows points into a raw view of o's buffer, one view per 512 MB of it (a raw view's reach: 2^27 words). A pool opened again
+/// larger takes its pages over; the old one's views stay as good, over the same memory
+void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {
+    uint64_t* t = page_table();
+    if (!t) return;
+    constexpr uint64_t kReach = 1ull << 29;
+    const uint64_t m0 = std::max(lo & ~0xFFFull, o.lo), m1 = std::min((hi + 0xFFF) & ~0xFFFull, o.hi);
+    for (uint64_t c = o.lo; c < o.hi; c += kReach) {
+        const uint64_t n = std::min(o.hi - c, kReach), c0 = std::max(c, m0), c1 = std::min(c + n, m1);
+        if (c0 >= c1 || mkwvk::page_table_outside(c0, c1) == c1 - c0) continue;
+        const int64_t h = page_view(o.buf.get(), c - o.lo, n);
+        if (h < 0) {
+            static bool told;
+            if (!told) told = true, logf("d3d12: the page table has no view left for pool %#llx: pointers into it read 0", (unsigned long long)lo);
+            return;
+        }
+        for (const mkwvk::PageWindow& w : mkwvk::kPageWindows) {
+            const uint64_t a0 = std::max(c0, w.base), a1 = std::min(c1, w.base + w.bytes);
+            if (a0 >= a1) continue;
+            const uint64_t first = w.first + ((a0 - w.base) >> 12), count = (a1 - a0 + 0xFFF) >> 12;
+            for (uint64_t i = 0; i < count; i++) t[first + i] = (uint64_t)h << 32 | (a0 - c + (i << 12));
+        }
+    }
+}
+
 /// The pool [lo, hi) opened (replay_mu held; null: it did not, and why is logged)
 Opened* open_pool(uint64_t lo, uint64_t hi) {
     if (!dev13_tried) {
@@ -271,6 +299,9 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
     }
     if (told++ < 32)
         logf("d3d12: pool %#llx (%.1f MB) opened in place in %.1f ms", (unsigned long long)lo, (double)(hi - lo) / 1048576.0, ms);
+    name_object(o->heap.get(), "guest pool %#llx-%#llx, opened in place", (unsigned long long)o->lo, (unsigned long long)o->hi);
+    name_object(o->buf.get(), "guest pool %#llx-%#llx", (unsigned long long)o->lo, (unsigned long long)o->hi);
+    pages_map(*o, lo, hi);
     std::unique_lock lk(opened_mu);
     Opened* raw = o.get();
     opened[lo] = raw;
@@ -303,6 +334,38 @@ ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) 
     *offset = gpu - o->lo;
     *avail = o->hi - gpu;
     return o->buf.get();
+}
+
+void pools_open_all() {
+    static const bool off = env_on("RX_D3D12_NO_INPLACE");
+    static uint32_t done = 0;
+    static bool once = false;
+    static int told = 0;
+    if (off || dev.lost) return;
+    const uint32_t g = host->maps_generation();
+    if (once && g == done) return;
+    once = true, done = g;
+    pools_refresh();
+    std::vector<Pool> all;
+    {
+        std::shared_lock lk(pools_mu);
+        all = pools;
+    }
+    int made = 0, refused = 0;
+    uint64_t bytes = 0;
+    for (const Pool& p : all) {
+        if (p.lo >= kVirtualBase || mkwvk::page_table_outside(p.lo, p.hi) == p.hi - p.lo) continue;
+        {
+            std::shared_lock lk(opened_mu);
+            if (const auto it = opened.find(p.lo); it != opened.end() && it->second->hi >= p.hi) continue;
+        }
+        if (const auto it = open_refused.find(p.lo); it != open_refused.end() && it->second == p.hi) continue;
+        if (open_pool(p.lo, p.hi)) made++, bytes += p.hi - p.lo;
+        else refused++;
+    }
+    if ((made || refused) && told++ < 16)
+        logf("d3d12: page table: %d pools opened in place for it (%.1f MB), %d refused; %lld views of them in all", made,
+             (double)bytes / 1048576.0, refused, (long long)page_views_used());
 }
 
 bool inplace_covers(uint64_t lo, uint64_t hi) {

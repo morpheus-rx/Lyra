@@ -1,13 +1,12 @@
-// (longshot) The Direct3D 12 back end's device: the adapter, the device, one direct queue and its timeline, the command lists,
-// the debug layer (RX_D3D12_DEBUG) and DRED's account of a removed device. docs/d3d12.md, sections 6 and 10.
+// (longshot) The Direct3D 12 back end's device: the adapter, the device, one direct queue and its timeline, the command lists.
+// docs/d3d12.md, sections 6 and 10. The debug layer, DRED, markers and the capture tools are d3d_diag.cpp's.
 #include "d3d_internal.h"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-// (ID3D12InfoQueue::GetMessage is declared after windows.h's GetMessage macro, so under the macro's name: calls keep the macro)
 
 namespace d3d {
 
@@ -22,6 +21,22 @@ void logf(const char* fmt, ...) {
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
     if (host && host->log) host->log(b);
+}
+void log_long(const std::string& text) {
+    // (the host cuts a line at 1 KB: a longer one goes in pieces of at most 960 bytes, cut after a "; ", the later ones marked)
+    constexpr size_t kPiece = 960;
+    size_t at = 0;
+    bool first = true;
+    while (at < text.size()) {
+        size_t n = std::min(kPiece, text.size() - at);
+        if (at + n < text.size()) {
+            const size_t cut = text.rfind("; ", at + n - 1);
+            if (cut != std::string::npos && cut > at) n = cut + 2 - at;
+        }
+        logf("%s%.*s", first ? "" : "d3d12:   ... ", (int)n, text.c_str() + at);
+        at += n;
+        first = false;
+    }
 }
 bool env_on(const char* name) {
     const char* e = getenv(name);
@@ -53,51 +68,6 @@ static void move_ref(Ref<T>& to, Ref<T>& from) {
     from.p = nullptr;
 }
 
-// RX_D3D12_DEBUG: 1 the debug layer, 2 with GPU-based validation as well (Windows' Graphics Tools: Settings, System,
-// Optional features)
-static int debug_level() {
-    static const int level = env_int("RX_D3D12_DEBUG", 0);
-    return level;
-}
-
-static void debug_layers() {
-    if (const int level = debug_level(); level > 0) {
-        Ref<ID3D12Debug> d;
-        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(d.put())))) {
-            d->EnableDebugLayer();
-            Ref<ID3D12Debug1> d1;
-            if (level >= 2 && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(d1.put())))) d1->SetEnableGPUBasedValidation(TRUE);
-            logf("d3d12: the debug layer is on%s", level >= 2 ? ", with GPU-based validation" : "");
-        } else {
-            logf("d3d12: RX_D3D12_DEBUG: there is no debug layer (Windows' Graphics Tools are not installed)");
-        }
-    }
-    // (DRED: what the GPU was doing when the device was removed, and the address of a page fault: device_ok logs them)
-    Ref<ID3D12DeviceRemovedExtendedDataSettings> dred;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(dred.put())))) {
-        dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-    }
-}
-
-static void dred_report() {
-    Ref<ID3D12DeviceRemovedExtendedData> d;
-    if (!dev.dev || FAILED(dev.dev->QueryInterface(IID_PPV_ARGS(d.put())))) return;
-    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};
-    if (SUCCEEDED(d->GetAutoBreadcrumbsOutput(&crumbs))) {
-        int n = 0;
-        for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node && n < 32; node = node->pNext, n++) {
-            const UINT done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
-            if (done >= node->BreadcrumbCount) continue;   // (finished)
-            logf("d3d12: device lost: command list %d: %u of its %u operations done, the next one is operation kind %d", n,
-                 done, node->BreadcrumbCount, node->pCommandHistory ? (int)node->pCommandHistory[done] : -1);
-        }
-    }
-    D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
-    if (SUCCEEDED(d->GetPageFaultAllocationOutput(&fault)) && fault.PageFaultVA)
-        logf("d3d12: device lost: a page fault at GPU address %#llx", (unsigned long long)fault.PageFaultVA);
-}
-
 bool device_ok(HRESULT hr, const char* what) {
     if (SUCCEEDED(hr)) return true;
     const HRESULT why = dev.dev ? dev.dev->GetDeviceRemovedReason() : S_OK;
@@ -113,27 +83,6 @@ bool device_ok(HRESULT hr, const char* what) {
     static std::atomic<int> logged{0};
     if (logged++ < 64) logf("d3d12: %s failed (%#lx)", what, (unsigned long)hr);
     return false;
-}
-
-void debug_messages() {
-    if (!dev.info) return;
-    static int logged;
-    const UINT64 n = dev.info->GetNumStoredMessages();
-    for (UINT64 i = 0; i < n; i++) {
-        SIZE_T len = 0;
-        if (FAILED(dev.info->GetMessage(i, nullptr, &len)) || !len) continue;
-        std::vector<uint64_t> m((len + 7) / 8);
-        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(m.data());
-        if (FAILED(dev.info->GetMessage(i, msg, &len))) continue;
-        static const char* const severity[] = {"corruption", "error", "warning", "info", "message"};
-        if (logged < 1000)
-            logf("d3d12: debug layer: %s %d: %s", (unsigned)msg->Severity < 5 ? severity[msg->Severity] : "?", (int)msg->ID,
-                 msg->pDescription ? msg->pDescription : "");
-        else if (logged == 1000)
-            logf("d3d12: debug layer: the messages after the first 1000 are not logged");
-        logged++;
-    }
-    dev.info->ClearStoredMessages();
 }
 
 bool ViewHeap::create(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT n) {
@@ -200,6 +149,8 @@ ID3D12GraphicsCommandList* cmd() {
                        "CreateCommandList"))
             return nullptr;
         n->list->Close();
+        name_object(n->alloc.get(), "replay list %zu's allocator", slots.size());
+        name_object(n->list.get(), "replay list %zu", slots.size());
         s = n.get();
         slots.push_back(std::move(n));
     }
@@ -207,11 +158,15 @@ ID3D12GraphicsCommandList* cmd() {
         !device_ok(s->list->Reset(s->alloc.get(), nullptr), "ID3D12GraphicsCommandList::Reset"))
         return nullptr;
     open_slot = s;
+    diag_list_opened(s->list.get());   // (the open pass's event and timer go on in it)
     return s->list.get();
 }
 
+ID3D12GraphicsCommandList* cmd_open() { return open_slot ? open_slot->list.get() : nullptr; }
+
 uint64_t cmd_flush() {
     if (Slot* s = open_slot) {
+        diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)
         open_slot = nullptr;
         if (device_ok(s->list->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
             ID3D12CommandList* lists[] = {s->list.get()};
@@ -231,7 +186,7 @@ void gpu_wait(uint64_t value) {
 }
 
 bool device_create() {
-    debug_layers();
+    diag_before_device();
     if (FAILED(CreateDXGIFactory2(debug_level() > 0 ? DXGI_CREATE_FACTORY_DEBUG : 0, IID_PPV_ARGS(dev.factory.put()))) &&
         FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(dev.factory.put())))) {
         logf("d3d12: no DXGI factory: this back end draws nothing");
@@ -285,21 +240,7 @@ bool device_create() {
             SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof allow)))
             dev.tearing = allow != FALSE;
     }
-    if (debug_level() > 0 && SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.info.put())))) {
-        D3D12_MESSAGE_SEVERITY deny[] = {D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE};
-        // (989: CheckFeatureSupport is superseded by CheckFeatureSupport1, which takes an Agility SDK version: this back end
-        // runs on the OS's runtime, so the capabilities it reports are the ones it has. 820, 821: a clear to another value
-        // than the target's optimized clear value, which the game does at most clears: a hint about speed, over 1000 in the
-        // first two minutes)
-        D3D12_MESSAGE_ID ids[] = {D3D12_MESSAGE_ID_DEPRECATED_API, D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
-                                  D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE};
-        D3D12_INFO_QUEUE_FILTER filter{};
-        filter.DenyList.NumSeverities = 2;
-        filter.DenyList.pSeverityList = deny;
-        filter.DenyList.NumIDs = 3;
-        filter.DenyList.pIDList = ids;
-        dev.info->PushStorageFilter(&filter);
-    }
+    diag_device_made();
     // (what the later milestones need: the shader model, binding tier, wave sizes, mesh shaders, enhanced barriers)
     D3D12_FEATURE_DATA_SHADER_MODEL sm{(D3D_SHADER_MODEL)0x69};
     while (FAILED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm)) && sm.HighestShaderModel > 0x60)
@@ -324,13 +265,18 @@ bool device_create() {
     dev.caps.vp_rt_index_any = o0.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation != FALSE;
     dev.caps.wave_min = o1.WaveLaneCountMin;
     dev.caps.wave_max = o1.WaveLaneCountMax;
+    // (relaxed format casting: a texture also viewed in other formats of its bits per texel, listed when it is made. target_for's
+    // R11G11B10F and RGBA8 render targets that take storage: a shader stores 32-bit integers over them. RX_D3D12_NO_CASTING=1: none)
+    dev.caps.relaxed_casting = o12.RelaxedFormatCastingSupported != FALSE && !env_on("RX_D3D12_NO_CASTING") &&
+                               SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev10.put())));
     logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d",
          dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any);
     logf("d3d12: %s (vendor %#x, device %#x), driver %s: shader model %d.%d, binding tier %d, waves of %u to %u lanes, mesh "
-         "shader tier %d, enhanced barriers %s, tearing %s",
+         "shader tier %d, enhanced barriers %s, relaxed format casting %s, tearing %s",
          dev.name.c_str(), dev.vendor, dev.device_id, dev.driver.empty() ? "?" : dev.driver.c_str(), sm.HighestShaderModel >> 4,
          sm.HighestShaderModel & 15, (int)o0.ResourceBindingTier, o1.WaveLaneCountMin, o1.WaveLaneCountMax,
-         (int)o7.MeshShaderTier, o12.EnhancedBarriersSupported ? "yes" : "no", dev.tearing ? "yes" : "no");
+         (int)o7.MeshShaderTier, o12.EnhancedBarriersSupported ? "yes" : "no",
+         dev.caps.relaxed_casting ? "yes" : (o12.RelaxedFormatCastingSupported ? "off" : "no"), dev.tearing ? "yes" : "no");
     logf("report: gpu %s, Direct3D 12 driver %s", dev.name.c_str(), dev.driver.empty() ? "?" : dev.driver.c_str());
     return true;
 }
