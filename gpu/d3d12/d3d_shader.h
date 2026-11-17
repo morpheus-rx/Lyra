@@ -1,0 +1,84 @@
+// (longshot) The Direct3D 12 back end's programs (d3d_shader.cpp): an NVN2 program's stages translated by Eden's recompiler to
+// SPIR-V with the D3D12 profile, then to DXIL by Mesa's spirv_to_dxil, and what the draws need of them (d3d_draw.cpp). The plan
+// is docs/d3d12.md, sections 3 and 4.
+//
+// Registers: each stage's descriptors get registers of their own class, from 0 and none overlapping (Eden gives a Vulkan binding
+// to an array as a whole, and spirv_to_dxil takes a binding for a register: the overlaps that failed 6 fragment stages in the
+// measurements). A combined texture's sampler takes the same number as its texture. The push block is b0 in space 30, Mesa's
+// runtime data b0 in space 31 (the root signature's root constants).
+#pragma once
+
+// (Eden's headers before windows.h, whose macros name some of its identifiers)
+#include "shader_recompiler/runtime_info.h"
+#include "shader_recompiler/shader_info.h"
+
+#include "d3d_internal.h"
+
+namespace d3d {
+
+enum RegClass : uint8_t { kCbv, kSrv, kUav, kSampler, kClasses };
+constexpr uint32_t kPushSpace = 30, kRuntimeSpace = 31;
+constexpr uint32_t kPushWords = 24;   // (Eden's push block: rescaling or render area, page table, mesh words; 88 bytes at most)
+
+struct Stage {
+    int nvn_stage = 0;           // 0 vertex, 1 fragment, 5 compute: what its banks are read for
+    Shader::Info info;
+    std::vector<uint8_t> c1;     // its own constants (the code area's tail)
+    std::vector<uint8_t> dxil;   // the DXIL container, its hash the BYPASS value
+    // each of Eden's descriptors' first register, in its lists' order (an array's elements follow it); kNoReg: Eden
+    // declared nothing for it
+    static constexpr uint16_t kNoReg = 0xFFFF;
+    std::vector<uint16_t> cbuf_reg, ssbo_reg, texbuf_reg, imgbuf_reg, tex_reg, img_reg;
+    uint16_t count[kClasses]{};   // registers used, by class: what its tables cover
+    bool push = false;            // it reads the push block
+    bool runtime_data = false;    // it reads Mesa's runtime data
+};
+
+struct Program {
+    uint64_t key = 0;
+    bool compute = false, failed = false;
+    std::vector<Stage> stages;   // compute: one; graphics: vertex, then fragment if any
+    uint32_t workgroup[3]{1, 1, 1};
+    // What the translator was told about the bound textures when it asked (most texture instructions carry their type): the
+    // variant stands while the textures still answer the same
+    struct Answer {
+        uint16_t stage, desc;
+        uint8_t type;   // Shader::TextureType | 0x80 when the format is integer
+        bool image;
+    };
+    std::vector<Answer> answers;
+    // (the vertex stage's input signature: per attribute location read, its register; from the DXIL, d3d_draw.cpp's input layout)
+    uint32_t vertex_inputs = 0;   // a bit per location
+    mutable void* pipelines = nullptr;   // (d3d_draw.cpp's, by state key)
+};
+
+/// The program variant for the bound state, translated now if it is new (null: none bound, or it does not translate).
+/// color_types: the render targets' Shader::AttributeType (Float, SignedInt, UnsignedInt), for the fragment outputs
+const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]);
+void program_released(const nvn_prog* p);
+/// A word of a stage's constant bank: c0 / c2 the driver's banks, c1 its own constants, c3.. its uniform buffers
+uint32_t stage_cbuf_word(const State& s, const Stage& st, uint32_t index, uint32_t offset);
+/// The handle a texture or image descriptor names for element k: its constant words, or its handle program's
+template <class D>
+uint32_t handle_of(const State& s, const Stage& st, const D& d, uint32_t k);
+uint32_t stage_handle(const State& s, const Stage& st, uint32_t program, uint32_t element);
+Shader::TextureType texture_type_of(int nvn_target);
+Shader::AttributeType attribute_type_of(uint32_t vattr);   // a vertex attribute's type as the vertex stage reads it
+void shader_stats(int64_t* translated, int64_t* failed);
+
+template <class D>
+uint32_t handle_of(const State& s, const Stage& st, const D& d, uint32_t k) {
+    if constexpr (requires { d.handle_program; }) {
+        if (d.handle_program != ~0U) return stage_handle(s, st, d.handle_program, k);
+    }
+    const uint32_t step = 1u << d.size_shift;
+    uint32_t h = stage_cbuf_word(s, st, d.cbuf_index, d.cbuf_offset + k * step);
+    if constexpr (requires { d.has_secondary; }) {
+        if (d.has_secondary)
+            h = (h << d.shift_left) |
+                (stage_cbuf_word(s, st, d.secondary_cbuf_index, d.secondary_cbuf_offset + k * step) << d.secondary_shift_left);
+    }
+    return h;
+}
+
+}  // namespace d3d

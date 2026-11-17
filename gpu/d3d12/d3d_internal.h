@@ -98,6 +98,14 @@ struct Device {
     uint32_t vendor = 0, device_id = 0;
     bool tearing = false;               // DXGI_FEATURE_PRESENT_ALLOW_TEARING
     std::atomic<bool> lost{false};      // (any thread) the device was removed: nothing more goes to the GPU
+    // What the shaders' translation and the draws may use (device_create, from CheckFeatureSupport)
+    struct Caps {
+        uint32_t shader_model_minor = 0;   // 6.<this>
+        int binding_tier = 0;              // D3D12_RESOURCE_BINDING_TIER
+        bool fp64 = false, fp16 = false, int64 = false, int64_atomics = false;
+        bool vp_rt_index_any = false;      // SV_ViewportArrayIndex / SV_RenderTargetArrayIndex from any stage
+        uint32_t wave_min = 0, wave_max = 0;
+    } caps;
 };
 extern Device dev;
 bool device_create();                   // (mkwvk_init) false when there is no usable D3D12 device
@@ -136,6 +144,61 @@ size_t target_count();
 uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a present or a shot copies; 0 others
 void texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* data, uint64_t row,
             uint64_t img, bool write);
+
+// ---- the op stream's bound state: what a queue's ops set and its draws read (gpu/vk/vk_state.h NvnState, the part this back
+//      end uses) ----
+constexpr int kNvnStages = 8;           // NVN's stages: vertex 0, fragment 1, geometry 2, tessellation 3 / 4, compute 5; task 6, mesh 7
+constexpr uint32_t kBankBytes = 0xA00;  // a driver constant bank's size (c0, c2)
+struct State {
+    nvn_prog prog{};
+    bool has_prog = false;
+    nvn_p_bind_buf ubo[kNvnStages][16]{}, ssbo[kNvnStages][16]{};
+    uint64_t tex[kNvnStages][128]{}, samp[kNvnStages][128]{}, img[kNvnStages][32]{};
+    nvn_blend_st blend[8]{};
+    nvn_color_st color{};
+    nvn_chmask_st chmask{0xffffffffu};
+    nvn_ms_st ms{};
+    nvn_poly_st poly{};
+    nvn_ds_st ds{};
+    uint32_t vattr[16]{};
+    int nvattr = 0;
+    nvn_vs_st vstream[16]{};
+    NVNbufferRange vbuf[16]{};
+    uint64_t bind_gen = 0;   // bumped when a binding the descriptors read changes
+    float viewport[16][4]{};
+    float depth_near = 0.0f, depth_far = 1.0f;
+    int32_t scissor[4]{0, 0, 0, 0};
+    uint32_t stencil_value_mask[2]{0xff, 0xff}, stencil_mask[2]{0xff, 0xff}, stencil_ref[2]{0, 0};
+    float poly_offset[3]{};
+    float blend_color[4]{};
+    bool restart = false;
+    uint32_t restart_index = 0;
+    bool depth_clamp = false, raster_discard = false;
+    uint8_t cs_push[0x400]{};   // compute push constants (PushComputeConstants): c0 from 0x10
+    uint32_t cs_push_n = 0;
+    uint32_t grid[3]{};         // the dispatch being made (compute programs read it from c0)
+};
+
+// ---- d3d_bank.cpp: the pools' texture and sampler registrations, and the driver's constant banks (gpu/vk/vk_bank.cpp) ----
+const void* descriptor_ok(const void* p, size_t n);   // a registration's pointer checked (null when refused)
+void register_texture(int id, const nvn_tex* t, const nvn_view* v);
+void register_sampler(int id, const nvn_samp_par* p);
+bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view);
+bool sampler_of(int id, nvn_samp_par* p);
+uint64_t registrations_generation();   // changes whenever a texture id may resolve to another texture
+uint64_t sampler_generation();         // changes whenever a sampler id may resolve to other parameters
+/// The bound compute program's storage buffer table in c0 (its offset; count and where its c0 layout ends)
+uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_end);
+/// One word of a driver constant bank (c0 / c2) as the NVN driver lays it out for the bound state
+uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset);
+void driver_bank_fill(const State& s, int bank, int stage, uint8_t* d, uint32_t n);
+
+// ---- d3d_memory.cpp: the game's memory pools as the GPU sees them ----
+uint64_t pool_start(uint64_t gpu);   // the start of the memory pool gpu is in (0: none)
+uint64_t pool_end(uint64_t gpu);     // its end (0: none)
+/// Guest memory as the op stream's place sees it (the uniform buffers' snapshots, where the game may have written its next
+/// frames already): for now the game's memory
+void ub_read(uint64_t gpu, void* out, size_t n);
 
 // ---- d3d_replay.cpp: the op stream, the fences, the queues' waits ----
 extern std::mutex replay_mu;   // submits, presents and CPU signals, one at a time (the Vulkan back end's sync_order_mu)

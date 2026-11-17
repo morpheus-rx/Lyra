@@ -311,6 +311,20 @@ bool device_create() {
     dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1);
     dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof o7);
     dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &o12, sizeof o12);
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4{};
+    dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof o4);
+    dev.caps.shader_model_minor = (uint32_t)sm.HighestShaderModel & 15;
+    dev.caps.binding_tier = (int)o0.ResourceBindingTier;
+    dev.caps.fp64 = o0.DoublePrecisionFloatShaderOps != FALSE;
+    dev.caps.fp16 = o4.Native16BitShaderOpsSupported != FALSE;
+    dev.caps.int64 = o1.Int64ShaderOps != FALSE;
+    // (64-bit atomics on raw buffers, the storage buffers': shader model 6.6 has them wherever it has 64-bit integers)
+    dev.caps.int64_atomics = dev.caps.int64 && dev.caps.shader_model_minor >= 6;
+    dev.caps.vp_rt_index_any = o0.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation != FALSE;
+    dev.caps.wave_min = o1.WaveLaneCountMin;
+    dev.caps.wave_max = o1.WaveLaneCountMax;
+    logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d",
+         dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any);
     logf("d3d12: %s (vendor %#x, device %#x), driver %s: shader model %d.%d, binding tier %d, waves of %u to %u lanes, mesh "
          "shader tier %d, enhanced barriers %s, tearing %s",
          dev.name.c_str(), dev.vendor, dev.device_id, dev.driver.empty() ? "?" : dev.driver.c_str(), sm.HighestShaderModel >> 4,
