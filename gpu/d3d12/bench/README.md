@@ -1,0 +1,32 @@
+# D3D12 shader-route bench
+
+The measurement behind the D3D12 back end's choice of shader route. It takes a sample of the game's programs
+from the Vulkan back end's program cache, turns their SPIR-V into DXIL by two routes and times D3D12 pipeline creation on this
+PC's GPU:
+
+- **m:** Mesa's `spirv_to_dxil`, then validation and signing with DXC's `dxil.dll`;
+- **x:** SPIRV-Cross to HLSL, then DXC.
+
+**Everything it reads and writes is made from the game.** The sample, the DXIL, the HLSL and the tables stay on this PC: never
+in the repository, a pull request, a comment or the chat. The tables name programs by sample number (`p000`…), not by key.
+
+## Needs
+
+- llvm-mingw (the game's toolchain).
+- SPIRV-Cross sources (tag `vulkan-sdk-1.4.363.0`).
+- A DXC release (`dxcompiler.dll`, `dxil.dll`).
+- `spirv_to_dxil.dll` with `spirv_to_dxil.h` and `dxil_versions.h` (mesa-dist-win, MSVC package).
+
+## Run
+
+Builds and runs go through the job queue ([Sharing a PC](../../../docs/development.md#sharing-a-pc-the-job-queue)).
+
+1. Sample the cache: `python -I progcache.py census <longshot_programs.bin> census.json`, then
+   `python -I progcache.py extract <longshot_programs.bin> census.json spv`.
+2. Build, mode `light`: `python -I build.py <llvm-mingw> <SPIRV-Cross> <mesa headers> out`.
+3. Translate, mode `timing-cpu`: `python -I run.py translate out/dxbench.exe spv dx -- --mesa <dir> --dxc <dir>`.
+4. Pipelines, mode `timing`: `python -I run.py pso out/dxbench.exe spv dx -- --dxc <dir>`.
+5. Read the results: `python -I summarize.py translate dx`, then `python -I summarize.py pso dx`.
+
+`run.py` writes down a crash or a hang at a job (`*_stops.tsv`) and goes on from the next one. `out/dxbench.exe caps` prints
+what the device supports.
