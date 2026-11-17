@@ -1,0 +1,383 @@
+// dxprobe: the D3D12 runtime's answers that docs/d3d12.md §11 lists as "to check", on this PC's GPU and OS runtime. It reads
+// nothing from the game.
+//
+//   dxprobe heap [--adapter Arc] [--mb 256]
+//       guest memory opened in place: a 4 GB reserve committed in part, as the host's guest window is, opened with
+//       OpenExistingHeapFromAddress1 at several alignments and sizes; a placed buffer over it, checked both ways and timed
+//   dxprobe bypass <compute.dxil> [--adapter Arc]
+//       one compute shader (RWByteAddressBuffer u0, 64 threads) made into pipelines with its container hash as it is,
+//       zeroed, and set to the bypass values; a pipeline that is made runs once and its stores are checked
+//   dxprobe runtime: the OS runtime's file version
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12.h>   // (third_party/directx-headers, before llvm-mingw's: README.md)
+#include <dxgi1_6.h>
+#include <dxguids/dxguids.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+static double now_ms() {
+    static LARGE_INTEGER f = [] { LARGE_INTEGER x; QueryPerformanceFrequency(&x); return x; }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+template <class T> struct Com {
+    T* p = nullptr;
+    Com() = default;
+    Com(const Com&) = delete;
+    Com& operator=(const Com&) = delete;
+    ~Com() { if (p) p->Release(); }
+    T** put() { if (p) p->Release(); p = nullptr; return &p; }
+    void** put_void() { return (void**)put(); }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+};
+static std::string arg_of(int argc, char** argv, const char* name, const char* def = "") {
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], name)) return argv[i + 1];
+    return def;
+}
+static std::string narrow(const wchar_t* w) {
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+    std::string s(n > 0 ? n : 1, 0);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), (int)s.size(), nullptr, nullptr);
+    s.resize(n > 0 ? n - 1 : 0);
+    return s;
+}
+
+// (MinGW: a method that returns a struct takes the result's address, as the Windows ABI passes it)
+static D3D12_HEAP_DESC desc_of(ID3D12Heap* h) {
+#if defined(_MSC_VER)
+    return h->GetDesc();
+#else
+    D3D12_HEAP_DESC r;
+    return *h->GetDesc(&r);
+#endif
+}
+
+struct Gpu {
+    Com<IDXGIFactory6> factory;
+    Com<IDXGIAdapter1> adapter;
+    Com<ID3D12Device> dev;
+    Com<ID3D12CommandQueue> queue;
+    Com<ID3D12CommandAllocator> alloc;
+    Com<ID3D12GraphicsCommandList> list;
+    Com<ID3D12Fence> fence;
+    UINT64 value = 0;
+    HANDLE event = nullptr;
+    UINT64 ticks = 0;   // (timestamp frequency)
+};
+static bool open_gpu(Gpu& g, const std::string& want) {
+    if (FAILED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory6), g.factory.put_void()))) return false;
+    for (UINT i = 0;; i++) {
+        Com<IDXGIAdapter1> a;
+        if (FAILED(g.factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, __uuidof(IDXGIAdapter1),
+                                                         a.put_void())))
+            break;
+        DXGI_ADAPTER_DESC1 d;
+        a->GetDesc1(&d);
+        const std::string name = narrow(d.Description);
+        if ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || (!want.empty() && name.find(want) == std::string::npos)) continue;
+        if (FAILED(D3D12CreateDevice(a.p, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), g.dev.put_void()))) continue;
+        printf("adapter: %s\n", name.c_str());
+        g.adapter.p = a.p, a.p = nullptr;
+        break;
+    }
+    if (!g.dev) {
+        printf("no adapter matches \"%s\"\n", want.c_str());
+        return false;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    g.dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), g.queue.put_void());
+    g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), g.alloc.put_void());
+    g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc.p, nullptr, __uuidof(ID3D12GraphicsCommandList),
+                             g.list.put_void());
+    g.list->Close();
+    g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), g.fence.put_void());
+    g.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g.queue->GetTimestampFrequency(&g.ticks);
+    return g.queue && g.list && g.fence;
+}
+static ID3D12GraphicsCommandList* begin(Gpu& g) {
+    g.alloc->Reset();
+    g.list->Reset(g.alloc.p, nullptr);
+    return g.list.p;
+}
+static bool run(Gpu& g) {
+    if (FAILED(g.list->Close())) return false;
+    ID3D12CommandList* l = g.list.p;
+    g.queue->ExecuteCommandLists(1, &l);
+    g.queue->Signal(g.fence.p, ++g.value);
+    g.fence->SetEventOnCompletion(g.value, g.event);
+    WaitForSingleObject(g.event, 30000);
+    const HRESULT r = g.dev->GetDeviceRemovedReason();
+    if (FAILED(r)) printf("device removed: 0x%08lx\n", (unsigned long)r);
+    return SUCCEEDED(r);
+}
+static bool buffer(Gpu& g, D3D12_HEAP_TYPE type, UINT64 size, D3D12_RESOURCE_STATES state, Com<ID3D12Resource>& out,
+                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    D3D12_HEAP_PROPERTIES hp{type};
+    D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
+    return SUCCEEDED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, __uuidof(ID3D12Resource),
+                                                    out.put_void()));
+}
+static bool placed(Gpu& g, ID3D12Heap* heap, UINT64 size, Com<ID3D12Resource>& out, HRESULT* why) {
+    D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                           D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    *why = g.dev->CreatePlacedResource(heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource),
+                                       out.put_void());
+    return SUCCEEDED(*why);
+}
+static uint32_t word_at(uint64_t i, uint32_t seed) { return (uint32_t)(i * 2654435761u) ^ seed; }
+
+// ---------------------------------------------------------------- heap
+static int cmd_heap(int argc, char** argv) {
+    Gpu g;
+    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"))) return 3;
+    Com<ID3D12Device13> d13;
+    if (FAILED(g.dev->QueryInterface(__uuidof(ID3D12Device13), d13.put_void()))) {
+        printf("no ID3D12Device13: OpenExistingHeapFromAddress1 is not in this runtime\n");
+        return 4;
+    }
+    const UINT64 mb = std::max(1, atoi(arg_of(argc, argv, "--mb", "256").c_str()));
+    const UINT64 bytes = mb << 20, reserve = 4ull << 30;
+    uint8_t* base = (uint8_t*)VirtualAlloc(nullptr, reserve, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base) {
+        printf("no 4 GB reserve\n");
+        return 2;
+    }
+    // (as the host's guest window: one reserve, committed where the game uses it)
+    uint8_t* at = base + (1ull << 30);
+    if (!VirtualAlloc(at, bytes + (1 << 20), MEM_COMMIT, PAGE_READWRITE)) {
+        printf("commit failed\n");
+        return 2;
+    }
+    struct Case { const char* what; uint8_t* p; UINT64 n; };
+    const Case cases[] = {
+        {"64 KB aligned, 64 KB multiple", at, bytes},
+        {"4 KB aligned, 4 KB multiple", at + 4096, bytes - 64 * 1024 + 4096},
+        {"64 KB aligned, 4 KB multiple", at, bytes - 4096},
+        {"inside a committed range, offset 1 MB", at + (1 << 20), bytes - (1 << 20)},
+        {"reaching past the commit (should fail)", at + bytes, 8 << 20},
+    };
+    Com<ID3D12Heap> main;
+    for (const Case& c : cases) {
+        Com<ID3D12Heap> h;
+        const double t = now_ms();
+        const HRESULT hr = d13->OpenExistingHeapFromAddress1(c.p, (SIZE_T)c.n, __uuidof(ID3D12Heap), h.put_void());
+        const double ms = now_ms() - t;
+        printf("open %-40s %7llu KB: 0x%08lx in %.2f ms", c.what, (unsigned long long)(c.n >> 10), (unsigned long)hr, ms);
+        if (SUCCEEDED(hr)) {
+            const D3D12_HEAP_DESC d = desc_of(h.p);
+            Com<ID3D12Resource> b;
+            HRESULT why = 0;
+            const bool ok = placed(g, h.p, d.SizeInBytes, b, &why);
+            printf(" (heap %llu KB, alignment %llu, flags 0x%x, type %d, cpu page %d, pool %d; placed buffer 0x%08lx)",
+                   (unsigned long long)(d.SizeInBytes >> 10), (unsigned long long)d.Alignment, (unsigned)d.Flags,
+                   (int)d.Properties.Type, (int)d.Properties.CPUPageProperty, (int)d.Properties.MemoryPoolPreference,
+                   (unsigned long)why);
+            if (ok && !main && c.p == at && c.n == bytes) main.p = h.p, h.p = nullptr;
+        }
+        printf("\n");
+    }
+    if (!main) {
+        printf("no heap to test copies with\n");
+        return 5;
+    }
+    Com<ID3D12Resource> host;
+    HRESULT why = 0;
+    placed(g, main.p, bytes, host, &why);
+    Com<ID3D12Resource> vram, readback;
+    if (!buffer(g, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON, vram) ||
+        !buffer(g, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        printf("no VRAM or readback buffer of %llu MB\n", (unsigned long long)mb);
+        return 2;
+    }
+    // (1) the CPU's words reach the GPU: host -> VRAM -> readback
+    uint32_t* w = (uint32_t*)at;
+    const uint64_t words = bytes / 4;
+    for (uint64_t i = 0; i < words; i++) w[i] = word_at(i, 0x1234567u);
+    auto* l = begin(g);
+    l->CopyBufferRegion(vram.p, 0, host.p, 0, bytes);
+    D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    b.Transition = {vram.p, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE};
+    l->ResourceBarrier(1, &b);
+    l->CopyBufferRegion(readback.p, 0, vram.p, 0, bytes);
+    if (!run(g)) return 6;
+    uint32_t* r = nullptr;
+    D3D12_RANGE all{0, (SIZE_T)bytes};
+    readback->Map(0, &all, (void**)&r);
+    uint64_t bad = 0;
+    for (uint64_t i = 0; i < words; i++) bad += r[i] != word_at(i, 0x1234567u);
+    readback->Unmap(0, nullptr);
+    printf("CPU words read by the GPU: %llu of %llu wrong\n", (unsigned long long)bad, (unsigned long long)words);
+    // (2) the GPU's words reach the CPU: VRAM (another pattern, from an upload buffer) -> host
+    Com<ID3D12Resource> upload;
+    if (!buffer(g, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, upload)) return 2;
+    uint32_t* u = nullptr;
+    upload->Map(0, nullptr, (void**)&u);
+    for (uint64_t i = 0; i < words; i++) u[i] = word_at(i, 0xBEEF0000u);
+    upload->Unmap(0, &all);
+    l = begin(g);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE, b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    l->ResourceBarrier(1, &b);
+    l->CopyBufferRegion(vram.p, 0, upload.p, 0, bytes);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST, b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    l->ResourceBarrier(1, &b);
+    l->CopyBufferRegion(host.p, 0, vram.p, 0, bytes);
+    if (!run(g)) return 6;
+    bad = 0;
+    for (uint64_t i = 0; i < words; i++) bad += w[i] != word_at(i, 0xBEEF0000u);
+    printf("GPU words read by the CPU: %llu of %llu wrong\n", (unsigned long long)bad, (unsigned long long)words);
+    // (3) copy speed both ways, from timestamps
+    Com<ID3D12QueryHeap> qh;
+    D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4};
+    g.dev->CreateQueryHeap(&qd, __uuidof(ID3D12QueryHeap), qh.put_void());
+    Com<ID3D12Resource> stamps;
+    buffer(g, D3D12_HEAP_TYPE_READBACK, 32, D3D12_RESOURCE_STATE_COPY_DEST, stamps);
+    std::vector<double> in, out;
+    for (int rep = 0; rep < 5; rep++) {
+        l = begin(g);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE, b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+        l->ResourceBarrier(1, &b);
+        l->EndQuery(qh.p, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        l->CopyBufferRegion(vram.p, 0, host.p, 0, bytes);
+        l->EndQuery(qh.p, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST, b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        l->ResourceBarrier(1, &b);
+        l->EndQuery(qh.p, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        l->CopyBufferRegion(host.p, 0, vram.p, 0, bytes);
+        l->EndQuery(qh.p, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+        l->ResolveQueryData(qh.p, D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, stamps.p, 0);
+        if (!run(g)) return 6;
+        uint64_t* t = nullptr;
+        D3D12_RANGE tr{0, 32};
+        stamps->Map(0, &tr, (void**)&t);
+        const double s_in = (double)(t[1] - t[0]) / (double)g.ticks, s_out = (double)(t[3] - t[2]) / (double)g.ticks;
+        stamps->Unmap(0, nullptr);
+        in.push_back((double)bytes / s_in / 1e9), out.push_back((double)bytes / s_out / 1e9);
+    }
+    std::sort(in.begin(), in.end()), std::sort(out.begin(), out.end());
+    printf("copy speed, median of 5, GB/s: host heap -> VRAM %.1f, VRAM -> host heap %.1f\n", in[2], out[2]);
+    // (4) the cost of opening: a fresh 1 GB commit, opened whole
+    uint8_t* big = base + (2ull << 30);
+    if (VirtualAlloc(big, 1ull << 30, MEM_COMMIT, PAGE_READWRITE)) {
+        for (int pass = 0; pass < 2; pass++) {
+            Com<ID3D12Heap> h;
+            const double t = now_ms();
+            const HRESULT hr = d13->OpenExistingHeapFromAddress1(big, 1ull << 30, __uuidof(ID3D12Heap), h.put_void());
+            printf("open 1 GB, %s: 0x%08lx in %.1f ms\n", pass ? "touched" : "never touched", (unsigned long)hr, now_ms() - t);
+            if (!pass) memset(big, 1, 1ull << 30);
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- bypass
+static bool read_file(const char* p, std::vector<uint8_t>& out) {
+    FILE* f = fopen(p, "rb");
+    if (!f) return false;
+    uint8_t buf[1 << 16];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.insert(out.end(), buf, buf + n);
+    fclose(f);
+    return true;
+}
+static int cmd_bypass(int argc, char** argv) {
+    std::vector<uint8_t> dxil;
+    if (argc < 3 || !read_file(argv[2], dxil) || dxil.size() < 32 || memcmp(dxil.data(), "DXBC", 4)) {
+        printf("usage: dxprobe bypass <compute.dxil>: a DXIL container\n");
+        return 2;
+    }
+    Gpu g;
+    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"))) return 3;
+    printf("its hash:");
+    for (int i = 4; i < 20; i++) printf(" %02x", dxil[i]);
+    printf("\n");
+    // (root signature: a root UAV at u0)
+    D3D12_ROOT_PARAMETER1 p{D3D12_ROOT_PARAMETER_TYPE_UAV};
+    p.Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{D3D_ROOT_SIGNATURE_VERSION_1_1};
+    rs.Desc_1_1 = {1, &p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    Com<ID3DBlob> blob, err;
+    if (FAILED(D3D12SerializeVersionedRootSignature(&rs, blob.put(), err.put()))) return 2;
+    Com<ID3D12RootSignature> root;
+    if (FAILED(g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                          root.put_void())))
+        return 2;
+    Com<ID3D12Resource> out, readback;
+    if (!buffer(g, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        !buffer(g, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST, readback))
+        return 2;
+    struct Variant { const char* what; int fill; };   // (-1: as it is)
+    const Variant vs[] = {{"as it is", -1}, {"zeroed", 0}, {"all 0x01 (bypass)", 1}, {"all 0x02 (preview bypass)", 2}};
+    for (const Variant& v : vs) {
+        std::vector<uint8_t> d = dxil;
+        if (v.fill >= 0) memset(d.data() + 4, v.fill, 16);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC cd{root.p, {d.data(), d.size()}};
+        Com<ID3D12PipelineState> pso;
+        const HRESULT hr = g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), pso.put_void());
+        printf("hash %-26s pipeline 0x%08lx", v.what, (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
+            auto* l = begin(g);
+            l->SetComputeRootSignature(root.p);
+            l->SetPipelineState(pso.p);
+            l->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+            l->Dispatch(1, 1, 1);
+            D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            b.Transition = {out.p, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            l->ResourceBarrier(1, &b);
+            l->CopyBufferRegion(readback.p, 0, out.p, 0, 256);
+            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE, b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            l->ResourceBarrier(1, &b);
+            if (!run(g)) return 6;
+            uint32_t* r = nullptr;
+            D3D12_RANGE all{0, 256};
+            readback->Map(0, &all, (void**)&r);
+            int bad = 0;
+            for (uint32_t i = 0; i < 64; i++) bad += r[i] != (i ^ 0xA5A5A5A5u);
+            readback->Unmap(0, nullptr);
+            printf(", ran: %d of 64 words wrong", bad);
+        }
+        printf("\n");
+    }
+    return 0;
+}
+
+static int cmd_runtime() {
+    wchar_t path[MAX_PATH];
+    GetSystemDirectoryW(path, MAX_PATH);
+    for (const wchar_t* dll : {L"\\d3d12core.dll", L"\\d3d12.dll", L"\\d3d12SDKLayers.dll"}) {
+        std::wstring p = std::wstring(path) + dll;
+        DWORD h = 0, n = GetFileVersionInfoSizeW(p.c_str(), &h);
+        std::vector<uint8_t> v(n ? n : 1);
+        VS_FIXEDFILEINFO* f = nullptr;
+        UINT fl = 0;
+        if (n && GetFileVersionInfoW(p.c_str(), 0, n, v.data()) && VerQueryValueW(v.data(), L"\\", (void**)&f, &fl) && f)
+            printf("%s: %u.%u.%u.%u\n", narrow(dll + 1).c_str(), HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS),
+                   HIWORD(f->dwFileVersionLS), LOWORD(f->dwFileVersionLS));
+        else
+            printf("%s: not found\n", narrow(dll + 1).c_str());
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc >= 2 && !strcmp(argv[1], "heap")) return cmd_heap(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "bypass")) return cmd_bypass(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "runtime")) return cmd_runtime();
+    printf("usage: dxprobe heap [--mb N] | bypass <compute.dxil> | runtime\n");
+    return 1;
+}

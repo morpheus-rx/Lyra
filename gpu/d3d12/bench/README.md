@@ -30,3 +30,15 @@ Builds and runs go through the job queue ([Sharing a PC](../../../docs/developme
 
 `run.py` writes down a crash or a hang at a job (`*_stops.tsv`) and goes on from the next one. `out/dxbench.exe caps` prints
 what the device supports.
+
+## The runtime probe
+
+`dxprobe.cpp` answers the plan's runtime questions on this PC's GPU and OS runtime, and reads nothing from the game:
+guest memory opened in place (`dxprobe heap [--mb 256]`), DXIL with the BYPASS hash (`dxprobe bypass <compute.dxil>`, a
+compute shader with a `RWByteAddressBuffer` at `u0` storing `i ^ 0xA5A5A5A5` at word `i` of 64), and the runtime's version
+(`dxprobe runtime`). Build it in mode `light`, against Microsoft's headers before llvm-mingw's:
+
+    <llvm-mingw>/bin/clang++ --target=x86_64-w64-mingw32 -std=c++20 -O2 -isystem third_party/directx-headers/include/directx
+        -isystem third_party/directx-headers/include gpu/d3d12/bench/dxprobe.cpp -o dxprobe.exe -static -ld3d12 -ldxgi -lversion
+
+and run it in mode `gpu`.
