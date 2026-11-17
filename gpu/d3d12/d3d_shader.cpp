@@ -788,12 +788,26 @@ const std::vector<Code>& codes_of(const State& s) {
     return v;
 }
 
+/// The locations of the vertex attributes stored as NVN's RGB10A2SN (a bit each), which unpack_patch decodes
+uint32_t snorm_packed_locations(const uint32_t vattr[16]) {
+    uint32_t m = 0;
+    for (int i = 0; i < 16; i++) {
+        nvn_va_st a;
+        std::memcpy(&a, &vattr[i], sizeof a);
+        if (a.fmt == NVN_FORMAT_RGB10A2SN) m |= 1u << i;
+    }
+    return m;
+}
+
 uint64_t graphics_key(const Code& vs, const Code* fs, const uint32_t vattr[16], const uint8_t color_types[8]) {
     uint64_t key = vs.key ^ (fs ? fs->key * 31 : 0);
+    const uint32_t packed = snorm_packed_locations(vattr);
     for (int i = 0; i < 16; i++) {
         const auto used = header_of(vs).vtg.InputGeneric((size_t)i);
         const bool read = used[0] || used[1] || used[2] || used[3];
-        key = key * 1099511628211ull ^ (uint64_t)(read ? attribute_type_of(vattr[i]) : Shader::AttributeType::Float) << i;
+        const uint64_t type = (uint64_t)(read ? attribute_type_of(vattr[i]) : Shader::AttributeType::Float) |
+                              (read && ((packed >> i) & 1) ? 0x100u : 0u);   // (unpack_patch decodes it)
+        key = key * 1099511628211ull ^ type << i;
     }
     uint8_t written[8];
     for (int i = 0; i < 8; i++) written[i] = fs && header_of(*fs).ps.HasOutputComponents(i) ? color_types[i] : 0;
@@ -1086,6 +1100,126 @@ bool blocks_patch(std::vector<uint32_t>& w, uint64_t base, uint64_t probes_at, u
     return true;
 }
 
+/// The vertex stage's attributes at `locations` (a bit each) that the game stores as NVN's RGB10A2SN (a mesh's normals, often):
+/// D3D12 has no signed normalized 10:10:10:2 format to read them with, so the input layout reads their four fields as unsigned
+/// integers (DXGI_FORMAT_R10G10B10A2_UINT: d3d_pipeline.cpp vertex_format) and each load here becomes the number the format
+/// holds, the field sign-extended (10 bits for x, y and z, 2 for w) over 2^(bits-1) - 1 and -1 at least (Vulkan's
+/// A2B10G10R10_SNORM_PACK32, which the Vulkan back end reads them as). Eden reads a float attribute a component at a time, an
+/// OpLoad (input_f32) of an OpAccessChain into in_attr<location> (its index a constant, or a dynamic one in the indexed load's
+/// function): that variable becomes four unsigned integers, its access chains point at one, and each load an unsigned load and
+/// the decode, its result id kept. Without it the attribute read (0, 0, 0, 1), and a normal of zeros made NaNs (black lit
+/// surfaces). Locations the stage doesn't read are left alone. False (why): one read some other way, the module left as it was
+bool unpack_patch(std::vector<uint32_t>& w, uint32_t locations, std::string& why) {
+    enum : uint32_t {
+        OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32,
+        OpConstant = 43, OpFunction = 54, OpVariable = 59, OpLoad = 61, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+        OpDecorate = 71, OpConvertSToF = 111, OpBitcast = 124, OpFDiv = 136, OpSelect = 169, OpULessThan = 176,
+        OpSLessThan = 177, OpShiftRightArithmetic = 195, OpShiftLeftLogical = 196, DecLocation = 30, ScInput = 1,
+    };
+    if (w.size() < 5) return why = "no module", false;
+    uint32_t bound = w[3], t_bool = 0, t_uint = 0, t_int = 0, t_float = 0, t_uvec4 = 0;
+    size_t first_var = 0, functions = 0, last_type = 0;   // (last_type: the latest of the types above that is used)
+    std::unordered_map<uint32_t, uint32_t> located;       // (ids decorated with a location asked for)
+    std::unordered_map<uint32_t, uint32_t> constant;      // (one-word constants: their values)
+    std::unordered_set<uint32_t> vars;                    // (the Input variables at those locations)
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        const uint32_t* a = &w[i + 1];
+        if (op == OpFunction) {
+            functions = i;
+            break;
+        }
+        if (op == OpDecorate && n == 4 && a[1] == DecLocation && a[2] < 32 && ((locations >> a[2]) & 1)) located[a[0]] = a[2];
+        else if (op == OpTypeBool && n == 2 && !t_bool) t_bool = a[0], last_type = i;
+        else if (op == OpTypeInt && n == 4 && a[1] == 32 && a[2] == 0 && !t_uint) t_uint = a[0], last_type = i;
+        else if (op == OpTypeInt && n == 4 && a[1] == 32 && a[2] == 1 && !t_int) t_int = a[0], last_type = i;
+        else if (op == OpTypeFloat && n >= 3 && a[1] == 32 && !t_float) t_float = a[0], last_type = i;
+        else if (op == OpTypeVector && n == 4 && t_uint && a[1] == t_uint && a[2] == 4 && !t_uvec4) t_uvec4 = a[0], last_type = i;
+        else if (op == OpConstant && n == 4) constant[a[1]] = a[2];
+        else if (op == OpVariable && n >= 4) {
+            if (!first_var) first_var = i;
+            if (a[2] == ScInput && located.count(a[1])) vars.insert(a[1]);
+        }
+        i += n;
+    }
+    if (vars.empty()) return true;   // (none of them read)
+    if (!functions || !t_float) return why = "no functions, or no 32-bit float type", false;
+    if (last_type > first_var) return why = "a type it needs declared after the first variable", false;
+    std::unordered_map<uint32_t, uint32_t> chains;   // (access chains into those variables: their index ids)
+    for (size_t i = functions; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
+        const uint32_t* a = &w[i + 1];
+        if ((op == OpAccessChain || op == OpInBoundsAccessChain) && n >= 4 && vars.count(a[2])) {
+            if (n != 5) return why = "an access chain into the attribute with other than one index", false;
+            chains[a[1]] = a[3];
+        } else if (op == OpLoad && n >= 4 && chains.count(a[2])) {
+            if (a[0] != t_float) return why = "a component loaded as other than a 32-bit float", false;
+        } else {
+            for (uint32_t k = 1; k < n; k++)
+                if (vars.count(w[i + k]) || chains.count(w[i + k])) return why = "the attribute read other than a component at a time", false;
+        }
+        i += n;
+    }
+    auto inst = [](std::vector<uint32_t>& v, uint32_t op, std::initializer_list<uint32_t> args) {
+        v.push_back(((uint32_t)args.size() + 1) << 16 | op);
+        v.insert(v.end(), args.begin(), args.end());
+    };
+    std::vector<uint32_t> out(w.begin(), w.begin() + first_var);   // (the types and constants made: before every variable)
+    if (!t_bool) t_bool = bound++, inst(out, OpTypeBool, {t_bool});
+    if (!t_uint) t_uint = bound++, inst(out, OpTypeInt, {t_uint, 32, 0});
+    if (!t_int) t_int = bound++, inst(out, OpTypeInt, {t_int, 32, 1});
+    if (!t_uvec4) t_uvec4 = bound++, inst(out, OpTypeVector, {t_uvec4, t_uint, 4});
+    const uint32_t p_vec = bound++, p_comp = bound++;
+    inst(out, OpTypePointer, {p_vec, ScInput, t_uvec4});
+    inst(out, OpTypePointer, {p_comp, ScInput, t_uint});
+    const uint32_t c3 = bound++, c22 = bound++, c30 = bound++, cm511 = bound++, cm1 = bound++, f511 = bound++, f1 = bound++;
+    inst(out, OpConstant, {t_uint, c3, 3});
+    inst(out, OpConstant, {t_uint, c22, 22});
+    inst(out, OpConstant, {t_uint, c30, 30});
+    inst(out, OpConstant, {t_int, cm511, (uint32_t)-511});
+    inst(out, OpConstant, {t_int, cm1, (uint32_t)-1});
+    inst(out, OpConstant, {t_float, f511, 0x43FF8000u});   // (511.0)
+    inst(out, OpConstant, {t_float, f1, 0x3F800000u});     // (1.0)
+    for (size_t i = first_var; i < w.size();) {
+        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
+        const size_t at = out.size();
+        out.insert(out.end(), w.begin() + i, w.begin() + i + n);
+        if (op == OpVariable && i < functions && vars.count(w[i + 2])) {
+            out[at + 1] = p_vec;
+        } else if ((op == OpAccessChain || op == OpInBoundsAccessChain) && vars.count(w[i + 3])) {
+            out[at + 1] = p_comp;
+        } else if (op == OpLoad && i >= functions && chains.count(w[i + 3])) {
+            const uint32_t result = w[i + 2], index = chains[w[i + 3]], raw = bound++;
+            out[at + 1] = t_uint, out[at + 2] = raw;
+            uint32_t sh = c22, lo = cm511, den = f511;   // (x, y, z: 10 bits)
+            if (const auto c = constant.find(index); c != constant.end()) {
+                if (c->second >= 3) sh = c30, lo = cm1, den = f1;   // (w: 2 bits)
+            } else {
+                const uint32_t xyz = bound++;
+                sh = bound++, lo = bound++, den = bound++;
+                inst(out, OpULessThan, {t_bool, xyz, index, c3});
+                inst(out, OpSelect, {t_uint, sh, xyz, c22, c30});
+                inst(out, OpSelect, {t_int, lo, xyz, cm511, cm1});
+                inst(out, OpSelect, {t_float, den, xyz, f511, f1});
+            }
+            const uint32_t s = bound++, up = bound++, ext = bound++, low = bound++, kept = bound++, f = bound++;
+            inst(out, OpBitcast, {t_int, s, raw});
+            inst(out, OpShiftLeftLogical, {t_int, up, s, sh});
+            inst(out, OpShiftRightArithmetic, {t_int, ext, up, sh});
+            inst(out, OpSLessThan, {t_bool, low, ext, lo});
+            inst(out, OpSelect, {t_int, kept, low, lo, ext});
+            inst(out, OpConvertSToF, {t_float, f, kept});
+            inst(out, OpFDiv, {t_float, result, f, den});
+        }
+        i += n;
+    }
+    out[3] = bound;
+    w = std::move(out);
+    return true;
+}
+
 /// RX_D3D12_BLOCKS_NAN (with RX_D3D12_BLOCKS): a fragment stage's NaN finder. Each instruction of the entry point that makes a
 /// 32-bit float (or a vector of them) is followed by a check: the first one in the thread's path to make a NaN or an infinity
 /// has its slot kept in a function variable, and at each return the thread adds 1 to that slot's word (base + 4 * slot), the
@@ -1342,7 +1476,16 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                 frt.scaled_noperspective_inputs = vrt.noperspective_outputs.any();
             }
             Shader::Backend::Bindings vb{};
-            const std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, vb);
+            std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, vb);
+            if (const uint32_t packed = snorm_packed_locations(s.vattr)) {   // (the input layout reads them as unsigned)
+                std::string not_why;
+                if (!unpack_patch(vspirv, packed, not_why)) {
+                    static std::atomic<int> told{0};
+                    if (told++ < 20)
+                        logf("d3d12: shaders: program %016llx's vertex stage reads its signed normalized 10:10:10:2 "
+                             "attributes as zeros: %s", (unsigned long long)p.key, not_why.c_str());
+                }
+            }
             Stage v;
             v.nvn_stage = 0;
             v.info = vs->program.info;

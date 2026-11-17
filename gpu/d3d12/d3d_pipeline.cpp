@@ -123,7 +123,8 @@ uint32_t element_bytes(DXGI_FORMAT f) {
     }
 }
 /// How the vertex stage reads an attribute (d3d_shader.cpp attribute_type_of, which needs Eden's headers): 0 as float, 1 as
-/// unsigned integers, 2 as signed ones. The scaled formats (*_UI2F, *_I2F) read as integers: the shaders convert them
+/// unsigned integers, 2 as signed ones. The scaled formats (*_UI2F, *_I2F) read as integers: the shaders convert them; so
+/// does RGB10A2SN, read unsigned (d3d_shader.cpp unpack_patch)
 int attribute_kind(uint32_t vattr) {
     nvn_va_st a;
     std::memcpy(&a, &vattr, sizeof a);
@@ -131,7 +132,7 @@ int attribute_kind(uint32_t vattr) {
     case NVN_FORMAT_R8UI: case NVN_FORMAT_RG8UI: case NVN_FORMAT_RGB8UI: case NVN_FORMAT_RGBA8UI:
     case NVN_FORMAT_R16UI: case NVN_FORMAT_RG16UI: case NVN_FORMAT_RGB16UI: case NVN_FORMAT_RGBA16UI:
     case NVN_FORMAT_R32UI: case NVN_FORMAT_RG32UI: case NVN_FORMAT_RGB32UI: case NVN_FORMAT_RGBA32UI:
-    case NVN_FORMAT_RGB10A2UI: case NVN_FORMAT_RGB10A2_UI2F:
+    case NVN_FORMAT_RGB10A2UI: case NVN_FORMAT_RGB10A2_UI2F: case NVN_FORMAT_RGB10A2SN:
         return 1;
     case NVN_FORMAT_R8I: case NVN_FORMAT_RG8I: case NVN_FORMAT_RGB8I: case NVN_FORMAT_RGBA8I:
     case NVN_FORMAT_R16I: case NVN_FORMAT_RG16I: case NVN_FORMAT_RGB16I: case NVN_FORMAT_RGBA16I:
@@ -380,8 +381,8 @@ DXGI_FORMAT vertex_format(int f, bool* wide) {
     case NVN_FORMAT_RGB10A2: return DXGI_FORMAT_R10G10B10A2_UNORM;
     case NVN_FORMAT_RGB10A2UI: case NVN_FORMAT_RGB10A2_UI2F: return DXGI_FORMAT_R10G10B10A2_UINT;
     // (DXGI has no signed 10:10:10:2 format. The integer ones are read unsigned, their values from 0 up right; the normalized one
-    // (RGB10A2SN) has no format that reads it as its numbers, and reads (0, 0, 0, 1) as an attribute with none)
-    case NVN_FORMAT_RGB10A2I: case NVN_FORMAT_RGB10A2_I2F: return DXGI_FORMAT_R10G10B10A2_UINT;
+    // (RGB10A2SN, a mesh's normals often) is read unsigned too, and the vertex stage decodes it: d3d_shader.cpp unpack_patch)
+    case NVN_FORMAT_RGB10A2I: case NVN_FORMAT_RGB10A2_I2F: case NVN_FORMAT_RGB10A2SN: return DXGI_FORMAT_R10G10B10A2_UINT;
     case NVN_FORMAT_R11G11B10F: return DXGI_FORMAT_R11G11B10_FLOAT;
     case NVN_FORMAT_BGRA8: case NVN_FORMAT_BGRX8: return DXGI_FORMAT_B8G8R8A8_UNORM;
     case NVN_FORMAT_RGBX8: return DXGI_FORMAT_R8G8B8A8_UNORM;
