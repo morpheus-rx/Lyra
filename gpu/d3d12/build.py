@@ -14,6 +14,7 @@ that leaves the translator's flags alone does not compile its 165 files again.
 """
 import argparse
 import concurrent.futures
+import hashlib
 import os
 import subprocess
 import sys
@@ -50,11 +51,30 @@ def tp_flags(spirv_headers):
 
 
 def own_flags(spirv_headers):
-    """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off)"""
+    """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off), and
+    the translator's stamp"""
     return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS] + \
         [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
         "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
+        "-DLONGSHOT_D3D12_SHADER_STAMP=0x%sull" % shader_stamp(),
         "-Wall", "-Wno-missing-field-initializers", "-Wno-unused-function"]
+
+
+# (what drives the translator here, after nx2/translator_files.py's folders: the program cache's stamp. d3d_progcache.cpp too, which
+# reads and writes the records: a record made by another build's code is not read)
+STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp")
+
+
+def shader_stamp():
+    """LONGSHOT_D3D12_SHADER_STAMP's 16 hex digits: the translator's sources (gpu/vk's eden, sirit and compat folders, as
+    nx2/translator_files.py has them) and what drives it here (STAMPED). The program cache (d3d_progcache.cpp) is dropped whole
+    when one changes, and translator_stamp (d3d_shader.cpp) adds what the translator is told of the GPU and the environment"""
+    found = [os.path.join(d, f) for top in ("eden", "sirit", "compat") for d, _, fs in os.walk(os.path.join(VK, top)) for f in fs]
+    h = hashlib.sha1(usedforsecurity=False)
+    for f in sorted(found) + [os.path.join(HERE, n) for n in STAMPED]:
+        with open(f, "rb") as src:
+            h.update(os.path.relpath(f, GPU).replace("\\", "/").encode() + src.read().replace(b"\r\n", b"\n"))
+    return h.hexdigest()[:16]
 
 
 # (its C++ runtime inside, as the Vulkan back end's: no DLLs of the toolchain beside the game)
@@ -99,7 +119,8 @@ def own_headers(spirv_headers):
     """What the back end's objects depend on besides their sources: this folder's headers, the seam's and the shared ones they
     include, the vendored ones, and the translator's"""
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
-    out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def")]
+    out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def", "vk_paths.h",
+                                          "hold_gpu.h", "page_table_census.h")]
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
     return out + tree(DX_HEADERS, MESA_HEADERS) + translator_headers(spirv_headers)

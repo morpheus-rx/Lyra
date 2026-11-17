@@ -351,10 +351,11 @@ void work_report() {
     if (!work.start) work.start = now;
     if (now - work.start < 5'000'000'000) return;
     const std::string rings = rings_line();   // (the window's, whether the line is logged or not)
-    if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.replay >= 1'000'000'000) {
+    if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.n[kWorkCacheRead] ||
+        work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
-                                                  "texture uploads",      "ASTC decodes"};
+                                                  "texture uploads",      "ASTC decodes",      "programs read from the cache"};
         char line[1600];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,

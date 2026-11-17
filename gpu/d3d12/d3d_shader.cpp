@@ -5,8 +5,8 @@
 //
 // What is the Vulkan back end's here, simplified for M2: the program reading and lowering, the environment the translator asks,
 // the texture answers that make a program's variants. Mesh programs (NVN2's task and mesh stages) take Eden's compute fallback,
-// as the Vulkan back end on a GPU without mesh shaders (translate_mesh_into). Not yet: the program cache, translations on worker
-// threads.
+// as the Vulkan back end on a GPU without mesh shaders (translate_mesh_into). What translation makes is kept between runs
+// (d3d_progcache.cpp, good for translator_stamp below). Not yet: translations on worker threads.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -581,6 +581,8 @@ struct Mesa {
     spirv_to_dxil_fn convert = nullptr;
     spirv_to_dxil_free_fn release = nullptr;
     std::string where;
+    uint64_t version = 0;   // (spirv_to_dxil_get_version's, when it has one)
+    uint64_t file = 0;      // (the DLL's size and time written: translator_stamp holds them)
 };
 
 std::wstring own_folder() {
@@ -618,8 +620,15 @@ const Mesa& mesa() {
                 continue;
             }
             r.where = narrow(t.c_str());
+            r.version = version ? version() : 0;
+            wchar_t loaded[MAX_PATH];
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (const DWORD n = GetModuleFileNameW(h, loaded, MAX_PATH);
+                n && n < MAX_PATH && GetFileAttributesExW(loaded, GetFileExInfoStandard, &fa))
+                r.file = ((uint64_t)fa.nFileSizeHigh << 32 | fa.nFileSizeLow) * 1099511628211ull ^
+                         ((uint64_t)fa.ftLastWriteTime.dwHighDateTime << 32 | fa.ftLastWriteTime.dwLowDateTime);
             logf("d3d12: shaders: Mesa's spirv_to_dxil from %s%s", r.where.c_str(),
-                 version ? (" (version " + std::to_string(version()) + ")").c_str() : "");
+                 version ? (" (version " + std::to_string(r.version) + ")").c_str() : "");
             break;
         }
         if (!r.convert) logf("d3d12: shaders: no spirv_to_dxil.dll (beside longshot_d3d12.dll, or RX_D3D12_MESA): nothing is drawn");
@@ -1817,6 +1826,53 @@ uint32_t stage_handle(const State& s, const Stage& st, uint32_t program, uint32_
         .value_or(0U);
 }
 
+// ---------------------------------------------------------------- what the program cache is good for
+
+uint64_t translator_stamp() {
+#ifndef LONGSHOT_D3D12_SHADER_STAMP
+    return 0;   // (a build that does not stamp the translator's sources)
+#else
+    const Mesa& m = mesa();
+    if (!m.convert) return 0;
+    // (switches that patch the translation or dump it as it is made: RX_D3D12_BLOCKS and its NaN finder, RX_D3D12_PROBE)
+    for (const char* e : {"RX_D3D12_BLOCKS", "RX_D3D12_PROBE", "RX_D3D12_IR", "RX_D3D12_DUMP_SPV", "RX_D3D12_DUMP_DXIL"})
+        if (const char* v = getenv(e); v && *v) return 0;
+    translator_init();
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto add = [&h](const void* d, size_t n) {
+        for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t*)d)[i]) * 1099511628211ull;
+    };
+    using namespace Shader::Backend::SPIRV;
+    const uint64_t words[] = {
+        LONGSHOT_D3D12_SHADER_STAMP, m.version, m.file,
+        // (what the translator is told of the GPU: profile, host_info, the shader model to_dxil lets Mesa use)
+        dev.vendor, (uint64_t)dev.caps.shader_model_minor,
+        (uint64_t)dev.caps.vp_rt_index_any | (uint64_t)dev.caps.int64_atomics << 1 | (uint64_t)dev.caps.fp64 << 2 |
+            (uint64_t)dev.caps.fp16 << 3 | (uint64_t)dev.caps.int64 << 4,
+        // (and of the environment: the depth mode, translator_init's settings)
+        (uint64_t)(host->depth_minus_w() != 0),
+        (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
+            (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5,
+        // (the records keep Shader::Info and the descriptors as they lie: another C++ library's layouts are another file)
+        sizeof(Shader::Info), sizeof(Program), sizeof(Stage), sizeof(std::vector<uint32_t>),
+#if defined(_LIBCPP_VERSION)
+        (uint64_t)_LIBCPP_VERSION,
+#else
+        0,
+#endif
+    };
+    add(words, sizeof words);
+    // (and every switch the recompiler may read: gpu/vk's translation switches are RX_VK_ and EDEN_ ones, which the Vulkan back
+    // end's stamp names one by one; here all of them, sorted)
+    std::vector<std::string> told;
+    for (char** e = _environ; e && *e; e++)
+        if (!strncmp(*e, "RX_VK_", 6) || !strncmp(*e, "EDEN_", 5)) told.push_back(*e);
+    std::sort(told.begin(), told.end());
+    for (const std::string& t : told) add(t.c_str(), t.size() + 1);
+    return h ? h : 1;
+#endif
+}
+
 const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]) {
     if (!s.has_prog) return nullptr;
     std::lock_guard<std::mutex> lk(shader_mu);
@@ -1830,6 +1886,7 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     if (!compute && stage_code[7]) {   // (a mesh program: its draws are NOP_DRAW_MESH's)
         const uint64_t key = mesh_key(stage_code[6], *stage_code[7], stage_code[1], prim, color_types);
         auto& variants = programs[key];
+        if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
         for (auto& p : variants) {
             if (p->failed) return nullptr;
             if (still_valid(s, *p)) return p.get();
@@ -1837,12 +1894,14 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
         auto p = std::make_unique<Program>();
         p->key = key;
         translate_mesh_into(*p, s, stage_code[6], *stage_code[7], prim, stage_code[1], color_types);
+        progcache_save(*p);
         variants.push_back(std::move(p));
         return variants.back()->failed ? nullptr : variants.back().get();
     }
     if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;
     const uint64_t key = compute ? stage_code[5]->key : graphics_key(*stage_code[0], stage_code[1], s.vattr, color_types);
     auto& variants = programs[key];
+    if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
     for (auto& p : variants) {
         if (p->failed) return nullptr;
         if (still_valid(s, *p)) return p.get();
@@ -1851,6 +1910,7 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     p->key = key;
     p->compute = compute;
     translate_into(*p, s, stage_code[0], stage_code[1], compute ? stage_code[5] : nullptr, color_types);
+    progcache_save(*p);
     variants.push_back(std::move(p));
     return variants.back()->failed ? nullptr : variants.back().get();
 }

@@ -372,7 +372,10 @@ void event_signal(uint64_t gpu, uint32_t value);
 /// Where the replay's time goes: what a game thread waits for while its submit is replayed. Each kind is timed where it is done
 /// (amount: its bytes, when it has some); the replay's runs as a whole in run(). Every 5 s that had new programs or pipelines, or
 /// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines)
-enum Work { kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkN };
+enum Work {
+    kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkCacheRead,
+    kWorkN
+};
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU
 /// to free some and the sends of the open list to free some; the sampler heap's resets

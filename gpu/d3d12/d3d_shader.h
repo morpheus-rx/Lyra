@@ -7,6 +7,8 @@
 // measurements), each class in a register space of its own (kClassSpace). A combined texture's sampler takes the same number
 // as its texture. The push block is b0 in space 30, Mesa's runtime data b0 in space 31 (the root signature's root constants).
 #pragma once
+#include <memory>
+#include <vector>
 
 // (Eden's headers before windows.h, whose macros name some of its identifiers)
 #include "shader_recompiler/runtime_info.h"
@@ -82,6 +84,15 @@ uint32_t stage_handle(const State& s, const Stage& st, uint32_t program, uint32_
 Shader::TextureType texture_type_of(int nvn_target);
 Shader::AttributeType attribute_type_of(uint32_t vattr);   // a vertex attribute's type as the vertex stage reads it
 void shader_stats(int64_t* translated, int64_t* failed);
+/// What the program cache is good for: the translator's sources (LONGSHOT_D3D12_SHADER_STAMP, gpu/d3d12/build.py), what it is
+/// told of the GPU and the environment, Mesa's DLL, the layouts the records keep as they lie. 0: no cache (no Mesa, or a switch
+/// that patches the translation or dumps it as it is made)
+uint64_t translator_stamp();
+/// (d3d_progcache.cpp, shader_mu held) The kept variants of key not read in yet, read in to variants (each record once): the
+/// programs earlier runs translated
+void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variants);
+/// (shader_mu held) A program just translated, kept for the next runs
+void progcache_save(const Program& p);
 
 template <class D>
 uint32_t handle_of(const State& s, const Stage& st, const D& d, uint32_t k) {

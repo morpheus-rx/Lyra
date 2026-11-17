@@ -26,9 +26,11 @@ VK = ROOT / "gpu" / "vk"
 KINDS = ("diag", "tune", "kill", "attempt", "hw", "player")
 TYPES = ("bool", "int", "float", "string", "enum")
 # (literals that start a family of switches and are matched against the environment's names, not read themselves:
-#  the program cache's stamp in gpu/vk/vk_shader.cpp hashes every set switch that begins with one)
+#  the program cache's stamp in gpu/vk/vk_shader.cpp hashes every set switch that begins with one, the Direct3D 12 back
+#  end's (gpu/d3d12/d3d_shader.cpp translator_stamp) every RX_VK_ one)
 PREFIXES = {
-    "RX_VK_FOLLOW", "RX_VK_GP_", "RX_VK_MARKERS", "RX_VK_MESH", "RX_VK_MMA", "RX_VK_NAN", "RX_VK_NATIVE", "RX_VK_NETWORK",
+    "RX_VK_", "RX_VK_FOLLOW", "RX_VK_GP_", "RX_VK_MARKERS", "RX_VK_MESH", "RX_VK_MMA", "RX_VK_NAN", "RX_VK_NATIVE",
+    "RX_VK_NETWORK",
 }
 SKIP_DIRS = {"third_party", "tests", "build-linux", "build-windows"}
 
