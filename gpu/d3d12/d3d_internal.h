@@ -339,6 +339,9 @@ uint32_t memory_generation();   // (replay_mu) the newest collection's generatio
 bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen);
 /// (replay_mu) The same for storage at a GPU address: from 1 TB a virtual pool's, each 64 KiB page through its mapping now
 bool storage_written_since(uint64_t gpu, uint64_t size, uint32_t gen);
+/// (replay_mu) The runs [lo, hi) of guest memory's [guest, guest + size) in pages the CPU wrote after generation gen, in order
+void memory_written_runs(uint64_t guest, uint64_t size, uint32_t gen, std::vector<std::pair<uint64_t, uint64_t>>* runs);
+bool memory_watched();   // (the host has a write watch: the CPU's writes are seen)
 /// Where the virtual pool pages of [gpu, gpu + size) are mapped now, as one number (0 below 1 TB: the guest's own addresses)
 uint64_t storage_mapping(uint64_t gpu, uint64_t size);
 uint32_t vmap_generation();   // changes with every mapping of a virtual pool's pages (0: the host does not say)

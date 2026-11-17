@@ -39,8 +39,9 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads) and the ops replayed. 3 s of
   replay in 5 is a frame the CPU holds up.
 - **The rings** (at the end of that line): what the upload, view, storage and bounce rings handed out in those 5 s, what
-  the bounce's copies took back to the pools (`copied back`), the waits for the GPU to free room in one and the sends of
-  the open list it forced, and the sampler heap's resets. A ring that waits makes the replay and the GPU run in turn.
+  the bounce copied into VRAM and back to the pools (`copied in`, `back`), the homes it keeps (`homes`: how many, and
+  their MB), the waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heap's
+  resets. A ring that waits makes the replay and the GPU run in turn.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([cpu-profile.md](cpu-profile.md#regenerating-it)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
@@ -74,7 +75,8 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 
 `RX_D3D12_NO_INPLACE`, `RX_D3D12_NO_FOLLOW`, `RX_D3D12_NO_ATOMIC_BOUNCE`, `RX_D3D12_NO_MESH`, `RX_D3D12_NO_CASTING` and
 `RX_D3D12_NO_UPSCALE_STUB` each put back what came before a change, to measure the change against it;
-`RX_D3D12_LIVE_BOUNCE=0` too (`=2` measures what a finer test for global memory would save, and is not safe).
+`RX_D3D12_LIVE_BOUNCE=0` and `RX_D3D12_BOUNCE_HOMES=0` too (`RX_D3D12_LIVE_BOUNCE=2` measures what a finer test for
+global memory would save, and is not safe).
 `RX_D3D12_HOLD_MS` and `RX_D3D12_HOLD_GPU_MS` tune the waits for the game's signals ([d3d12.md](d3d12.md) §6),
 `RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there).
 

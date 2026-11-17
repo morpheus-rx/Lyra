@@ -347,6 +347,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             draw_log_present(number, d - last);
             last = d;
         }
+        draws_frame_end();
         diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
         if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
             int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;

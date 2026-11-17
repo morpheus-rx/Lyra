@@ -143,6 +143,31 @@ bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen) {
     return false;
 }
 
+void memory_written_runs(uint64_t guest, uint64_t size, uint32_t gen, std::vector<std::pair<uint64_t, uint64_t>>* runs) {
+    if (!size || gen_chunks.empty()) return;
+    const uint64_t end = guest + size, p0 = guest >> kPageShift, p1 = std::min((end - 1) >> kPageShift, kPages - 1);
+    bool open = false;
+    uint64_t from = 0;
+    const auto close = [&](uint64_t p) {   // (a run that ends before page p)
+        if (open) runs->push_back({std::max(from, guest), std::min(p << kPageShift, end)}), open = false;
+    };
+    for (uint64_t r = p0 / kRegionPages; r <= p1 / kRegionPages && r < region_gen.size(); r++) {
+        const uint64_t a = std::max(p0, r * kRegionPages), b = std::min(p1, r * kRegionPages + kRegionPages - 1);
+        const auto& c = gen_chunks[a / kChunkPages];   // (a region is within one chunk)
+        if (region_gen[r] <= gen || !c) {
+            close(a);
+            continue;
+        }
+        for (uint64_t p = a; p <= b; p++) {
+            if (c[p % kChunkPages] <= gen) close(p);
+            else if (!open) from = p << kPageShift, open = true;
+        }
+    }
+    close(p1 + 1);
+}
+
+bool memory_watched() { return !watch_absent; }
+
 // (GPU addresses from 1 TB are NVN's virtual pools': host/nvn_native.c VBASE, each 64 KiB page mapped to guest memory of its own,
 // and mapped again as the game moves sparse textures and its transient render targets)
 constexpr uint64_t kVirtualBase = 1ull << 40, kVirtualPage = 0x10000;

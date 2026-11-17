@@ -221,10 +221,12 @@ def wiring(fails):
     disp = block(src, "static bool dispatch_one(const State& s, uint64_t indirect = 0) {")
     draw = block(src, "static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {")
     closing = block(src, "void draws_list_closing(ID3D12GraphicsCommandList* l) {")
-    if "live.holding(base, end)" not in view or "live.add({base, end, in, offset, slot})" not in view:
+    if "live.holding(base, end)" not in view or "live.add({base, end, in, offset, slot, h ? to : nullptr})" not in view:
         fails.append("storage_view: a view inside a live copy takes the copy, and a bounce makes one")
-    if not re.search(r"live\.take_part\(lo, hi, &out\)", prep) or not re.search(
-            r"uses_global_memory && live_mode\(\) != 2\) live\.take_unheld\(held, &out\)", prep):
+    if "if (inplace_range(s, st, d, k, &lo, &hi)) views.push_back({lo, hi, global.size()});" not in prep or \
+            "global.push_back(st.info.uses_global_memory && live_mode() != 2);" not in prep or \
+            "for (const auto& v : views) live.take_part(v[0], v[1], &out);" not in prep or \
+            not re.search(r"if \(v\[2\] == g\) held\.push_back\(\{v\[0\], v\[1\]\}\);\s*live\.take_unheld\(held, &out\);", prep):
         fails.append("live_prepare: copies over part of a view go back, and those a stage with global memory does not hold")
     if "live.take_part(args, args + args_n, &out)" not in prep:
         fails.append("live_prepare: copies over part of the indirect arguments go back")
