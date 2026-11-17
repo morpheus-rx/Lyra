@@ -350,6 +350,7 @@ void work_report() {
     std::lock_guard<std::mutex> g(work_mu);
     if (!work.start) work.start = now;
     if (now - work.start < 5'000'000'000) return;
+    const std::string rings = rings_line();   // (the window's, whether the line is logged or not)
     if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
@@ -371,7 +372,7 @@ void work_report() {
                  (long long)o[kOpDraw], (long long)o[kOpIndexed], (long long)o[kOpIndirect], (long long)o[kOpMesh],
                  (long long)o[kOpDispatch], (long long)o[kOpDispatchIndirect], (long long)o[kOpMaskedClear],
                  (long long)o[kOpLeftOut]);
-        logf("%s", line);
+        logf("%s%s", line, rings.c_str());
     }
     work = WorkWindow{};
     work.start = now;
@@ -608,6 +609,7 @@ bool replay(Queue& q, Pending& p, bool force) {
                 force = false;
             } else {
                 op(q, p, h);
+                send_if_long();
             }
             off += h->size;
         }

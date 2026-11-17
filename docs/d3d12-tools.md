@@ -37,6 +37,9 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   time it ran on the game's submitting threads, its longest run, where it went (programs translated, pipelines made,
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads) and the ops replayed. 3 s of
   replay in 5 is a frame the CPU holds up.
+- **The rings** (at the end of that line): what the upload, view, storage and bounce rings handed out in those 5 s, the
+  waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heap's resets. A ring
+  that waits makes the replay and the GPU run in turn.
 
 ### 2.2 What a frame draws
 

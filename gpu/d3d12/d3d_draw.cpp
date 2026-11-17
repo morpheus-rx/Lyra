@@ -48,7 +48,8 @@ constexpr uint32_t kSamplers = 2048;              // (the most a shader-visible 
 constexpr uint64_t kMaxCopy = 64ull << 20;        // (a vertex or index buffer's copy, at most)
 constexpr uint64_t kStorageBytes = 64ull << 20;   // the storage ring: storage buffers' snapshots, in the GPU upload heap
 constexpr uint64_t kStorageCap = 1ull << 20;      // (a storage buffer's snapshot, at most)
-constexpr uint64_t kBounceBytes = 32ull << 20;    // the bounce ring, in VRAM: storage buffers a dispatch's atomics write
+constexpr uint64_t kBounceBytes = 256ull << 20;   // the bounce ring, in VRAM: storage buffers a dispatch's atomics write
+// (the save bounces ~43 MB a frame: in 32 MB the replay waited for the GPU twice a frame, ~20 ms, CPU and GPU in turn)
 constexpr uint64_t kBounceCap = 4ull << 20;       // (a storage buffer bounced, at most: a larger one stays in place)
 // (storage_bare) a bare pointer's binding: to its pool's end, at most 1 MB when written, else as far as a raw view reaches (2^27
 // words) for a table's entry and 8 MB for a pointer argument, as the Vulkan back end binds them
@@ -81,6 +82,8 @@ struct Ring {
     uint64_t size = 0;
     uint64_t head = 0, tail = 0;
     std::deque<std::pair<uint64_t, uint64_t>> marks;   // (head at a flush, the timeline value that frees what is before it)
+    // (rings_line's window: units handed out, waits for the GPU to free some and their time, the open list sent to free some)
+    int64_t taken = 0, waits = 0, wait_ns = 0, sends = 0;
 
     /// n units aligned to align (a block never wraps): its offset in the ring, or kNone
     uint64_t alloc(uint64_t n, uint64_t align) {
@@ -91,6 +94,7 @@ struct Ring {
             if (at % size + n > size) at = (at / size + 1) * size;
             if (at + n - tail <= size) {
                 head = at + n;
+                taken += (int64_t)n;
                 return at % size;
             }
             const uint64_t done = dev.fence->GetCompletedValue();
@@ -104,10 +108,13 @@ struct Ring {
             if (!marks.empty()) {   // (the oldest work that holds it)
                 const int64_t t0 = work_clock();
                 gpu_wait(marks.front().second);
-                work_add(kWorkRingWait, work_clock() - t0);
+                const int64_t ns = work_clock() - t0;
+                work_add(kWorkRingWait, ns);
+                waits++, wait_ns += ns;
                 continue;
             }
             // (all of it the open list's: the list goes to the GPU, and then it is waited for)
+            sends++;
             cmd_flush();
             if (marks.empty()) return kNone;
         }
@@ -525,6 +532,7 @@ struct SamplerTables {
     std::unordered_map<uint64_t, uint32_t> at;   // (the samplers' contents -> the table's first slot)
     uint32_t next = 0;
     uint64_t resets = 0;
+    int64_t wait_ns = 0;   // (the resets' waits for an idle GPU, all told)
 } samplers;
 
 /// A table of n samplers: its first slot, the same table for the same samplers. A full heap is used again from its start
@@ -535,7 +543,9 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
     if (samplers.next + n > kSamplers) {
         const int64_t t0 = work_clock();
         gpu_wait(cmd_flush());
-        work_add(kWorkRingWait, work_clock() - t0);
+        const int64_t ns = work_clock() - t0;
+        work_add(kWorkRingWait, ns);
+        samplers.wait_ns += ns;
         samplers.at.clear();
         samplers.next = 0;
         samplers.resets++;
@@ -1518,6 +1528,30 @@ void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTarget
 
 }  // namespace
 
+std::string rings_line() {
+    std::string s = "; rings:";
+    char b[160];
+    const std::pair<const char*, Ring*> rings[] = {{"upload", &upload}, {"views", &views}, {"storage", &storage},
+                                                   {"bounce", &bounce}};
+    for (const auto& [name, r] : rings) {
+        if (!r->size) continue;
+        if (r == &views) snprintf(b, sizeof b, " %s %lld taken", name, (long long)r->taken);
+        else snprintf(b, sizeof b, " %s %.1f MB", name, (double)r->taken / 1048576.0);
+        s += b;
+        if (r->waits || r->sends) {
+            snprintf(b, sizeof b, " (%lld waits %.0f ms, %lld sends)", (long long)r->waits, (double)r->wait_ns / 1e6,
+                     (long long)r->sends);
+            s += b;
+        }
+        s += ",";
+        r->taken = r->waits = r->wait_ns = r->sends = 0;
+    }
+    snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
+    s += b;
+    samplers.wait_ns = 0;
+    return s;
+}
+
 uint64_t* page_table() { return pages_cpu; }
 
 int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
@@ -1544,8 +1578,18 @@ uint64_t blocks_base() { return blocks_buf.get() ? kBlocksView << 32 : 0; }
 
 uint64_t probe_base() { return probe_buf.get() ? kProbeView << 32 : 0; }
 
+namespace {
+int64_t drawn_at_send;   // (replay_mu) st_drawn when the open list was last sent
+}  // namespace
+
+void send_if_long() {
+    static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    if (every && st_drawn.load(std::memory_order_relaxed) - drawn_at_send >= every && cmd_open()) cmd_flush();
+}
+
 void rings_flushed(uint64_t value) {
     flushes++;
+    drawn_at_send = st_drawn.load(std::memory_order_relaxed);
     if (!ready) return;
     upload.flushed(value);
     views.flushed(value);
