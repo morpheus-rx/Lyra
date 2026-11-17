@@ -4,7 +4,9 @@
 // the BYPASS hash in place of a signature (section 3.5: the OS's runtime takes it).
 //
 // What is the Vulkan back end's here, simplified for M2: the program reading and lowering, the environment the translator asks,
-// the texture answers that make a program's variants. Not yet: the program cache, translations on worker threads, mesh stages.
+// the texture answers that make a program's variants. Mesh programs (NVN2's task and mesh stages) take Eden's compute fallback,
+// as the Vulkan back end on a GPU without mesh shaders (translate_mesh_into). Not yet: the program cache, translations on worker
+// threads.
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -63,14 +65,17 @@ uint64_t hash_bytes(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull)
 
 /// A stage's package, read from guest memory and lowered to Maxwell
 struct Code {
-    int stage = -1;   // NVN stage: 0 vertex, 1 fragment, 5 compute
+    int stage = -1;   // NVN stage: 0 vertex, 1 fragment, 5 compute, 6 task, 7 mesh
     uint64_t key = 0;
     std::vector<uint64_t> code;   // header (0x50 bytes, zeros for compute), Maxwell instructions, native address map
     std::vector<uint8_t> c1;
     uint32_t local[3]{};
     uint32_t shared_memory = 0, local_memory = 0;   // (compute: the control section's +0x64, +0x68)
     uint32_t texture_bound = ~0u;
-    bool header_only = false;
+    // (task / mesh: control section +0x58 threads 15:0, payload bytes 31:16; +0x60 max primitives 15:0, max vertices 31:16; +0x5f
+    // the output topology, 1 points, 3 triangles)
+    uint32_t mesh_threads = 0, payload_bytes = 0, max_vertices = 0, max_primitives = 0, topology = 0;
+    bool header_only = false;   // (a graphics header and no code: NVN2's per-primitive output map of a mesh program)
     uint8_t sph[sizeof(Shader::ProgramHeader)]{};
     bool ok = false;
     std::string why;
@@ -97,7 +102,13 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area) {
     std::memcpy(&st, ctl + 0x56, 2);
     c.key = hash_bytes(area.data(), area.size(), hash_bytes(ctl, kControlSize));
     c.stage = st;
-    if (st == 6 || st == 7) return c.why = "a task or mesh stage (M3)", c;
+    if (st == 6 || st == 7) {
+        uint32_t w58, w60;
+        std::memcpy(&w58, ctl + 0x58, 4), std::memcpy(&w60, ctl + 0x60, 4);
+        c.mesh_threads = w58 & 0xFFFF, c.payload_bytes = w58 >> 16;
+        c.max_primitives = w60 & 0xFFFF, c.max_vertices = w60 >> 16;
+        c.topology = ctl[0x5f];
+    }
     const bool graphics = st != 5;
     const uint32_t hdr = graphics ? kAmpereHeader : 0;
     if (graphics) std::memcpy(c.sph, area.data(), std::min<size_t>(sizeof c.sph, area.size()));
@@ -272,6 +283,12 @@ public:
         }
     }
     void Dump(u64, u64) override {}
+    /// A task or mesh program's SET_MESH_SHADER_A / B and SET_MESH_INIT_SHADER, and (mesh) the header-only stage whose output map
+    /// lists its per-primitive outputs (gpu/vk/vk_shader.cpp's)
+    void set_mesh(const std::array<u32, 3>& registers, const uint8_t* primitive_sph) {
+        mesh_registers = registers;
+        if (primitive_sph) std::memcpy(&mesh_primitive_header, primitive_sph, sizeof mesh_primitive_header);
+    }
     int questions = 0;
 
 private:
@@ -318,6 +335,9 @@ const Shader::Profile& profile() {
         q.lower_left_origin_mode = false;
         q.need_declared_frag_colors = false;
         q.has_broken_spirv_fragment_shuffle = false;
+        // (D3D12 draws a point as a pixel, with no sprite coordinate: Mesa's spirv_to_dxil makes PointCoord a varying the vertex
+        // stage never writes, and the pipeline does not link. Its reads are the pixel's centre)
+        q.has_no_point_coord = true;
         // (gathers nudged by 1/512 of a texel on AMD's and Intel's GPUs, as the Vulkan back end's vendor fixes have it)
         q.need_gather_subpixel_offset = dev.vendor == 0x8086 || dev.vendor == 0x1002;
         q.min_ssbo_alignment = 16;   // (D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT)
@@ -381,10 +401,11 @@ void dump_ir(uint64_t key, const char* stage, const Shader::IR::Program& prog) {
     }
 }
 
-std::unique_ptr<Translation> translate(Env& env, bool graphics) {
+/// (one_exit: NVN2's task and mesh programs, whose counts are set at their one exit, as Eden's pipeline cache does)
+std::unique_ptr<Translation> translate(Env& env, bool graphics, bool one_exit = false) {
     auto t = std::make_unique<Translation>();
     Shader::Maxwell::Flow::CFG cfg{env, t->pools.flow_blocks,
-                                   env.StartAddress() + (graphics ? static_cast<u32>(sizeof(Shader::ProgramHeader)) : 0u), false};
+                                   env.StartAddress() + (graphics ? static_cast<u32>(sizeof(Shader::ProgramHeader)) : 0u), one_exit};
     t->program = Shader::Maxwell::TranslateProgram(t->pools.insts, t->pools.blocks, env, cfg, host_info());
     return t;
 }
@@ -794,9 +815,13 @@ uint32_t descriptor_handle(const State& s, const Stage& st, const Shader::ImageD
 uint8_t answer_of(uint32_t handle, bool image) {
     return image ? (uint8_t)(handle ? texture_answer(handle) & 0x80 : 0xFF) : texture_answer(handle);
 }
+/// Every stage of a program, a mesh program's compute stages after its graphics ones (how the texture answers number them)
+size_t stage_total(const Program& p) { return p.stages.size() + p.mesh_cs.size(); }
+const Stage& stage_at(const Program& p, size_t k) { return k < p.stages.size() ? p.stages[k] : p.mesh_cs[k - p.stages.size()]; }
+
 /// (gpu/vk/vk_shader.cpp canonical_answer: only what changes the translation)
 uint8_t canonical_answer(const Program& p, const Program::Answer& a, uint8_t type) {
-    const auto& info = p.stages[a.stage].info;
+    const auto& info = stage_at(p, a.stage).info;
     if (a.image) {
         const auto& d = info.image_descriptors[a.desc];
         if (d.is_integer)
@@ -818,17 +843,18 @@ uint8_t canonical_answer(const Program& p, const Program::Answer& a, uint8_t typ
 }
 void record_answers(Program& p, const State& s) {
     p.answers.clear();
-    for (size_t k = 0; k < p.stages.size(); k++) {
-        const auto& info = p.stages[k].info;
+    for (size_t k = 0; k < stage_total(p); k++) {
+        const Stage& st = stage_at(p, k);
+        const auto& info = st.info;
         for (size_t i = 0; i < info.texture_descriptors.size(); i++)
             if (info.texture_descriptors[i].count == 1) {
-                const uint32_t h = descriptor_handle(s, p.stages[k], info.texture_descriptors[i]);
+                const uint32_t h = descriptor_handle(s, st, info.texture_descriptors[i]);
                 const uint8_t declared = (uint8_t)((uint8_t)info.texture_descriptors[i].type | (info.texture_descriptors[i].is_integer ? 0x80 : 0));
                 p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? texture_answer(h) : declared, false});
             }
         for (size_t i = 0; i < info.image_descriptors.size(); i++)
             if (info.image_descriptors[i].count == 1) {
-                const uint32_t h = descriptor_handle(s, p.stages[k], info.image_descriptors[i]);
+                const uint32_t h = descriptor_handle(s, st, info.image_descriptors[i]);
                 p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? answer_of(h, true) : (uint8_t)(info.image_descriptors[i].is_integer ? 0x80 : 0), true});
             }
     }
@@ -836,7 +862,7 @@ void record_answers(Program& p, const State& s) {
 }
 bool still_valid(const State& s, const Program& p) {
     for (const Program::Answer& a : p.answers) {
-        const Stage& st = p.stages[a.stage];
+        const Stage& st = stage_at(p, a.stage);
         const uint32_t h = a.image ? descriptor_handle(s, st, st.info.image_descriptors[a.desc])
                                    : descriptor_handle(s, st, st.info.texture_descriptors[a.desc]);
         if (h && canonical_answer(p, a, answer_of(h, a.image)) != canonical_answer(p, a, a.type)) return false;
@@ -971,6 +997,197 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
     }
 }
 
+// ---------------------------------------------------------------- mesh programs (Eden's compute fallback)
+
+/// (gpu/vk/vk_shader.cpp mesh_registers_of) What SET_MESH_SHADER_A / B and SET_MESH_INIT_SHADER hold for a task and mesh pair,
+/// from their control sections: the topology in GL's numbers (their 3 triangles, 1 points), the larger of the two counts for
+/// both (the pair is not always vertices then primitives: the Vulkan back end's comment says which draws that cost), the
+/// threads, and the payload's lines
+std::array<u32, 3> mesh_registers_of(const Code* task, const Code& mesh) {
+    const uint32_t topology = mesh.topology == 3 ? 4 : mesh.topology == 1 ? 0 : mesh.topology;
+    const uint32_t lines = task ? (task->payload_bytes + 127) / 128 : 0;
+    const uint32_t most = std::max(mesh.max_vertices, mesh.max_primitives);
+    return {(topology & 0xF) | (std::min(most, 0x100u) << 4) | (std::min(most, 0x100u) << 13),
+            std::min(mesh.mesh_threads, 0x3Fu) << 20,
+            (task ? std::min(task->mesh_threads, 0x3Fu) : 0) | (std::min(lines, 0x1FFu) << 12) | (std::min(lines, 0x1FFu) << 22)};
+}
+
+uint64_t mesh_key(const Code* task, const Code& mesh, const Code* fs, const Code* prim, const uint8_t color_types[8]) {
+    uint64_t key = hash_bytes("mesh", 4, mesh.key);
+    if (task) key = key * 1099511628211ull ^ task->key;
+    if (fs) key = key * 1099511628211ull ^ fs->key;
+    if (prim) key = hash_bytes(prim->sph, sizeof prim->sph, key);
+    uint8_t written[8];
+    for (int i = 0; i < 8; i++) written[i] = fs && header_of(*fs).ps.HasOutputComponents(i) ? color_types[i] : 0;
+    return hash_bytes(written, 8, key);
+}
+
+/// How the records lie, for the mesh stage that writes them and the vertex stage that reads them (MeshFallbackLayout): line after
+/// line, the Vulkan back end's default
+constexpr u32 kMeshLayout = static_cast<u32>(Shader::Backend::SPIRV::MeshFallbackLayout::Soa);
+
+/// A mesh program's stages, as gpu/vk/vk_shader.cpp translate_mesh_into makes the fallback's: the task stage (if any) and the mesh
+/// stage as compute shaders that write their outputs as records, a primitive corner each; a vertex stage made to read them back,
+/// one a vertex; and the fragment stage. The made vertex stage writes only the generics the fragment stage reads, as trim_outputs
+/// leaves a vertex stage's (D3D12 links the two by their registers)
+void translate_mesh_into(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const Code* fsc,
+                         const uint8_t color_types[8]) {
+    const auto t0 = std::chrono::steady_clock::now();
+    translator_init();
+    using Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY;
+    std::string why;
+    try {
+        int questions = 0;
+        const std::array<u32, 3> regs = mesh_registers_of(task, mesh);
+        std::unique_ptr<Translation> task_t;
+        if (task) {
+            Env env{s, *task, Shader::Stage::Task};
+            env.set_mesh(regs, nullptr);
+            task_t = translate(env, true, true);
+            questions += env.questions;
+            dump_ir(p.key, "task", task_t->program);
+            Shader::RuntimeInfo rt{};
+            rt.previous_stage_stores.mask.set();
+            rt.mesh_fallback = true;
+            rt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
+            Shader::Backend::Bindings b{};
+            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, task_t->program, b);
+            Stage st;
+            st.nvn_stage = 6;
+            st.info = task_t->program.info;
+            st.c1 = task->c1;
+            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why)) throw std::runtime_error("task: " + why);
+            p.mesh_cs.push_back(std::move(st));
+        }
+        Env menv{s, mesh, Shader::Stage::Mesh};
+        menv.set_mesh(regs, prim ? prim->sph : nullptr);
+        auto mesh_t = translate(menv, true, true);
+        questions += menv.questions;
+        dump_ir(p.key, "mesh", mesh_t->program);
+        Shader::RuntimeInfo mrt{};
+        if (task_t) mrt.previous_stage_stores = task_t->program.info.stores;
+        else mrt.previous_stage_stores.mask.set();
+        mrt.convert_depth_mode = host->depth_minus_w() != 0;
+        mrt.mesh_fallback = true;
+        mrt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
+        mrt.mesh_fallback_task = task_t != nullptr;
+        mrt.mesh_fallback_task_threads = task_t ? task_t->program.workgroup_size[0] : 0;
+        mrt.mesh_fallback_layout = kMeshLayout;
+        {
+            Shader::Backend::Bindings b{};
+            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), mrt, mesh_t->program, b);
+            Stage st;
+            st.nvn_stage = 7;
+            st.info = mesh_t->program.info;
+            st.c1 = mesh.c1;
+            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why)) throw std::runtime_error("mesh: " + why);
+            p.mesh_cs.push_back(std::move(st));
+        }
+        const Shader::MeshInfo mi = mesh_t->program.mesh;
+        const Shader::VaryingState mesh_stores = mesh_t->program.info.stores;
+        std::unique_ptr<Translation> fs;
+        if (fsc) {
+            Env fenv{s, *fsc, Shader::Stage::Fragment};
+            fs = translate(fenv, true);
+            questions += fenv.questions;
+            dump_ir(p.key, "fragment", fs->program);
+        }
+        // (the made vertex stage's outputs: the mesh program's stores, of its generics those the fragment stage reads)
+        Shader::VaryingState stores = mesh_stores;
+        if (!fs || !fs->program.info.loads_indexed_attributes)
+            for (size_t i = 0; i < 32; i++)
+                if (stores.Generic(i) && !(fs && fs->program.info.loads.Generic(i)))
+                    for (size_t c = 0; c < 4; c++)
+                        stores.Set((Shader::IR::Attribute)((size_t)Shader::IR::Attribute::Generic0X + i * 4 + c), false);
+        {
+            Shader::RuntimeInfo vrt{};
+            vrt.mesh_fallback = true;
+            vrt.mesh_fallback_vertex = true;
+            vrt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
+            vrt.mesh_fallback_layout = kMeshLayout;
+            vrt.convert_depth_mode = host->depth_minus_w() != 0;
+            for (const u32 line : mi.primitive_lines) {
+                const auto a = static_cast<Shader::IR::Attribute>(line);
+                if (Shader::IR::IsGeneric(a)) vrt.per_primitive_generics.set(Shader::IR::GenericAttributeIndex(a));
+            }
+            // (it has no descriptors: the records are its inputs. The mesh program as it is, its info only those outputs, its stage
+            // a vertex stage's; the mesh stage's SPIR-V is made already)
+            Shader::IR::Program& mp = mesh_t->program;
+            mp.info = Shader::Info{};
+            mp.info.stores = stores;
+            mp.stage = Shader::Stage::VertexB;
+            Shader::Backend::Bindings b{};
+            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, mp, b);
+            Stage v;
+            v.nvn_stage = 0;
+            v.info = mp.info;
+            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_VERTEX, v.info, v, why)) throw std::runtime_error("made vertex: " + why);
+            p.stages.push_back(std::move(v));
+        }
+        if (fs) {
+            Shader::RuntimeInfo frt{};
+            frt.previous_stage_stores = stores;
+            for (const u32 line : mi.primitive_lines) {   // (per primitive: Flat, the same at each corner, as the vertex stage writes them)
+                const auto a = static_cast<Shader::IR::Attribute>(line);
+                if (Shader::IR::IsGeneric(a))
+                    fs->program.info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
+            }
+            // (points: a generic the fragment program reads and the mesh program never writes is the point sprite's coordinate)
+            if (mi.topology == 0)
+                for (size_t i = 0; i < Shader::IR::NUM_GENERICS; i++)
+                    if (fs->program.info.loads.Generic(i) && !mesh_stores.Generic(i)) frt.point_coord_generics.set(i);
+            for (int i = 0; i < 8; i++) frt.color_output_types[i] = static_cast<Shader::AttributeType>(color_types[i]);
+            if (Shader::Backend::SPIRV::frag_nan_guard) {
+                uint32_t float_targets = 0;
+                for (int i = 0; i < 8; i++)
+                    if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
+                Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
+            }
+            Shader::Backend::Bindings b{};
+            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), frt, fs->program, b);
+            Stage f;
+            f.nvn_stage = 1;
+            f.info = fs->program.info;
+            f.c1 = fsc->c1;
+            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why)) throw std::runtime_error("fragment: " + why);
+            if (env_on("RX_D3D12_LOG_SIGS")) {
+                static std::atomic<int> told{0};
+                if (told++ < 200)
+                    logf("d3d12: mesh program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
+                         dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
+            }
+            p.stages.push_back(std::move(f));
+        }
+        p.mesh = true;
+        p.mesh_task = task_t != nullptr;
+        p.mesh_task_threads = task_t ? std::max(1u, task_t->program.workgroup_size[0]) : 1;
+        p.mesh_payload_words = mi.payload_words;
+        p.mesh_prim = (int)mi.topology;
+        p.workgroup[0] = mesh_t->program.workgroup_size[0];
+        if (questions) record_answers(p, s);
+        st_translated++;
+        static std::atomic<int> told{0};
+        if (told++ < 40)
+            logf("d3d12: mesh program %016llx: %s, %u threads, %u vertices and %u primitives at most (%s), %zu vertex and %zu "
+                 "primitive lines, a payload of %u words",
+                 (unsigned long long)p.key, task_t ? "task and mesh" : "mesh alone", p.workgroup[0], mi.max_vertices,
+                 mi.max_primitives, mi.topology == 0 ? "points" : mi.topology == 1 ? "lines" : "triangles", mi.vertex_lines.size(),
+                 mi.primitive_lines.size(), mi.payload_words);
+    } catch (const std::exception& e) {
+        p.failed = true;
+        static std::atomic<int> told{0};
+        if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
+        st_failed++;
+    }
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    st_translate_ns += ns;
+    work_add(kWorkTranslate, ns);
+    if (ns >= 250'000'000) {
+        static std::atomic<int> told{0};
+        if (told++ < 30) logf("d3d12: mesh program %016llx took %.0f ms to translate", (unsigned long long)p.key, (double)ns / 1e6);
+    }
+}
+
 }  // namespace
 
 Shader::TextureType texture_type_of(int target) {
@@ -1064,8 +1281,24 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     std::lock_guard<std::mutex> lk(shader_mu);
     const std::vector<Code>& cs = codes_of(s);
     const Code* stage_code[8]{};
-    for (const Code& c : cs)
-        if (!c.header_only && c.stage >= 0 && c.stage < 8) stage_code[c.stage] = &c;
+    const Code* prim = nullptr;   // (a mesh program's per-primitive output map)
+    for (const Code& c : cs) {
+        if (c.header_only) prim = &c;
+        else if (c.stage >= 0 && c.stage < 8) stage_code[c.stage] = &c;
+    }
+    if (!compute && stage_code[7]) {   // (a mesh program: its draws are NOP_DRAW_MESH's)
+        const uint64_t key = mesh_key(stage_code[6], *stage_code[7], stage_code[1], prim, color_types);
+        auto& variants = programs[key];
+        for (auto& p : variants) {
+            if (p->failed) return nullptr;
+            if (still_valid(s, *p)) return p.get();
+        }
+        auto p = std::make_unique<Program>();
+        p->key = key;
+        translate_mesh_into(*p, s, stage_code[6], *stage_code[7], prim, stage_code[1], color_types);
+        variants.push_back(std::move(p));
+        return variants.back()->failed ? nullptr : variants.back().get();
+    }
     if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;
     const uint64_t key = compute ? stage_code[5]->key : graphics_key(*stage_code[0], stage_code[1], s.vattr, color_types);
     auto& variants = programs[key];

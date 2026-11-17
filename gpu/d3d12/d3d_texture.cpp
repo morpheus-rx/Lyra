@@ -360,14 +360,16 @@ bool same(const nvn_texdesc& a, const nvn_texdesc& b) {
            std::max(a.samples, 1) == std::max(b.samples, 1);
 }
 
-/// The render target that holds a sampled texture's texels: the newest at its address of its size, samples and format family
+/// The render target that holds a sampled texture's texels: the newest at its address of its size, samples and format family (and
+/// 3D when it is)
 Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {
     const auto it = targets.find(t->gpu);
     if (it == targets.end()) return nullptr;
+    const bool volume = t->d.target == NVN_TEXTURE_TARGET_3D;
     Target* best = nullptr;
     for (auto& x : it->second)
         if (x->d.width == t->d.width && x->d.height == t->d.height && std::max(x->d.samples, 1) == std::max(t->d.samples, 1) &&
-            family(x->format) == fam && (!best || x->used > best->used))
+            family(x->format) == fam && (x->d.target == NVN_TEXTURE_TARGET_3D) == volume && (!best || x->used > best->used))
             best = x.get();
     return best;
 }
@@ -378,6 +380,15 @@ bool array_target(int target) {   // (a cube map's target is a 2D array of its f
 }
 uint32_t target_layers(const nvn_texdesc& d) {   // (the resource's: an array's layers, at most D3D12's 2048)
     return array_target(d.target) ? std::max(1u, std::min(d.depth, 2048u)) : 1;
+}
+/// What a view of a target picks from: an array's layers, or a 3D target's slices (a 3D image the compute passes store to: the
+/// froxel volumes the lighting passes fill)
+uint32_t target_slices(const nvn_texdesc& d) {
+    return d.target == NVN_TEXTURE_TARGET_3D ? std::max(1u, d.depth) : target_layers(d);
+}
+/// A resource's layers as an upload or a view counts them: a 3D resource's slices are its one subresource's depth
+uint32_t res_layers(const D3D12_RESOURCE_DESC& rd) {
+    return rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : std::max<uint32_t>(1, rd.DepthOrArraySize);
 }
 
 }  // namespace
@@ -401,7 +412,9 @@ Target* target_for(const nvn_tex* t) {
     const int target = t->d.target;
     const bool flat = target == NVN_TEXTURE_TARGET_2D || target == NVN_TEXTURE_TARGET_RECTANGLE ||
                       target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE || array_target(target);
-    if (format == DXGI_FORMAT_UNKNOWN || !flat || dev.lost) {
+    // (a 3D one: colour, of D3D12's 3D sizes)
+    const bool volume = target == NVN_TEXTURE_TARGET_3D && !depth && std::max({t->d.width, t->d.height, t->d.depth}) <= 2048;
+    if (format == DXGI_FORMAT_UNKNOWN || !(flat || volume) || dev.lost) {
         static int logged;
         if (logged++ < 32)
             logf("d3d12: no render target for NVN format %#x, target %d (%ux%u): its clears and presents are left out",
@@ -415,11 +428,11 @@ Target* target_for(const nvn_tex* t) {
     x->depth = depth;
     x->stencil = stencil;
     D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     rd.Width = t->d.width;
     rd.Height = t->d.height;
     const bool array = array_target(target);
-    rd.DepthOrArraySize = (UINT16)target_layers(t->d);
+    rd.DepthOrArraySize = (UINT16)target_slices(t->d);
     rd.MipLevels = 1;   // (the first level: what clears, draws and presents use)
     rd.Format = family(format);
     const UINT samples = (UINT)std::max(t->d.samples, 1);
@@ -466,6 +479,7 @@ Target* target_for(const nvn_tex* t) {
             rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY, rv.Texture2DMSArray.ArraySize = rd.DepthOrArraySize;
         else if (samples > 1) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMS;
         else if (array) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
+        else if (volume) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.WSize = rd.DepthOrArraySize;
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         dev.dev->CreateRenderTargetView(x->res.get(), &rv, x->view);
         const float zero[4] = {0, 0, 0, 0};
@@ -506,7 +520,7 @@ Attachment target_view(Target* t, const nvn_view* v) {
                      (int)t->format, t->d.width, t->d.height, v->format, (int)vf);
         }
     }
-    const uint32_t layers = target_layers(t->d);
+    const uint32_t layers = target_slices(t->d);
     uint32_t first = 0, count = layers;
     if (v->set_layers) {
         first = std::min<uint32_t>(v->min_layer, layers - 1);
@@ -545,6 +559,8 @@ Attachment target_view(Target* t, const nvn_view* v) {
         else if (array)
             rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.FirstArraySlice = first,
             rv.Texture2DArray.ArraySize = count;
+        else if (t->d.target == NVN_TEXTURE_TARGET_3D)
+            rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.FirstWSlice = first, rv.Texture3D.WSize = count;
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         dev.dev->CreateRenderTargetView(t->res.get(), &rv, h);
     }
@@ -896,8 +912,8 @@ bool tex_refresh(Tex* x) {
 void target_refresh(Target* rt, const nvn_tex* t, const SampleFormat& tf) {
     if (rt->drawn || rt->depth || !storage_written_since(t->gpu, t->L.size, rt->upload_gen)) return;
     target_state(rt, D3D12_RESOURCE_STATE_COPY_DEST);
-    const D3D12_RESOURCE_DESC rd = desc_of(rt->res.get());
-    if (upload_texels(rt->res.get(), t->gpu, t->d, t->L, tf, 1, rd.DepthOrArraySize)) rt->upload_gen = memory_generation();
+    if (upload_texels(rt->res.get(), t->gpu, t->d, t->L, tf, 1, res_layers(desc_of(rt->res.get()))))
+        rt->upload_gen = memory_generation();
     st_uploads++;
 }
 
@@ -984,7 +1000,11 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     else if (f == DXGI_FORMAT_UNKNOWN || family(f) != tf.res) why = "the shader's image format is not of its format's family";
     else if (!(sup & kUavView) || (u.written && !(sup & kUavStore)) || (u.read && !(sup & kUavLoad)))
         why = "no typed UAV of that format here";
-    else if (u.dim != D3D12_UAV_DIMENSION_TEXTURE2D && u.dim != D3D12_UAV_DIMENSION_TEXTURE2DARRAY) why = "a dimension other than 2D";
+    else if (u.dim != D3D12_UAV_DIMENSION_TEXTURE2D && u.dim != D3D12_UAV_DIMENSION_TEXTURE2DARRAY &&
+             u.dim != D3D12_UAV_DIMENSION_TEXTURE3D)
+        why = "a dimension other than 2D or 3D";
+    else if ((u.dim == D3D12_UAV_DIMENSION_TEXTURE3D) != (t->d.target == NVN_TEXTURE_TARGET_3D))
+        why = "a 3D image of a texture that is not 3D, or the reverse";
     else if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D && layer0) why = "a 2D view of a later layer";
     else if (std::max(t->d.samples, 1) > 1) why = "multisampled";
     else if (v && v->set_levels && v->base_level > 0) why = "a level past the first";
@@ -1011,8 +1031,8 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     // (a new one the shader loads from, or one only cleared that the CPU wrote since: guest memory's texels first)
     if (fresh && u.read) {
         target_state(x, D3D12_RESOURCE_STATE_COPY_DEST);
-        const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
-        if (upload_texels(x->res.get(), t->gpu, t->d, t->L, tf, 1, rd.DepthOrArraySize)) x->upload_gen = memory_generation();
+        if (upload_texels(x->res.get(), t->gpu, t->d, t->L, tf, 1, res_layers(desc_of(x->res.get()))))
+            x->upload_gen = memory_generation();
         st_uploads++;
     } else {
         target_refresh(x, t, tf);
@@ -1020,11 +1040,15 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     target_state(x, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (u.written) x->drawn = true, x->used = ++use_count;
     const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
-    const uint32_t layers = std::max<uint32_t>(1, rd.DepthOrArraySize);
+    const uint32_t layers = res_layers(rd);
     const uint32_t first = std::min(layer0, layers - 1);
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = f;
-    if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D) {   // (the first layer: as make_srv's 2D views)
+    if (u.dim == D3D12_UAV_DIMENSION_TEXTURE3D) {   // (all its slices)
+        if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) return false;
+        d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        d.Texture3D.WSize = rd.DepthOrArraySize;
+    } else if (u.dim == D3D12_UAV_DIMENSION_TEXTURE2D) {   // (the first layer: as make_srv's 2D views)
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     } else {
         d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;

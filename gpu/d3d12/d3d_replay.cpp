@@ -510,26 +510,24 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         if (!draw(q.s, q.color, q.depth, a)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
-    case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:   // (M3)
+    case NOP_DRAW_MESH: {
         draws++;
-        work.ops[h->op == NOP_DRAW_MESH ? kOpMesh : kOpIndirect]++;
-        if (draw_log_on()) {
-            // (what the draw asks for: a mesh draw's groups, or where its arguments are and what guest memory holds there now)
-            char what[160] = "";
-            if (h->op == NOP_DRAW_MESH) {
-                const auto m = payload_or_zero<nvn_p_draw_mesh>(h);
-                uint32_t g[3]{};
-                if (m.indirect) ub_read(m.indirect, g, sizeof g);
-                snprintf(what, sizeof what, " (kind %d: %s %d %d %d; max %d, stride %d%s)", m.kind,
-                         m.indirect ? "indirect, now" : "groups", m.indirect ? (int)g[0] : m.x, m.indirect ? (int)g[1] : m.y,
-                         m.indirect ? (int)g[2] : m.z, m.max, m.stride, m.count_addr ? ", a count" : "");
-            } else {
-                const auto d = payload_or_zero<nvn_p_draw_indirect>(h);
-                snprintf(what, sizeof what, " (%s, max %d, stride %d%s)", d.indexed ? "indexed" : "arrays", d.max, d.stride,
-                         d.count_addr ? ", a count" : "");
-            }
-            logf("d3d12: %s draw, program %llu: left out%s%s", h->op == NOP_DRAW_MESH ? "a mesh" : "an indirect",
-                 (unsigned long long)q.s.prog.serial, what,
+        work.ops[kOpMesh]++;
+        const auto d = payload_or_zero<nvn_p_draw_mesh>(h);
+        if (!q.render_enabled || q.s.raster_discard) break;
+        MeshArgs m;
+        m.kind = d.kind, m.x = d.x, m.y = d.y, m.z = d.z, m.max = d.max, m.stride = d.stride;
+        m.indirect = d.indirect, m.count_addr = d.count_addr;
+        if (!draw_mesh(q.s, q.color, q.depth, m)) skipped++, work.ops[kOpLeftOut]++;
+        break;
+    }
+    case NOP_DRAW_INDIRECT:   // (M3)
+        draws++;
+        work.ops[kOpIndirect]++;
+        if (draw_log_on()) {   // (where its arguments are)
+            const auto d = payload_or_zero<nvn_p_draw_indirect>(h);
+            logf("d3d12: an indirect draw, program %llu: left out (%s, max %d, stride %d%s)%s", (unsigned long long)q.s.prog.serial,
+                 d.indexed ? "indexed" : "arrays", d.max, d.stride, d.count_addr ? ", a count" : "",
                  q.render_enabled && !q.s.raster_discard ? "" : " (not drawn here either)");
         }
         if (q.render_enabled && !q.s.raster_discard) skipped++, work.ops[kOpLeftOut]++;

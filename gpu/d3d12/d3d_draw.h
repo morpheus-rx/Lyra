@@ -16,8 +16,19 @@ struct DrawArgs {
     uint64_t ibuf = 0;     // the index buffer's GPU address
 };
 
+/// A mesh draw as the op stream gives it (NOP_DRAW_MESH, nvn_p_draw_mesh). kind 0: direct, x the first task workgroup and y the
+/// count; 1: indirect, {count, first} at `indirect`, which a GPU pass may write; 2: the same with a draw count at count_addr
+struct MeshArgs {
+    int kind = 0;
+    int x = 0, y = 0, z = 0, max = 0, stride = 0;
+    uint64_t indirect = 0, count_addr = 0;
+};
+
 /// The draw for the bound state into the bound targets; false when it is left out (the caller counts it)
 bool draw(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a);
+/// A mesh draw of the bound mesh program (Eden's compute fallback: its task and mesh stages as compute dispatches, their records
+/// drawn by a vertex stage made for them); false when it is left out
+bool draw_mesh(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m);
 /// A dispatch of the bound compute program (s.grid holds its group counts); false when left out
 bool dispatch(const State& s);
 /// A dispatch whose group counts the GPU reads at addr (NOP_DISPATCH_INDIRECT): from the pool opened in place there, so what an

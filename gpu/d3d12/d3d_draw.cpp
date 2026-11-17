@@ -9,11 +9,13 @@
 //  - Constant buffers, vertex and index buffers: copies in an upload ring, made at the replay (uniform buffers through the
 //    updates the stream has not written to memory yet: d3d_memory.cpp ub_read). The pools opened in place come later.
 //  - Textures: views of the render target or the uploaded texture d3d_texture.cpp gives for the handle (texture_srv); images:
-//    views of the render target at their address (texture_uav). Storage buffers: raw UAVs of snapshots of the guest memory they
-//    name, in a ring in the GPU upload heap (storage_view; what a shader stores there stays on the GPU). Texel buffers: null views
-//    for now.
+//    views of the render target at their address (texture_uav). Storage buffers: raw UAVs of the game's memory pools opened in
+//    place (d3d_memory.cpp inplace_buffer), else of snapshots of the guest memory they name, in a ring in the GPU upload heap
+//    (storage_view). Texel buffers: null views for now.
 //  - A compute pass that does not run here and writes an image larger than what it samples (the movie's upscale network): a
 //    linear upscale in its place (upscale_stub, as the Vulkan back end's).
+//  - Mesh draws: Eden's compute fallback (mesh_one): the task and mesh stages as compute dispatches that write records, drawn by a
+//    vertex stage made for them.
 //
 // Everything a draw takes from the rings it takes before it records anything: taking may send the open list to the GPU.
 #include "shader_recompiler/backend/spirv/emit_spirv.h"   // (the push block's layout)
@@ -47,8 +49,10 @@ constexpr uint64_t kStorageCap = 1ull << 20;      // (a storage buffer's snapsho
 constexpr uint64_t kNone = ~0ull;
 constexpr UINT kTables = 4;                       // per stage: CBV, SRV, UAV, sampler (the root parameters from 2)
 // (view heap slot 0: a null raw UAV. Mesa lowers a SPIR-V pointer to ResourceDescriptorHeap[address >> 32] read at its low 32
-// bits; Eden's shaders read guest memory through the push block's guest pages pointer, 0 here, and skip those reads while it is)
-constexpr uint64_t kReservedViews = 1;
+// bits; Eden's shaders read guest memory through the push block's guest pages pointer, 0 here, and skip those reads while it is.
+// Slots 1 and 2: the mesh draws' records and payload buffers, which their stages reach through pointers too)
+constexpr uint64_t kRecordsView = 1, kPayloadView = 2;
+constexpr uint64_t kReservedViews = 3;
 
 uint64_t hash_bytes(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     const uint8_t* b = (const uint8_t*)p;
@@ -745,19 +749,22 @@ bool take_all(F&& take) {
     return false;
 }
 
-void set_tables(ID3D12GraphicsCommandList* l, bool compute, const Program& p, const Tables* t) {
-    for (size_t k = 0; k < p.stages.size() && k < 2; k++) {
-        const UINT base = 2 + (UINT)k * kTables;
-        const uint64_t slots[3] = {t[k].first, t[k].first + t[k].n[kCbv], t[k].first + t[k].n[kCbv] + t[k].n[kSrv]};
-        for (UINT c = 0; c < 3; c++) {
-            const D3D12_GPU_DESCRIPTOR_HANDLE h = view_gpu_at(t[k].n[c] ? slots[c] : 0);
-            if (compute) l->SetComputeRootDescriptorTable(base + c, h);
-            else l->SetGraphicsRootDescriptorTable(base + c, h);
-        }
-        const D3D12_GPU_DESCRIPTOR_HANDLE sh{samp_gpu.ptr + (UINT64)(t[k].n[kSampler] ? t[k].samplers : 0) * samp_step};
-        if (compute) l->SetComputeRootDescriptorTable(base + 3, sh);
-        else l->SetGraphicsRootDescriptorTable(base + 3, sh);
+/// One stage's tables at the root parameters of stage k (a graphics root's vertex 0 and fragment 1; the compute root's 0)
+void set_stage_tables(ID3D12GraphicsCommandList* l, bool compute, size_t k, const Tables& t) {
+    const UINT base = 2 + (UINT)k * kTables;
+    const uint64_t slots[3] = {t.first, t.first + t.n[kCbv], t.first + t.n[kCbv] + t.n[kSrv]};
+    for (UINT c = 0; c < 3; c++) {
+        const D3D12_GPU_DESCRIPTOR_HANDLE h = view_gpu_at(t.n[c] ? slots[c] : 0);
+        if (compute) l->SetComputeRootDescriptorTable(base + c, h);
+        else l->SetGraphicsRootDescriptorTable(base + c, h);
     }
+    const D3D12_GPU_DESCRIPTOR_HANDLE sh{samp_gpu.ptr + (UINT64)(t.n[kSampler] ? t.samplers : 0) * samp_step};
+    if (compute) l->SetComputeRootDescriptorTable(base + 3, sh);
+    else l->SetGraphicsRootDescriptorTable(base + 3, sh);
+}
+
+void set_tables(ID3D12GraphicsCommandList* l, bool compute, const Program& p, const Tables* t) {
+    for (size_t k = 0; k < p.stages.size() && k < 2; k++) set_stage_tables(l, compute, k, t[k]);
 }
 
 void set_heaps(ID3D12GraphicsCommandList* l) {
@@ -860,13 +867,14 @@ ID3D12PipelineState* graphics_pipeline(const Program& p, const Fixed& fx, const 
     return r;
 }
 
-std::unordered_map<const Program*, Ref<ID3D12PipelineState>> compute_pipelines;
+std::unordered_map<const Stage*, Ref<ID3D12PipelineState>> compute_pipelines;
 
-ID3D12PipelineState* compute_pipeline(const Program& p) {
-    if (const auto it = compute_pipelines.find(&p); it != compute_pipelines.end()) return it->second.get();
+/// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log)
+ID3D12PipelineState* stage_pipeline(const Stage& st, uint64_t key) {
+    if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_compute.get();
-    d.CS = {p.stages[0].dxil.data(), p.stages[0].dxil.size()};
+    d.CS = {st.dxil.data(), st.dxil.size()};
     Ref<ID3D12PipelineState> pso;
     const int64_t t0 = work_clock();
     const HRESULT hr = dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(pso.put()));
@@ -874,15 +882,18 @@ ID3D12PipelineState* compute_pipeline(const Program& p) {
     if (FAILED(hr)) {
         static int told;
         if (told++ < 40) {
-            logf("d3d12: dispatches: program %016llx: no pipeline (%#lx)", (unsigned long long)p.key, (unsigned long)hr);
+            logf("d3d12: dispatches: program %016llx (NVN stage %d): no pipeline (%#lx)", (unsigned long long)key, st.nvn_stage,
+                 (unsigned long)hr);
             debug_messages();
         }
     }
     ID3D12PipelineState* r = pso.get();
-    compute_pipelines[&p].p = pso.p;
+    compute_pipelines[&st].p = pso.p;
     pso.p = nullptr;
     return r;
 }
+
+ID3D12PipelineState* compute_pipeline(const Program& p) { return stage_pipeline(p.stages[0], p.key); }
 
 // ---------------------------------------------------------------- vertices and indices
 
@@ -1011,6 +1022,85 @@ bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_
     return true;
 }
 
+// ---------------------------------------------------------------- targets
+
+/// A draw's targets: the colour targets' formats and views (a gap: the null view), what the fragment stage writes to each, the
+/// area they all cover, their samples, and the depth target
+struct DrawTargets {
+    DXGI_FORMAT rtv[8]{};
+    uint8_t types[8]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvh[8]{};
+    UINT nrt = 0;
+    uint32_t width = 0, height = 0;
+    int samples = 1;
+    Target* ct[8]{};
+    Target* ds = nullptr;
+    DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
+};
+
+/// false: no target
+bool draw_targets(const Attachment color[8], const Attachment& depth, DrawTargets* out) {
+    DrawTargets& g = *out;
+    const auto take = [&](const Target* t) {
+        g.width = g.width ? std::min(g.width, t->d.width) : t->d.width;
+        g.height = g.height ? std::min(g.height, t->d.height) : t->d.height;
+        g.samples = std::max(t->d.samples, 1);
+    };
+    for (UINT i = 0; i < 8; i++) {
+        Target* t = color[i].t && !color[i].t->depth ? color[i].t : nullptr;
+        for (UINT j = 0; t && j < i; j++)   // (a view at two slots: the later one left unattached, as the Vulkan back end's)
+            if (g.ct[j] && g.rtvh[j].ptr == color[i].view.ptr) t = nullptr;
+        g.ct[i] = t;
+        g.rtv[i] = t ? color[i].format : DXGI_FORMAT_UNKNOWN;
+        g.rtvh[i] = t ? color[i].view : null_rtv;
+        if (!t) continue;
+        g.nrt = i + 1;
+        g.types[i] = color_type(color[i].format);
+        take(t);
+    }
+    for (UINT i = 0; i < g.nrt; i++)   // (a gap: the null view, and the pipeline told its format)
+        if (!g.ct[i]) g.rtv[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    g.ds = depth.t && depth.t->depth ? depth.t : nullptr;
+    if (g.ds) take(g.ds);
+    g.dsv = g.ds ? depth.format : DXGI_FORMAT_UNKNOWN;
+    return g.width && g.height;
+}
+
+/// The targets in their states and bound, and what D3D12 takes from the command list rather than the pipeline: the viewports and
+/// scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor, the stencil reference
+void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g, const Attachment& depth, D3D12_VIEWPORT vp[16]) {
+    for (UINT i = 0; i < g.nrt; i++)
+        if (g.ct[i]) target_state(g.ct[i], D3D12_RESOURCE_STATE_RENDER_TARGET), g.ct[i]->drawn = true;
+    if (g.ds) target_state(g.ds, D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true;
+    l->OMSetRenderTargets(g.nrt, g.nrt ? g.rtvh : nullptr, FALSE, g.ds ? &depth.view : nullptr);
+    D3D12_RECT sc[16];
+    const uint32_t width = g.width, height = g.height;
+    const float zn = std::clamp(s.depth_near, 0.0f, 1.0f), zf = std::clamp(s.depth_far, 0.0f, 1.0f);
+    D3D12_RECT r{0, 0, (LONG)width, (LONG)height};
+    if (s.scissor[2] > 0 && s.scissor[3] > 0) {
+        r.left = std::max(0, s.scissor[0]), r.top = std::max(0, s.scissor[1]);
+        r.right = std::max<LONG>(r.left, std::min<LONG>((LONG)s.scissor[0] + s.scissor[2], (LONG)width));
+        r.bottom = std::max<LONG>(r.top, std::min<LONG>((LONG)s.scissor[1] + s.scissor[3], (LONG)height));
+    }
+    for (int i = 0; i < 16; i++) {
+        float x = s.viewport[i][0], y = s.viewport[i][1], w = s.viewport[i][2], h = s.viewport[i][3];
+        if (w == 0.0f && h == 0.0f) x = 0, y = 0, w = (float)width, h = (float)height;
+        // (NVN's NDC has +y up as D3D's: the viewport as the game gives it is the Vulkan back end's flipped one)
+        if (h < 0) {
+            static int told;
+            if (told++ < 4) logf("d3d12: draws: a viewport of negative height (%g): drawn upside down", h);
+            y += h, h = -h;
+        }
+        if (w < 0) x += w, w = -w;
+        vp[i] = {x, y, std::max(w, 1.0f), std::max(h, 1.0f), zn, zf};
+        sc[i] = r;
+    }
+    l->RSSetViewports(16, vp);
+    l->RSSetScissorRects(16, sc);
+    l->OMSetBlendFactor(s.blend_color);
+    l->OMSetStencilRef(s.stencil_ref[0] & 0xFF);
+}
+
 }  // namespace
 
 void rings_flushed(uint64_t value) {
@@ -1034,40 +1124,12 @@ uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64
 static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {
     if (!s.has_prog || a.count <= 0 || a.instances <= 0) return left(st_other, "no program, or nothing to draw");
     if (!setup()) return left(st_other, "the draws' setup failed");
-    // the targets
-    DXGI_FORMAT rtv[8];
-    uint8_t types[8]{};
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvh[8];
-    UINT nrt = 0;
-    uint32_t width = 0, height = 0;
-    int samples = 1;
-    const auto take = [&](const Target* t) {
-        width = width ? std::min(width, t->d.width) : t->d.width;
-        height = height ? std::min(height, t->d.height) : t->d.height;
-        samples = std::max(t->d.samples, 1);
-    };
-    Target* ct[8]{};
-    for (UINT i = 0; i < 8; i++) {
-        Target* t = color[i].t && !color[i].t->depth ? color[i].t : nullptr;
-        for (UINT j = 0; t && j < i; j++)   // (a view at two slots: the later one left unattached, as the Vulkan back end's)
-            if (ct[j] && rtvh[j].ptr == color[i].view.ptr) t = nullptr;
-        ct[i] = t;
-        rtv[i] = t ? color[i].format : DXGI_FORMAT_UNKNOWN;
-        rtvh[i] = t ? color[i].view : null_rtv;
-        if (!t) continue;
-        nrt = i + 1;
-        types[i] = color_type(color[i].format);
-        take(t);
-    }
-    for (UINT i = 0; i < nrt; i++)   // (a gap: the null view, and the pipeline told its format)
-        if (!ct[i]) rtv[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    Target* ds = depth.t && depth.t->depth ? depth.t : nullptr;
-    if (ds) take(ds);
-    if (!width || !height) return left(st_other, "no target");
-    const DXGI_FORMAT dsv = ds ? depth.format : DXGI_FORMAT_UNKNOWN;
+    DrawTargets tg;
+    if (!draw_targets(color, depth, &tg)) return left(st_other, "no target");
     // the program, the topology, the pipeline
-    const Program* p = program_for(s, false, types);
+    const Program* p = program_for(s, false, tg.types);
     if (!p || p->compute || p->stages.empty()) return left(st_no_program, "its program does not translate");
+    if (p->mesh) return left(st_other, "a mesh program's draw that is no mesh draw");
     if (dlog) {
         char b[48];
         snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
@@ -1081,7 +1143,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     // (the index buffer D3D12 reads: 16-bit for the game's 8- and 16-bit indices, 32-bit for its 32-bit ones and the made ones)
     const bool wide = converted || a.itype == 2;
     Fixed fx;
-    fixed_state(s, drawn_as, indexed ? (wide ? 2 : 1) : -1, rtv, dsv, samples, &fx);
+    fixed_state(s, drawn_as, indexed ? (wide ? 2 : 1) : -1, tg.rtv, tg.dsv, tg.samples, &fx);
     InputLayout il;
     input_layout(s, p->vertex_inputs, &il);
     if (dlog) {
@@ -1095,7 +1157,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             *dlog += b;
         }
     }
-    ID3D12PipelineState* pso = graphics_pipeline(*p, fx, il, rtv, nrt, dsv, samples);
+    ID3D12PipelineState* pso = graphics_pipeline(*p, fx, il, tg.rtv, tg.nrt, tg.dsv, tg.samples);
     if (!pso) return left(st_no_pipeline, "no pipeline");
 
     // what it takes from the rings: indices, vertices, descriptors
@@ -1127,9 +1189,6 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     // the commands
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return left(st_other, "no command list");
-    for (UINT i = 0; i < nrt; i++)
-        if (ct[i]) target_state(ct[i], D3D12_RESOURCE_STATE_RENDER_TARGET), ct[i]->drawn = true;
-    if (ds) target_state(ds, D3D12_RESOURCE_STATE_DEPTH_WRITE), ds->drawn = true;
     set_heaps(l);
     if (graphics_root_at != flushes) {
         l->SetGraphicsRootSignature(root_graphics.get());
@@ -1137,37 +1196,10 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     }
     l->SetPipelineState(pso);
     l->IASetPrimitiveTopology(topology);
-    l->OMSetRenderTargets(nrt, nrt ? rtvh : nullptr, FALSE, ds ? &depth.view : nullptr);
     D3D12_VIEWPORT vp[16];
-    D3D12_RECT sc[16];
-    {
-        const float zn = std::clamp(s.depth_near, 0.0f, 1.0f), zf = std::clamp(s.depth_far, 0.0f, 1.0f);
-        D3D12_RECT r{0, 0, (LONG)width, (LONG)height};
-        if (s.scissor[2] > 0 && s.scissor[3] > 0) {
-            r.left = std::max(0, s.scissor[0]), r.top = std::max(0, s.scissor[1]);
-            r.right = std::max<LONG>(r.left, std::min<LONG>((LONG)s.scissor[0] + s.scissor[2], (LONG)width));
-            r.bottom = std::max<LONG>(r.top, std::min<LONG>((LONG)s.scissor[1] + s.scissor[3], (LONG)height));
-        }
-        for (int i = 0; i < 16; i++) {
-            float x = s.viewport[i][0], y = s.viewport[i][1], w = s.viewport[i][2], h = s.viewport[i][3];
-            if (w == 0.0f && h == 0.0f) x = 0, y = 0, w = (float)width, h = (float)height;
-            // (NVN's NDC has +y up as D3D's: the viewport as the game gives it is the Vulkan back end's flipped one)
-            if (h < 0) {
-                static int told;
-                if (told++ < 4) logf("d3d12: draws: a viewport of negative height (%g): drawn upside down", h);
-                y += h, h = -h;
-            }
-            if (w < 0) x += w, w = -w;
-            vp[i] = {x, y, std::max(w, 1.0f), std::max(h, 1.0f), zn, zf};
-            sc[i] = r;
-        }
-    }
-    l->RSSetViewports(16, vp);
-    l->RSSetScissorRects(16, sc);
-    l->OMSetBlendFactor(s.blend_color);
-    l->OMSetStencilRef(s.stencil_ref[0] & 0xFF);
+    bind_targets(l, s, tg, depth, vp);
     uint32_t push[kPushWords];
-    push_block(*p, width, height, push);
+    push_block(*p, tg.width, tg.height, push);
     l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_vertex_runtime_data rt{};
@@ -1422,15 +1454,19 @@ bool upscale_stub(const State& s) {
 namespace {
 // (NOP_DISPATCH_INDIRECT) The group counts go to the GPU's dispatch and to the runtime data's counts (spirv_to_dxil's
 // NumWorkgroups), so each indirect dispatch copies the game's three words twice into a slot of a buffer of its own, which the
-// command signature reads: the root constants first, then the dispatch
+// command signature reads: the root constants first, then the dispatch. The mesh draws' dispatches and draws take slots of it
+// too (draw_signature: a draw's four words)
 constexpr uint32_t kIndirectSlots = 256, kIndirectStride = 24;
 Ref<ID3D12Resource> indirect_args;
-Ref<ID3D12CommandSignature> dispatch_signature;
+Ref<ID3D12CommandSignature> dispatch_signature, draw_signature;
 uint32_t indirect_next = 0;
+
+/// The next slot's offset (a slot is used again 256 slots on: its copy's transition orders it after the last read of it)
+uint64_t indirect_slot() { return (uint64_t)(indirect_next++ % kIndirectSlots) * kIndirectStride; }
 
 bool indirect_ready() {
     static bool tried;
-    if (tried) return dispatch_signature.get() != nullptr;
+    if (tried) return dispatch_signature.get() != nullptr && draw_signature.get() != nullptr;
     tried = true;
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1459,7 +1495,32 @@ bool indirect_ready() {
         debug_messages();
         return false;
     }
+    D3D12_INDIRECT_ARGUMENT_DESC da{};
+    da.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+    D3D12_COMMAND_SIGNATURE_DESC dd{};
+    dd.ByteStride = 16;
+    dd.NumArgumentDescs = 1;
+    dd.pArgumentDescs = &da;
+    if (!device_ok(dev.dev->CreateCommandSignature(&dd, nullptr, IID_PPV_ARGS(draw_signature.put())),
+                   "CreateCommandSignature (the mesh draws' draws)")) {
+        debug_messages();
+        return false;
+    }
     return true;
+}
+
+/// A slot of the ring with three words at src + off copied twice (a dispatch's group counts: the runtime data's, then the
+/// dispatch's), ready to be read. src, a buffer the shaders reach through raw views (a pool opened in place, the mesh draws'
+/// records), is left in UNORDERED_ACCESS for them: the work that reads the arguments may take views of it
+uint64_t dispatch_args_from(ID3D12GraphicsCommandList* l, ID3D12Resource* src, uint64_t off) {
+    const uint64_t slot = indirect_slot();
+    buffer_use(l, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    l->CopyBufferRegion(indirect_args.get(), slot, src, off, 12);
+    l->CopyBufferRegion(indirect_args.get(), slot + 12, src, off, 12);
+    buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    buffer_use(l, src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    return slot;
 }
 }  // namespace
 
@@ -1504,12 +1565,7 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     }
     set_tables(l, true, *p, tables);
     if (indirect) {
-        const uint64_t slot = (uint64_t)(indirect_next++ % kIndirectSlots) * kIndirectStride;
-        buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off, 12);
-        l->CopyBufferRegion(indirect_args.get(), slot + 12, args, arg_off, 12);
-        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        const uint64_t slot = dispatch_args_from(l, args, arg_off);
         l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
     } else {
         l->Dispatch(x, y, z);
@@ -1538,6 +1594,294 @@ bool dispatch_indirect(const State& s, uint64_t addr) {
     dlog = nullptr;
     logf("d3d12: dispatch %d (indirect): %s; program %llu;%s", logged_draws++,
          ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, tex.c_str());
+    return ok;
+}
+
+// ---------------------------------------------------------------- mesh draws (Eden's compute fallback)
+
+namespace {
+// (gpu/vk/vk_draw.cpp fallback_record; docs/d3d12.md section 7) A mesh draw's task and mesh stages run as compute dispatches that
+// write records, a primitive corner each, into one records buffer every mesh draw takes in turn; the program's made vertex stage
+// draws them with an indirect draw, a vertex a record. The records' header (MESH_FALLBACK_HEADER_WORDS) is the draw's arguments
+// (its vertex count: the records taken), the records' allocator, and the mesh stage's dispatch (the mesh workgroups the task stage
+// started); each draw sets it from a template. The payload buffer: a map from the mesh dispatch to the slots the task threads
+// started, then each task workgroup's payload. The stages reach both through pointers in the push block (Mesa's: a heap index
+// above a byte offset), the views at kRecordsView and kPayloadView. D3D12 reads no buffer as indirect arguments while a view of it
+// is in use, so the header's arguments are copied into the indirect ring first
+struct Fallback {
+    Ref<ID3D12Resource> records, payload, consts;
+    uint64_t payload_bytes = 0;
+    bool tried = false;
+} fb;
+constexpr uint64_t kOnesAt = 32;   // (in consts: two 1s after the header's template, for an indirect draw's {count, 1, 1})
+
+/// A buffer of `bytes` in a heap of `type` (default: one views may write; upload: one the CPU writes)
+bool make_buffer(Ref<ID3D12Resource>& out, uint64_t bytes, D3D12_HEAP_TYPE type, const char* what) {
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = type;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = bytes;
+    rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (type == D3D12_HEAP_TYPE_DEFAULT) rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_RESOURCE_STATES state = type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+    if (device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(out.put())), what))
+        return true;
+    out.reset();
+    return false;
+}
+
+/// A raw view of a whole buffer at heap slot `slot` (one of kReservedViews, not the ring's)
+void whole_view(ID3D12Resource* r, uint64_t bytes, uint64_t slot) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.NumElements = (UINT)(bytes / 4);
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    dev.dev->CreateUnorderedAccessView(r, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
+}
+
+/// The records buffer, and a payload buffer of `payload` bytes at least: made again larger when it is not, once the GPU is idle
+/// (the draws in flight read the old one through the same view)
+bool fallback_ready(uint64_t payload) {
+    using namespace Shader::Backend::SPIRV;
+    static_assert(MESH_FALLBACK_DRAW_WORD == 0 && MESH_FALLBACK_ALLOC_WORD == 4 && MESH_FALLBACK_DISPATCH_WORD == 5 &&
+                      MESH_FALLBACK_HEADER_WORDS == 8 && kOnesAt == MESH_FALLBACK_HEADER_WORDS * 4,
+                  "the records' header as the template has it");
+    if (!fb.tried) {
+        fb.tried = true;
+        const uint64_t bytes = (uint64_t)(MESH_FALLBACK_HEADER_WORDS + MESH_FALLBACK_RECORD_WORDS) * 4;
+        if (!make_buffer(fb.records, bytes, D3D12_HEAP_TYPE_DEFAULT, "CreateCommittedResource (the mesh draws' records)") ||
+            !make_buffer(fb.consts, 256, D3D12_HEAP_TYPE_UPLOAD, "CreateCommittedResource (the mesh draws' header)"))
+            return fb.records.reset(), fb.consts.reset(), false;
+        uint32_t* w = nullptr;
+        const D3D12_RANGE none{0, 0};
+        if (!device_ok(fb.consts->Map(0, &none, reinterpret_cast<void**>(&w)), "Map (the mesh draws' header)"))
+            return fb.records.reset(), fb.consts.reset(), false;
+        // (the draw's command: no vertices, one instance; the allocator at 0; the mesh dispatch: no workgroups, its y and z 1)
+        const uint32_t words[10] = {0, 1, 0, 0, 0, 0, 1, 1, 1, 1};
+        std::memcpy(w, words, sizeof words);
+        fb.consts->Unmap(0, nullptr);
+        whole_view(fb.records.get(), bytes, kRecordsView);
+        logf("d3d12: mesh draws: Eden's compute fallback, a %llu MB records buffer", (unsigned long long)(bytes >> 20));
+    }
+    if (!fb.records) return false;
+    if (fb.payload_bytes >= payload) return true;
+    const uint64_t bytes = std::max<uint64_t>((payload + (1ull << 20) - 1) & ~((1ull << 20) - 1), 16ull << 20);
+    if (fb.payload) {
+        const int64_t t0 = work_clock();
+        gpu_wait(cmd_flush());
+        work_add(kWorkRingWait, work_clock() - t0);
+    }
+    fb.payload_bytes = 0;
+    if (!make_buffer(fb.payload, bytes, D3D12_HEAP_TYPE_DEFAULT, "CreateCommittedResource (the mesh draws' payloads)")) return false;
+    fb.payload_bytes = bytes;
+    whole_view(fb.payload.get(), bytes, kPayloadView);
+    logf("d3d12: mesh draws: a %llu MB payload buffer", (unsigned long long)(bytes >> 20));
+    return true;
+}
+
+void uav_barrier(ID3D12GraphicsCommandList* l) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    l->ResourceBarrier(1, &b);
+}
+
+/// A compute stage's group counts in the runtime data (spirv_to_dxil's NumWorkgroups): a direct dispatch's (an indirect one sets
+/// them from its arguments)
+void compute_runtime(ID3D12GraphicsCommandList* l, uint32_t x, uint32_t y, uint32_t z) {
+    dxil_spirv_compute_runtime_data rt{};
+    rt.group_count_x = x, rt.group_count_y = y, rt.group_count_z = z;
+    uint32_t words[kRuntimeWords]{};
+    static_assert(sizeof rt <= sizeof words, "the runtime data in its root constants");
+    std::memcpy(words, &rt, sizeof rt);
+    l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
+}
+}  // namespace
+
+static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {
+    using namespace Shader::Backend::SPIRV;
+    static const bool off = env_on("RX_D3D12_NO_MESH");
+    if (off) return left(st_other, "RX_D3D12_NO_MESH");
+    if (!s.has_prog) return left(st_other, "no program");
+    if (m.count_addr) return left(st_other, "a mesh draw with a count (left out, as the Vulkan back end's fallback leaves it)");
+    const bool indirect = m.kind != 0;
+    if (indirect && !m.indirect) return left(st_other, "an indirect mesh draw with no arguments");
+    if (!setup()) return left(st_other, "the draws' setup failed");
+    DrawTargets tg;
+    if (!draw_targets(color, depth, &tg)) return left(st_other, "no target");
+    const Program* p = program_for(s, false, tg.types);
+    if (!p || p->stages.empty()) return left(st_no_program, "its program does not translate");
+    if (!p->mesh || p->mesh_cs.size() != (p->mesh_task ? 2u : 1u)) return left(st_other, "a mesh draw of a program with no mesh stage");
+    if (dlog) {
+        char b[64];
+        snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
+        *dlog += b;
+    }
+    // its workgroups: a direct draw's count; an indirect one's {count, first} where the GPU wrote them, in a pool opened in place
+    const uint32_t capacity = MESH_FALLBACK_CAPACITY;
+    const uint32_t groups = indirect ? 0u : (uint32_t)std::clamp(m.y, 0, (int)capacity);
+    if (!indirect && !groups) return true;   // (nothing to draw)
+    uint64_t arg_off = 0, arg_avail = 0;
+    ID3D12Resource* args = indirect ? inplace_buffer(m.indirect, &arg_off, &arg_avail) : nullptr;
+    if (indirect && (!args || arg_avail < 8 || (arg_off & 3))) return left(st_other, "its arguments are not in a pool opened in place");
+    if (!indirect_ready()) return left(st_other, "no indirect draws here");
+    // the pipelines: the task and mesh stages', and the draw's
+    D3D_PRIMITIVE_TOPOLOGY topology;
+    int drawn_as = p->mesh_prim;
+    if (!topology_of(p->mesh_prim, &topology, &drawn_as)) return left(st_other, "its primitive");
+    Fixed fx;
+    fixed_state(s, drawn_as, -1, tg.rtv, tg.dsv, tg.samples, &fx);
+    const InputLayout no_inputs{};
+    ID3D12PipelineState* pso = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    if (!pso) return left(st_no_pipeline, "no pipeline");
+    ID3D12PipelineState* cs[2]{};
+    for (size_t k = 0; k < p->mesh_cs.size(); k++)
+        if (!(cs[k] = stage_pipeline(p->mesh_cs[k], p->key))) return left(st_no_pipeline, "no pipeline for its task or mesh stage");
+    const uint64_t threads = p->mesh_task_threads;
+    const uint64_t payload = p->mesh_task ? (uint64_t)capacity * 4 + (capacity + threads - 1) / threads * p->mesh_payload_words * 4 : 4;
+    if (!fallback_ready(payload)) return left(st_other, "no records or payload buffer");
+    // what it takes from the rings: each stage's tables, and the task stage's view of an indirect draw's arguments (it reads the
+    // first workgroup there)
+    Tables ct[2], gt[2];
+    uint64_t input = kNone;
+    const bool taken = take_all([&] {
+        for (size_t k = 0; k < p->mesh_cs.size(); k++)
+            if (!stage_tables(s, p->mesh_cs[k], &ct[k])) return false;
+        if (!program_tables(s, *p, gt)) return false;
+        input = kNone;
+        if (indirect && p->mesh_task) {
+            input = views.alloc(1, 1);
+            if (input == kNone) return false;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.FirstElement = arg_off / 4;
+            u.Buffer.NumElements = 2;
+            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            dev.dev->CreateUnorderedAccessView(args, nullptr, &u, view_at(input));
+        }
+        return true;
+    });
+    if (!taken) return left(st_other, "the rings (views)");
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return left(st_other, "no command list");
+    set_heaps(l);
+    // the push block, and the fallback's pointers in it: the draw's first workgroup for the task stage (an indirect draw's: the task
+    // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
+    uint32_t push[kPushWords];
+    push_block(*p, tg.width, tg.height, push);
+    {
+        static_assert(MESH_FALLBACK_PUSH_END <= kPushWords * 4, "the fallback's pointers in the push block");
+        uint8_t* b = reinterpret_cast<uint8_t*>(push);
+        const uint32_t first = indirect ? 0u : (uint32_t)std::max(m.x, 0);
+        const uint64_t pay = kPayloadView << 32, rec = kRecordsView << 32;
+        const uint64_t in = input != kNone ? (input + kReservedViews) << 32 : 0;
+        std::memcpy(b + MESH_FIRST_PUSH_OFFSET, &first, 4);
+        std::memcpy(b + MESH_FALLBACK_PAYLOAD_PUSH_OFFSET, &pay, 8);
+        std::memcpy(b + MESH_FALLBACK_RECORDS_PUSH_OFFSET, &rec, 8);
+        std::memcpy(b + MESH_FALLBACK_INDIRECT_INPUT_PUSH_OFFSET, &in, 8);
+    }
+    ID3D12Resource* const records = fb.records.get();
+    ID3D12Resource* const payloads = fb.payload.get();
+    // 1. the header from its template (the transition orders it after the last mesh draw's reads)
+    buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_DEST);
+    l->CopyBufferRegion(records, 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);
+    buffer_use(l, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    buffer_use(l, payloads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (compute_root_at != flushes) {
+        l->SetComputeRootSignature(root_compute.get());
+        compute_root_at = flushes;
+    }
+    l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
+    // an indirect draw's {count, first} as a dispatch's {count, 1, 1}
+    const auto count_args = [&] {
+        const uint64_t slot = indirect_slot();
+        buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        for (const uint64_t at : {slot, slot + 12}) {
+            l->CopyBufferRegion(indirect_args.get(), at, args, arg_off, 4);
+            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8);
+        }
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        buffer_use(l, args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        return slot;
+    };
+    // 2. the task stage: its workgroups the draw's count; each thread that keeps a meshlet takes an index of the mesh dispatch in
+    // the header and writes its slot there in the payload buffer's map
+    if (p->mesh_task) {
+        l->SetPipelineState(cs[0]);
+        set_stage_tables(l, true, 0, ct[0]);
+        if (indirect) {
+            const uint64_t slot = count_args();
+            compute_runtime(l, 0, 0, 0);   // (the counts: the signature's)
+            l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
+        } else {
+            const uint32_t n = std::min<uint32_t>(groups, std::max<uint32_t>(1, capacity / p->mesh_task_threads));
+            compute_runtime(l, n, 1, 1);
+            l->Dispatch(n, 1, 1);
+        }
+        uav_barrier(l);   // (its payloads and map before the mesh stage reads them)
+    }
+    // 3. the mesh stage: the workgroups the task stage started (their count in the header), or the draw's
+    const size_t mk = p->mesh_task ? 1 : 0;
+    l->SetPipelineState(cs[mk]);
+    set_stage_tables(l, true, 0, ct[mk]);
+    if (p->mesh_task) {
+        const uint64_t slot = dispatch_args_from(l, records, MESH_FALLBACK_DISPATCH_WORD * 4);
+        compute_runtime(l, 0, 0, 0);
+        l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
+    } else if (indirect) {
+        const uint64_t slot = count_args();
+        compute_runtime(l, 0, 0, 0);
+        l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
+    } else {
+        compute_runtime(l, groups, 1, 1);
+        l->Dispatch(groups, 1, 1);
+    }
+    // 4. the draw: the records taken, a vertex each (its arguments copied out of the header once the mesh stage is done with them)
+    const uint64_t draw_slot = indirect_slot();
+    buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    l->CopyBufferRegion(indirect_args.get(), draw_slot, records, MESH_FALLBACK_DRAW_WORD * 4, 16);
+    buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    buffer_use(l, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (graphics_root_at != flushes) {
+        l->SetGraphicsRootSignature(root_graphics.get());
+        graphics_root_at = flushes;
+    }
+    l->SetPipelineState(pso);
+    l->IASetPrimitiveTopology(topology);
+    D3D12_VIEWPORT vp[16];
+    bind_targets(l, s, tg, depth, vp);
+    l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
+    {
+        dxil_spirv_vertex_runtime_data rt{};   // (the records from vertex 0, one instance)
+        rt.viewport_width = vp[0].Width;
+        rt.viewport_height = vp[0].Height;
+        uint32_t words[kRuntimeWords]{};
+        std::memcpy(words, &rt, sizeof rt);
+        l->SetGraphicsRoot32BitConstants(1, kRuntimeWords, words, 0);
+    }
+    set_tables(l, false, *p, gt);
+    l->ExecuteIndirect(draw_signature.get(), 1, indirect_args.get(), draw_slot, nullptr, 0);
+    st_drawn++;
+    return true;
+}
+
+bool draw_mesh(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {
+    if (!logging_now()) return mesh_one(s, color, depth, m);
+    std::string tex;
+    dlog = &tex, left_why = nullptr;
+    const bool ok = mesh_one(s, color, depth, m);
+    dlog = nullptr;
+    uint32_t g[2]{};   // (an indirect draw's {count, first} as guest memory holds them now: a GPU pass may write them still)
+    if (m.kind != 0 && m.indirect) ub_read(m.indirect, g, sizeof g);
+    logf("d3d12: draw %d (mesh): %s; program %llu, kind %d: %s %d from %d;%s", logged_draws++,
+         ok ? "drawn" : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, m.kind,
+         m.kind != 0 ? "indirect, now" : "direct", m.kind != 0 ? (int)g[0] : m.y, m.kind != 0 ? (int)g[1] : m.x, tex.c_str());
     return ok;
 }
 

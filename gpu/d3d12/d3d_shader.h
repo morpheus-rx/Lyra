@@ -25,7 +25,7 @@ constexpr uint32_t kClassSpace[kClasses] = {0, 1, 2, 1};   // CBV, SRV, UAV, sam
 constexpr uint32_t kPushWords = 24;   // (Eden's push block: rescaling or render area, page table, mesh words; 88 bytes at most)
 
 struct Stage {
-    int nvn_stage = 0;           // 0 vertex, 1 fragment, 5 compute: what its banks are read for
+    int nvn_stage = 0;           // 0 vertex, 1 fragment, 5 compute, 6 task, 7 mesh: what its banks are read for
     Shader::Info info;
     std::vector<uint8_t> c1;     // its own constants (the code area's tail)
     std::vector<uint8_t> dxil;   // the DXIL container, its hash the BYPASS value
@@ -54,6 +54,15 @@ struct Program {
     // (the vertex stage's input signature: per attribute location read, its register; from the DXIL, d3d_draw.cpp's input layout)
     uint32_t vertex_inputs = 0;   // a bit per location
     mutable void* pipelines = nullptr;   // (d3d_draw.cpp's, by state key)
+    // A mesh program (NVN2's task and mesh stages): Eden's compute fallback (docs/d3d12.md section 7). mesh_cs: the task stage if
+    // it has one, then the mesh stage, as compute shaders that write their outputs to a records buffer, a record a primitive
+    // corner; stages: a vertex stage made to read one record a vertex, then the fragment stage if any
+    bool mesh = false;
+    std::vector<Stage> mesh_cs;
+    bool mesh_task = false;            // (mesh_cs[0] is a task stage)
+    uint32_t mesh_task_threads = 1;    // (its threads: task workgroup w starts the mesh slots w * threads + i)
+    uint32_t mesh_payload_words = 0;   // (a task workgroup's payload)
+    int mesh_prim = 4;                 // (the NVN primitive the records are drawn as: 0 points, 1 lines, 4 triangles)
 };
 
 /// The program variant for the bound state, translated now if it is new (null: none bound, or it does not translate).

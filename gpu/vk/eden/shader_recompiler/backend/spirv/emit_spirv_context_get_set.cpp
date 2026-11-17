@@ -311,6 +311,9 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
         if (ctx.stage == Stage::Fragment && ctx.runtime_info.point_coord_generics.test(index)) {
             // (longshot) the point sprite's coordinate in place of the generic (RuntimeInfo::point_coord_generics)
             if (element < 2) {
+                if (!ValidId(ctx.point_coord)) {   // (Profile::has_no_point_coord: the pixel's centre)
+                    return ctx.Const(0.5f);
+                }
                 return ctx.OpLoad(ctx.F32[1],
                                   ctx.OpAccessChain(ctx.input_f32, ctx.point_coord, ctx.Const(element)));
             }
@@ -386,9 +389,15 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, Id vertex) {
                             ctx.OpBitcast(ctx.F32[1], ctx.Const((std::numeric_limits<u32>::max)())),
                             ctx.f32_zero_value);
     case IR::Attribute::PointSpriteS:
+        if (!ValidId(ctx.point_coord)) {   // (longshot: Profile::has_no_point_coord, the pixel's centre)
+            return ctx.Const(0.5f);
+        }
         return ctx.OpLoad(ctx.F32[1],
                           ctx.OpAccessChain(ctx.input_f32, ctx.point_coord, ctx.u32_zero_value));
     case IR::Attribute::PointSpriteT:
+        if (!ValidId(ctx.point_coord)) {
+            return ctx.Const(0.5f);
+        }
         return ctx.OpLoad(ctx.F32[1],
                           ctx.OpAccessChain(ctx.input_f32, ctx.point_coord, ctx.Const(1U)));
     case IR::Attribute::TessellationEvaluationPointU:
