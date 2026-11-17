@@ -25,7 +25,8 @@
 
 #include "spirv_to_dxil.h"   // (the runtime data's layout)
 
-#include "../vk/shaders/movie_upscale_comp_spv.h"   // (upscale_stub's shader, the Vulkan back end's)
+#include "../vk/shaders/movie_upscale_comp_spv.h"   // (upscale_stub's shaders, the Vulkan back end's)
+#include "../vk/shaders/taau_upscale_comp_spv.h"
 
 #include <algorithm>
 #include <cstring>
@@ -87,7 +88,9 @@ struct Ring {
             }
             if (freed) continue;
             if (!marks.empty()) {   // (the oldest work that holds it)
+                const int64_t t0 = work_clock();
                 gpu_wait(marks.front().second);
+                work_add(kWorkRingWait, work_clock() - t0);
                 continue;
             }
             // (all of it the open list's: the list goes to the GPU, and then it is waited for)
@@ -119,12 +122,22 @@ uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 
-// (RX_D3D12_LOG_DRAWS=<n>) the draws and dispatches recorded after the n-th present, 400 at most: what each binds, and why one
-// is left out
+// (RX_D3D12_LOG_DRAWS=<n>) the draws and dispatches recorded after the n-th present, RX_D3D12_LOG_DRAWS_MAX (400) at most: what
+// each binds, and why one is left out; the frame's targets, clears and texture copies between them (d3d_replay.cpp)
+std::atomic<int64_t> log_at{-2};   // (-2: not read yet)
 int64_t log_frame() {
-    static const int64_t n = [] {
+    int64_t n = log_at.load();
+    if (n == -2) {
         const char* e = getenv("RX_D3D12_LOG_DRAWS");
-        return e && *e ? (int64_t)atoll(e) : (int64_t)-1;
+        n = e && *e ? (int64_t)atoll(e) : (int64_t)-1;
+        log_at = n;
+    }
+    return n;
+}
+int log_max() {
+    static const int n = [] {
+        const char* e = getenv("RX_D3D12_LOG_DRAWS_MAX");
+        return e && *e ? std::max(atoi(e), 1) : 400;
     }();
     return n;
 }
@@ -132,7 +145,7 @@ thread_local std::string* dlog;       // (while a draw or a dispatch is logged: 
 thread_local const char* left_why;    // (why the last one was left out)
 int logged_draws;                     // (replay_mu)
 bool logging_now() {
-    if (log_frame() < 0 || logged_draws >= 400) return false;
+    if (log_frame() < 0 || logged_draws >= log_max()) return false;
     int64_t p = 0;
     frame_info(&p, nullptr, nullptr, nullptr);
     return p == log_frame();
@@ -323,7 +336,9 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
     const uint64_t h = hash_bytes(d, sizeof *d * n, n);
     if (const auto it = samplers.at.find(h); it != samplers.at.end()) return it->second;
     if (samplers.next + n > kSamplers) {
+        const int64_t t0 = work_clock();
         gpu_wait(cmd_flush());
+        work_add(kWorkRingWait, work_clock() - t0);
         samplers.at.clear();
         samplers.next = 0;
         samplers.resets++;
@@ -532,7 +547,9 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     }
     const uint64_t got = storage.alloc(n, 256);
     if (got == kNone) return false;
+    const int64_t t0 = work_clock();
     ub_read(base, storage_cpu + got, n);   // (with the stream's uniform updates over it)
+    work_add(kWorkStorage, work_clock() - t0, (int64_t)n);
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = DXGI_FORMAT_R32_TYPELESS;
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -770,7 +787,14 @@ ID3D12PipelineState* graphics_pipeline(const Program& p, const Fixed& fx, const 
     d.DSVFormat = dsv;
     d.SampleDesc.Count = (UINT)std::max(samples, 1);
     Ref<ID3D12PipelineState> pso;
+    const int64_t t0 = work_clock();
     const HRESULT hr = dev.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pso.put()));
+    const int64_t ns = work_clock() - t0;
+    work_add(kWorkPipeline, ns);
+    if (ns >= 250'000'000) {
+        static int told;
+        if (told++ < 30) logf("d3d12: program %016llx's pipeline took %.0f ms to make", (unsigned long long)p.key, (double)ns / 1e6);
+    }
     if (FAILED(hr)) {
         static int told;
         if (told++ < 40) {
@@ -794,7 +818,9 @@ ID3D12PipelineState* compute_pipeline(const Program& p) {
     d.pRootSignature = root_compute.get();
     d.CS = {p.stages[0].dxil.data(), p.stages[0].dxil.size()};
     Ref<ID3D12PipelineState> pso;
+    const int64_t t0 = work_clock();
     const HRESULT hr = dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(pso.put()));
+    work_add(kWorkCompute, work_clock() - t0);
     if (FAILED(hr)) {
         static int told;
         if (told++ < 40) {
@@ -1131,13 +1157,17 @@ bool draw(const State& s, const Attachment color[8], const Attachment& depth, co
     const bool ok = draw_one(s, color, depth, a);
     dlog = nullptr;
     char line[3000];
-    int n = snprintf(line, sizeof line, "d3d12: draw %d: program %llu, prim %d, %d %s x%d;", logged_draws++,
-                     (unsigned long long)s.prog.serial, a.prim, a.count, a.indexed ? "indices" : "vertices", a.instances);
+    // (the outcome first: a log line is cut at about a kilobyte, and a draw's bindings run longer)
+    int n = snprintf(line, sizeof line, "d3d12: draw %d: %s; program %llu, prim %d, %d %s x%d;", logged_draws++,
+                     ok ? "drawn" : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, a.prim, a.count,
+                     a.indexed ? "indices" : "vertices", a.instances);
     for (int i = 0; i < 8 && n < (int)sizeof line - 200; i++)
         if (color[i].t)
-            n += snprintf(line + n, sizeof line - n, " c%d DXGI %d %ux%u;", i, (int)color[i].format, color[i].t->d.width,
-                          color[i].t->d.height);
-    if (depth.t) n += snprintf(line + n, sizeof line - n, " ds DXGI %d %ux%u;", (int)depth.format, depth.t->d.width, depth.t->d.height);
+            n += snprintf(line + n, sizeof line - n, " c%d %#llx DXGI %d %ux%u;", i, (unsigned long long)color[i].t->gpu,
+                          (int)color[i].format, color[i].t->d.width, color[i].t->d.height);
+    if (depth.t)
+        n += snprintf(line + n, sizeof line - n, " ds %#llx DXGI %d %ux%u;", (unsigned long long)depth.t->gpu, (int)depth.format,
+                      depth.t->d.width, depth.t->d.height);
     uint64_t dsw = 0;
     std::memcpy(&dsw, &s.ds, std::min(sizeof dsw, sizeof s.ds));
     n += snprintf(line + n, sizeof line - n,
@@ -1147,7 +1177,7 @@ bool draw(const State& s, const Attachment color[8], const Attachment& depth, co
                   (unsigned)s.blend[0].src_a, (unsigned)s.blend[0].dst_a, s.chmask.mask, (unsigned)s.poly.cull,
                   (unsigned)s.poly.front, (unsigned long long)(dsw & 0xFFFFFF));
     if (n < (int)sizeof line - 100)
-        snprintf(line + n, sizeof line - n, "%s -> %s", tex.c_str(), ok ? "drawn" : left_why ? left_why : "left out");
+        snprintf(line + n, sizeof line - n, "%s", tex.c_str());
     logf("%s", line);
     return ok;
 }
@@ -1184,31 +1214,43 @@ void log_dispatch(const State& s, const char* what) {
 // out. A compute pass that does not run here and writes a storage image larger than the largest colour texture it samples (and
 // does not also write) is replaced by a linear upscale of that texture into the image (shaders/movie_upscale.comp): the frame at
 // its size, without the network's detail. RX_D3D12_NO_UPSCALE_STUB=1: left out
+//
+// Two of them, by the output's format: an RGBA8 one (the movie's network) takes a linear upscale (shaders/movie_upscale.comp);
+// an R11G11B10F one (the gameplay networks, whose input the pass before them stores as RGB9E5: the square root of the scene's
+// colour, their perceptual encoding) takes the Vulkan back end's gameplay stand-in (shaders/taau_upscale.comp: FXAA on the
+// input, squared back), without its bound by the last frame (its history image is the output)
 struct Stub {
+    const char* name;
+    const uint32_t* spv;
+    size_t words;
+    uint32_t uavs;   // (its images: the output, and the gameplay one's history)
     Program p;
     Ref<ID3D12PipelineState> pso;
     bool tried = false;
-} stub;
+    bool told = false;
+};
+Stub stub_movie{"the movie upscale stand-in", MOVIE_UPSCALE_COMP_SPV, sizeof MOVIE_UPSCALE_COMP_SPV / 4, 1};
+Stub stub_gameplay{"the gameplay upscale stand-in", TAAU_UPSCALE_COMP_SPV, sizeof TAAU_UPSCALE_COMP_SPV / 4, 2};
 
-const Program* stub_program() {
+const Program* stub_program(Stub& stub) {
     if (stub.tried) return stub.pso ? &stub.p : nullptr;
     stub.tried = true;
     std::string why;
-    if (!builtin_program(MOVIE_UPSCALE_COMP_SPV, sizeof MOVIE_UPSCALE_COMP_SPV / 4, stub.p, why)) {
-        logf("d3d12: the movie upscale stand-in does not translate: %s", why.c_str());
+    if (!builtin_program(stub.spv, stub.words, stub.p, why)) {
+        logf("d3d12: %s does not translate: %s", stub.name, why.c_str());
         return nullptr;
     }
     const Stage& st = stub.p.stages[0];
-    if (st.count[kCbv] || st.count[kSrv] != 1 || st.count[kUav] != 1 || st.count[kSampler] != 1) {
-        logf("d3d12: the movie upscale stand-in's registers are not one texture, one image and one sampler (%u, %u, %u, %u)",
+    if (st.count[kCbv] || st.count[kSrv] != 1 || st.count[kUav] != stub.uavs || st.count[kSampler] != 1) {
+        logf("d3d12: %s's registers are not one texture, %u images and one sampler (%u, %u, %u, %u)", stub.name, stub.uavs,
              st.count[kCbv], st.count[kSrv], st.count[kUav], st.count[kSampler]);
         return nullptr;
     }
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_compute.get();
     d.CS = {st.dxil.data(), st.dxil.size()};
-    if (!device_ok(dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(stub.pso.put())), "CreateComputePipelineState (the movie "
-                                                                                          "upscale stand-in)")) {
+    if (!device_ok(dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(stub.pso.put())), "CreateComputePipelineState (an upscale "
+                                                                                          "stand-in)")) {
         debug_messages();
         return nullptr;
     }
@@ -1229,19 +1271,37 @@ bool upscale_stub(const State& s) {
     } in, out;
     uint64_t img_gpu[32]{}, tex_gpu[128]{};
     int nimg = 0, ntex = 0;
+    std::string seen;   // (what it binds, for the line that says why it was not stood in for)
+    const auto decline = [&](const char* why) {
+        static std::unordered_set<uint64_t> told;   // (once a program)
+        if (told.size() < 64 && told.insert(s.prog.serial).second)
+            logf("d3d12: program %llu (does not translate) is not stood in for: %s (%u texture and %u image slots;%s)",
+                 (unsigned long long)s.prog.serial, why, ntex_slots, nimg_slots, seen.c_str());
+        return false;
+    };
     for (uint32_t i = 0; i < ntex_slots; i++) {   // (what the pass samples: an image it also samples is an input, not the output)
         Bound b;
-        if (s.tex[5][i] && texture_of((int)(s.tex[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) tex_gpu[ntex++] = b.t.gpu;
+        if (s.tex[5][i] && texture_of((int)(s.tex[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) {
+            tex_gpu[ntex++] = b.t.gpu;
+            char x[96];
+            snprintf(x, sizeof x, " tex %#llx %ux%ux%u fmt %#x;", (unsigned long long)b.t.gpu, b.t.d.width, b.t.d.height, b.t.d.depth,
+                     (unsigned)b.t.d.format);
+            seen += x;
+        }
     }
     for (uint32_t i = 0; i < nimg_slots; i++) {
         Bound b;
         if (!s.img[5][i] || !texture_of((int)(s.img[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) continue;
         img_gpu[nimg++] = b.t.gpu;
+        char x[96];
+        snprintf(x, sizeof x, " img %#llx %ux%ux%u fmt %#x;", (unsigned long long)b.t.gpu, b.t.d.width, b.t.d.height, b.t.d.depth,
+                 (unsigned)b.t.d.format);
+        seen += x;
         if (std::find(tex_gpu, tex_gpu + ntex, b.t.gpu) != tex_gpu + ntex) continue;
         b.area = (uint64_t)b.t.d.width * b.t.d.height;
         if (b.t.d.depth <= 1 && b.area > out.area) out = b;
     }
-    if (!out.area) return false;
+    if (!out.area) return decline("no image it writes and does not sample");
     for (uint32_t i = 0; i < ntex_slots; i++) {
         Bound b;
         if (!s.tex[5][i] || !texture_of((int)(s.tex[5][i] & 0xFFFFF), &b.t, &b.v, &b.has_view)) continue;
@@ -1250,27 +1310,32 @@ bool upscale_stub(const State& s) {
         b.area = (uint64_t)b.t.d.width * b.t.d.height;
         if (b.area > in.area) in = b;
     }
-    if (!in.area || out.area <= in.area) return false;
-    const Program* p = stub_program();
+    if (!in.area || out.area <= in.area) return decline("no smaller colour texture it samples");
+    const bool gameplay = out.t.d.format == NVN_FORMAT_R11G11B10F;
+    Stub& stub = gameplay ? stub_gameplay : stub_movie;
+    const Program* p = stub_program(stub);
     if (!p) return false;
     Tables t;
     const bool taken = take_all([&] {
         t = Tables{};
-        t.n[kSrv] = t.n[kUav] = t.n[kSampler] = 1;
-        t.first = views.alloc(2, 1);
+        t.n[kSrv] = t.n[kSampler] = 1;
+        t.n[kUav] = stub.uavs;
+        t.first = views.alloc(1 + stub.uavs, 1);
         if (t.first == kNone) return false;
         if (!texture_srv(&in.t, in.has_view ? &in.v : nullptr, D3D12_SRV_DIMENSION_TEXTURE2D, view_at(t.first))) return false;
-        ImageUse u;   // (shaders/movie_upscale.comp's rgba8 image: the output's of the RGBA8 family, sRGB written as UNORM)
-        u.as = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // (the movie's rgba8 image: the output's of the RGBA8 family, sRGB written as UNORM; the gameplay one's r11f_g11f_b10f)
+        ImageUse u;
+        u.as = gameplay ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
         u.written = true;
-        if (!texture_uav(&out.t, out.has_view ? &out.v : nullptr, u, view_at(t.first + 1))) return false;
+        for (uint32_t k = 0; k < stub.uavs; k++)   // (the gameplay one's history: the output itself, stored the same)
+            if (!texture_uav(&out.t, out.has_view ? &out.v : nullptr, u, view_at(t.first + 1 + k))) return false;
         D3D12_SAMPLER_DESC sd = default_sampler();
         sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
         sd.MaxLOD = 0.25f;
         t.samplers = sampler_table(&sd, 1);
         return true;
     });
-    if (!taken) return false;
+    if (!taken) return decline("its views: the texture or the image was refused");
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return false;
     set_heaps(l);
@@ -1280,7 +1345,7 @@ bool upscale_stub(const State& s) {
     }
     l->SetPipelineState(stub.pso.get());
     const uint32_t w = std::max(1u, out.t.d.width), h = std::max(1u, out.t.d.height);
-    uint32_t push[kPushWords]{w, h};   // (pc.size)
+    uint32_t push[kPushWords]{w, h, gameplay ? 2u : 0u};   // (pc.size; the gameplay one's pc.valid: FXAA, no history)
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
     const uint32_t gx = (w + 7) / 8, gy = (h + 7) / 8;
     {
@@ -1295,11 +1360,10 @@ bool upscale_stub(const State& s) {
     D3D12_RESOURCE_BARRIER b{};   // (its stores before what reads the image next)
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     l->ResourceBarrier(1, &b);
-    static bool told;
-    if (!told) {
-        told = true;
-        logf("d3d12: a compute pass that does not run here (the movie's upscale network) is a linear upscale of its input, "
-             "%ux%u to %ux%u", in.t.d.width, in.t.d.height, w, h);
+    if (!stub.told) {
+        stub.told = true;
+        logf("d3d12: a compute pass that does not run here (program %llu, an upscale network) is %s: %ux%u to %ux%u",
+             (unsigned long long)s.prog.serial, stub.name, in.t.d.width, in.t.d.height, w, h);
     }
     return true;
 }
@@ -1352,12 +1416,23 @@ bool dispatch(const State& s) {
     dlog = &tex, left_why = nullptr;
     const bool ok = dispatch_one(s);
     dlog = nullptr;
-    logf("d3d12: dispatch %d: program %llu, grid %ux%ux%u;%s -> %s", logged_draws++, (unsigned long long)s.prog.serial, s.grid[0],
-         s.grid[1], s.grid[2], tex.c_str(), ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out");
+    logf("d3d12: dispatch %d: %s; program %llu, grid %ux%ux%u;%s", logged_draws++,
+         ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, s.grid[0],
+         s.grid[1], s.grid[2], tex.c_str());
     return ok;
 }
 
 bool draw_log_on() { return logging_now(); }
+
+void draw_log_present(int64_t number, int64_t frame_draws) {
+    static const int64_t busy = getenv("RX_D3D12_LOG_DRAWS_BUSY") ? atoll(getenv("RX_D3D12_LOG_DRAWS_BUSY")) : 0;
+    static bool armed;
+    if (busy <= 0 || armed || frame_draws < busy || log_frame() >= 0) return;
+    armed = true;
+    log_at = number + 5;
+    logf("d3d12: present %lld had %lld draws: the draw log takes the frame after present %lld", (long long)number,
+         (long long)frame_draws, (long long)(number + 5));
+}
 
 void barrier() {
     ID3D12GraphicsCommandList* l = cmd();

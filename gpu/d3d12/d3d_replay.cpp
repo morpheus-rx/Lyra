@@ -310,6 +310,61 @@ void bind(State& s, const nvn_op_hdr* h) {
     }
 }
 
+// ---------------------------------------------------------------- where the replay's time goes (d3d_internal.h, Work)
+
+enum OpKind { kOpDraw, kOpIndexed, kOpIndirect, kOpMesh, kOpDispatch, kOpDispatchIndirect, kOpMaskedClear, kOpLeftOut, kOpKinds };
+
+std::mutex work_mu;
+struct WorkWindow {
+    int64_t start = 0, replay = 0, runs = 0, longest_run = 0;
+    int64_t ns[kWorkN]{}, n[kWorkN]{}, longest[kWorkN]{}, amount[kWorkN]{};
+    int64_t ops[kOpKinds]{};   // (replay_mu) what the op stream asked for in the window
+} work;   // (work_mu)
+
+void work_ran(int64_t ns) {
+    std::lock_guard<std::mutex> g(work_mu);
+    work.replay += ns, work.runs++, work.longest_run = std::max(work.longest_run, ns);
+}
+
+/// The window's line once it is 5 s old: when it had new programs or pipelines, or a second of replay
+void work_report() {
+    const int64_t now = work_clock();
+    std::lock_guard<std::mutex> g(work_mu);
+    if (!work.start) work.start = now;
+    if (now - work.start < 5'000'000'000) return;
+    if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.replay >= 1'000'000'000) {
+        static const char* const names[kWorkN] = {"programs translated",  "pipelines made",  "compute pipelines made",
+                                                  "waits for ring space", "storage snapshots", "texture uploads",
+                                                  "ASTC decodes"};
+        char line[1600];
+        int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
+                         (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
+                         (double)work.longest_run / 1e6);
+        for (int k = 0; k < kWorkN && n < (int)sizeof line - 400; k++) {
+            if (!work.n[k]) continue;
+            n += snprintf(line + n, sizeof line - n, "; %lld %s %.0f ms (longest %.1f)", (long long)work.n[k], names[k],
+                          (double)work.ns[k] / 1e6, (double)work.longest[k] / 1e6);
+            if (work.amount[k]) n += snprintf(line + n, sizeof line - n, " %.1f MB", (double)work.amount[k] / 1048576.0);
+        }
+        const int64_t* o = work.ops;
+        snprintf(line + n, sizeof line - n,
+                 "; ops: %lld draws, %lld indexed, %lld indirect, %lld mesh, %lld dispatches, %lld indirect dispatches, "
+                 "%lld masked clears; %lld draws and dispatches left out",
+                 (long long)o[kOpDraw], (long long)o[kOpIndexed], (long long)o[kOpIndirect], (long long)o[kOpMesh],
+                 (long long)o[kOpDispatch], (long long)o[kOpDispatchIndirect], (long long)o[kOpMaskedClear],
+                 (long long)o[kOpLeftOut]);
+        logf("%s", line);
+    }
+    work = WorkWindow{};
+    work.start = now;
+}
+
+const char* tex_name(const nvn_tex* t, char* b, size_t n) {   // (the draw log's: where a texture is, and its shape)
+    if (!t) return "none";
+    snprintf(b, n, "%#llx %ux%ux%u fmt %#x", (unsigned long long)t->gpu, t->d.width, t->d.height, t->d.depth, (unsigned)t->d.format);
+    return b;
+}
+
 void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     switch (h->op) {
     case NOP_SIGNAL_EVENT:
@@ -367,58 +422,114 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
                 q.color[i] = i < s->n && s->color[i] ? target_view(target_for(s->color[i]), s->has_cview[i] ? &s->cview[i] : nullptr)
                                                      : Attachment{};
             q.depth = s->depth ? target_view(target_for(s->depth), s->has_dview ? &s->dview : nullptr) : Attachment{};
+            if (draw_log_on()) {
+                std::string line = "d3d12: targets:";
+                char b[160];
+                for (int i = 0; i < 8 && i < s->n; i++)
+                    if (s->color[i])
+                        line += " c" + std::to_string(i) + " " + tex_name(s->color[i], b, sizeof b) + (q.color[i].t ? ";" : " (none);");
+                if (s->depth) line += std::string(" ds ") + tex_name(s->depth, b, sizeof b) + (q.depth.t ? "" : " (none)");
+                logf("%s", line.c_str());
+            }
         }
         break;
     case NOP_CLEAR_COLOR:
-        if (const auto* c = payload<nvn_p_clear_color>(h)) clear_color(q, *c);
+        if (const auto* c = payload<nvn_p_clear_color>(h)) {
+            if ((c->mask & 15) != 15) work.ops[kOpMaskedClear]++;
+            if (draw_log_on())
+                logf("d3d12: clear c%d to (%g %g %g %g) mask %#x%s", c->index, c->rgba[0], c->rgba[1], c->rgba[2], c->rgba[3],
+                     (unsigned)c->mask, q.render_enabled ? "" : " (render condition: off)");
+            clear_color(q, *c);
+        }
         break;
     case NOP_CLEAR_DS:
-        if (const auto* c = payload<nvn_p_clear_ds>(h)) clear_ds(q, *c);
+        if (const auto* c = payload<nvn_p_clear_ds>(h)) {
+            if (draw_log_on())
+                logf("d3d12: clear ds to %g / %d (masks %d %d)%s", c->depth, (int)c->stencil, (int)c->depth_mask,
+                     (int)c->stencil_mask, q.render_enabled ? "" : " (render condition: off)");
+            clear_ds(q, *c);
+        }
         break;
     case NOP_CLEAR_TEX:
-        if (const auto* c = payload<nvn_p_clear_tex>(h)) clear_tex(*c);
+        if (const auto* c = payload<nvn_p_clear_tex>(h)) {
+            if ((c->mask & 15) != 15) work.ops[kOpMaskedClear]++;
+            if (draw_log_on()) {
+                char b[160];
+                logf("d3d12: clear texture %s to (%g %g %g %g) mask %#x", tex_name(c->tex, b, sizeof b), c->c.f[0], c->c.f[1],
+                     c->c.f[2], c->c.f[3], (unsigned)c->mask);
+            }
+            clear_tex(*c);
+        }
         break;
     case NOP_COPY_B2T:
-        if (const auto* c = payload<nvn_p_copy_bt>(h)) copy_b2t(*c, q.s.copy_stride);
+        if (const auto* c = payload<nvn_p_copy_bt>(h)) {
+            if (draw_log_on()) {
+                char b[160];
+                logf("d3d12: copy buffer %#llx -> texture %s", (unsigned long long)c->buf, tex_name(c->tex, b, sizeof b));
+            }
+            copy_b2t(*c, q.s.copy_stride);
+        }
         break;
     case NOP_COPY_T2B:
-        if (const auto* c = payload<nvn_p_copy_bt>(h)) copy_t2b(*c);
+        if (const auto* c = payload<nvn_p_copy_bt>(h)) {
+            if (draw_log_on()) {
+                char b[160];
+                logf("d3d12: copy texture %s -> buffer %#llx (left out)", tex_name(c->tex, b, sizeof b), (unsigned long long)c->buf);
+            }
+            copy_t2b(*c);
+        }
         break;
     case NOP_COPY_T2T:
-        if (const auto* c = payload<nvn_p_copy_tt>(h)) copy_t2t(*c);
+        if (const auto* c = payload<nvn_p_copy_tt>(h)) {
+            if (draw_log_on()) {
+                char a[160], b[160];
+                logf("d3d12: copy texture %s (%dx%d) -> %s (%dx%d)", tex_name(c->src, a, sizeof a), (int)c->sr.width,
+                     (int)c->sr.height, tex_name(c->dst, b, sizeof b), (int)c->dr.width, (int)c->dr.height);
+            }
+            copy_t2t(*c);
+        }
         break;
     case NOP_DRAW: {
         draws++;
+        work.ops[kOpDraw]++;
         const auto d = payload_or_zero<nvn_p_draw>(h);
         if (!q.render_enabled || q.s.raster_discard) break;
         DrawArgs a;
         a.prim = d.prim, a.first = d.first, a.count = d.count, a.base_instance = d.base_instance, a.instances = d.instances;
-        if (!draw(q.s, q.color, q.depth, a)) skipped++;
+        if (!draw(q.s, q.color, q.depth, a)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
     case NOP_DRAW_IDX: {
         draws++;
+        work.ops[kOpIndexed]++;
         const auto d = payload_or_zero<nvn_p_draw_idx>(h);
         if (!q.render_enabled || q.s.raster_discard) break;
         DrawArgs a;
         a.prim = d.prim, a.indexed = true, a.itype = d.itype, a.count = d.count, a.base_vertex = d.base_vertex;
         a.base_instance = d.base_instance, a.instances = d.instances, a.ibuf = d.ibuf;
-        if (!draw(q.s, q.color, q.depth, a)) skipped++;
+        if (!draw(q.s, q.color, q.depth, a)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
     case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:   // (M3)
         draws++;
-        if (q.render_enabled && !q.s.raster_discard) skipped++;
+        work.ops[h->op == NOP_DRAW_MESH ? kOpMesh : kOpIndirect]++;
+        if (draw_log_on())
+            logf("d3d12: %s draw, program %llu: left out%s", h->op == NOP_DRAW_MESH ? "a mesh" : "an indirect",
+                 (unsigned long long)q.s.prog.serial, q.render_enabled && !q.s.raster_discard ? "" : " (not drawn here either)");
+        if (q.render_enabled && !q.s.raster_discard) skipped++, work.ops[kOpLeftOut]++;
         break;
     case NOP_DISPATCH: {
+        work.ops[kOpDispatch]++;
         const auto d = payload_or_zero<nvn_p_dispatch>(h);
         if (!q.render_enabled) break;
         q.s.grid[0] = (uint32_t)d.x, q.s.grid[1] = (uint32_t)d.y, q.s.grid[2] = (uint32_t)d.z;
-        if (!dispatch(q.s)) skipped++;
+        if (!dispatch(q.s)) skipped++, work.ops[kOpLeftOut]++;
         break;
     }
     case NOP_DISPATCH_INDIRECT:   // (M3)
-        if (q.render_enabled) skipped++;
+        work.ops[kOpDispatchIndirect]++;
+        if (draw_log_on()) logf("d3d12: an indirect dispatch, program %llu: left out", (unsigned long long)q.s.prog.serial);
+        if (q.render_enabled) skipped++, work.ops[kOpLeftOut]++;
         break;
     case NOP_BARRIER:
         barrier();
@@ -468,6 +579,10 @@ void retired_ready(Retire* r, uint64_t gpu) {
 
 // (replay_mu) a queue's submits replayed as far as they go; false when it stopped at a wait
 bool run(Queue& q, bool force) {
+    struct Timed {
+        int64_t t0 = work_clock();
+        ~Timed() { work_ran(work_clock() - t0); }
+    } timed;
     while (!q.pending.empty()) {
         Pending& p = q.pending.front();
         const size_t at = p.at, off = p.off;
@@ -627,6 +742,17 @@ void submit(const uint64_t* handles, int n, uint64_t queue) {
     q.pending.push_back(std::move(p));
     if (q.pending.size() == 1) run(q, false);   // (a queue stopped at a wait keeps its later submits behind it)
     if (parked_count > 0) settle();       // (this submit's signals may be what another queue waits for)
+    work_report();
+}
+
+int64_t work_clock() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void work_add(Work kind, int64_t ns, int64_t amount) {
+    std::lock_guard<std::mutex> g(work_mu);
+    work.ns[kind] += ns, work.n[kind]++, work.amount[kind] += amount;
+    work.longest[kind] = std::max(work.longest[kind], ns);
 }
 
 uint64_t fence_now() { return pushed.load(); }

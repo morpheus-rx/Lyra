@@ -960,7 +960,15 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
         if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         st_failed++;
     }
-    st_translate_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    st_translate_ns += ns;
+    work_add(kWorkTranslate, ns);
+    if (ns >= 250'000'000) {
+        static std::atomic<int> told{0};
+        if (told++ < 30)
+            logf("d3d12: program %016llx (%s) took %.0f ms to translate", (unsigned long long)p.key, csc ? "compute" : "graphics",
+                 (double)ns / 1e6);
+    }
 }
 
 }  // namespace

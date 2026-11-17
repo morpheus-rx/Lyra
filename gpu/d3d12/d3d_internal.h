@@ -282,6 +282,13 @@ int wait_for(uint64_t fence, uint64_t timeout_ns);
 void finish();
 void event_signal(uint64_t gpu, uint32_t value);
 
+/// Where the replay's time goes: what a game thread waits for while its submit is replayed. Each kind is timed where it is done
+/// (amount: its bytes, when it has some); the replay's runs as a whole in run(). Every 5 s that had new programs or pipelines, or
+/// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines)
+enum Work { kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkUpload, kWorkAstc, kWorkN };
+void work_add(Work kind, int64_t ns, int64_t amount = 0);
+int64_t work_clock();   // (steady) nanoseconds
+
 // ---- d3d_present.cpp: the swapchain, the window, shots ----
 bool present_start(void* hwnd);
 void present_resize(int width, int height);

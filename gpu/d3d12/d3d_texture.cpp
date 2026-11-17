@@ -654,6 +654,10 @@ const uint8_t* guest_span(uint64_t gpu, uint64_t n, uint64_t held, std::vector<u
 /// `layers` layers (a 3D texture's slices are in its one layer). res is in COPY_DEST. false: the ring had no room
 bool upload_texels(ID3D12Resource* res, uint64_t gpu, const nvn_texdesc& d, const nvn_texlayout& L, const SampleFormat& f,
                    uint32_t levels, uint32_t layers) {
+    struct Timed {
+        int64_t t0 = work_clock(), bytes0 = st_upload_bytes.load();
+        ~Timed() { work_add(kWorkUpload, work_clock() - t0, st_upload_bytes.load() - bytes0); }
+    } timed;
     int bw = 1, bh = 1;
     const int bpb = host->fmt_bpb(d.format, &bw, &bh);
     if (bpb <= 0 || bw <= 0 || bh <= 0) return false;
@@ -685,8 +689,10 @@ bool upload_texels(ID3D12Resource* res, uint64_t gpu, const nvn_texdesc& d, cons
             uint32_t rows = g.th;
             if (f.astc) {
                 out.assign((uint64_t)g.w * g.h * g.d * 4, 0);
-                Tegra::Texture::ASTC::DecompressSerial(std::span<const uint8_t>(blocks.data(), block_bytes), g.w, g.h, g.d,
-                                                       (uint32_t)bw, (uint32_t)bh, std::span<uint8_t>(out.data(), out.size()));
+                const int64_t t0 = work_clock();   // (a row of blocks a job, on the decoder's workers: RX_ASTC_THREADS)
+                Tegra::Texture::ASTC::Decompress(std::span<const uint8_t>(blocks.data(), block_bytes), g.w, g.h, g.d,
+                                                 (uint32_t)bw, (uint32_t)bh, std::span<uint8_t>(out.data(), out.size()));
+                work_add(kWorkAstc, work_clock() - t0, (int64_t)out.size());
                 data = out.data(), row_bytes = (uint64_t)g.w * 4, rows = g.h;
             } else if (f.widen) {
                 const uint32_t to = f.widen == 3 ? 4 : 16;
@@ -907,6 +913,11 @@ void refused(const char* why, const nvn_tex* t, D3D12_SRV_DIMENSION dim) {
 
 bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
+    if (t->d.format == NVN_FORMAT_RGB9E5F) {   // (what a shader stored as RGB9E5 is kept as R11G11B10F: texture_uav)
+        nvn_tex kept = *t;
+        kept.d.format = NVN_FORMAT_R11G11B10F;
+        if (target_sampled(&kept, family(DXGI_FORMAT_R11G11B10_FLOAT))) return texture_srv(&kept, v, dim, at);
+    }
     const SampleFormat tf = sample_format(t->d.format);
     if (tf.view == DXGI_FORMAT_UNKNOWN) {
         static uint8_t seen[256];
@@ -951,6 +962,15 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
 
 bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
+    // (D3D12 has no RGB9E5 UAV: a storage image of it is kept as R11G11B10F, as the Vulkan back end keeps it in a B10G11R11 image
+    // (gpu/vk/vk_draw.cpp upscale_stub): the gameplay upscale network's input, which the pass before it stores as RGB9E5 over the
+    // scene's R11G11B10F target. What samples it as RGB9E5 then reads that, texture_srv)
+    nvn_tex kept;
+    if (t->d.format == NVN_FORMAT_RGB9E5F && u.as == DXGI_FORMAT_UNKNOWN) {
+        kept = *t;
+        kept.d.format = NVN_FORMAT_R11G11B10F;
+        t = &kept;
+    }
     const SampleFormat tf = sample_format(t->d.format);
     SampleFormat vf = v && v->set_format ? sample_format(v->format) : tf;
     if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;

@@ -2,7 +2,7 @@
 // bridge's frame counts and shots (host/control.c). M1 (docs/d3d12.md, section 10): the swapchain's buffers take the presented
 // picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
 // with the first shaders (M2).
-#include "d3d_internal.h"
+#include "d3d_draw.h"
 
 #include "../vk/vk_present_rect.h"
 
@@ -288,6 +288,9 @@ void present(const nvn_tex* t, const int crop[4]) {
         const int64_t number = presents.load() + 1;
         // (made cleared to 0 when the game never drew it: a black frame, as the Vulkan back end's)
         Target* src = target_for(t);
+        if (draw_log_on() && t)
+            logf("d3d12: present %lld: %#llx %ux%u fmt %#x%s", (long long)presents.load(), (unsigned long long)t->gpu, t->d.width,
+                 t->d.height, (unsigned)t->d.format, src && src->drawn ? "" : " (never drawn)");
         mkwvk::PresentSourceRect r{0, 0, 0, 0};
         if (src && !src->depth && std::max(src->d.samples, 1) == 1)
             r = mkwvk::present_source_rect(src->d.width, src->d.height, crop);
@@ -325,6 +328,12 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         debug_messages();
         presents.store(number);
+        {   // (RX_D3D12_LOG_DRAWS_BUSY: the frame's draws)
+            static int64_t last;
+            const int64_t d = draws_recorded();
+            draw_log_present(number, d - last);
+            last = d;
+        }
         if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
             int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;
             texture_stats(&made, &uploads, &mb, &not_sampled, &copies, &copies_left);
