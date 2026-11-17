@@ -610,6 +610,11 @@ Target* target_for(const nvn_tex* t) {
     return at.back().get();
 }
 
+void target_rendered(Target* t) {
+    if (!t || t->first_present >= 0) return;
+    frame_info(&t->first_present, nullptr, nullptr, nullptr);
+}
+
 Attachment target_view(Target* t, const nvn_view* v) {
     Attachment a;
     if (!t) return a;

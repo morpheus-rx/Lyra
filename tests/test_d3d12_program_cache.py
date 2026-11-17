@@ -58,7 +58,8 @@ NOT_TRANSLATION = {
     "RX_D3D12_NO_PROGRAM_CACHE": "the cache's own switch",
 }
 # Members of d3d_shader.h's Program not in a record
-PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)"}
+PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",
+                    "making": "this run's worker job (d3d_jobs.cpp): a kept program is whole"}
 STAMPED = {"d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp"}
 ENV_READ = re.compile(r"\b(?:getenv|env_on|env_int|EnvSwitch)\s*\(\s*\"([A-Za-z0-9_]+)\"")
 
@@ -71,6 +72,7 @@ HARNESS = r"""
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <type_traits>
@@ -96,6 +98,8 @@ static int _chsize_s(int fd, long long size) { return ftruncate(fd, (off_t)size)
 #endif
 
 namespace d3d {
+struct Job;   // (d3d_internal.h's: a program's back half on a worker, never kept)
+using JobRef = std::shared_ptr<Job>;
 #include "shader_types.inc"
 namespace {
 #include "progcache.inc"
@@ -586,6 +590,17 @@ def wiring(fails):
         if min(at) < 0 or at != sorted(at):
             fails.append("program_for, %s: its kept variants read before they are asked, and a program translated kept "
                          "before it joins them" % what)
+    # (a program's back half, on a worker, keeps it once it is whole: after each stage's DXIL, failed or not; program_for keeps
+    # one whose front end failed, which has no back half)
+    if "if (!p->making) progcache_save(*p);" not in rest:
+        fails.append("program_for: a program whose front end failed (no back half) is kept as failed")
+    back = block(src, "void translate_back(Program& p, Back& b) {")
+    at = [back.find(t) for t in ("finish_stage(", "} catch (const std::exception& e) {", "progcache_save(p);")]
+    if min(at) < 0 or at != sorted(at):
+        fails.append("translate_back: the program kept once its stages' DXIL is made, failed or not")
+    into = block(src, "void translate_into(Program& p, const State& s,")
+    if "p.making = job_push(" not in into or into.find("record_answers(p, s);") > into.find("p.making = job_push("):
+        fails.append("translate_into: the back half pushed to the workers after the answers are recorded")
     # the stamp
     stamp = block(src, "uint64_t translator_stamp() {")
     off = re.search(r"for \(const char\* e : \{([^}]*)\}\)\s*if \(const char\* v = getenv\(e\); v && \*v\) return 0;", stamp)

@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -291,10 +292,11 @@ struct ProgramFile {
     }
 };
 
-ProgramFile file;   // (shader_mu)
-bool file_tried = false;
+std::mutex cache_mu;   // the file's: progcache_load runs under shader_mu, progcache_save on the workers
+ProgramFile file;     // (cache_mu)
+bool file_tried = false;   // (cache_mu)
 
-/// (shader_mu held) The file opened at the first program wanted, once
+/// (cache_mu held) The file opened at the first program wanted, once
 void file_open() {
     if (file_tried) return;
     file_tried = true;
@@ -310,6 +312,7 @@ void file_open() {
 }  // namespace
 
 void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variants) {
+    std::lock_guard<std::mutex> lk(cache_mu);
     file_open();
     if (file.unread.empty()) return;
     const int64_t t0 = work_clock();
@@ -329,6 +332,7 @@ void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variant
 }
 
 void progcache_save(const Program& p) {
+    std::lock_guard<std::mutex> lk(cache_mu);
     file_open();
     if (file.f && !file.add(p.key, record_of(p))) logf("d3d12: the program cache: a record was not written: off for this run");
 }

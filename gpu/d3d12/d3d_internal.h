@@ -180,10 +180,14 @@ struct Target {
     bool castable = false;                // (caps.relaxed_casting) also viewed as R32_UINT (R11G11B10F: and R9G9B9E5): target_for
     bool e5 = false;                      // its texels are RGB9E5 bits a shader stored as integers (texture_uav): sampled as RGB9E5
     uint32_t upload_gen = 0;              // (the memory generation the CPU's writes were last taken at)
+    int64_t first_present = -1;           // (the presents counted when a draw or the game's clear first wrote it; -1: none yet)
     std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
 };
 DXGI_FORMAT dxgi_format(int nvn_format, bool* depth, bool* stencil);
 Target* target_for(const nvn_tex* t);   // the render target for a texture, made (cleared to 0) on first use; null: none
+/// (replay_mu) A draw or a clear of the game's writes t: the present it first did kept (Target::first_present; the Vulkan back
+/// end's texture_rendered)
+void target_rendered(Target* t);
 /// A render target as a draw or a clear binds it: through the game's view of it (gpu/vk/vk_draw.cpp targets)
 struct Attachment {
     Target* t = nullptr;
@@ -371,9 +375,14 @@ void event_signal(uint64_t gpu, uint32_t value);
 
 /// Where the replay's time goes: what a game thread waits for while its submit is replayed. Each kind is timed where it is done
 /// (amount: its bytes, when it has some); the replay's runs as a whole in run(). Every 5 s that had new programs or pipelines, or
-/// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines)
+/// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines). kWorkFront,
+/// kWorkEmit and kWorkDxil are the parts of kWorkTranslate's time, a stage each: Eden's front end (which reads the bound state
+/// and guest memory), its SPIR-V, and Mesa's DXIL. Translations' back halves and pipelines are made on the workers
+/// (d3d_jobs.cpp): kWorkWaitProgram and kWorkWaitPipeline are the replay's waits for them, and kWorkLeftPending counts the draws
+/// left out while theirs were made (no time)
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkCacheRead,
+    kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
     kWorkN
 };
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
@@ -385,6 +394,17 @@ std::string rings_line();
 /// whole of it and then the CPU for the GPU: at the save, 41 ms of recording and 45 ms of GPU work a frame, in turn
 void send_if_long();
 int64_t work_clock();   // (steady) nanoseconds
+
+// ---- d3d_jobs.cpp: the workers ----
+/// Threads that make what draws need while the replay goes on: translations' back halves (SPIR-V, Mesa's DXIL) and pipelines
+/// (docs/d3d12.md section 3.6). A job runs once, on a worker or on the thread that waits for it first when no worker has
+/// started it (the Vulkan back end's jobs_wait). RX_D3D12_WORKERS=0: none, each job made where it is pushed
+struct Job;
+using JobRef = std::shared_ptr<Job>;
+JobRef job_push(std::function<void()> run);   // queued, oldest first (run at once with no workers)
+bool job_done(const JobRef& j);               // it has run: what it made can be read (null: a job of none, done)
+void job_wait(const JobRef& j);               // done when it returns: run here if no worker has started it
+int job_workers();                            // the workers started (-1: none yet, the first push starts them)
 
 // ---- d3d_present.cpp: the swapchain, the window, shots ----
 bool present_start(void* hwnd);

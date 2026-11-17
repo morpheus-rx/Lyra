@@ -66,7 +66,16 @@ struct Program {
     uint32_t mesh_task_threads = 1;    // (its threads: task workgroup w starts the mesh slots w * threads + i)
     uint32_t mesh_payload_words = 0;   // (a task workgroup's payload)
     int mesh_prim = 4;                 // (the NVN primitive the records are drawn as: 0 points, 1 lines, 4 triangles)
+    // The back half of its translation (each stage's SPIR-V, then Mesa's DXIL) while a worker makes it (docs/d3d12.md section
+    // 3.6). Until program_made, only what the front end made is read: key, compute, workgroup, answers, and its stages'
+    // nvn_stage, info and c1; the rest (DXIL, registers, vertex_inputs, failed) is the worker's. Null: made where it was
+    // wanted (a mesh program; one read from the cache)
+    JobRef making;
 };
+/// Whether p's translation is whole: its DXIL and the rest can be read (failed among them)
+bool program_made(const Program& p);
+/// Done when it returns (its back half made here if no worker has started it): the replay's wait counted in kWorkWaitProgram
+void program_wait(const Program& p);
 
 /// The program variant for the bound state, translated now if it is new (null: none bound, or it does not translate).
 /// color_types: the render targets' Shader::AttributeType (Float, SignedInt, UnsignedInt), for the fragment outputs
@@ -91,7 +100,8 @@ uint64_t translator_stamp();
 /// (d3d_progcache.cpp, shader_mu held) The kept variants of key not read in yet, read in to variants (each record once): the
 /// programs earlier runs translated
 void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variants);
-/// (shader_mu held) A program just translated, kept for the next runs
+/// A program just translated, whole, kept for the next runs (on a worker, as its translation's back half ends; the file has a
+/// lock of its own)
 void progcache_save(const Program& p);
 
 template <class D>

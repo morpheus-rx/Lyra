@@ -162,6 +162,7 @@ uint64_t flushes = 0;          // (sends of the open list: the heaps and root si
 uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
+std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
 
 // Buffers whose state the command lists change: the pools opened in place (storage buffers, indirect arguments) and the indirect
 // arguments' copies. A buffer's state decays to COMMON when the command list it was used in has run, and its first use in the
@@ -238,6 +239,11 @@ bool left(std::atomic<int64_t>& counter, const char* why) {
     counter++;
     left_why = why;
     return false;
+}
+/// Left out while its program's back half or its pipeline is made on the workers (may_leave_out): counted in work_report's line
+bool left_pending(const char* why) {
+    work_add(kWorkLeftPending, 0);
+    return left(st_pending, why);
 }
 
 /// (the draw log) which of a program's stages reach guest memory through pointers outside their storage buffers (Eden's global
@@ -1599,7 +1605,13 @@ void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[
 
 // ---------------------------------------------------------------- pipelines
 
-std::unordered_map<uint64_t, Ref<ID3D12PipelineState>> pipelines;
+/// A pipeline, made on a worker or where a draw waits for it first (d3d_jobs.cpp)
+struct Pipe {
+    JobRef job;                          // its making: pso is read once it is done (pipe_made)
+    Ref<ID3D12PipelineState> pso;        // (null: the device refused it)
+    D3D12_INPUT_ELEMENT_DESC e[16]{};    // (a graphics pipeline's input elements, for the worker)
+};
+std::unordered_map<uint64_t, std::unique_ptr<Pipe>> pipelines;   // (replay_mu) by state key
 
 uint64_t fixed_key(const Fixed& f, uint64_t h) {
     h = hash_of(f.blend.AlphaToCoverageEnable, h);
@@ -1623,8 +1635,11 @@ uint64_t fixed_key(const Fixed& f, uint64_t h) {
     return hash_of(f.strip_cut, h);
 }
 
-ID3D12PipelineState* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8],
-                                       UINT nrt, DXGI_FORMAT dsv, int samples) {
+// doc: docs/d3d12.md#36-workers
+/// A graphics pipeline for a made program and the draw's state, by state key: made on a worker (job_push), its description
+/// copied for it (the draw's input elements are gone by then; the program's DXIL stays where it is for the run)
+Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
+                        DXGI_FORMAT dsv, int samples) {
     uint64_t key = hash_of(&p, 0x9e3779b97f4a7c15ull);
     key = fixed_key(fx, key);
     for (UINT i = 0; i < il.n; i++) {
@@ -1638,6 +1653,9 @@ ID3D12PipelineState* graphics_pipeline(const Program& p, const Fixed& fx, const 
     key = hash_of(dsv, key);
     key = hash_of(samples, key);
     if (const auto it = pipelines.find(key); it != pipelines.end()) return it->second.get();
+    auto made = std::make_unique<Pipe>();
+    Pipe* pe = made.get();
+    std::copy(il.e, il.e + il.n, pe->e);   // (their SemanticName: input_layout's literal)
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_graphics.get();
     d.VS = {p.stages[0].dxil.data(), p.stages[0].dxil.size()};
@@ -1646,66 +1664,91 @@ ID3D12PipelineState* graphics_pipeline(const Program& p, const Fixed& fx, const 
     d.SampleMask = fx.sample_mask;
     d.RasterizerState = fx.raster;
     d.DepthStencilState = fx.depth;
-    d.InputLayout = {il.e, il.n};
+    d.InputLayout = {pe->e, il.n};
     d.IBStripCutValue = fx.strip_cut;
     d.PrimitiveTopologyType = fx.topology_type;
     d.NumRenderTargets = nrt;
     for (UINT i = 0; i < 8; i++) d.RTVFormats[i] = i < nrt ? rtv[i] : DXGI_FORMAT_UNKNOWN;
     d.DSVFormat = dsv;
     d.SampleDesc.Count = (UINT)std::max(samples, 1);
-    Ref<ID3D12PipelineState> pso;
-    const int64_t t0 = work_clock();
-    const HRESULT hr = dev.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pso.put()));
-    const int64_t ns = work_clock() - t0;
-    if (SUCCEEDED(hr)) name_object(pso.get(), "program %016llx", (unsigned long long)p.key);
-    work_add(kWorkPipeline, ns);
-    if (ns >= 250'000'000) {
-        static int told;
-        if (told++ < 30) logf("d3d12: program %016llx's pipeline took %.0f ms to make", (unsigned long long)p.key, (double)ns / 1e6);
-    }
-    if (FAILED(hr)) {
-        static int told;
-        if (told++ < 40) {
-            logf("d3d12: draws: program %016llx: no pipeline (%#lx): %u inputs, %u targets (first format %d), depth format %d, "
-                 "%d samples",
-                 (unsigned long long)p.key, (unsigned long)hr, il.n, nrt, nrt ? (int)rtv[0] : 0, (int)dsv, samples);
-            debug_messages();
+    const uint64_t pkey = p.key;
+    pe->job = job_push([pe, d, pkey] {
+        const int64_t t0 = work_clock();
+        const HRESULT hr = dev.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pe->pso.put()));
+        const int64_t ns = work_clock() - t0;
+        if (SUCCEEDED(hr)) name_object(pe->pso.get(), "program %016llx", (unsigned long long)pkey);
+        work_add(kWorkPipeline, ns);
+        if (ns >= 250'000'000) {
+            static std::atomic<int> told{0};
+            if (told++ < 30) logf("d3d12: program %016llx's pipeline took %.0f ms to make", (unsigned long long)pkey, (double)ns / 1e6);
         }
-    }
-    ID3D12PipelineState* r = pso.get();
-    pipelines[key].p = pso.p;
-    pso.p = nullptr;
-    return r;
+        if (FAILED(hr)) {
+            pe->pso.reset();
+            static std::atomic<int> told{0};
+            if (told++ < 40) {
+                logf("d3d12: draws: program %016llx: no pipeline (%#lx): %u inputs, %u targets (first format %d), depth format %d, "
+                     "%u samples",
+                     (unsigned long long)pkey, (unsigned long)hr, d.InputLayout.NumElements, d.NumRenderTargets,
+                     d.NumRenderTargets ? (int)d.RTVFormats[0] : 0, (int)d.DSVFormat, d.SampleDesc.Count);
+                debug_messages();
+            }
+        }
+    });
+    pipelines.emplace(key, std::move(made));
+    return pe;
 }
 
-std::unordered_map<const Stage*, Ref<ID3D12PipelineState>> compute_pipelines;
+std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;   // (replay_mu)
 
-/// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log)
-ID3D12PipelineState* stage_pipeline(const Stage& st, uint64_t key) {
+// doc: docs/d3d12.md#36-workers
+/// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log),
+/// of a made program; made on a worker
+Pipe* stage_pipeline(const Stage& st, uint64_t key) {
     if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
+    auto made = std::make_unique<Pipe>();
+    Pipe* pe = made.get();
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_compute.get();
     d.CS = {st.dxil.data(), st.dxil.size()};
-    Ref<ID3D12PipelineState> pso;
-    const int64_t t0 = work_clock();
-    const HRESULT hr = dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(pso.put()));
-    work_add(kWorkCompute, work_clock() - t0);
-    if (SUCCEEDED(hr)) name_object(pso.get(), "program %016llx, NVN stage %d", (unsigned long long)key, st.nvn_stage);
-    if (FAILED(hr)) {
-        static int told;
-        if (told++ < 40) {
-            logf("d3d12: dispatches: program %016llx (NVN stage %d): no pipeline (%#lx)", (unsigned long long)key, st.nvn_stage,
-                 (unsigned long)hr);
-            debug_messages();
+    const int nvn_stage = st.nvn_stage;
+    pe->job = job_push([pe, d, key, nvn_stage] {
+        const int64_t t0 = work_clock();
+        const HRESULT hr = dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(pe->pso.put()));
+        const int64_t ns = work_clock() - t0;
+        work_add(kWorkCompute, ns);
+        if (ns >= 250'000'000) {
+            static std::atomic<int> told{0};
+            if (told++ < 30)
+                logf("d3d12: program %016llx's NVN stage %d pipeline (compute) took %.0f ms to make, %zu bytes of DXIL",
+                     (unsigned long long)key, nvn_stage, (double)ns / 1e6, (size_t)d.CS.BytecodeLength);
         }
-    }
-    ID3D12PipelineState* r = pso.get();
-    compute_pipelines[&st].p = pso.p;
-    pso.p = nullptr;
-    return r;
+        if (SUCCEEDED(hr)) name_object(pe->pso.get(), "program %016llx, NVN stage %d", (unsigned long long)key, nvn_stage);
+        if (FAILED(hr)) {
+            pe->pso.reset();
+            static std::atomic<int> told{0};
+            if (told++ < 40) {
+                logf("d3d12: dispatches: program %016llx (NVN stage %d): no pipeline (%#lx)", (unsigned long long)key, nvn_stage,
+                     (unsigned long)hr);
+                debug_messages();
+            }
+        }
+    });
+    compute_pipelines.emplace(&st, std::move(made));
+    return pe;
 }
 
-ID3D12PipelineState* compute_pipeline(const Program& p) { return stage_pipeline(p.stages[0], p.key); }
+Pipe* compute_pipeline(const Program& p) { return stage_pipeline(p.stages[0], p.key); }
+
+bool pipe_made(const Pipe& pe) { return job_done(pe.job); }
+
+/// Done when it returns (made here if no worker has started it): the replay's wait counted in kWorkWaitPipeline
+void pipe_wait(const Pipe& pe) {
+    if (job_done(pe.job)) return;
+    const int64_t t0 = work_clock();
+    job_wait(pe.job);
+    work_add(kWorkWaitPipeline, work_clock() - t0);
+}
+
 
 // ---------------------------------------------------------------- vertices and indices
 
@@ -1905,14 +1948,46 @@ bool draw_targets(const Attachment color[8], const Attachment& depth, DrawTarget
     return g.width && g.height;
 }
 
+/// Whether a stage writes memory: global memory, or a storage buffer, buffer image or image (gpu/vk/vk_draw.cpp writes_memory)
+bool stage_writes_memory(const Stage& st) {
+    const auto& info = st.info;
+    const auto written = [](const auto& ds) { return std::any_of(ds.begin(), ds.end(), [](const auto& d) { return d.is_written; }); };
+    return info.stores_global_memory || written(info.storage_buffers_descriptors) || written(info.image_buffer_descriptors) ||
+           written(info.image_descriptors);
+}
+
+/// Whether the targets of a draw kept a picture from an earlier frame: a draw left out of them shows for one frame (the Vulkan
+/// back end's targets_persistent)
+bool targets_persistent(const DrawTargets& g) {
+    int64_t now = 0;
+    frame_info(&now, nullptr, nullptr, nullptr);
+    const auto earlier = [now](const Target* t) { return t && t->first_present >= 0 && t->first_present < now; };
+    for (UINT i = 0; i < g.nrt; i++)
+        if (earlier(g.ct[i])) return true;
+    return earlier(g.ds);
+}
+
+// doc: docs/d3d12.md#36-workers
+/// Whether a draw may be left out while its program's back half or its pipeline is made, as the Vulkan back end's
+/// (RX_VK_PIPE_SKIP=1, gpu/vk/vk_draw.cpp draw): no stage of it writes memory, and its targets hold an earlier frame's
+/// picture. Every other one waits. RX_D3D12_PIPE_SKIP=0: every one waits
+bool may_leave_out(const DrawTargets& g, const Program& p) {
+    static const bool wait_all = env_int("RX_D3D12_PIPE_SKIP", 1) == 0;
+    if (wait_all) return false;
+    for (const Stage& st : p.stages)
+        if (stage_writes_memory(st)) return false;
+    return targets_persistent(g);
+}
+
 /// The targets in their states and bound, and what D3D12 takes from the command list rather than the pipeline: the viewports and
 /// scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor, the stencil reference
 void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g, const Attachment& depth, D3D12_VIEWPORT vp[16]) {
     // (only the levels drawn into: a chain of mips samples the level before the one it draws)
     for (UINT i = 0; i < g.nrt; i++)
         if (g.ct[i])
-            target_level_state(g.ct[i], g.ct_level[i], 1, D3D12_RESOURCE_STATE_RENDER_TARGET), g.ct[i]->drawn = true, g.ct[i]->e5 = false;
-    if (g.ds) target_level_state(g.ds, g.ds_level, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true;
+            target_level_state(g.ct[i], g.ct_level[i], 1, D3D12_RESOURCE_STATE_RENDER_TARGET), g.ct[i]->drawn = true, g.ct[i]->e5 = false,
+                target_rendered(g.ct[i]);
+    if (g.ds) target_level_state(g.ds, g.ds_level, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true, target_rendered(g.ds);
     l->OMSetRenderTargets(g.nrt, g.nrt ? g.rtvh : nullptr, FALSE, g.ds ? &depth.view : nullptr);
     D3D12_RECT sc[16];
     const uint32_t width = g.width, height = g.height;
@@ -2053,6 +2128,18 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     const Program* p = program_for(s, false, tg.types);
     if (!p || p->compute || p->stages.empty()) return left(st_no_program, "its program does not translate");
     if (p->mesh) return left(st_other, "a mesh program's draw that is no mesh draw");
+    // (its translation's back half and its pipeline are made on the workers: a draw that may be left out meanwhile is. Asked
+    // only then: most draws find both made)
+    int may_skip = -1;
+    const auto skippable = [&] {
+        if (may_skip < 0) may_skip = may_leave_out(tg, *p) ? 1 : 0;
+        return may_skip == 1;
+    };
+    if (!program_made(*p)) {
+        if (skippable()) return left_pending("its program is being translated");
+        program_wait(*p);
+    }
+    if (p->failed) return left(st_no_program, "its program does not translate");
     if (dlog) {
         char b[48];
         snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
@@ -2082,7 +2169,12 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             *dlog += b;
         }
     }
-    ID3D12PipelineState* pso = graphics_pipeline(*p, fx, il, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    Pipe* pipe = graphics_pipeline(*p, fx, il, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    if (!pipe_made(*pipe)) {
+        if (skippable()) return left_pending("its pipeline is being made");
+        pipe_wait(*pipe);
+    }
+    ID3D12PipelineState* pso = pipe->pso.get();
     if (!pso) return left(st_no_pipeline, "no pipeline");
 
     // what it takes from the rings: indices, vertices, descriptors
@@ -2529,9 +2621,11 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     if (!setup()) return left(st_other, "the draws' setup failed");
     const uint8_t no_types[8]{};
     const Program* p = program_for(s, true, no_types);
-    if (p) dispatch_key = p->key, log_global_memory(*p);
-    const bool translated = p && p->compute && !p->stages.empty();
-    ID3D12PipelineState* pso = translated ? compute_pipeline(*p) : nullptr;
+    if (p) program_wait(*p), dispatch_key = p->key, log_global_memory(*p);   // (a dispatch writes memory: it waits)
+    const bool translated = p && !p->failed && p->compute && !p->stages.empty();
+    Pipe* pipe = translated ? compute_pipeline(*p) : nullptr;
+    if (pipe) pipe_wait(*pipe);
+    ID3D12PipelineState* pso = pipe ? pipe->pso.get() : nullptr;
     if (!pso) {
         log_dispatch(s, translated ? "no pipeline" : "not translated");
         if (upscale_stub(s)) return st_drawn++, st_stubbed++, left_why = "the upscale stand-in", true;
@@ -2773,11 +2867,17 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     Fixed fx;
     fixed_state(s, drawn_as, -1, tg.rtv, tg.dsv, tg.samples, &fx);
     const InputLayout no_inputs{};
-    ID3D12PipelineState* pso = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    // (the three made at once on the workers, then waited for: a mesh draw is not left out, its stages write the records)
+    Pipe* pipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    Pipe* cpipe[2]{};
+    for (size_t k = 0; k < p->mesh_cs.size(); k++) cpipe[k] = stage_pipeline(p->mesh_cs[k], p->key);
+    pipe_wait(*pipe);
+    for (size_t k = 0; k < p->mesh_cs.size(); k++) pipe_wait(*cpipe[k]);
+    ID3D12PipelineState* pso = pipe->pso.get();
     if (!pso) return left(st_no_pipeline, "no pipeline");
     ID3D12PipelineState* cs[2]{};
     for (size_t k = 0; k < p->mesh_cs.size(); k++)
-        if (!(cs[k] = stage_pipeline(p->mesh_cs[k], p->key))) return left(st_no_pipeline, "no pipeline for its task or mesh stage");
+        if (!(cs[k] = cpipe[k]->pso.get())) return left(st_no_pipeline, "no pipeline for its task or mesh stage");
     const uint64_t threads = p->mesh_task_threads;
     const uint64_t payload = p->mesh_task ? (uint64_t)capacity * 4 + (capacity + threads - 1) / threads * p->mesh_payload_words * 4 : 4;
     if (!fallback_ready(payload)) return left(st_other, "no records or payload buffer");

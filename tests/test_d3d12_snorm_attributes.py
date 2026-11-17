@@ -48,14 +48,20 @@ def wiring(fails):
     key = block(shader, "uint64_t graphics_key(const Code& vs, const Code* fs, const uint32_t vattr[16], const uint8_t color_types[8]) {")
     if "snorm_packed_locations(vattr)" not in key or "0x100u" not in key:
         fails.append("graphics_key: a vertex stage that decodes a location has a key of its own")
+    # (the front end, translate_into, takes the locations from the draw's attributes for the vertex stage alone; the back half,
+    # translate_back on a worker, patches each stage's SPIR-V by what it was given, after Eden makes it and before finish_stage)
     translate = block(shader, "void translate_into(Program& p, const State& s,")
-    call = translate.find("unpack_patch(vspirv, packed, not_why)")
-    emitted = translate.find("std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, vb);")
-    finished = translate.find("finish_stage(vspirv, DXIL_SPIRV_SHADER_VERTEX")
-    if not (0 <= emitted < call < finished):
-        fails.append("translate_into: the vertex stage's SPIR-V is patched after Eden makes it and before finish_stage")
-    if "snorm_packed_locations(s.vattr)" not in translate:
-        fails.append("translate_into: the locations come from the draw's attributes")
+    given = re.findall(r"back->stages\.push_back\(\{std::move\((\w+)\), \w+, (DXIL_SPIRV_SHADER_\w+), ([^,]+), ", translate)
+    if ("vs", "DXIL_SPIRV_SHADER_VERTEX", "snorm_packed_locations(s.vattr)") not in given:
+        fails.append("translate_into: the vertex stage's back half is given the locations from the draw's attributes")
+    if any(stage != "DXIL_SPIRV_SHADER_VERTEX" and packed != "0" for _, stage, packed in given):
+        fails.append("translate_into: only the vertex stage's back half decodes locations")
+    back = block(shader, "void translate_back(Program& p, Back& b) {")
+    emitted = back.find("std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings);")
+    call = back.find("unpack_patch(spirv, o.packed, not_why)")
+    finished = back.find("finish_stage(std::move(spirv), o.stage")
+    if not (0 <= emitted < call < finished) or "if (o.packed) {" not in back:
+        fails.append("translate_back: a stage's SPIR-V is patched after Eden makes it and before finish_stage")
 
 
 def main():

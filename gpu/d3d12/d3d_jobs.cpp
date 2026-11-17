@@ -1,0 +1,110 @@
+// (longshot) The Direct3D 12 back end's workers: threads that make what a draw needs while the replay goes on, the back half
+// of a translation (each stage's SPIR-V, then Mesa's DXIL) and pipelines (docs/d3d12.md section 3.6). At a first visit to an
+// area these held the game's thread for 80 to 120 s, one at a time: Mesa's DXIL was 93% of a translation's time and needs
+// nothing of the game's state, and a pipeline only its program's DXIL.
+//
+// A job runs once: on a worker, oldest first, or on the thread that waits for it while no worker has started it (taken out
+// of the queue, as the Vulkan back end's jobs_wait does, gpu/vk/vk_draw.cpp), so a wait never waits behind the jobs queued
+// before it. One a worker has started is waited for.
+#include "d3d_internal.h"
+
+#include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <thread>
+
+namespace d3d {
+
+struct Job {
+    std::function<void()> run;
+    std::atomic<int> state{0};   // 0 queued, 1 running, 2 done (release: what it made is there)
+};
+
+namespace {
+
+std::mutex jobs_mu;
+std::condition_variable queued_cv;   // (jobs_mu) a job queued
+std::condition_variable done_cv;     // (jobs_mu) a job done
+std::deque<JobRef> queue;            // (jobs_mu) the jobs no thread has started, oldest first
+int workers = -1;                    // (jobs_mu) started at the first push
+
+void run_here(Job& j) {
+    j.run();
+    j.run = nullptr;   // (what it holds let go here, not when the last reference goes)
+    {
+        std::lock_guard<std::mutex> g(jobs_mu);
+        j.state.store(2, std::memory_order_release);
+    }
+    done_cv.notify_all();
+}
+
+void worker() {
+    // (below the game's threads: a wait for a job a worker runs is the rare case, the game's frames are not)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        JobRef j;
+        {
+            std::unique_lock<std::mutex> lk(jobs_mu);
+            queued_cv.wait(lk, [] { return !queue.empty(); });
+            j = std::move(queue.front());
+            queue.pop_front();
+            j->state.store(1, std::memory_order_relaxed);
+        }
+        run_here(*j);
+    }
+}
+
+/// RX_D3D12_WORKERS, else half the CPU's threads, 8 at most (the game's own threads take the rest)
+int workers_wanted() {
+    const int set = env_int("RX_D3D12_WORKERS", -1);
+    if (set >= 0) return std::min(set, 64);
+    return (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+}
+
+}  // namespace
+
+JobRef job_push(std::function<void()> run) {
+    auto j = std::make_shared<Job>();
+    j->run = std::move(run);
+    {
+        std::lock_guard<std::mutex> g(jobs_mu);
+        if (workers < 0) {
+            workers = workers_wanted();
+            for (int i = 0; i < workers; i++) std::thread(worker).detach();
+            logf("d3d12: %d workers make programs' DXIL and pipelines while the replay goes on (RX_D3D12_WORKERS)", workers);
+        }
+        if (workers > 0) {
+            queue.push_back(j);
+            queued_cv.notify_one();
+            return j;
+        }
+        j->state.store(1, std::memory_order_relaxed);
+    }
+    run_here(*j);   // (no workers: made here, now, as before them)
+    return j;
+}
+
+bool job_done(const JobRef& j) {
+    return !j || j->state.load(std::memory_order_acquire) == 2;
+}
+
+void job_wait(const JobRef& j) {
+    if (job_done(j)) return;
+    std::unique_lock<std::mutex> lk(jobs_mu);
+    if (j->state.load(std::memory_order_relaxed) == 0) {   // (no worker has it: taken out of the queue and run here)
+        const auto at = std::find(queue.begin(), queue.end(), j);
+        if (at != queue.end()) queue.erase(at);
+        j->state.store(1, std::memory_order_relaxed);
+        lk.unlock();
+        run_here(*j);
+        return;
+    }
+    done_cv.wait(lk, [&] { return j->state.load(std::memory_order_relaxed) == 2; });
+}
+
+int job_workers() {
+    std::lock_guard<std::mutex> g(jobs_mu);
+    return workers;
+}
+
+}  // namespace d3d

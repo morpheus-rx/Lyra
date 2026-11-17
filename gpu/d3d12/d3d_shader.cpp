@@ -401,8 +401,22 @@ void dump_ir(uint64_t key, const char* stage, const Shader::IR::Program& prog) {
     }
 }
 
+/// A part of a translation timed into its kind of work (work_report's line), however it ends
+struct WorkTimer {
+    Work kind;
+    int64_t t0 = work_clock();
+    ~WorkTimer() { work_add(kind, work_clock() - t0); }
+};
+
+/// A stage's SPIR-V, timed (kWorkEmit)
+std::vector<uint32_t> emit_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program, Shader::Backend::Bindings& b) {
+    const WorkTimer timed{kWorkEmit};
+    return Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, program, b);
+}
+
 /// (one_exit: NVN2's task and mesh programs, whose counts are set at their one exit, as Eden's pipeline cache does)
 std::unique_ptr<Translation> translate(Env& env, bool graphics, bool one_exit = false) {
+    const WorkTimer timed{kWorkFront};
     auto t = std::make_unique<Translation>();
     Shader::Maxwell::Flow::CFG cfg{env, t->pools.flow_blocks,
                                    env.StartAddress() + (graphics ? static_cast<u32>(sizeof(Shader::ProgramHeader)) : 0u), one_exit};
@@ -745,7 +759,10 @@ bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, 
     dxil_spirv_logger logger{&log, mesa_log};
     dxil_spirv_debug_options dbg{};
     dxil_spirv_object obj{};
-    if (!m.convert(spirv.data(), spirv.size(), nullptr, 0, stage, "main", NO_DXIL_VALIDATION, &dbg, &conf, &logger, &obj)) {
+    const int64_t t0 = work_clock();
+    const bool converted = m.convert(spirv.data(), spirv.size(), nullptr, 0, stage, "main", NO_DXIL_VALIDATION, &dbg, &conf, &logger, &obj);
+    work_add(kWorkDxil, work_clock() - t0);
+    if (!converted) {
         why = "spirv_to_dxil: " + (log.empty() ? std::string("failed") : log.substr(0, 400));
         return false;
     }
@@ -1424,11 +1441,81 @@ bool finish_stage(std::vector<uint32_t> spirv, dxil_spirv_shader_stage stage, co
     return true;
 }
 
+/// What a program's front end leaves its back half: each stage's IR and how its SPIR-V is made, in the program's stages' order.
+/// Nothing in it reads the bound state or guest memory: what the front end took of them is in it
+struct Back {
+    struct One {
+        std::unique_ptr<Translation> t;
+        Shader::RuntimeInfo rt{};
+        dxil_spirv_shader_stage stage = DXIL_SPIRV_SHADER_COMPUTE;
+        uint32_t packed = 0;   // (a vertex stage: the RGB10A2SN locations unpack_patch decodes; the input layout reads them as unsigned)
+        const char* name = "";   // (what a failure names: "", "vertex: ", "fragment: ")
+    };
+    std::vector<One> stages;
+    int64_t front_ns = 0;   // (the front end's time: the program's translation time is both halves')
+};
+
+// doc: docs/d3d12.md#36-workers
+/// The back half of a program's translation, on a worker (or where it is waited for first): each stage's SPIR-V, then Mesa's
+/// DXIL and the registers, into the stages the front end made; then the program, whole, kept in the cache. It writes no stage's
+/// info, nvn_stage or c1, which the replay reads meanwhile
+void translate_back(Program& p, Back& b) {
+    const int64_t t0 = work_clock();
+    dump_key = p.key;   // (thread_local: this thread's)
+    std::string why;
+    try {
+        for (size_t k = 0; k < b.stages.size(); k++) {
+            Back::One& o = b.stages[k];
+            Shader::Backend::Bindings bindings{};
+            std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings);
+            o.t.reset();   // (the IR's pools: done with)
+            if (o.packed) {
+                std::string not_why;
+                if (!unpack_patch(spirv, o.packed, not_why)) {
+                    static std::atomic<int> told{0};
+                    if (told++ < 20)
+                        logf("d3d12: shaders: program %016llx's vertex stage reads its signed normalized 10:10:10:2 "
+                             "attributes as zeros: %s", (unsigned long long)p.key, not_why.c_str());
+                }
+            }
+            Stage& st = p.stages[k];
+            if (!finish_stage(std::move(spirv), o.stage, st.info, st, why)) throw std::runtime_error(o.name + why);
+        }
+        if (!p.compute && !p.stages.empty()) p.vertex_inputs = dxil_vertex_inputs(p.stages[0].dxil);
+        if (!p.compute && p.stages.size() > 1 && env_on("RX_D3D12_LOG_SIGS")) {
+            static std::atomic<int> told{0};
+            if (told++ < 200)
+                logf("d3d12: program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
+                     dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(p.stages[1].dxil, "ISG1").c_str());
+        }
+        st_translated++;
+    } catch (const std::exception& e) {
+        p.failed = true;
+        static std::atomic<int> told{0};
+        if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
+        st_failed++;
+    }
+    progcache_save(p);   // (whole, failed or not, as the front end's failures are)
+    const int64_t ns = b.front_ns + (work_clock() - t0);
+    st_translate_ns += ns;
+    work_add(kWorkTranslate, ns);
+    if (ns >= 250'000'000) {
+        static std::atomic<int> told{0};
+        if (told++ < 30)
+            logf("d3d12: program %016llx (%s) took %.0f ms to translate", (unsigned long long)p.key, p.compute ? "compute" : "graphics",
+                 (double)ns / 1e6);
+    }
+}
+
+// doc: docs/d3d12.md#36-workers
+/// A program's translation: its front end here (Eden's, which reads the bound state and guest memory as it asks), its stages'
+/// info and the answers it was made for; the rest on a worker (translate_back, p.making). A front end that fails leaves p failed
+/// and no back half
 void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc, const Code* csc, const uint8_t color_types[8]) {
-    const auto t0 = std::chrono::steady_clock::now();
+    const int64_t t0 = work_clock();
     dump_key = p.key;
     translator_init();
-    std::string why;
+    auto back = std::make_shared<Back>();
     try {
         int questions = 0;
         if (csc) {
@@ -1448,18 +1535,15 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
             questions += env.questions;
             if (t->program.info.uses_cooperative_matrix) throw std::runtime_error("a network on cooperative matrices (left out)");
             dump_ir(p.key, "compute", t->program);
-            Shader::Backend::Bindings bindings{};
-            Shader::RuntimeInfo rt{};
-            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, t->program, bindings);
             Stage st;
             st.nvn_stage = 5;
             st.info = t->program.info;
             st.c1 = csc->c1;
-            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why)) throw std::runtime_error(why);
             p.workgroup[0] = t->program.workgroup_size[0];
             p.workgroup[1] = t->program.workgroup_size[1];
             p.workgroup[2] = t->program.workgroup_size[2];
             p.stages.push_back(std::move(st));
+            back->stages.push_back({std::move(t), Shader::RuntimeInfo{}, DXIL_SPIRV_SHADER_COMPUTE, 0, ""});
         } else {
             Env vs_env{s, *vsc, Shader::Stage::VertexB};
             auto vs = translate(vs_env, true);
@@ -1484,24 +1568,6 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                     if (fs->program.info.interpolation[i] == Shader::Interpolation::NoPerspective) vrt.noperspective_outputs.set(i);
                 frt.scaled_noperspective_inputs = vrt.noperspective_outputs.any();
             }
-            Shader::Backend::Bindings vb{};
-            std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, vb);
-            if (const uint32_t packed = snorm_packed_locations(s.vattr)) {   // (the input layout reads them as unsigned)
-                std::string not_why;
-                if (!unpack_patch(vspirv, packed, not_why)) {
-                    static std::atomic<int> told{0};
-                    if (told++ < 20)
-                        logf("d3d12: shaders: program %016llx's vertex stage reads its signed normalized 10:10:10:2 "
-                             "attributes as zeros: %s", (unsigned long long)p.key, not_why.c_str());
-                }
-            }
-            Stage v;
-            v.nvn_stage = 0;
-            v.info = vs->program.info;
-            v.c1 = vsc->c1;
-            if (!finish_stage(vspirv, DXIL_SPIRV_SHADER_VERTEX, v.info, v, why)) throw std::runtime_error("vertex: " + why);
-            p.vertex_inputs = dxil_vertex_inputs(v.dxil);
-            p.stages.push_back(std::move(v));
             if (fs) {
                 frt.previous_stage_stores = vs->program.info.stores;
                 for (int i = 0; i < 8; i++) frt.color_output_types[i] = static_cast<Shader::AttributeType>(color_types[i]);
@@ -1511,39 +1577,36 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                         if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
                     Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
                 }
-                Shader::Backend::Bindings fb{};
-                const std::vector<uint32_t> fspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), frt, fs->program, fb);
+            }
+            Stage v;
+            v.nvn_stage = 0;
+            v.info = vs->program.info;
+            v.c1 = vsc->c1;
+            p.stages.push_back(std::move(v));
+            back->stages.push_back({std::move(vs), vrt, DXIL_SPIRV_SHADER_VERTEX, snorm_packed_locations(s.vattr), "vertex: "});
+            if (fs) {
                 Stage f;
                 f.nvn_stage = 1;
                 f.info = fs->program.info;
                 f.c1 = fsc->c1;
-                if (!finish_stage(fspirv, DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why)) throw std::runtime_error("fragment: " + why);
-                if (env_on("RX_D3D12_LOG_SIGS")) {
-                    static std::atomic<int> told{0};
-                    if (told++ < 200)
-                        logf("d3d12: program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
-                             dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
-                }
                 p.stages.push_back(std::move(f));
+                back->stages.push_back({std::move(fs), frt, DXIL_SPIRV_SHADER_FRAGMENT, 0, "fragment: "});
             }
         }
         if (questions) record_answers(p, s);
-        st_translated++;
     } catch (const std::exception& e) {
         p.failed = true;
         static std::atomic<int> told{0};
         if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         st_failed++;
+        const int64_t ns = work_clock() - t0;
+        st_translate_ns += ns;
+        work_add(kWorkTranslate, ns);
+        return;
     }
-    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-    st_translate_ns += ns;
-    work_add(kWorkTranslate, ns);
-    if (ns >= 250'000'000) {
-        static std::atomic<int> told{0};
-        if (told++ < 30)
-            logf("d3d12: program %016llx (%s) took %.0f ms to translate", (unsigned long long)p.key, csc ? "compute" : "graphics",
-                 (double)ns / 1e6);
-    }
+    back->front_ns = work_clock() - t0;
+    Program* pp = &p;   // (it stays where it is: programs keeps it for the run)
+    p.making = job_push([pp, back] { translate_back(*pp, *back); });
 }
 
 // ---------------------------------------------------------------- mesh programs (Eden's compute fallback)
@@ -1601,7 +1664,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             rt.mesh_fallback = true;
             rt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
             Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, task_t->program, b);
+            const std::vector<uint32_t> spirv = emit_spirv(rt, task_t->program, b);
             Stage st;
             st.nvn_stage = 6;
             st.info = task_t->program.info;
@@ -1625,7 +1688,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
         mrt.mesh_fallback_layout = kMeshLayout;
         {
             Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), mrt, mesh_t->program, b);
+            const std::vector<uint32_t> spirv = emit_spirv(mrt, mesh_t->program, b);
             Stage st;
             st.nvn_stage = 7;
             st.info = mesh_t->program.info;
@@ -1667,7 +1730,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             mp.info.stores = stores;
             mp.stage = Shader::Stage::VertexB;
             Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, mp, b);
+            const std::vector<uint32_t> spirv = emit_spirv(vrt, mp, b);
             Stage v;
             v.nvn_stage = 0;
             v.info = mp.info;
@@ -1694,7 +1757,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
             }
             Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), frt, fs->program, b);
+            const std::vector<uint32_t> spirv = emit_spirv(frt, fs->program, b);
             Stage f;
             f.nvn_stage = 1;
             f.info = fs->program.info;
@@ -1903,16 +1966,30 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     auto& variants = programs[key];
     if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
     for (auto& p : variants) {
-        if (p->failed) return nullptr;
+        if (program_made(*p) && p->failed) return nullptr;   // (one a worker still makes: its answers and info are there)
         if (still_valid(s, *p)) return p.get();
     }
     auto p = std::make_unique<Program>();
     p->key = key;
     p->compute = compute;
+    // (the front end here, the back half on a worker, which keeps the program in the cache once it is whole: translate_back)
     translate_into(*p, s, stage_code[0], stage_code[1], compute ? stage_code[5] : nullptr, color_types);
-    progcache_save(*p);
+    if (!p->making) progcache_save(*p);   // (its front end failed: kept as failed, as a back half that fails is)
     variants.push_back(std::move(p));
-    return variants.back()->failed ? nullptr : variants.back().get();
+    // (failed is the worker's while it makes the back half: the callers look once program_made says so)
+    Program* made = variants.back().get();
+    return made->making || !made->failed ? made : nullptr;
+}
+
+bool program_made(const Program& p) {
+    return job_done(p.making);
+}
+
+void program_wait(const Program& p) {
+    if (job_done(p.making)) return;
+    const int64_t t0 = work_clock();
+    job_wait(p.making);
+    work_add(kWorkWaitProgram, work_clock() - t0);
 }
 
 void program_released(const nvn_prog* p) {

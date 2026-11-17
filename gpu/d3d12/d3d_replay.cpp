@@ -169,6 +169,7 @@ void clear_color(Queue& q, const nvn_p_clear_color& c) {
     }
     target_level_state(t, a.level, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
     t->e5 = false;
+    target_rendered(t);
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, c.rgba, 0, nullptr);
 }
 void clear_ds(Queue& q, const nvn_p_clear_ds& c) {
@@ -177,6 +178,7 @@ void clear_ds(Queue& q, const nvn_p_clear_ds& c) {
     const int flags = (c.depth_mask ? D3D12_CLEAR_FLAG_DEPTH : 0) | (c.stencil_mask && t->stencil ? D3D12_CLEAR_FLAG_STENCIL : 0);
     if (!flags) return;
     target_level_state(t, q.depth.level, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    target_rendered(t);
     if (ID3D12GraphicsCommandList* l = cmd())
         l->ClearDepthStencilView(q.depth.view, (D3D12_CLEAR_FLAGS)flags, std::clamp(c.depth, 0.0f, 1.0f), (UINT8)c.stencil, 0,
                                  nullptr);
@@ -195,6 +197,7 @@ void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render conditi
     const D3D12_RECT rect{c.r.xoffset, c.r.yoffset, c.r.xoffset + c.r.width, c.r.yoffset + c.r.height};
     target_level_state(t, a.level, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
     t->e5 = false;
+    target_rendered(t);
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, rgba, 1, &rect);
 }
 
@@ -352,16 +355,23 @@ void work_report() {
     if (now - work.start < 5'000'000'000) return;
     const std::string rings = rings_line();   // (the window's, whether the line is logged or not)
     if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.n[kWorkCacheRead] ||
-        work.replay >= 1'000'000'000) {
+        work.n[kWorkWaitProgram] || work.n[kWorkWaitPipeline] || work.n[kWorkLeftPending] || work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
-                                                  "texture uploads",      "ASTC decodes",      "programs read from the cache"};
-        char line[1600];
+                                                  "texture uploads",      "ASTC decodes",      "programs read from the cache",
+                                                  "stages through Eden's front end", "SPIR-V emits", "DXIL conversions",
+                                                  "waits for translations", "waits for pipelines",
+                                                  "draws left out while their program or pipeline was made"};
+        char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
                          (double)work.longest_run / 1e6);
         for (int k = 0; k < kWorkN && n < (int)sizeof line - 400; k++) {
             if (!work.n[k]) continue;
+            if (k == kWorkLeftPending) {   // (a count: no time)
+                n += snprintf(line + n, sizeof line - n, "; %lld %s", (long long)work.n[k], names[k]);
+                continue;
+            }
             n += snprintf(line + n, sizeof line - n, "; %lld %s %.0f ms (longest %.1f)", (long long)work.n[k], names[k],
                           (double)work.ns[k] / 1e6, (double)work.longest[k] / 1e6);
             if (work.amount[k]) n += snprintf(line + n, sizeof line - n, " %.1f MB", (double)work.amount[k] / 1048576.0);
