@@ -416,12 +416,20 @@ int times_every;   // (RX_D3D12_GPU_TIMES) presents a report covers; 0: no timer
 struct PassNow {
     Pass kind = Pass::none;
     uint64_t key = 0;     // (draws: their targets' views)
+    std::string text;     // its name
     uint32_t name = 0;    // (its name's id: the times are summed by it)
     std::wstring label;   // its event's text: its number in the frame and its name
     bool event_open = false;
     int64_t stamp = -1;   // its first timestamp in the open list (-1: none)
 } now;
 int frame_passes;   // (passes begun this frame)
+// (diag_aside) the pass the aside interrupted, begun again after it
+struct {
+    bool on = false;
+    Pass kind = Pass::none;
+    uint64_t key = 0;
+    std::string text;
+} aside;
 
 // the timers: a ring of timestamp queries, resolved into a readback buffer as each list closes, read once its fence value passed
 constexpr uint32_t kQueries = 1u << 15;
@@ -548,7 +556,7 @@ std::string draws_name(const Attachment color[8], const Attachment& depth) {
 void pass_begin(Pass kind, uint64_t key, const std::string& name) {
     ID3D12GraphicsCommandList* l = cmd_open();
     if (l && now.kind != Pass::none) now_end(l);
-    now.kind = kind, now.key = key;
+    now.kind = kind, now.key = key, now.text = name;
     now.name = times_every ? name_id(name) : 0;
     now.label = widen(("pass " + std::to_string(++frame_passes) + ": " + name).c_str());
     if (l) now_begin(l);
@@ -676,6 +684,26 @@ void diag_dispatch(const char* what, uint64_t key) {
     pass_begin(Pass::dispatches, k, b);
 }
 
+void diag_aside(const char* what) {
+    if (!pass_tracking || aside.on) return;
+    aside.on = true, aside.kind = now.kind, aside.key = now.key, aside.text = now.text;
+    uint64_t k = 0x6a09e667f3bcc909ull;   // (a key of its own: no other pass has it)
+    for (const char* c = what; *c; c++) k = (k ^ (uint8_t)*c) * 0x100000001b3ull;
+    pass_begin(Pass::copies, k, what);
+}
+
+void diag_aside_end() {
+    if (!aside.on) return;
+    aside.on = false;
+    if (aside.kind != Pass::none) {
+        pass_begin(aside.kind, aside.key, aside.text);
+        return;
+    }
+    if (ID3D12GraphicsCommandList* l = cmd_open())   // (no pass before it: none after)
+        if (now.kind != Pass::none) now_end(l);
+    now.kind = Pass::none, now.key = 0;
+}
+
 void diag_mark(const char* text) {
     if (markers < 2) return;
     if (ID3D12GraphicsCommandList* l = cmd_open()) {
@@ -718,6 +746,7 @@ void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value) {
 void diag_present(int64_t number, int64_t logged) {
     if (pass_tracking) {
         now = PassNow{};   // (the present's list closed: its pass ended there)
+        aside.on = false;
         frame_passes = 0;
         frame_now = number;
         if (times_every) {

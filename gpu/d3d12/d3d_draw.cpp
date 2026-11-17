@@ -50,7 +50,6 @@ constexpr uint64_t kStorageBytes = 64ull << 20;   // the storage ring: storage b
 constexpr uint64_t kStorageCap = 1ull << 20;      // (a storage buffer's snapshot, at most)
 constexpr uint64_t kBounceBytes = 256ull << 20;   // the bounce ring, in VRAM: storage buffers a dispatch's atomics write
 // (the save bounces ~43 MB a frame: in 32 MB the replay waited for the GPU twice a frame, ~20 ms, CPU and GPU in turn)
-constexpr uint64_t kBounceCap = 4ull << 20;       // (a storage buffer bounced, at most: a larger one stays in place)
 // (storage_bare) a bare pointer's binding: to its pool's end, at most 1 MB when written, else as far as a raw view reaches (2^27
 // words) for a table's entry and 8 MB for a pointer argument, as the Vulkan back end binds them
 constexpr uint64_t kBareWritten = 1ull << 20, kBareArgRead = 8ull << 20, kBareTableRead = (1ull << 29) - (64ull << 10);
@@ -732,17 +731,116 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
 }
 
 // The bounce: a dispatch whose stage has atomics on storage buffers (Eden's float adds are compare-and-swap loops: DXIL has no
-// float atomic add) runs each written storage buffer of a pool opened in place, kBounceCap at most and overlapping no other of
-// the stage, on a copy in VRAM: copied from the pool before it, back after it (dispatch_one). In place, every try of a loop is
-// a round trip across PCIe to system memory while thousands of waves contend for the same words: OoT's luminance sums took
-// 172 and 37 ms of a 230 ms frame so (docs/d3d12.md section 5). The copy back writes the buffer whole: a word the CPU wrote
-// elsewhere in it while the dispatch ran is lost. RX_D3D12_NO_ATOMIC_BOUNCE=1: in place
-struct Bounce {
-    ID3D12Resource* pool;
-    uint64_t pool_off, at, bytes;   // (the range in the pool's buffer; its copy's offset in the bounce ring)
+// float atomic add) runs each written storage buffer of a pool opened in place, bounce_cap() at most and overlapping no other of
+// the stage, on a copy in VRAM, copied from the pool before it. In place, every try of a loop is a round trip across PCIe to
+// system memory while thousands of waves contend for the same words: OoT's luminance sums took 172 and 37 ms of a 230 ms frame
+// so (docs/d3d12.md section 5). RX_D3D12_NO_ATOMIC_BOUNCE=1: in place.
+//
+// The copy stays live after its dispatch: the range's memory is the copy until it goes back to its pool (live_back). The next
+// dispatches that bounce the range, and the storage buffers and indirect arguments inside it, use the copy; it goes back once
+// something could reach the pool there instead (live_prepare): a storage buffer or indirect arguments over part of it, a stage
+// with global memory that binds no storage buffer holding all of it (its pointers find a bound buffer first, and the pool
+// through the page table else), the watches, and the end of the open list: the CPU learns what the GPU did from the lists'
+// fences, so whatever waits for one finds the pools as the GPU left them (draws_list_closing).
+// At the save the same ranges were bounced up to 9 times in a row, copied in and back each time: 39 MB each way a frame, 12.4
+// ms of the GPU's 45. The copy back writes the range whole: a word the CPU wrote in it meanwhile is lost (the game writes what
+// the GPU uses once its fence passed). RX_D3D12_LIVE_BOUNCE=0: back after each dispatch
+
+/// A range of guest memory whose live copy is in the bounce ring (no D3D12 here: tests/test_d3d12_live_bounce.py runs it)
+struct LiveRange {
+    uint64_t lo, hi;     // (the range in guest memory)
+    void* pool;          // (its pool's buffer)
+    uint64_t pool_off;   // (lo's offset in it)
+    uint64_t at;         // (its copy's offset in the bounce ring)
 };
-std::vector<Bounce> bounces;   // (the dispatch's, while its tables are taken: copied back after it)
-bool bounce_here;              // (storage_view may bounce: a dispatch's tables are being taken)
+
+/// The live copies: no two over the same byte
+struct LiveSet {
+    std::vector<LiveRange> v;
+
+    /// The live copy that holds all of [lo, hi), or null
+    const LiveRange* holding(uint64_t lo, uint64_t hi) const {
+        for (const LiveRange& r : v)
+            if (r.lo <= lo && hi <= r.hi) return &r;
+        return nullptr;
+    }
+    /// A new live copy of [lo, hi): false when one is over part of it already (live_prepare sends those back first)
+    bool add(const LiveRange& r) {
+        for (const LiveRange& o : v)
+            if (o.lo < r.hi && r.lo < o.hi) return false;
+        v.push_back(r);
+        return true;
+    }
+    /// The copies over any of [lo, hi) taken out into out (their copies back are the caller's)
+    void take_over(uint64_t lo, uint64_t hi, std::vector<LiveRange>* out) {
+        take_if([&](const LiveRange& r) { return r.lo < hi && lo < r.hi; }, out);
+    }
+    /// The copies over part of [lo, hi) and not holding all of it, taken out
+    void take_part(uint64_t lo, uint64_t hi, std::vector<LiveRange>* out) {
+        if (!holding(lo, hi)) take_over(lo, hi, out);
+    }
+    /// The copies that none of held's ranges (lo, hi) holds all of, taken out
+    void take_unheld(const std::vector<std::pair<uint64_t, uint64_t>>& held, std::vector<LiveRange>* out) {
+        take_if([&](const LiveRange& r) {
+            for (const auto& h : held)
+                if (h.first <= r.lo && r.hi <= h.second) return false;
+            return true;
+        }, out);
+    }
+    template <class F>
+    void take_if(F&& which, std::vector<LiveRange>* out) {
+        size_t kept = 0;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (which(v[i])) out->push_back(v[i]);
+            else v[kept++] = v[i];
+        }
+        v.resize(kept);
+    }
+};
+
+LiveSet live;       // (replay_mu) the open list's live copies
+bool bounce_here;   // (storage_view may bounce: a dispatch's tables are being taken)
+int64_t live_back_bytes;   // (rings_line's window: the bytes copied back)
+
+/// RX_D3D12_LIVE_BOUNCE: 1 the copies stay live (above); 0 each goes back after its dispatch; 2 (to measure) live, and global
+/// memory sends none back
+int live_mode() {
+    static const int m = std::clamp(env_int("RX_D3D12_LIVE_BOUNCE", 1), 0, 2);
+    return m;
+}
+
+/// A storage buffer bounced, at most (RX_D3D12_BOUNCE_CAP_MB, 16): a larger one stays in place. At the save the dispatches
+/// whose atomics write 6 to 15 MB took 15 ms of the GPU's 42 in place and under 1 on their copies, which took 11 ms more:
+/// 37 ms, 21.4 fps against 19.7 at 4 MB
+uint64_t bounce_cap() {
+    static const uint64_t cap = (uint64_t)std::clamp(env_int("RX_D3D12_BOUNCE_CAP_MB", 16), 0, 128) << 20;
+    return cap;
+}
+
+/// The live copies in out copied back to their pools: one transition of the ring for them all, and the pools left as unordered
+/// access again (the page table's pointers reach them with no transition of their own), the ring too (the copies still live)
+void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
+    if (out.empty()) return;
+    diag_aside("the bounce: copies back to the pools");
+    buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    for (const LiveRange& r : out) {
+        ID3D12Resource* pool = static_cast<ID3D12Resource*>(r.pool);
+        buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyBufferRegion(pool, r.pool_off, bounce_buf.get(), r.at, r.hi - r.lo);
+        live_back_bytes += (int64_t)(r.hi - r.lo);
+    }
+    for (const LiveRange& r : out) buffer_use(l, static_cast<ID3D12Resource*>(r.pool), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    diag_aside_end();
+    out.clear();
+}
+
+void live_back_all(ID3D12GraphicsCommandList* l) {
+    if (live.v.empty()) return;
+    std::vector<LiveRange> out;
+    out.swap(live.v);
+    live_back(l, out);
+}
 
 // (RX_D3D12_WATCH_WRITES=<program key, hex>) the draw log's frame's dispatches of that program: each storage buffer they may write,
 // 1 MB of it at most and 32 MB in all, copied on the GPU before the dispatch and after it (from where it is in guest memory, after
@@ -836,6 +934,7 @@ void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap) 
     uint64_t off = 0, avail = 0;
     ID3D12GraphicsCommandList* l = cmd();
     ID3D12Resource* pool = l ? inplace_buffer(addr, &off, &avail) : nullptr;
+    if (pool) live_back_all(l);   // (the pool as the GPU has it)
     n = std::min(n, kWritesEach);
     uint64_t at = ~0ull;
     if (pool && writes_seen_used + std::min(n, avail) <= kWritesHalf) {
@@ -850,6 +949,7 @@ void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap) 
 }
 
 void watch_writes_after(ID3D12GraphicsCommandList* l) {
+    live_back_all(l);   // (the watched dispatch's copies: its stores in the pools)
     for (CbufWatched& c : cbufs_watched) cbufs_logged.push_back(std::move(c));
     cbufs_watched.clear();
     for (const WritesWatched& w : writes_watched) {
@@ -915,16 +1015,61 @@ bool bounce_alone(const State& s, const Stage& st, const Shader::StorageBufferDe
     return true;
 }
 
-/// The dispatch's bounced storage buffers copied back to their pools, after it (the bounce ring's transition orders its stores),
-/// and the pools left as unordered access again: the page table's pointers reach them with no transition of their own
-void bounce_back(ID3D12GraphicsCommandList* l) {
-    for (const Bounce& b : bounces) {
-        buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-        buffer_use(l, b.pool, D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyBufferRegion(b.pool, b.pool_off, bounce_buf.get(), b.at, b.bytes);
-    }
-    for (const Bounce& b : bounces) buffer_use(l, b.pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    bounces.clear();
+/// A storage buffer's words in place: from its 16-byte aligned base, `bytes` from there (a size past its pool's end, avail: to
+/// the end; a raw view's elements are at most 2^27)
+uint64_t inplace_words(uint64_t bytes, uint64_t avail) {
+    const uint64_t n = std::max<uint64_t>((bytes + 3) & ~3ull, 16);
+    return std::max<uint64_t>(std::min<uint64_t>(std::min(n, avail) / 4, 1ull << 27), 1);
+}
+
+/// The range of guest memory storage_view binds in place for element k of descriptor d, [lo, hi); false: none in place
+bool inplace_range(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k, uint64_t* lo,
+                   uint64_t* hi) {
+    uint64_t addr = 0, size = 0, offset = 0, avail = 0;
+    bool bare = false;
+    if (!storage_bound(s, st, d, k, &addr, &size, &bare)) return false;
+    const uint64_t base = addr & ~15ull;
+    if (!inplace_buffer(base, &offset, &avail)) return false;
+    *lo = base, *hi = base + inplace_words(size + (addr - base), avail) * 4;
+    return true;
+}
+
+/// Before a draw or a dispatch takes its views (replay_mu): the live copies it must find in their pools go back there. Those
+/// over part of a storage buffer it binds in place, or of its indirect arguments [args, args + args_n); those that a stage with
+/// global memory binds no storage buffer holding all of (RX_D3D12_LIVE_BOUNCE=2: none of these); all of them when `all` (the
+/// watches copy the pools). Its views inside a live copy then use the copy (storage_view)
+void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {
+    if (live.v.empty()) return;
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return;
+    if (all) return live_back_all(l);
+    std::vector<LiveRange> out;
+    if (args_n) live.take_part(args, args + args_n, &out);
+    std::vector<std::pair<uint64_t, uint64_t>> held;
+    const auto stage = [&](const Stage& st) {
+        held.clear();
+        for (size_t i = 0; i < st.info.storage_buffers_descriptors.size() && i < st.ssbo_reg.size(); i++) {
+            const uint16_t reg = st.ssbo_reg[i];
+            if (reg == Stage::kNoReg) continue;
+            const auto& d = st.info.storage_buffers_descriptors[i];
+            for (uint32_t k = 0; k < std::max(1u, d.count) && reg + k < st.count[kUav]; k++) {
+                uint64_t lo = 0, hi = 0;
+                if (!inplace_range(s, st, d, k, &lo, &hi)) continue;
+                live.take_part(lo, hi, &out);
+                held.push_back({lo, hi});
+            }
+        }
+        if (st.info.uses_global_memory && live_mode() != 2) live.take_unheld(held, &out);
+    };
+    for (const Stage& st : p.stages) stage(st);
+    for (const Stage& st : p.mesh_cs) stage(st);
+    live_back(l, out);
+}
+
+/// Indirect arguments at [addr, addr + n): from the live copy that holds them, when one does (live_prepare sent back any over
+/// part of them)
+void live_source(uint64_t addr, uint64_t n, ID3D12Resource** src, uint64_t* off) {
+    if (const LiveRange* r = live.holding(addr, addr + n)) *src = bounce_buf.get(), *off = r->at + (addr - r->lo);
 }
 
 /// A storage buffer's raw UAV at `at` (element k of descriptor d): of the guest memory its address and size in the stage's banks
@@ -940,13 +1085,12 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     bool bare = false;
     if (!storage_bound(s, st, d, k, &addr, &size, &bare)) return false;
     const uint64_t base = addr & ~15ull;
-    uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);
+    uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);   // (in place: inplace_words)
     {
         const int64_t t0 = work_clock();
         uint64_t offset = 0, avail = 0;
         if (ID3D12Resource* in = inplace_buffer(base, &offset, &avail)) {
-            // (a size past its pool's end: to the end; a raw view's elements are at most 2^27)
-            const uint64_t words = std::max<uint64_t>(std::min<uint64_t>(std::min(n, avail) / 4, 1ull << 27), 1);
+            const uint64_t words = inplace_words(size + (addr - base), avail), end = base + words * 4;
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_TYPELESS;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -954,22 +1098,39 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             u.Buffer.NumElements = (UINT)words;
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             ID3D12Resource* viewed = in;
+            bool copied = false;
             if (watch_writes_here && d.is_written)
                 if (ID3D12GraphicsCommandList* l = cmd()) watch_write_before(l, in, offset, words * 4, addr, d.cbuf_index, off, bare);
-            if (bounce_here && st.storage_atomics && d.is_written && !bare && words * 4 <= kBounceCap &&
-                bounce_alone(s, st, d, k, base, base + words * 4)) {
+            if (const LiveRange* r = live.holding(base, end)) {   // (inside a live copy: the copy)
+                if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
+                viewed = bounce_buf.get();
+            } else {
+                if (!live.v.empty())   // (over part of a live copy: live_prepare sent it back, unless the views changed since)
+                    if (ID3D12GraphicsCommandList* l = cmd()) {
+                        std::vector<LiveRange> out;
+                        live.take_over(base, end, &out);
+                        live_back(l, out);
+                    }
+            }
+            if (viewed == in && bounce_here && st.storage_atomics && d.is_written && !bare && words * 4 <= bounce_cap() &&
+                bounce_alone(s, st, d, k, base, end)) {
                 const uint64_t slot = bounce.alloc(words * 4, 256);
-                if (ID3D12GraphicsCommandList* l = slot != kNone ? cmd() : nullptr) {
+                ID3D12GraphicsCommandList* l = slot != kNone ? cmd() : nullptr;
+                if (l && live.add({base, end, in, offset, slot})) {
+                    diag_aside("the bounce: copies into VRAM");
                     buffer_use(l, in, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_COPY_DEST);
                     l->CopyBufferRegion(bounce_buf.get(), slot, in, offset, words * 4);
                     buffer_use(l, bounce_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    bounces.push_back({in, offset, slot, words * 4});
+                    diag_aside_end();
                     u.Buffer.FirstElement = slot / 4;
                     viewed = bounce_buf.get();
+                    copied = true;
                     if (st_bounced++ == 0)
                         logf("d3d12: a dispatch's atomics write a storage buffer of a pool opened in place: it runs on a copy in "
-                             "VRAM, copied back after it (RX_D3D12_NO_ATOMIC_BOUNCE=1: in place)");
+                             "VRAM, live until it goes back (RX_D3D12_NO_ATOMIC_BOUNCE=1: in place; RX_D3D12_LIVE_BOUNCE=0: back "
+                             "after each dispatch)");
                 }
             }
             dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
@@ -980,7 +1141,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 char b[140];
                 snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx%s in place%s%s;", d.cbuf_index, off, (unsigned long long)addr,
                          (unsigned long long)size, bare ? " (bare)" : "", d.is_written ? " written" : "",
-                         viewed != in ? ", bounced through VRAM" : "");
+                         copied ? ", bounced through VRAM" : viewed != in ? ", in a live copy in VRAM" : "");
                 *dlog += b;
             }
             return true;
@@ -1569,6 +1730,11 @@ std::string rings_line() {
         s += ",";
         r->taken = r->waits = r->wait_ns = r->sends = 0;
     }
+    if (bounce.size) {
+        snprintf(b, sizeof b, " copied back %.1f MB,", (double)live_back_bytes / 1048576.0);
+        s += b;
+        live_back_bytes = 0;
+    }
     snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
     s += b;
     samplers.wait_ns = 0;
@@ -1608,6 +1774,10 @@ int64_t drawn_at_send;   // (replay_mu) st_drawn when the open list was last sen
 void send_if_long() {
     static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
     if (every && st_drawn.load(std::memory_order_relaxed) - drawn_at_send >= every && cmd_open()) cmd_flush();
+}
+
+void draws_list_closing(ID3D12GraphicsCommandList* l) {
+    live_back_all(l);
 }
 
 void rings_flushed(uint64_t value) {
@@ -1695,6 +1865,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     D3D12_INDEX_BUFFER_VIEW ibv{};
     D3D12_VERTEX_BUFFER_VIEW vbv[16]{};
     Tables tables[2];
+    live_prepare(s, *p, 0, 0, false);
     const bool taken = take_all([&] {
         if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
         return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
@@ -2092,7 +2263,7 @@ void watch_op(const char* what) {
     ID3D12GraphicsCommandList* l = cmd();
     uint64_t off = 0, avail = 0;
     ID3D12Resource* r = l ? inplace_buffer(a, &off, &avail) : nullptr;
-    if (r && avail >= 12) args_watch(l, r, off, 12, what, a);
+    if (r && avail >= 12) live_back_all(l), args_watch(l, r, off, 12, what, a);   // (the pool as the GPU has it)
 }
 
 uint64_t dispatch_args_from(ID3D12GraphicsCommandList* l, ID3D12Resource* src, uint64_t off) {
@@ -2129,13 +2300,13 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     ID3D12Resource* args = indirect ? inplace_buffer(indirect, &arg_off, &arg_avail) : nullptr;
     if (indirect && (!args || arg_avail < 12)) return left(st_other, "its arguments are not in a pool opened in place");
     if (indirect && !indirect_ready()) return left(st_other, "no indirect dispatches here");
-    diag_dispatch("program", p->key);   // (its pass: the bounces' copies too)
+    diag_dispatch("program", p->key);   // (its pass; the bounce's copies are passes of their own: diag_aside)
     Tables tables[1];
     static const bool no_bounce = env_on("RX_D3D12_NO_ATOMIC_BOUNCE");
     bounce_here = !no_bounce && bounce.size;
     watch_writes_here = dlog && watch_writes_of(p->key);
+    live_prepare(s, *p, indirect, indirect ? 12 : 0, watch_writes_here);
     const bool taken = take_all([&] {
-        bounces.clear();   // (a second take's copies are the ones the dispatch reads)
         writes_watched.clear(), cbufs_watched.clear();
         return program_tables(s, *p, tables);
     });
@@ -2170,6 +2341,7 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     const bool count_blocks = dlog && blocks_buf.get() && !blocks_copied && p->key == blocks_key();   // (RX_D3D12_BLOCKS)
     if (count_blocks) blocks_copy(l, 0);
     if (indirect) {
+        live_source(indirect, 12, &args, &arg_off);
         const uint64_t slot = dispatch_args_from(l, args, arg_off);
         if (dlog) args_watch(l, args, arg_off, 12, "dispatch", indirect);
         l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
@@ -2177,7 +2349,7 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
         l->Dispatch(x, y, z);
     }
     if (count_blocks) blocks_copy(l, 1), blocks_copied = true, blocks_number = logged_draws;
-    bounce_back(l);
+    if (live_mode() == 0) live_back_all(l);
     if (!writes_watched.empty() || !cbufs_watched.empty()) watch_writes_after(l);
     st_drawn++;
     return true;
@@ -2369,6 +2541,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     // first workgroup there)
     Tables ct[2], gt[2];
     uint64_t input = kNone;
+    live_prepare(s, *p, indirect ? m.indirect : 0, indirect ? 8 : 0, false);
     const bool taken = take_all([&] {
         for (size_t k = 0; k < p->mesh_cs.size(); k++)
             if (!stage_tables(s, p->mesh_cs[k], &ct[k])) return false;
@@ -2420,6 +2593,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
     // an indirect draw's {count, first} as a dispatch's {count, 1, 1}
     bool watched = false;
+    if (indirect) live_source(m.indirect, 8, &args, &arg_off);
     const auto count_args = [&] {
         if (dlog && !watched) watched = true, args_watch(l, args, arg_off, 8, "mesh draw", m.indirect);
         const uint64_t slot = indirect_slot();

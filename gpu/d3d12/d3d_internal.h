@@ -115,6 +115,8 @@ bool device_create();                   // (mkwvk_init) false when there is no u
 ID3D12GraphicsCommandList* cmd();       // the open command list (one is opened when none is); null once the device is lost
 ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none is open (none is opened)
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
+/// (cmd_flush, replay_mu) the open list ends: the bounce's live copies go back to their pools on it (d3d_draw.cpp)
+void draws_list_closing(ID3D12GraphicsCommandList* l);
 void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
 void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
@@ -140,6 +142,10 @@ void diag_draws(const Attachment color[8], const Attachment& depth);   // (repla
 void diag_pass(Pass kind);              // (replay_mu) work of this kind follows (not draws, nor dispatches)
 /// (replay_mu) a dispatch of this program follows on the open list: its own pass, so that the GPU times split by program
 void diag_dispatch(const char* what, uint64_t key);
+/// (replay_mu) work of its own in the middle of a pass (the bounce's copies): its own pass, named `what` (all programs' summed),
+/// until diag_aside_end begins the interrupted pass again
+void diag_aside(const char* what);
+void diag_aside_end();
 void diag_mark(const char* text);       // (replay_mu, markers 2) a marker on the open list
 void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list
 void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`

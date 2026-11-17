@@ -166,6 +166,7 @@ ID3D12GraphicsCommandList* cmd_open() { return open_slot ? open_slot->list.get()
 
 uint64_t cmd_flush() {
     if (Slot* s = open_slot) {
+        draws_list_closing(s->list.get());                    // (the bounce's live copies back to their pools)
         diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)
         open_slot = nullptr;
         if (device_ok(s->list->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
