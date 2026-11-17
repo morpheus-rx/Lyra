@@ -525,7 +525,7 @@ static const MkwVkHost vk_host = {
     game_menu_rows,   /* (version 48, longshot: the game's Insert menu rows, game/menu/) */
 };
 
-static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
+static const MkwVkRenderer *vk;   /* the back end that started: Vulkan, or Direct3D 12 with RX_D3D12=1 (the same table) */
 static HMODULE vk_module;   /* (the last back end loaded: rx_close_asked) */
 
 /* The game registers its first textures and samplers before the window's thread starts the renderer (NVN is up
@@ -630,7 +630,23 @@ static const MkwVkRenderer *load_vulkan(const char *dll) {
 }
 
 int rx_start(void *hwnd) {
-    /* (longshot: Vulkan, the only renderer; RX_BACKEND, which once picked the WebGPU one, is not read) */
+#ifdef _WIN32
+    /* (longshot) RX_D3D12=1: the Direct3D 12 back end (longshot_d3d12.dll beside the executable, docs/d3d12.md) in place of
+       Vulkan, which starts instead when that DLL is missing or does not start */
+    const char *d3d12 = getenv("RX_D3D12");
+    if (d3d12 && d3d12[0] == '1') {
+        const MkwVkRenderer *d = load_vulkan("longshot_d3d12.dll");
+        if (d && d->start(hwnd)) {
+            vk = d;
+            hos_log("rx: renderer: Direct3D 12 (longshot_d3d12.dll)");
+            hos_log("report: renderer Direct3D 12");
+            flush_early();
+            return 1;
+        }
+        hos_log("rx: the Direct3D 12 back end did not start: Vulkan instead");
+    }
+#endif
+    /* (longshot: Vulkan, the renderer; RX_BACKEND, which once picked the WebGPU one, is not read) */
     const char *dll = "longshot_vk.dll";
     const MkwVkRenderer *r = load_vulkan(dll);
     /* (the crash report's renderer: builder/crates/crash/src/facts.rs reads it. Before start(), which prepares the shaders: a crash in there

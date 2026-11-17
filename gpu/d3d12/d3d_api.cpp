@@ -1,0 +1,114 @@
+// (longshot) longshot_d3d12.dll's one export, mkwvk_init, and the renderer table it returns: the seam the Vulkan back end fills
+// (gpu/vk/vk_api.h, its version included). host/rx_backend.c loads this DLL in place of longshot_vk.dll when RX_D3D12=1, and
+// Vulkan when it does not start. docs/d3d12.md has the plan; M1 is a device, the swapchain, the op stream's CPU-visible
+// operations, clears and presents.
+//
+// The members left null are the ones the host checks for null (host/rx_backend.c): no options or settings of its own yet (a
+// non-null option() that answers 0 would turn the game's options off: the host asks it for the volume, the mouse, rumble...).
+#include "d3d_internal.h"
+
+#include "../vk/switches.h"
+
+#include <cstdlib>
+#include <cstring>
+
+namespace d3d {
+namespace {
+
+std::string description;
+
+int api_start(void* hwnd) {
+    static bool started;
+    if (started) return 1;
+    mkwvk::switches::report(_environ, [](const char* line) {
+        logf("d3d12: %s", strncmp(line, "vk: ", 4) ? line : line + 4);
+    });
+    if (!present_start(hwnd)) {
+        logf("d3d12: the window's swapchain was not made: this back end does not start");
+        return 0;
+    }
+    replay_start();
+    started = true;
+    logf("d3d12: started on %s (M1: the op stream's CPU-visible operations, clears and presents; nothing is drawn yet)",
+         dev.name.c_str());
+    return 1;
+}
+void api_resize(int width, int height) { present_resize(width, height); }
+const char* api_describe() { return description.c_str(); }
+void api_stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
+    if (draws) *draws = 0;
+    if (skipped) *skipped = draws_skipped();
+    if (pipelines) *pipelines = 0;
+}
+void api_submit(const uint64_t* handles, int n) { submit(handles, n, 0); }
+uint64_t api_fence() { return fence_now(); }
+uint64_t api_pushed() { return pushed_now(); }
+uint64_t api_replayed() { return replayed_now(); }
+int api_wait(uint64_t fence, uint64_t timeout_ns) { return wait_for(fence, timeout_ns); }
+void api_wait_writebacks_reading(const void*, uint64_t) {}   // (nothing the GPU drew is written back yet)
+void api_finish() { finish(); }
+void api_present(const nvn_tex* t, const int crop[4]) { present(t, crop); }
+void api_register_texture(int, const nvn_tex*, const nvn_view*) {}   // (sampling: M2)
+void api_register_sampler(int, const nvn_samp_par*) {}
+void api_set_texture_pool_size(int) {}
+void api_texture_released(const nvn_tex*) {}
+void api_program_released(const nvn_prog*) {}
+// (ReadTexels, WriteTexels: the CPU's copies, after what the GPU's timeline writes before them, as the Vulkan back end)
+void api_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst, uint64_t row,
+                     uint64_t img) {
+    finish();
+    texels(t, level, layer0, r, dst, row, img, false);
+}
+void api_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, const uint8_t* src,
+                      uint64_t row, uint64_t img) {
+    finish();
+    texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
+}
+void api_invalidate(uint64_t, uint64_t) {}   // (the GPU writes no guest memory itself yet: the retire thread does, in order)
+void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
+void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
+uint64_t api_fence_q(uint64_t queue) { return fence_of(queue); }
+void api_frame_info(int64_t* presents, int64_t* draws, int* width, int* height) { frame_info(presents, draws, width, height); }
+int api_shot(const char* path, int64_t after, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
+    return shot(path, after, done, ctx);
+}
+
+const MkwVkRenderer table = {
+    .version = MKWVK_API_VERSION,
+    .start = api_start,
+    .resize = api_resize,
+    .describe = api_describe,
+    .stats = api_stats,
+    .nvn_submit = api_submit,
+    .nvn_fence = api_fence,
+    .nvn_pushed = api_pushed,
+    .nvn_replayed = api_replayed,
+    .nvn_wait = api_wait,
+    .wait_writebacks_reading = api_wait_writebacks_reading,
+    .nvn_finish = api_finish,
+    .nvn_present = api_present,
+    .nvn_register_texture = api_register_texture,
+    .nvn_register_sampler = api_register_sampler,
+    .nvn_set_texture_pool_size = api_set_texture_pool_size,
+    .nvn_texture_released = api_texture_released,
+    .nvn_program_released = api_program_released,
+    .nvn_read_texels = api_read_texels,
+    .nvn_write_texels = api_write_texels,
+    .nvn_invalidate = api_invalidate,
+    .nvn_event_signal = api_event_signal,
+    .nvn_submit_q = api_submit_q,
+    .nvn_fence_q = api_fence_q,
+    .frame_info = api_frame_info,
+    .shot = api_shot,
+};
+
+}  // namespace
+}  // namespace d3d
+
+const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
+    if (!host || host->version != MKWVK_API_VERSION) return nullptr;
+    d3d::host = host;
+    if (!d3d::device_create()) return nullptr;
+    d3d::description = d3d::dev.name + " (Direct3D 12)";
+    return &d3d::table;
+}

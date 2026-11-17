@@ -1,0 +1,354 @@
+// (longshot) The Direct3D 12 back end's window: a flip-model swapchain, the presented texture copied into it, and the control
+// bridge's frame counts and shots (host/control.c). M1 (docs/d3d12.md, section 10): the swapchain's buffers take the presented
+// picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
+// with the first shaders (M2).
+#include "d3d_internal.h"
+
+#include "../vk/vk_present_rect.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <thread>
+
+namespace d3d {
+namespace {
+
+constexpr UINT kBuffers = 3;
+HWND window;
+Ref<IDXGISwapChain3> swap;
+HANDLE waitable;
+UINT sw_w, sw_h;
+DXGI_FORMAT sw_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+Ref<ID3D12Resource> buffers[kBuffers];
+D3D12_CPU_DESCRIPTOR_HANDLE buffer_views[kBuffers];
+std::atomic<int64_t> presents{0};
+std::atomic<int> shown_w{0}, shown_h{0};
+
+struct Shot {
+    std::string path;
+    int64_t after;
+    void (*done)(void* ctx, int64_t present, int ok);
+    void* ctx;
+};
+std::deque<Shot> shots;   // (replay_mu)
+
+UINT swap_flags() {
+    return DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (dev.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+}
+
+bool buffers_get() {
+    for (UINT i = 0; i < kBuffers; i++) {
+        if (!device_ok(swap->GetBuffer(i, IID_PPV_ARGS(buffers[i].put())), "IDXGISwapChain::GetBuffer")) return false;
+        if (!buffer_views[i].ptr && !rtv_heap.alloc(&buffer_views[i])) return false;
+        dev.dev->CreateRenderTargetView(buffers[i].get(), nullptr, buffer_views[i]);
+    }
+    return true;
+}
+
+bool swap_make(UINT w, UINT h) {
+    DXGI_SWAP_CHAIN_DESC1 d{};
+    d.Width = w;
+    d.Height = h;
+    d.Format = sw_format;
+    d.SampleDesc.Count = 1;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.BufferCount = kBuffers;
+    d.Scaling = DXGI_SCALING_STRETCH;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    d.Flags = swap_flags();
+    Ref<IDXGISwapChain1> s1;
+    if (!device_ok(dev.factory->CreateSwapChainForHwnd(dev.queue.get(), window, &d, nullptr, nullptr, s1.put()),
+                   "CreateSwapChainForHwnd") ||
+        !device_ok(s1->QueryInterface(IID_PPV_ARGS(swap.put())), "IDXGISwapChain3"))
+        return false;
+    dev.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);   // (the host's fullscreen)
+    swap->SetMaximumFrameLatency(2);
+    waitable = swap->GetFrameLatencyWaitableObject();
+    sw_w = w, sw_h = h;
+    return buffers_get();
+}
+
+// (replay_mu) the buffers in another size or format: with the GPU done with them
+bool swap_resize(UINT w, UINT h, DXGI_FORMAT f) {
+    gpu_wait(cmd_flush());
+    for (auto& b : buffers) b.reset();
+    if (!device_ok(swap->ResizeBuffers(kBuffers, w, h, f, swap_flags()), "IDXGISwapChain::ResizeBuffers")) return false;
+    sw_w = w, sw_h = h, sw_format = f;
+    logf("d3d12: the swapchain's buffers are %ux%u now (DXGI format %d)", w, h, (int)f);
+    return buffers_get();
+}
+
+// The swapchain format a texture of format f copies into as it is (the same bytes); UNKNOWN when none
+DXGI_FORMAT swap_format_for(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_UNORM: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+void barrier(ID3D12GraphicsCommandList* c, ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    b.Transition.StateBefore = from;
+    b.Transition.StateAfter = to;
+    c->ResourceBarrier(1, &b);
+}
+
+float half_to_float(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1, exp = (h >> 10) & 31, man = h & 1023;
+    float v;
+    if (exp == 0) v = std::ldexp((float)man, -24);
+    else if (exp == 31) v = man ? 0.0f : INFINITY;
+    else v = std::ldexp((float)(man | 1024), (int)exp - 25);
+    return sign ? -v : v;
+}
+
+// The shot's pixels as 8-bit RGB, from a copy of the picture in format f, pitch bytes a row
+std::vector<uint8_t> to_rgb(const uint8_t* src, uint32_t w, uint32_t h, uint32_t pitch, DXGI_FORMAT f) {
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t* row = src + (size_t)y * pitch;
+        uint8_t* out = rgb.data() + (size_t)y * w * 3;
+        for (uint32_t x = 0; x < w; x++, out += 3) {
+            switch (f) {
+            case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                out[0] = row[x * 4 + 2], out[1] = row[x * 4 + 1], out[2] = row[x * 4];
+                break;
+            case DXGI_FORMAT_R10G10B10A2_UNORM: {
+                uint32_t v;
+                memcpy(&v, row + x * 4, 4);
+                out[0] = (uint8_t)((v & 1023) >> 2), out[1] = (uint8_t)(((v >> 10) & 1023) >> 2),
+                out[2] = (uint8_t)(((v >> 20) & 1023) >> 2);
+                break;
+            }
+            case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                for (int c = 0; c < 3; c++) {
+                    uint16_t v;
+                    memcpy(&v, row + x * 8 + c * 2, 2);
+                    out[c] = (uint8_t)(std::clamp(half_to_float(v), 0.0f, 1.0f) * 255.0f + 0.5f);
+                }
+                break;
+            default:
+                out[0] = row[x * 4], out[1] = row[x * 4 + 1], out[2] = row[x * 4 + 2];
+                break;
+            }
+        }
+    }
+    return rgb;
+}
+
+// A PNG of 8-bit RGB pixels, its image data in stored (uncompressed) deflate blocks, as the Vulkan back end's shots
+bool write_png(const std::wstring& path, const uint8_t* rgb, uint32_t w, uint32_t h) {
+    static uint32_t crc_table[256];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (uint32_t n = 0; n < 256; n++) {
+            uint32_t c = n;
+            for (int k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            crc_table[n] = c;
+        }
+    });
+    std::vector<uint8_t> raw;   // (each row: filter 0, then its pixels)
+    raw.reserve((size_t)h * (w * 3 + 1));
+    for (uint32_t y = 0; y < h; y++) {
+        raw.push_back(0);
+        raw.insert(raw.end(), rgb + (size_t)y * w * 3, rgb + (size_t)(y + 1) * w * 3);
+    }
+    std::vector<uint8_t> z{0x78, 0x01};
+    uint32_t a = 1, b = 0;
+    for (uint8_t v : raw) a = (a + v) % 65521, b = (b + a) % 65521;
+    for (size_t at = 0; at < raw.size() || at == 0;) {
+        const size_t n = std::min<size_t>(raw.size() - at, 65535);
+        const bool last = at + n >= raw.size();
+        z.push_back(last ? 1 : 0);
+        z.push_back((uint8_t)(n & 255)), z.push_back((uint8_t)(n >> 8));
+        z.push_back((uint8_t)(~n & 255)), z.push_back((uint8_t)((~n >> 8) & 255));
+        z.insert(z.end(), raw.begin() + (ptrdiff_t)at, raw.begin() + (ptrdiff_t)(at + n));
+        at += n;
+        if (last) break;
+    }
+    const uint32_t adler = b << 16 | a;
+    for (int s = 24; s >= 0; s -= 8) z.push_back((uint8_t)(adler >> s));
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    auto chunk = [&](const char* type, const uint8_t* data, size_t n) {
+        const uint8_t len[4] = {(uint8_t)(n >> 24), (uint8_t)(n >> 16), (uint8_t)(n >> 8), (uint8_t)n};
+        fwrite(len, 1, 4, f);
+        fwrite(type, 1, 4, f);
+        if (n) fwrite(data, 1, n, f);
+        uint32_t c = 0xFFFFFFFFu;
+        for (int i = 0; i < 4; i++) c = crc_table[(c ^ (uint8_t)type[i]) & 255] ^ (c >> 8);
+        for (size_t i = 0; i < n; i++) c = crc_table[(c ^ data[i]) & 255] ^ (c >> 8);
+        c ^= 0xFFFFFFFFu;
+        const uint8_t crc[4] = {(uint8_t)(c >> 24), (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c};
+        fwrite(crc, 1, 4, f);
+    };
+    static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    fwrite(signature, 1, 8, f);
+    const uint8_t ihdr[13] = {(uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
+                              (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h, 8, 2, 0, 0, 0};
+    chunk("IHDR", ihdr, sizeof ihdr);
+    chunk("IDAT", z.data(), z.size());
+    chunk("IEND", nullptr, 0);
+    const bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
+}
+
+// (replay_mu) the picture's region copied into a readback buffer for the shots waiting; their files are written once the GPU
+// is done (retire_add's after), on a thread of their own
+std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r, int64_t number) {
+    std::vector<Shot> taking;
+    while (!shots.empty() && shots.front().after < number) taking.push_back(shots.front()), shots.pop_front();
+    if (taking.empty()) return nullptr;
+    const uint32_t bpp = format_bytes(src->format);
+    const UINT pitch = (r.w * bpp + 255u) & ~255u;
+    auto rb = std::make_shared<Ref<ID3D12Resource>>();
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = (UINT64)pitch * r.h;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    ID3D12GraphicsCommandList* c = cmd();
+    if (!bpp || !c ||
+        !device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(rb->put())),
+                   "CreateCommittedResource (a shot's readback)")) {
+        for (const Shot& s : taking) s.done(s.ctx, number, 0);
+        return nullptr;
+    }
+    target_state(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+    to.pResource = rb->get();
+    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint.Footprint = {src->format, r.w, r.h, 1, pitch};
+    from.pResource = src->res.get();
+    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    const D3D12_BOX box{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
+    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    const DXGI_FORMAT format = src->format;
+    const uint32_t w = r.w, h = r.h;
+    return [rb, taking, w, h, pitch, format, number] {
+        void* p = nullptr;
+        const D3D12_RANGE whole{0, (SIZE_T)pitch * h};
+        if (FAILED((*rb)->Map(0, &whole, &p)) || !p) {
+            for (const Shot& s : taking) s.done(s.ctx, number, 0);
+            return;
+        }
+        std::vector<uint8_t> rgb = to_rgb(static_cast<const uint8_t*>(p), w, h, pitch, format);
+        const D3D12_RANGE none{0, 0};
+        (*rb)->Unmap(0, &none);
+        std::thread([taking, rgb = std::move(rgb), w, h, number] {
+            for (const Shot& s : taking) {
+                const std::wstring path = widen(s.path.c_str()), tmp = path + L".tmp";
+                const bool ok = write_png(tmp, rgb.data(), w, h) && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+                if (!ok) DeleteFileW(tmp.c_str());
+                s.done(s.ctx, number, ok ? 1 : 0);
+            }
+        }).detach();
+    };
+}
+
+}  // namespace
+
+bool present_start(void* hwnd) {
+    window = static_cast<HWND>(hwnd);
+    if (!window) {
+        logf("d3d12: no window: the presents are made, and only shots show them");
+        return true;
+    }
+    RECT rc{};
+    GetClientRect(window, &rc);
+    std::lock_guard<std::mutex> lk(replay_mu);
+    return swap_make((UINT)std::max<LONG>(1, rc.right - rc.left), (UINT)std::max<LONG>(1, rc.bottom - rc.top));
+}
+
+void present_resize(int, int) {}   // (DXGI stretches the buffers to the window: M1)
+
+void present(const nvn_tex* t, const int crop[4]) {
+    if (waitable) WaitForSingleObjectEx(waitable, 1000, TRUE);   // (at most two frames queued: the swapchain's latency)
+    {
+        std::lock_guard<std::mutex> lk(replay_mu);
+        force_parked();   // (as the Vulkan back end: a queue stopped at a wait goes on at a present)
+        const uint64_t value = push_value();
+        present_anchor();
+        const int64_t number = presents.load() + 1;
+        // (made cleared to 0 when the game never drew it: a black frame, as the Vulkan back end's)
+        Target* src = target_for(t);
+        mkwvk::PresentSourceRect r{0, 0, 0, 0};
+        if (src && !src->depth && std::max(src->d.samples, 1) == 1)
+            r = mkwvk::present_source_rect(src->d.width, src->d.height, crop);
+        const DXGI_FORMAT family = src ? swap_format_for(src->format) : DXGI_FORMAT_UNKNOWN;
+        const bool picture = src && r.w && r.h && family != DXGI_FORMAT_UNKNOWN;
+        if (swap && !dev.lost) {
+            if (picture && (r.w != sw_w || r.h != sw_h || family != sw_format)) swap_resize(r.w, r.h, family);
+            const UINT i = swap->GetCurrentBackBufferIndex();
+            ID3D12GraphicsCommandList* c = cmd();
+            if (c && buffers[i]) {
+                if (picture && r.w == sw_w && r.h == sw_h && family == sw_format) {
+                    target_state(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                    D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+                    to.pResource = buffers[i].get();
+                    to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    from.pResource = src->res.get();
+                    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    const D3D12_BOX box{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
+                    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                    barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                } else {
+                    barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    const float black[4] = {0, 0, 0, 1};
+                    c->ClearRenderTargetView(buffer_views[i], black, 0, nullptr);
+                    barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+                }
+            }
+        }
+        std::function<void()> after = picture ? shots_take(src, r, number) : nullptr;
+        const uint64_t gpu = cmd_flush();
+        if (swap && !dev.lost) {
+            const HRESULT hr = swap->Present(0, 0);
+            if (hr != DXGI_STATUS_OCCLUDED) device_ok(hr, "IDXGISwapChain::Present");
+        }
+        debug_messages();
+        presents.store(number);
+        shown_w = (int)(picture ? r.w : sw_w), shown_h = (int)(picture ? r.h : sw_h);
+        retire_add(value, gpu, std::move(after));
+        static bool said;
+        if (!said && picture) {
+            said = true;
+            logf("d3d12: the first picture: %ux%u, DXGI format %d", r.w, r.h, (int)src->format);
+        }
+    }
+    if (host->wide_menus) host->wide_menus(0xF);   // (the HUD's layout for the picture's shape: the host's default mask)
+}
+
+void frame_info(int64_t* p, int64_t* draws, int* width, int* height) {
+    if (p) *p = presents.load();
+    if (draws) *draws = 0;
+    if (width) *width = shown_w.load();
+    if (height) *height = shown_h.load();
+}
+
+int shot(const char* path, int64_t after, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
+    if (!path || !*path || !done) return 0;
+    std::lock_guard<std::mutex> lk(replay_mu);
+    if (shots.size() >= 16) return 0;
+    shots.push_back({path, after < 0 ? presents.load() : after, done, ctx});
+    return 1;
+}
+
+}  // namespace d3d
