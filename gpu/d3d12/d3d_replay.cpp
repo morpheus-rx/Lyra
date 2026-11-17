@@ -63,7 +63,8 @@ std::unordered_map<uint64_t, uint32_t> events;   // (replay_mu) the replay's vie
 std::atomic<uint64_t> pushed{0};                 // fence values handed out: one a submit, one a present
 std::atomic<uint64_t> completed{0};              // the last value whose GPU work and memory writes are done
 std::atomic<int> parked_count{0};
-std::atomic<int64_t> skipped{0};                 // draws and dispatches seen (M1 draws none)
+std::atomic<int64_t> draws{0};                   // draws recorded (the control bridge guesses the game's state from them)
+std::atomic<int64_t> skipped{0};                 // draws and dispatches left out (M1 draws none)
 std::atomic<int64_t> masked_clears{0};
 std::atomic<int64_t> forced_waits{0};
 uint64_t ts_anchor_ns;                           // (replay_mu) the last present's time: counter reports scale from it
@@ -222,7 +223,11 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     case NOP_CLEAR_TEX:
         if (const auto* c = payload<nvn_p_clear_tex>(h)) clear_tex(*c);
         break;
-    case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT:
+    case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH:
+        draws++;
+        skipped++;
+        break;
+    case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT:
         skipped++;
         break;
     default:   // (state for draws, and the texture copies: M2)
@@ -294,20 +299,36 @@ bool run(Queue& q, bool force) {
     return true;
 }
 
-// (replay_mu) each parked queue looks at its wait again: with force_all (a present, a long fence wait), or once it has been
-// stopped 50 ms, it goes on past it
-void resume(bool force_all) {
+// (replay_mu) whether a parked queue went on: its wait holds now, or (force) past it
+bool step(Queue& q, bool force) {
+    const size_t n = q.pending.size(), at = q.pending.front().at, off = q.pending.front().off;
+    run(q, force);
+    return !q.parked || q.pending.size() != n ||
+           (!q.pending.empty() && (q.pending.front().at != at || q.pending.front().off != off));
+}
+
+// (replay_mu) the parked queues whose waits hold go on, and one stopped 50 ms goes on past its wait (the Vulkan back end's
+// hold_ms)
+void settle() {
     for (bool progress = true; progress && parked_count > 0;) {
         progress = false;
         const int64_t now = host->now_ns();
-        for (auto& [key, q] : queues) {
-            if (!q.parked || q.pending.empty()) continue;
-            const size_t n = q.pending.size(), at = q.pending.front().at, off = q.pending.front().off;
-            run(q, force_all || now - q.parked_ns >= 50'000'000);
-            if (!q.parked || q.pending.size() != n || (!q.pending.empty() && (q.pending.front().at != at ||
-                                                                              q.pending.front().off != off)))
-                progress = true;
-        }
+        for (auto& [key, q] : queues)
+            if (q.parked && !q.pending.empty() && step(q, now - q.parked_ns >= 50'000'000)) progress = true;
+    }
+}
+
+// (replay_mu) every parked queue on, as the Vulkan back end's drain: those whose waits hold first; when all of them wait, the
+// one with the oldest submit goes past its wait, and again, until none is parked
+void drain() {
+    for (;;) {
+        settle();
+        Queue* oldest = nullptr;
+        for (auto& [key, q] : queues)
+            if (q.parked && !q.pending.empty() && (!oldest || q.pending.front().value < oldest->pending.front().value))
+                oldest = &q;
+        if (!oldest) return;
+        run(*oldest, true);
     }
 }
 
@@ -361,7 +382,7 @@ void watcher() {
             continue;
         }
         watch_cv.wait_for(lk, std::chrono::milliseconds(1));
-        resume(false);
+        settle();
     }
 }
 
@@ -388,10 +409,11 @@ void retire_add(uint64_t value, uint64_t gpu, std::function<void()> after) {
 }
 
 void force_parked() {
-    if (parked_count > 0) resume(true);
+    if (parked_count > 0) drain();
 }
 void present_anchor() { ts_anchor_ns = host->ticks() * 32; }
 int64_t draws_skipped() { return skipped.load(); }
+int64_t draws_recorded() { return draws.load(); }
 
 void submit(const uint64_t* handles, int n, uint64_t queue) {
     std::lock_guard<std::mutex> lk(replay_mu);
@@ -409,7 +431,7 @@ void submit(const uint64_t* handles, int n, uint64_t queue) {
     q.last_value = p.value;
     q.pending.push_back(std::move(p));
     if (q.pending.size() == 1) run(q, false);   // (a queue stopped at a wait keeps its later submits behind it)
-    if (parked_count > 0) resume(false);        // (this submit's signals may be what another queue waits for)
+    if (parked_count > 0) settle();       // (this submit's signals may be what another queue waits for)
 }
 
 uint64_t fence_now() { return pushed.load(); }
@@ -452,7 +474,7 @@ void finish() { wait_for(pushed.load(), UINT64_MAX); }
 void event_signal(uint64_t gpu, uint32_t value) {
     std::lock_guard<std::mutex> lk(replay_mu);
     events[gpu] = value;   // (the host wrote the memory already)
-    if (parked_count > 0) resume(false);
+    if (parked_count > 0) settle();
 }
 
 }  // namespace d3d

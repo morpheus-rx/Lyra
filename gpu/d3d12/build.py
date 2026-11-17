@@ -17,7 +17,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 DLL = "longshot_d3d12.dll"
 TARGET = ["--target=x86_64-w64-mingw32"]
-FLAGS = TARGET + ["-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
+# (Microsoft's D3D12 headers, third_party/directx-headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's)
+DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
+FLAGS = TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS,
+                  "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
                   "-Wall", "-Wno-missing-field-initializers", "-Wno-unused-function"]
 # (its C++ runtime inside, as the Vulkan back end's: no DLLs of the toolchain beside the game)
 LINK = TARGET + ["-fuse-ld=lld", "-static", "-shared"]
@@ -33,6 +36,7 @@ def headers():
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
     out += [os.path.join(ROOT, "gpu", "vk", f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def")]
     out += [os.path.join(ROOT, "gpu", "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
+    out += [os.path.join(d, f) for d, _, fs in os.walk(DX_HEADERS) for f in fs]
     return out + [os.path.abspath(__file__)]
 
 

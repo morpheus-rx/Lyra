@@ -11,8 +11,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <d3d12.h>
+#include <d3d12.h>   // (third_party/directx-headers: gpu/d3d12/build.py puts it before llvm-mingw's)
 #include <dxgi1_6.h>
+#include <dxguids/dxguids.h>   // (the D3D12 interfaces' IDs for MinGW's __uuidof)
 
 #include <atomic>
 #include <cstdint>
@@ -27,6 +28,33 @@
 namespace d3d {
 
 extern const MkwVkHost* host;
+
+// (MinGW: Microsoft's headers declare a method that returns a struct with the result's address as its parameter, as the
+// Windows ABI passes it, where MSVC's return the struct)
+inline D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap* h) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return h->GetCPUDescriptorHandleForHeapStart();
+#else
+    D3D12_CPU_DESCRIPTOR_HANDLE r;
+    return *h->GetCPUDescriptorHandleForHeapStart(&r);
+#endif
+}
+inline D3D12_GPU_DESCRIPTOR_HANDLE gpu_start(ID3D12DescriptorHeap* h) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return h->GetGPUDescriptorHandleForHeapStart();
+#else
+    D3D12_GPU_DESCRIPTOR_HANDLE r;
+    return *h->GetGPUDescriptorHandleForHeapStart(&r);
+#endif
+}
+inline D3D12_RESOURCE_DESC desc_of(ID3D12Resource* res) {
+#if defined(_MSC_VER) || !defined(_WIN32)
+    return res->GetDesc();
+#else
+    D3D12_RESOURCE_DESC r;
+    return *res->GetDesc(&r);
+#endif
+}
 
 void logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 bool env_on(const char* name);           // set, and not "0"
@@ -119,6 +147,7 @@ void retire_add(uint64_t value, uint64_t gpu, std::function<void()> after);
 void force_parked();           // (replay_mu) a queue stopped at a wait goes on past it (a present, a long wait)
 void present_anchor();         // (replay_mu) the counters' timestamps are scaled from this present on
 int64_t draws_skipped();
+int64_t draws_recorded();   // (draws seen in the op stream, drawn or not: frame_info)
 
 void submit(const uint64_t* handles, int n, uint64_t queue);
 uint64_t fence_now();

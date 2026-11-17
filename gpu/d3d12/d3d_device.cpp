@@ -155,13 +155,13 @@ bool ViewHeap::alloc(D3D12_CPU_DESCRIPTOR_HANDLE* out) {
     } else {
         return false;
     }
-    *out = heap->GetCPUDescriptorHandleForHeapStart();
+    *out = cpu_start(heap.get());
     out->ptr += (SIZE_T)i * step;
     return true;
 }
 void ViewHeap::release(D3D12_CPU_DESCRIPTOR_HANDLE h) {
     if (!heap || !h.ptr) return;
-    free_slots.push_back((UINT)((h.ptr - heap->GetCPUDescriptorHandleForHeapStart().ptr) / step));
+    free_slots.push_back((UINT)((h.ptr - cpu_start(heap.get()).ptr) / step));
 }
 
 // ---- command lists: a pool, each with its own allocator, taken again once the GPU is past it ----
@@ -286,9 +286,17 @@ bool device_create() {
     }
     if (debug_level() > 0 && SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.info.put())))) {
         D3D12_MESSAGE_SEVERITY deny[] = {D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE};
+        // (989: CheckFeatureSupport is superseded by CheckFeatureSupport1, which takes an Agility SDK version: this back end
+        // runs on the OS's runtime, so the capabilities it reports are the ones it has. 820, 821: a clear to another value
+        // than the target's optimized clear value, which the game does at most clears: a hint about speed, over 1000 in the
+        // first two minutes)
+        D3D12_MESSAGE_ID ids[] = {D3D12_MESSAGE_ID_DEPRECATED_API, D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
+                                  D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE};
         D3D12_INFO_QUEUE_FILTER filter{};
         filter.DenyList.NumSeverities = 2;
         filter.DenyList.pSeverityList = deny;
+        filter.DenyList.NumIDs = 3;
+        filter.DenyList.pIDList = ids;
         dev.info->PushStorageFilter(&filter);
     }
     // (what the later milestones need: the shader model, binding tier, wave sizes, mesh shaders, enhanced barriers)

@@ -338,7 +338,7 @@ void present(const nvn_tex* t, const int crop[4]) {
 
 void frame_info(int64_t* p, int64_t* draws, int* width, int* height) {
     if (p) *p = presents.load();
-    if (draws) *draws = 0;
+    if (draws) *draws = draws_recorded();   // (recorded, drawn or not: the bridge guesses the state from them)
     if (width) *width = shown_w.load();
     if (height) *height = shown_h.load();
 }
