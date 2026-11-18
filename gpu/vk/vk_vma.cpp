@@ -614,12 +614,14 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     if (host_visible) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     // (a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT gets VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT from VMA:
     // vma_init sets VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
-    if (min_align) {
+    if (min_align && !dedicated) {
         // (#1477 CS-1: an address that must be a multiple of min_align — the fallback records, whose packed4 vectors promise
         // Aligned 16 from the base up). VMA takes the request on a pool, not on one allocation (VmaAllocationCreateInfo has
         // no alignment member; VmaPoolCreateInfo::minAllocationAlignment is the documented answer, and a pool's blocks need
-        // the device-address flag passed down, which plain allocations get from vma_init's flag). One pool for the one
-        // alignment ever asked for; no pool, the plain path, and vk_draw.cpp's address check rejects what comes back crooked
+        // the device-address flag passed down, which plain allocations get from vma_init's flag — the pool's own
+        // VmaAllocationCreateInfo must NOT carry DEVICE_ADDRESS or DEDICATED flags, DEVICE_LOCALE or a pool: VMA asserts and
+        // the process aborts. One pool for the one alignment ever asked for; a dedicated request skips the pool, and
+        // vk_draw.cpp's address check rejects whatever crooked base the plain path returns)
         static VmaPool aligned_pool = VK_NULL_HANDLE;
         static VkMemoryAllocateFlagsInfo addr_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};   // (lives as long as the pool: pMemoryAllocateNext is kept)
         if (!aligned_pool) {

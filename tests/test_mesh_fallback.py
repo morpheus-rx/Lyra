@@ -183,6 +183,14 @@ def main():
     if "create_buffer(records, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped, false, 16)" \
             not in " ".join(fb.split()) or " ".join(fb.split()).count("& 15)") < 3:
         raise SystemExit("the fallback records' 16-byte device address is not demanded and checked on fresh and reused bases")
+    # (and the request that makes those checks pass is delivered the way VMA 3.3.0 takes it: on a pool. A future edit back to
+    # VmaAllocationCreateInfo::alignment would not compile on any machine, and a pool without the device-address pNext would
+    # give the records no address at all, so the pool's three parts are pinned together)
+    vma = VMA.read_text(encoding="utf-8")
+    vma_flat = " ".join(vma.split())
+    if "minAllocationAlignment = min_align" not in vma_flat or "pMemoryAllocateNext = &addr_flags" not in vma_flat or \
+            "VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT" not in vma_flat:
+        raise SystemExit("the records' alignment request is not delivered through VMA's pool mechanism")
     if "vkCmdDispatchIndirect(cmd, mesh_conv_buf, mesh_conv_off);" not in draw:
         raise SystemExit("an indirect mesh draw does not dispatch from its converted arguments")
     if "batch.first_task += (uint32_t)batch.groups[0];" not in draw or \
