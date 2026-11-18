@@ -202,6 +202,21 @@ struct ViewHeap {
 extern ViewHeap rtv_heap, dsv_heap;
 
 // ---- d3d_texture.cpp: render targets, sampled textures, and the CPU's texel copies ----
+/// (make_srv) The SRVs made of a render target's or a texture's resource, by the view each was made for: kept in a CPU-only heap,
+/// and copied from there when the same view comes again
+struct SrvCache {
+    struct Entry {
+        DXGI_FORMAT format;
+        UINT map;
+        D3D12_SRV_DIMENSION dim;
+        uint32_t levels;   // (the game's view's first level and count, ~0u where it set none)
+        uint64_t layers;   // (its first layer and count, ~0ull where it set none)
+        uint32_t round;    // (the CPU-only heap's when made: once it went round, the slot is another's)
+        D3D12_CPU_DESCRIPTOR_HANDLE at;
+    };
+    std::vector<Entry> e;
+    uint32_t next = 0;   // (the entry the next one made takes, once there are as many as are kept)
+};
 struct Target {
     uint64_t gpu = 0;
     nvn_texdesc d{};
@@ -225,6 +240,7 @@ struct Target {
     uint64_t written_present = 0;         // (the presents counted when a draw, a clear, a store or a copy last wrote it)
     std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
     std::vector<std::pair<SIZE_T, D3D12_CPU_DESCRIPTOR_HANDLE>> read_only;  // (a depth target's read-only DSVs, by the view each twins)
+    SrvCache srvs;                        // (its SRVs made so far)
 };
 DXGI_FORMAT dxgi_format(int nvn_format, bool* depth, bool* stencil);
 Target* target_for(const nvn_tex* t);   // the render target for a texture, made (cleared to 0) on first use; null: none

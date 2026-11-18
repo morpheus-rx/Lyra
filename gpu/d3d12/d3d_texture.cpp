@@ -802,6 +802,7 @@ struct Tex {
     bool astc_gpu = false;     // (made with unordered access: its ASTC blocks are decoded on the GPU, upload_astc)
     uint64_t bytes = 0;        // (its VRAM)
     uint64_t used_frame = 0;   // (the presents counted when a draw, a copy or an upload last took it: textures_frame's age)
+    SrvCache srvs;             // (its SRVs made so far)
 };
 std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
 uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
@@ -1127,9 +1128,51 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     return x;
 }
 
-/// An SRV of res at `at`: the view's levels and layers of it, in the shader's dimension. false: that dimension does not fit res
+// (the SRVs make_srv made of render targets and textures, in a CPU-only heap: one made again for the same view of the same
+// resource is copied from there. Making one took 72.5 ns on the B580 and copying one 5.9 (dxprobe views), and in Castle Town's
+// market, standing still, making them for each draw was 7 % of the replay threads' time on the CPU. Full, the heap is written
+// again from its start, and those kept before are made again as they come)
+constexpr uint32_t kSrvsKept = 65536;   // (in the heap)
+constexpr size_t kSrvsEach = 16;        // (of one resource: the oldest goes for the next)
+struct SrvStore {
+    Ref<ID3D12DescriptorHeap> heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE start{};
+    UINT step = 0;
+    uint32_t next = 0, round = 1;
+    bool tried = false;
+} srv_store;
+
+/// A slot of the CPU-only heap for an SRV to keep: false when there is no heap
+bool srv_slot(D3D12_CPU_DESCRIPTOR_HANDLE* out) {
+    if (!srv_store.tried) {
+        srv_store.tried = true;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = kSrvsKept;
+        if (device_ok(dev.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(srv_store.heap.put())), "CreateDescriptorHeap (SRVs kept)")) {
+            name_object(srv_store.heap.get(), "the SRVs kept");
+            srv_store.start = cpu_start(srv_store.heap.get());
+            srv_store.step = dev.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+    if (!srv_store.heap) return false;
+    if (srv_store.next == kSrvsKept) srv_store.next = 0, srv_store.round++;
+    out->ptr = srv_store.start.ptr + (SIZE_T)srv_store.next++ * srv_store.step;
+    return true;
+}
+
+/// An SRV of res at `at`: the view's levels and layers of it, in the shader's dimension. false: that dimension does not fit res.
+/// kept: res's SRVs made before (its target's or texture's), copied when one was made for the same view
 bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view* v, D3D12_SRV_DIMENSION dim,
-              D3D12_CPU_DESCRIPTOR_HANDLE at) {
+              D3D12_CPU_DESCRIPTOR_HANDLE at, SrvCache* kept) {
+    const uint32_t lv = v && v->set_levels ? (uint32_t)v->base_level | (uint32_t)v->nlevels << 8 : ~0u;
+    const uint64_t ly = v && v->set_layers ? (uint64_t)v->min_layer | (uint64_t)v->nlayers << 16 : ~0ull;
+    if (kept)
+        for (const SrvCache::Entry& e : kept->e)
+            if (e.round == srv_store.round && e.format == format && e.map == map && e.dim == dim && e.levels == lv && e.layers == ly) {
+                dev.dev->CopyDescriptorsSimple(1, at, e.at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                return true;
+            }
     const D3D12_RESOURCE_DESC rd = desc_of(res);
     const bool ms = rd.SampleDesc.Count > 1, flat = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     const uint32_t levels = std::max<uint32_t>(1, rd.MipLevels);
@@ -1184,7 +1227,21 @@ bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view*
         break;
     default: return false;
     }
-    dev.dev->CreateShaderResourceView(res, &d, at);
+    D3D12_CPU_DESCRIPTOR_HANDLE own{};
+    if (!kept || !srv_slot(&own)) {
+        dev.dev->CreateShaderResourceView(res, &d, at);
+        return true;
+    }
+    dev.dev->CreateShaderResourceView(res, &d, own);
+    dev.dev->CopyDescriptorsSimple(1, at, own, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const SrvCache::Entry made{format, map, dim, lv, ly, srv_store.round, own};
+    for (SrvCache::Entry& e : kept->e)
+        if (e.round != srv_store.round) {   // (one the heap went round past: its place)
+            e = made;
+            return true;
+        }
+    if (kept->e.size() < kSrvsEach) kept->e.push_back(made);
+    else kept->e[kept->next++ % kSrvsEach] = made;
     return true;
 }
 
@@ -1287,7 +1344,8 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
             uint32_t level0, nlevels;
             view_levels(rt->levels, v, &level0, &nlevels);
             target_level_state(rt, level0, nlevels, kSampled);
-            if (make_srv(rt->res.get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping(t->d, v, sample_format(t->d.format)), v, dim, at))
+            if (make_srv(rt->res.get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping(t->d, v, sample_format(t->d.format)), v, dim, at,
+                         &rt->srvs))
                 return true;
             refused("a render target there, as RGB9E5", t, dim);
             return false;
@@ -1313,7 +1371,7 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         const bool own_depth = rt == draw_depth && level0 <= draw_depth_level && draw_depth_level < level0 + nlevels;
         if (own_depth) draw_depth_sampled = true;
         target_level_state(rt, level0, nlevels, own_depth ? kDepthSampled : kSampled);
-        if (make_srv(rt->res.get(), vf.view, map, v, dim, at)) return true;
+        if (make_srv(rt->res.get(), vf.view, map, v, dim, at, &rt->srvs)) return true;
         refused("a render target there", t, dim);
         return false;
     }
@@ -1337,7 +1395,7 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
     tex_used(x);
     if (!tex_refresh(x)) return false;
     transition(x->res.get(), x->state, kSampled);
-    if (make_srv(x->res.get(), vf.view, map, v, dim, at)) return true;
+    if (make_srv(x->res.get(), vf.view, map, v, dim, at, &x->srvs)) return true;
     refused("its shape", t, dim);
     return false;
 }
