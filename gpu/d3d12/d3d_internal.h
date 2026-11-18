@@ -219,13 +219,17 @@ struct Target {
     bool e5 = false;                      // its texels are RGB9E5 bits a shader stored as integers (texture_uav): sampled as RGB9E5
     uint32_t upload_gen = 0;              // (the memory generation the CPU's writes were last taken at)
     int64_t first_present = -1;           // (the presents counted when a draw or the game's clear first wrote it; -1: none yet)
+    uint64_t bytes = 0;                   // (its VRAM)
+    uint64_t size = 0;                    // (its storage's bytes in guest memory: the texture's layout's)
+    uint64_t used_present = 0;            // (the presents counted when it was last bound, drawn into, cleared, presented, stored to or sampled)
+    uint64_t written_present = 0;         // (the presents counted when a draw, a clear, a store or a copy last wrote it)
     std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
     std::vector<std::pair<SIZE_T, D3D12_CPU_DESCRIPTOR_HANDLE>> read_only;  // (a depth target's read-only DSVs, by the view each twins)
 };
 DXGI_FORMAT dxgi_format(int nvn_format, bool* depth, bool* stencil);
 Target* target_for(const nvn_tex* t);   // the render target for a texture, made (cleared to 0) on first use; null: none
 /// (replay_mu) A draw or a clear of the game's writes t: the present it first did kept (Target::first_present; the Vulkan back
-/// end's texture_rendered)
+/// end's texture_rendered), and the presents counted as its last use and write (Target::used_present, written_present)
 void target_rendered(Target* t);
 /// A render target as a draw or a clear binds it: through the game's view of it (gpu/vk/vk_draw.cpp targets)
 struct Attachment {
@@ -281,6 +285,11 @@ void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int6
 /// (replay_mu, after each present, its list sent) the sampled textures held to their budget of VRAM: those unused longest go
 void textures_frame(int64_t present);
 std::string textures_line();   // (replay_mu) the sampled textures held, their VRAM, those let go and made again
+/// (replay_mu) the render targets held and their VRAM: those not used lately, those an address's newer target took over from, the
+/// dead ones let go, and the sizes that hold the most
+std::string targets_line();
+/// (replay_mu, d3d_replay.cpp) whether a queue's bound targets (NOP_SET_RT's) take t: one bound is not let go
+bool target_bound(const Target* t);
 // The op stream's texture copies (gpu/vk/vk_xfer.cpp), on the GPU, between the render targets and textures of their own that hold
 // the textures' texels; what the GPU wrote is a texture's content from then on (its storage's later CPU writes upload over it)
 /// (replay_mu) A buffer's rows into a texture's level, layers and region (stride: the game's copy stride; 0, the region's rows)

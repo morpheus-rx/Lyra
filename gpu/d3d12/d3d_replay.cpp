@@ -895,6 +895,14 @@ void present_hold(std::unique_lock<std::mutex>& lk) {
 void present_anchor() { ts_anchor_ns = host->ticks() * 32; }
 int64_t draws_skipped() { return skipped.load(); }
 int64_t draws_recorded() { return draws.load(); }
+bool target_bound(const Target* t) {
+    for (const auto& [id, q] : queues) {
+        if (q.depth.t == t) return true;
+        for (const Attachment& a : q.color)
+            if (a.t == t) return true;
+    }
+    return false;
+}
 
 void submit(const uint64_t* handles, int n, uint64_t queue) {
     std::lock_guard<std::mutex> lk(replay_mu);

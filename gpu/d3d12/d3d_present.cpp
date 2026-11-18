@@ -364,10 +364,10 @@ void present(const nvn_tex* t, const int crop[4]) {
             if (dev.adapter && SUCCEEDED(dev.adapter->QueryInterface(IID_PPV_ARGS(a3.put()))) &&
                 SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
                 SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system)))
-                logf("d3d12: video memory at present %lld: %llu MB of a budget of %llu MB in VRAM, %llu MB of %llu MB in system memory; %s",
+                logf("d3d12: video memory at present %lld: %llu MB of a budget of %llu MB in VRAM, %llu MB of %llu MB in system memory; %s; %s",
                      (long long)number, (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
                      (unsigned long long)(system.CurrentUsage >> 20), (unsigned long long)(system.Budget >> 20),
-                     textures_line().c_str());
+                     textures_line().c_str(), targets_line().c_str());
         }
         shown_w = (int)(picture ? r.w : sw_w), shown_h = (int)(picture ? r.h : sw_h);
         retire_add(value, gpu, std::move(after));

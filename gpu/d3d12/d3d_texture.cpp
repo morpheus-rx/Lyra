@@ -22,12 +22,15 @@
 #include "common/common_types.h"
 #include "video_core/textures/astc.h"
 #include "video_core/textures/decoders.h"
+#include "../vk/target_overlap.h"
 #include "../vk/texture_budget.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <map>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -366,6 +369,8 @@ uint32_t uav_support(DXGI_FORMAT f) {
 std::unordered_map<uint64_t, std::vector<std::unique_ptr<Target>>> targets;   // (by storage address)
 size_t n_targets;
 uint64_t use_count;
+uint64_t target_bytes = 0;   // (replay_mu) the targets' VRAM
+uint64_t targets_now = 0;    // (replay_mu) the presents counted (textures_frame): a target's age
 
 bool same(const nvn_texdesc& a, const nvn_texdesc& b) {
     return a.target == b.target && a.format == b.format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
@@ -383,6 +388,7 @@ Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {
         if (x->d.width == t->d.width && x->d.height == t->d.height && std::max(x->d.samples, 1) == std::max(t->d.samples, 1) &&
             family(x->format) == fam && (x->d.target == NVN_TEXTURE_TARGET_3D) == volume && (!best || x->used > best->used))
             best = x.get();
+    if (best) best->used_present = targets_now;
     return best;
 }
 
@@ -480,12 +486,13 @@ void target_state(Target* t, D3D12_RESOURCE_STATES to) {
 
 Target* target_for(const nvn_tex* t) {
     if (!t || !t->gpu || !t->d.width || !t->d.height) return nullptr;
-    auto& at = targets[t->gpu];
-    for (auto& x : at)
-        if (same(x->d, t->d)) {
-            x->used = ++use_count;
-            return x.get();
-        }
+    if (const auto it = targets.find(t->gpu); it != targets.end())
+        for (auto& x : it->second)
+            if (same(x->d, t->d)) {
+                x->used = ++use_count;
+                x->used_present = targets_now;
+                return x.get();
+            }
     bool depth = false, stencil = false;
     const DXGI_FORMAT format = dxgi_format(t->d.format, &depth, &stencil);
     const int target = t->d.target;
@@ -502,6 +509,7 @@ Target* target_for(const nvn_tex* t) {
     }
     auto x = std::make_unique<Target>();
     x->gpu = t->gpu;
+    x->size = t->L.size;
     x->d = t->d;
     x->format = format;
     x->depth = depth;
@@ -568,6 +576,16 @@ Target* target_for(const nvn_tex* t) {
         hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
     }
     if (!device_ok(hr, "CreateCommittedResource (a render target)")) return nullptr;
+    {
+#if defined(_MSC_VER) || !defined(_WIN32)
+        const D3D12_RESOURCE_ALLOCATION_INFO ai = dev.dev->GetResourceAllocationInfo(0, 1, &rd);
+#else
+        D3D12_RESOURCE_ALLOCATION_INFO ai{};   // (MinGW's headers return the struct through a pointer, as desc_of's GetDesc)
+        dev.dev->GetResourceAllocationInfo(&ai, 0, 1, &rd);
+#endif
+        x->bytes = ai.SizeInBytes == ~0ull ? 0 : ai.SizeInBytes;
+    }
+    x->used_present = targets_now;
     name_object(x->res.get(), "target %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, t->d.width, t->d.height, t->d.depth,
                 (unsigned)t->d.format);
     x->level_states.assign(x->levels, x->castable ? D3D12_RESOURCE_STATE_COMMON : initial);
@@ -607,13 +625,18 @@ Target* target_for(const nvn_tex* t) {
     if (log_new)
         logf("d3d12: render target: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u samples at %#llx", t->d.format, (int)format,
              target, t->d.width, t->d.height, rd.DepthOrArraySize, samples, (unsigned long long)t->gpu);
-    n_targets++;
+    // (in the map and counted once it is made: one that could not be leaves no address with none, and no bytes counted)
+    n_targets++, target_bytes += x->bytes;
+    auto& at = targets[t->gpu];
     at.push_back(std::move(x));
     return at.back().get();
 }
 
 void target_rendered(Target* t) {
-    if (!t || t->first_present >= 0) return;
+    if (!t) return;
+    // (a use as well: a target a queue kept bound across a present is drawn into with no new binding, target_for's stamp)
+    t->used_present = t->written_present = targets_now;
+    if (t->first_present >= 0) return;
     frame_info(&t->first_present, nullptr, nullptr, nullptr);
 }
 
@@ -1390,7 +1413,7 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
         target_refresh(x, t, tf);
     }
     target_level_state(x, level, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);   // (its level only: a chain samples the one before)
-    if (u.written) x->drawn = true, x->used = ++use_count, x->e5 = e5_bits;
+    if (u.written) x->drawn = true, x->used = ++use_count, x->e5 = e5_bits, x->written_present = targets_now;
     const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
     const uint32_t layers = res_layers(rd);
     const uint32_t first = std::min(layer0, layers - 1);
@@ -1489,7 +1512,7 @@ struct Held {
     /// storage only from now on
     void written() {
         if (target) {
-            target->drawn = true, target->used = ++use_count, target->e5 = false;
+            target->drawn = true, target->used = ++use_count, target->e5 = false, target->written_present = targets_now;
         } else if (tex) {
             tex->gpu_wrote = ++use_count;
             tex->upload_gen = tex->checked_gen = memory_generation();
@@ -1645,6 +1668,69 @@ void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int6
     if (copies_skipped) *copies_skipped = st_copies_skipped;
 }
 
+int64_t st_dead = 0, st_dead_bytes = 0;   // (replay_mu) the dead render targets let go
+// (the presents one drawn over from its own start goes unused before it goes: the game makes a target in turn with one of another
+// shape at its start, a shadow map's of another size or the scene's at another resolution, and takes it again a few presents
+// later. Let go after one present, the market's walk made one 128 x 128 depth target 2,161 times, every 8 presents. The Vulkan
+// back end keeps those until past its budget, then 60 presents unused: vk_texture.cpp's eviction, RX_VK_EVICT_MIN_UNUSED)
+constexpr uint64_t kSameStartUnused = 60;
+
+/// (replay_mu) A render target gone: its views given back and its resource let go (the GPU is past its last use)
+void target_free(Target* y) {
+    ViewHeap& h = y->depth ? dsv_heap : rtv_heap;
+    h.release(y->view);
+    for (const auto& [k, v] : y->views) h.release(v);
+    for (const auto& [k, v] : y->read_only) dsv_heap.release(v);
+    dump_set.erase(y);
+    target_bytes -= std::min(target_bytes, y->bytes);
+    n_targets--;
+    st_dead++, st_dead_bytes += (int64_t)y->bytes;
+    const auto it = targets.find(y->gpu);
+    if (it == targets.end()) return;
+    auto& at = it->second;
+    at.erase(std::remove_if(at.begin(), at.end(), [y](const std::unique_ptr<Target>& x) { return x.get() == y; }), at.end());
+    if (at.empty()) targets.erase(it);
+}
+
+// doc: docs/d3d12.md#84-dead-render-targets
+/// (replay_mu, after each present) The dead render targets let go: OoT makes a frame's targets one after another in a scratch heap
+/// whose offsets shift from frame to frame, so each is a target of its own here, and one another target was drawn over since its
+/// last use holds nothing any more. One of one level and layer goes once the GPU is past the frame that last took it and no queue
+/// has it bound: drawn over from another start, over an eighth of it or more, once a present went by without it
+/// (gpu/vk/target_overlap.h, the Vulkan back end's rule, gpu/vk/dead_targets.h); drawn over from its own start, once 60 went by
+/// without it (kSameStartUnused). Kept, the market's camera turning added 1 GB of them in 5 s, past what the driver allows: it
+/// paged, 4 fps. RX_D3D12_KEEP_TARGETS=1: all kept, as before
+void targets_dead(uint64_t now, uint64_t done, const uint64_t signaled_at[64]) {
+    static const bool keep = env_on("RX_D3D12_KEEP_TARGETS");
+    if (keep || dump_dir() || targets.empty()) return;
+    static std::vector<Target*> all, dead;
+    all.clear(), dead.clear();
+    uint64_t widest = 0;
+    for (const auto& [addr, at] : targets)
+        for (const auto& x : at) all.push_back(x.get()), widest = std::max(widest, x->size);
+    std::sort(all.begin(), all.end(), [](const Target* a, const Target* b) { return a->gpu < b->gpu; });
+    for (Target* y : all) {
+        if (y->levels != 1 || target_slices(y->d) != 1 || !y->size || y->used_present >= now) continue;
+        // (the timeline's value at the present after its last use; one older than the 64 kept: the oldest kept, later still)
+        const uint64_t need = now - y->used_present < 63 ? signaled_at[(y->used_present + 1) % 64] : signaled_at[(now - 62) % 64];
+        if (done < need) continue;
+        const uint64_t lo = y->gpu, hi = y->gpu + y->size;
+        auto j = std::lower_bound(all.begin(), all.end(), lo > widest ? lo - widest : 0,
+                                  [](const Target* a, uint64_t v) { return a->gpu < v; });
+        const bool long_unused = now - y->used_present >= kSameStartUnused;
+        bool over = false;
+        for (; j != all.end() && (*j)->gpu < hi && !over; ++j) {
+            const Target* x = *j;
+            if (x == y || x->written_present <= y->used_present) continue;
+            over = x->gpu == lo ? long_unused
+                                : mkwvk::target_overlap::shifted_over(lo, hi, y->used_present, x->gpu, x->gpu + x->size,
+                                                                      x->written_present);
+        }
+        if (over && !target_bound(y)) dead.push_back(y);
+    }
+    for (Target* y : dead) target_free(y);
+}
+
 // doc: docs/d3d12.md#81-texture-budget
 /// (replay_mu, after each present) The sampled textures held to a budget of VRAM, as the Vulkan back end holds its texture cache
 /// (gpu/vk/texture_budget.h, the same rule by the card): past it, or past 90% of what the driver allows the process, those unused
@@ -1653,13 +1739,14 @@ void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int6
 /// Unbounded, Zora's River took 17 GB of a 12 GB card's VRAM (10.8 GB allowed): the driver paged, ~12 fps, and the device was
 /// lost in a draw. RX_D3D12_TEXTURE_BUDGET_MB=<n>: that budget (0: none)
 void textures_frame(int64_t present) {
-    tex_now = (uint64_t)std::max<int64_t>(present, 0);
+    tex_now = targets_now = (uint64_t)std::max<int64_t>(present, 0);
     // (the timeline's value at each of the last 64 presents: what a texture last taken in the frame before one needs the GPU past)
     static uint64_t signaled_at[64];
     static uint64_t recorded = 0;
     for (uint64_t p = std::max<uint64_t>(recorded + 1, tex_now > 63 ? tex_now - 63 : 0); p <= tex_now; p++)
         signaled_at[p % 64] = dev.signaled;
     recorded = tex_now;
+    if (dev.fence) targets_dead(tex_now, dev.fence->GetCompletedValue(), signaled_at);
     static Ref<IDXGIAdapter3> a3;
     static uint64_t budget = 0;
     static bool looked = false;
@@ -1721,6 +1808,39 @@ std::string textures_line() {
     char b[200];
     snprintf(b, sizeof b, "textures: %zu held, %llu MB; %lld let go (%lld MB), %lld of them made again", sampled.size(),
              (unsigned long long)(tex_bytes >> 20), (long long)st_evicted, (long long)(st_evicted_bytes >> 20), (long long)st_remade);
+    return b;
+}
+
+std::string targets_line() {
+    uint64_t idle = 0, idle_bytes = 0, behind = 0, behind_bytes = 0;
+    std::map<std::tuple<uint32_t, uint32_t, int>, std::pair<uint64_t, uint64_t>> sizes;   // (width, height, NVN format: count, bytes)
+    for (const auto& [addr, at] : targets) {
+        uint64_t newest = 0;
+        for (const auto& x : at) newest = std::max(newest, x->used);
+        for (const auto& x : at) {
+            if (x->used_present + 600 <= targets_now) idle++, idle_bytes += x->bytes;
+            if (x->used != newest) behind++, behind_bytes += x->bytes;
+            auto& s = sizes[{x->d.width, x->d.height, x->d.format}];
+            s.first++, s.second += x->bytes;
+        }
+    }
+    std::vector<std::pair<uint64_t, std::tuple<uint32_t, uint32_t, int, uint64_t>>> top;   // (bytes: width, height, format, count)
+    for (const auto& [k, v] : sizes) top.push_back({v.second, {std::get<0>(k), std::get<1>(k), std::get<2>(k), v.first}});
+    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string most;
+    for (size_t i = 0; i < top.size() && i < 4; i++) {
+        char s[96];
+        const auto& [w, h, f, n] = top[i].second;
+        snprintf(s, sizeof s, "%s%ux%u NVN %#x x%llu %llu MB", i ? ", " : "", w, h, (unsigned)f, (unsigned long long)n,
+                 (unsigned long long)(top[i].first >> 20));
+        most += s;
+    }
+    char b[640];
+    snprintf(b, sizeof b, "render targets: %zu at %zu addresses, %llu MB; %llu not used in 600 presents (%llu MB); %llu behind a newer one "
+             "at their address (%llu MB); %lld dead ones let go (%lld MB); the most: %s", n_targets, targets.size(),
+             (unsigned long long)(target_bytes >> 20), (unsigned long long)idle, (unsigned long long)(idle_bytes >> 20),
+             (unsigned long long)behind, (unsigned long long)(behind_bytes >> 20), (long long)st_dead, (long long)(st_dead_bytes >> 20),
+             most.c_str());
     return b;
 }
 
