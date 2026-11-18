@@ -243,6 +243,7 @@ std::map<uint64_t, uint64_t> open_refused;         // (replay_mu) pool start -> 
 Ref<ID3D12Device13> dev13;
 bool dev13_tried = false;
 constexpr uint64_t kOpenAlign = 64 * 1024;
+uint64_t opening_lo = 0, opening_hi = 0;   // (opened_mu) the pool open_pool opens now, from before its commit to its entry in opened
 
 /// The pages of [p, p + n) that are only reserved, committed (false: part of it is not in the guest window's reserve)
 bool commit_reserved(uint8_t* p, uint64_t n) {
@@ -254,6 +255,26 @@ bool commit_reserved(uint8_t* p, uint64_t n) {
         q = end;
     }
     return true;
+}
+
+/// The bytes of [p, p + n) that are not committed (first: where the first such page is, and its state). A heap opened over a page
+/// that is not committed leaves the GPU a hole there: a page fault where a shader reads it (the debug layer's error 1112)
+uint64_t not_committed(uint8_t* p, uint64_t n, uint8_t** first, DWORD* state) {
+    uint64_t bytes = 0;
+    for (uint8_t* q = p; q < p + n;) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(q, &mi, sizeof mi) != sizeof mi) {
+            if (!bytes) *first = q, *state = 0;
+            return bytes + (uint64_t)(p + n - q);
+        }
+        uint8_t* end = std::min(static_cast<uint8_t*>(mi.BaseAddress) + mi.RegionSize, p + n);
+        if (mi.State != MEM_COMMIT) {
+            if (!bytes) *first = q, *state = mi.State;
+            bytes += (uint64_t)(end - q);
+        }
+        q = end;
+    }
+    return bytes;
 }
 
 /// The pool [lo, hi), opened as o, in guest memory's page table (d3d_draw.cpp page_table): each 4 KB page of it in the table's
@@ -297,11 +318,44 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
     uint8_t* p = host->guest_base() + o->lo;   // (below 1 TB a pool's GPU address is its guest address)
     const char* why = nullptr;
     HRESULT hr = S_OK;
+    // (covered from here, before its pages are committed: the host zeroes the pages of it the game frees from now on rather than
+    // decommitting them, inplace_covers. The game frees pages beside its pools as they are made, the 64 KB rounding's among them;
+    // one decommitted after commit_reserved and before the heap took it was a hole in the heap, and a page fault in a draw later)
+    {
+        std::unique_lock lk(opened_mu);
+        opening_lo = o->lo, opening_hi = o->hi;
+    }
+    struct Opening {
+        ~Opening() {
+            std::unique_lock lk(opened_mu);
+            opening_lo = 0, opening_hi = 0;
+        }
+    } opening;
     if (!host->guest_base() || o->hi > host->guest_size()) why = "it is not in the guest window";
-    else if (!commit_reserved(p, o->hi - o->lo)) why = "its pages did not commit";
-    else if (FAILED(hr = dev13->OpenExistingHeapFromAddress1(p, (SIZE_T)(o->hi - o->lo), IID_PPV_ARGS(o->heap.put()))))
-        why = "OpenExistingHeapFromAddress1 refused it";
-    else {
+    for (int attempt = 0; !why; attempt++) {
+        if (!commit_reserved(p, o->hi - o->lo)) {
+            why = "its pages did not commit";
+            break;
+        }
+        if (FAILED(hr = dev13->OpenExistingHeapFromAddress1(p, (SIZE_T)(o->hi - o->lo), IID_PPV_ARGS(o->heap.put())))) {
+            why = "OpenExistingHeapFromAddress1 refused it";
+            break;
+        }
+        // (a free the host checked before the range was covered may decommit a page after commit_reserved: the heap is opened
+        // again over it, committed again)
+        uint8_t* first = nullptr;
+        DWORD state = 0;
+        const uint64_t bytes = not_committed(p, o->hi - o->lo, &first, &state);
+        if (!bytes) break;
+        static std::atomic<int> holes_told{0};
+        if (holes_told++ < 20)
+            logf("d3d12: pool %#llx-%#llx: %llu bytes from %#llx were decommitted as it opened (state %#lx): opened again",
+                 (unsigned long long)o->lo, (unsigned long long)o->hi, (unsigned long long)bytes,
+                 (unsigned long long)(o->lo + (uint64_t)(first - p)), (unsigned long)state);
+        o->heap.reset();
+        if (attempt >= 3) why = "its pages were decommitted each time it opened";
+    }
+    if (!why) {
         D3D12_RESOURCE_DESC rd{};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         rd.Width = o->hi - o->lo;
@@ -395,6 +449,13 @@ void pools_open_all() {
 
 bool inplace_covers(uint64_t lo, uint64_t hi) {
     std::shared_lock lk(opened_mu);
+    if (lo < opening_hi && opening_lo < hi) {   // (a pool being opened: its pages stay committed from before open_pool commits them)
+        static std::atomic<int> told{0};
+        if (told++ < 20)
+            logf("d3d12: the game frees %#llx-%#llx as pool %#llx-%#llx is opened in place: zeroed, not decommitted",
+                 (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)opening_lo, (unsigned long long)opening_hi);
+        return true;
+    }
     for (const auto& o : opened_all)
         if (lo < o->hi && o->lo < hi) return true;
     return false;

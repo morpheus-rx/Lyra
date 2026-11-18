@@ -329,8 +329,8 @@ struct Probe {
 };
 uint64_t probe_base();
 std::vector<Probe> blocks_probes();
-/// (any thread) whether guest memory [lo, hi) is in a pool opened in place: the host keeps such pages committed when the game frees
-/// them (MkwVkRenderer.guest_imported), as a heap over decommitted pages would fault the GPU
+/// (any thread) whether guest memory [lo, hi) is in a pool opened in place, or one being opened: the host keeps such pages committed
+/// when the game frees them (MkwVkRenderer.guest_imported), as a heap over decommitted pages would fault the GPU
 bool inplace_covers(uint64_t lo, uint64_t hi);
 /// (replay_mu) NOP_UPDATE_UB: n bytes the timeline writes at dst for fence value `value`, seen by ub_read until that value counts as
 /// replayed (the retire thread wrote them to memory by then)
