@@ -75,9 +75,28 @@ constexpr uint64_t kDiffViews = kProbeView + 1, kDiffSets = 2048;
 constexpr uint64_t kReservedViews = kDiffViews + 3 * kDiffSets;
 constexpr uint64_t kBlocksMax = 65536;   // (RX_D3D12_BLOCKS: the blocks counted, a word each, and the wave widths: kBlocksCounted)
 
+// (8 bytes at a time, each mixed in with MurmurHash3's two multiplies: the keys of the pipelines and the sampler tables, which
+// live in memory only. A byte at a time, with a multiply after each, they took 8.9 % of the replay threads' time on the CPU
+// standing still in Castle Town's market: a table of 27 samplers 1071 ns, where this takes 188; tests/test_d3d12_draw_hash.py)
 uint64_t hash_bytes(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     const uint8_t* b = (const uint8_t*)p;
-    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    const auto mix = [&h](uint64_t k) {
+        k *= 0x87c37b91114253d5ull;
+        k = k << 31 | k >> 33;
+        k *= 0x4cf5ad432745937full;
+        h ^= k;
+        h = (h << 27 | h >> 37) * 5 + 0x52dce729;
+    };
+    for (; n >= 8; b += 8, n -= 8) {
+        uint64_t k;
+        std::memcpy(&k, b, 8);
+        mix(k);
+    }
+    if (n) {   // (the last bytes, their count in the top byte: keys of 1 to 7 zero bytes differ)
+        uint64_t k = 0;
+        std::memcpy(&k, b, n);
+        mix(k ^ (uint64_t)n << 56);
+    }
     return h;
 }
 template <class T>
