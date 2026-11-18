@@ -71,37 +71,88 @@ static void check(bool ok, const char* what, long long a = 0, long long b = 0) {
     if (!ok && fails++ < 20) std::printf("FAIL: %s (%lld, %lld)\n", what, a, b);
 }
 
-// Guest memory at kBase as one pool (its buffer's offsets are lo - kBase), the bounce ring, the homes' VRAM, and `truth`: guest
-// memory as a replay with no copies has it. The rules around the sets are d3d_draw.cpp's: live_prepare, storage_view, home_take,
-// live_back
-constexpr uint64_t kBase = 0x10000, kMem = 64 << 10, kRing = 1u << 20, kHomes = 24 << 10;
+// Guest memory at kBase as one pool (its buffer's offsets are lo - kBase), the bounce ring, the homes' VRAM and its shadows, and
+// `truth`: guest memory as a replay with no copies has it, but for what the CPU writes into a live copy's range: the copy keeps
+// the byte as it was (stale) until it goes back, and if a view changed the 256 bytes around it (or the whole range, sent back
+// whole) the copy's byte goes back over the CPU's. The rules around the sets are d3d_draw.cpp's: live_prepare, storage_view,
+// home_take, live_back, back_diffs (back_diff.comp)
+constexpr uint64_t kBase = 0x10000, kMem = 64 << 10, kRing = 1u << 20, kHomes = 24 << 10, kBlock = 256;
 enum { kRingBuf = 0, kHomeBuf = 1 };
 static int home_tag;   // (the homes' buffer, as LiveRange::buf has it)
 struct World {
-    std::vector<uint8_t> pool, ring, vram, truth;
+    std::vector<uint8_t> pool, ring, vram, shadow, truth;
     std::vector<uint64_t> vram_busy;   // (each byte of the homes' VRAM: the last list that used it)
     LiveSet live;
     HomeSet homes;
     uint64_t ring_head = 0, list = 1, done = 0, frame = 0;
     std::vector<uint8_t> cpu_dirty;    // (pages the CPU wrote since the last collection)
-    explicit World(std::mt19937_64& rng) : pool(kMem), ring(kRing), vram(kHomes), truth(kMem), vram_busy(kHomes, 0),
-                                           cpu_dirty(kMem >> 12, 0) {
-        for (uint64_t i = 0; i < kMem; i++) pool[i] = truth[i] = (uint8_t)rng();
+    std::vector<uint8_t> stale;        // (each byte: the CPU wrote it while a live copy held it)
+    std::map<uint64_t, std::vector<uint8_t>> went_live;   // (each live copy, by lo: its bytes as it went live)
+    bool compare;                      // (a written home goes back compared with its shadow; false: whole, no shadows)
+    std::mt19937_64* rng;
+    World(std::mt19937_64& r, bool cmp) : pool(kMem), ring(kRing), vram(kHomes), shadow(kHomes), truth(kMem), vram_busy(kHomes, 0),
+                                          cpu_dirty(kMem >> 12, 0), stale(kMem, 0), compare(cmp), rng(&r) {
+        for (uint64_t i = 0; i < kMem; i++) pool[i] = truth[i] = (uint8_t)r();
+        for (uint64_t i = 0; i < kHomes; i++) vram[i] = shadow[i] = (uint8_t)r();   // (what the VRAM held before)
         homes.heap.reset(kHomes);
     }
     uint8_t* copy_of(const LiveRange& r) { return (r.buf ? vram.data() : ring.data()) + r.at; }
+    bool fresh(uint64_t a, uint8_t got) { return got == truth[a - kBase] || stale[a - kBase]; }   // (a stale byte: either)
+    void shadow_copy(uint64_t at, uint64_t n) {   // (d3d_draw.cpp shadow_copy)
+        if (compare) std::copy(vram.begin() + (long)at, vram.begin() + (long)(at + n), shadow.begin() + (long)at);
+    }
     void back(std::vector<LiveRange>& out) {   // (live_back)
         for (const LiveRange& r : out) {
-            if (r.dirty) std::copy(copy_of(r), copy_of(r) + (r.hi - r.lo), pool.begin() + (long)(r.lo - kBase));
+            const uint64_t n = r.hi - r.lo;
+            uint8_t* c = copy_of(r);
+            const bool compared = r.dirty && compare && r.buf && (*rng)() % 8 != 0;   // (1 in 8: its set of views busy, whole)
+            const std::vector<uint8_t>& was = went_live[r.lo];
+            check(was.size() == n, "a live copy's bytes as it went live", (long long)r.lo, (long long)was.size());
+            if (r.dirty && was.size() == n)   // (the rule: a byte the CPU wrote under the copy is lost where the copy goes back
+                                              // over it: all of it when it goes back whole, else the blocks of 256 bytes from
+                                              // the range's start the views changed)
+                for (uint64_t b = 0; b < n; b += kBlock) {
+                    const uint64_t e = std::min(n, b + kBlock);
+                    if (!compared || !std::equal(c + b, c + e, was.begin() + (long)b))
+                        for (uint64_t a = r.lo + b; a < r.lo + e; a++)
+                            if (stale[a - kBase]) truth[a - kBase] = c[a - r.lo];
+                }
+            if (compared) {   // (back_diffs, back_diff.comp)
+                for (uint64_t b = 0; b < n; b += kBlock) {
+                    const uint64_t e = std::min(n, b + kBlock);
+                    if (std::equal(c + b, c + e, shadow.begin() + (long)(r.at + b))) continue;
+                    std::copy(c + b, c + e, pool.begin() + (long)(r.lo - kBase + b));
+                    std::copy(c + b, c + e, shadow.begin() + (long)(r.at + b));
+                }
+            } else if (r.dirty) {
+                std::copy(c, c + n, pool.begin() + (long)(r.lo - kBase));
+                if (r.buf) shadow_copy(r.at, n);
+            }
+            std::fill(stale.begin() + (long)(r.lo - kBase), stale.begin() + (long)(r.hi - kBase), 0);   // (the pool's again)
+            went_live.erase(r.lo);
+            for (uint64_t a = r.lo; a < r.hi; a++)
+                if (pool[a - kBase] != truth[a - kBase]) {
+                    check(false, "a live copy's range after it went back is truth's", (long long)a, compared);
+                    break;
+                }
             if (!r.buf) continue;
             Home* h = homes.holding(r.lo, r.hi);
             check(h && h->lo == r.lo && h->live, "a live copy in the homes' VRAM has its home", (long long)r.lo);
             if (!h || h->lo != r.lo) continue;
             h->live = false;
             h->busy = list;
-            if (r.dirty) h->gen = gen_now;
+            if (r.dirty && !compared) h->gen = gen_now;
         }
         out.clear();
+    }
+    void cpu_write_now(std::mt19937_64& r) {   // (the CPU writes guest memory while the list is open, collected at once)
+        const uint64_t a = r() % kMem, end = std::min(kMem, a + 1 + r() % 64);
+        for (uint64_t j = a; j < end; j++) {
+            pool[j] = truth[j] = (uint8_t)r();
+            if (live.holding(kBase + j, kBase + j + 1)) stale[j] = 1;
+        }
+        const uint32_t g = ++gen_now;
+        for (uint64_t p = a >> 12; p <= (end - 1) >> 12; p++) stamp_page((kBase >> 12) + p, g);
     }
     void back_all() {
         std::vector<LiveRange> out;
@@ -119,7 +170,9 @@ struct World {
             last = b;
             std::copy(pool.begin() + (long)(a - kBase), pool.begin() + (long)(b - kBase), vram.begin() + (long)(h.at + (a - h.lo)));
         }
+        for (const auto& [a, b] : runs) shadow_copy(h.at + (a - h.lo), b - a);
         if (!live.add({h.lo, h.hi, nullptr, h.lo - kBase, h.at, &home_tag, false})) return nullptr;
+        went_live[h.lo].assign(vram.begin() + (long)h.at, vram.begin() + (long)(h.at + (h.hi - h.lo)));
         h.gen = gen_now, h.live = true, h.used = frame;
         use(live.v.back());
         return &live.v.back();
@@ -162,19 +215,32 @@ struct World {
         }
         uint8_t* to = (h ? vram.data() : ring.data()) + slot;
         std::copy(pool.begin() + (long)(lo - kBase), pool.begin() + (long)(hi - kBase), to);
-        if (h) h->gen = gen_now, h->live = true, use(live.v.back());
+        went_live[lo].assign(to, to + (hi - lo));
+        if (h) shadow_copy(slot, hi - lo), h->gen = gen_now, h->live = true, use(live.v.back());
         return to;
     }
     void consistent(const char* when) {   // (each byte: a live copy's, else the pool's, is truth's; a home out of the list holds the
-                                           // pool's bytes but in the pages the CPU wrote since its generation)
+                                           // pool's bytes but in the pages the CPU wrote since its generation, and its shadow
+                                           // holds what it holds)
         for (uint64_t a = kBase; a < kBase + kMem; a++) {
             const LiveRange* r = live.holding(a, a + 1);
             const uint8_t got = r ? copy_of(*r)[a - r->lo] : pool[a - kBase];
-            if (got != truth[a - kBase]) {
+            if (!fresh(a, got)) {
                 check(false, when, (long long)a, r ? 1 : 0);
                 return;
             }
+            if (!r && stale[a - kBase]) {
+                check(false, "a byte out of the live copies is stale", (long long)a);
+                return;
+            }
         }
+        if (compare)
+            for (const auto& [lo, h] : homes.m)
+                if (!h.live && !std::equal(vram.begin() + (long)h.at, vram.begin() + (long)(h.at + (h.hi - h.lo)),
+                                           shadow.begin() + (long)h.at)) {
+                    check(false, "a home out of the list has its shadow", (long long)lo);
+                    return;
+                }
         for (const auto& [lo, h] : homes.m) {   // (a live home has its live copy, and no other live copy is over a home)
             bool own = false, other = false;
             for (const LiveRange& r : live.v)
@@ -334,9 +400,9 @@ int main() {
 
     // programs made up at random, lists, CPU writes and frames, run against `truth`
     std::mt19937_64 rng(20261118);
-    for (int round = 0; round < 300; round++) {
+    for (int round = 0; round < 450; round++) {
         gen_chunks.clear(), region_gen.clear(), gen_now = 1;
-        World w(rng);
+        World w(rng, round % 3 != 0);   // (2 in 3: homes compared as they go back; 1 in 3: RX_D3D12_WHOLE_BACK=1)
         const int programs = 1 + (int)(rng() % 120);
         for (int n = 0; n < programs; n++) {
             const auto range = [&](uint64_t* lo, uint64_t* hi) {   // (a few ranges again and again, as the game's buffers)
@@ -380,7 +446,7 @@ int main() {
             if (indirect) {   // (live_source)
                 const LiveRange* r = w.live.holding(args, args + 12);
                 const uint8_t* src = r ? w.copy_of(*r) + (args - r->lo) : w.pool.data() + (args - kBase);
-                for (int b = 0; b < 12; b++) check(src[b] == w.truth[args - kBase + b], "indirect arguments", (long long)args, b);
+                for (int b = 0; b < 12; b++) check(w.fresh(args + b, src[b]), "indirect arguments", (long long)args, b);
             }
             for (int op = 0; op < 24; op++) {   // (the shaders: through a view, or a stage's pointer: the first view of the stage
                                                 // holding it, else the pool)
@@ -407,13 +473,13 @@ int main() {
                 }
                 if (may_write && rng() % 2) {
                     const uint8_t x = (uint8_t)rng();
-                    *p = x, w.truth[a - kBase] = x;
+                    *p = x, w.truth[a - kBase] = x, w.stale[a - kBase] = 0;
                 } else {
-                    check(*p == w.truth[a - kBase], by_pointer ? "a pointer reads another byte" : "a view reads another byte",
-                          (long long)a, n);
+                    check(w.fresh(a, *p), by_pointer ? "a pointer reads another byte" : "a view reads another byte", (long long)a, n);
                 }
             }
             w.consistent("after the program");
+            if (rng() % 3 == 0) w.cpu_write_now(rng), w.consistent("after the CPU's write");
             if (rng() % 6 == 0) w.list_end(rng);
         }
         w.list_end(rng);
@@ -445,9 +511,34 @@ def wiring(fails):
     if "memory_written_runs(h.lo, h.hi - h.lo, h.gen, &runs)" not in take or \
             "if (r.lo < h.hi && h.lo < r.hi) return nullptr;" not in take:
         fails.append("home_take: none over part of a live copy; the pages the CPU wrote since copied in")
-    if "h->busy = dev.signaled + 1;" not in back or "if (r.dirty) h->gen = memory_generation();" not in back or \
-            "if (!r.dirty) continue;" not in back:
+    if "h->busy = dev.signaled + 1;" not in back or "if (!r.dirty || diffed[i]) continue;" not in back:
         fails.append("live_back: only the copies a view wrote go back; the home is busy until the list ran")
+    if "if (r.dirty && !diffed[i]) h->gen = memory_generation();" not in back:
+        fails.append("live_back: a home sent back whole is its pool, but for what the CPU writes after; one compared keeps its "
+                     "take's generation (its pool keeps what the CPU wrote in the blocks the views left)")
+    compared, whole = back.find("back_diffs(l, out, diffed);"), back.find("CopyBufferRegion(pool, r.pool_off, copy_buf(r)")
+    if compared < 0 or whole < 0 or compared > whole:
+        fails.append("live_back: the homes a view wrote are compared (back_diffs) before the others go back whole")
+    if "if (r.buf) shadow_copy(l, r.at, r.hi - r.lo);" not in back:
+        fails.append("live_back: a home sent back whole is copied to its shadow")
+    shadow = block(src, "void shadow_copy(ID3D12GraphicsCommandList* l, uint64_t at, uint64_t n) {")
+    if "l->CopyBufferRegion(shadow_buf.get(), at, home_buf.get(), at, n);" not in shadow:
+        fails.append("shadow_copy: the homes' bytes to the same place in their shadows")
+    copied_in, shadowed = take.find("live_in_bytes += (int64_t)(b - a);"), \
+        take.find("for (const auto& [a, b] : runs) shadow_copy(l, h.at + (a - h.lo), b - a);")
+    if copied_in < 0 or shadowed < copied_in:
+        fails.append("home_take: the runs copied into the home are copied to its shadow")
+    made, ready = view.find("homes.make(base, end, in, offset"), view.find("back_diff_ready()")
+    if "if (h) shadow_copy(l, slot, words * 4);" not in view or ready < 0 or ready > made:
+        fails.append("storage_view: a new home is copied to its shadow, the shadows made before the first home")
+    diffs = block(src, "void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>& out, "
+                       "std::vector<uint8_t>& diffed) {")
+    if "if (!r.dirty || r.buf != home_buf.get()" not in diffs or "diffed[i] = 1" not in diffs:
+        fails.append("back_diffs: the homes a view wrote are compared, and only those")
+    if "if (homes_diff.used[set] > dev.signaled) {" not in diffs or "homes_diff.used[set] = dev.signaled + 1;" not in diffs:
+        fails.append("back_diffs: a set of views the open list holds is not taken (the home goes back whole)")
+    if diffs.count("b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;") != 2:
+        fails.append("back_diffs: a UAV barrier before the comparisons (the views' stores) and one after (the pools' blocks)")
     if "homes.stale(home_frame, 120)" not in frame:
         fails.append("draws_frame_end: the homes no frame took for 120 frames give up their VRAM")
     if "draws_frame_end();" not in PRESENT.read_text(encoding="utf-8"):

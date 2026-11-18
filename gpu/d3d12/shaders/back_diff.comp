@@ -1,0 +1,29 @@
+#version 450
+// (longshot) The Direct3D 12 back end's bounce: a home goes back to its pool as far as the views changed it (d3d_draw.cpp
+// back_diff, docs/d3d12.md section 5.1). home: the live copy in VRAM the views wrote; shadow: the home as its pool has it (its
+// copies in, and what went back); pool: the range in guest memory. Each from the range's start, count words. Each block of 64
+// words (256 bytes) where the home differs from its shadow is written whole to the pool and to the shadow; the others are left
+// as the pool has them.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Home { uint w[]; } home;
+layout(std430, binding = 1) buffer Shadow { uint w[]; } shadow;
+layout(std430, binding = 2) buffer Pool { uint w[]; } pool;
+layout(push_constant) uniform P { uint count; } pc;
+shared uint changed[4];   // (the group's 4 blocks: a word of it differs)
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 256u + lane;   // (past 65535 groups: rows of 65535)
+    if (lane < 4u) changed[lane] = 0u;
+    barrier();
+    const bool inside = i < pc.count;
+    uint w = 0u;
+    if (inside) {
+        w = home.w[i];
+        if (w != shadow.w[i]) atomicOr(changed[lane >> 6], 1u);
+    }
+    barrier();
+    if (inside && changed[lane >> 6] != 0u) {
+        pool.w[i] = w;
+        shadow.w[i] = w;
+    }
+}

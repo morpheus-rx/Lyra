@@ -119,6 +119,7 @@ def own_headers(spirv_headers):
     """What the back end's objects depend on besides their sources: this folder's headers, the seam's and the shared ones they
     include, the vendored ones, and the translator's"""
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
+    out += tree(os.path.join(HERE, "shaders"))   # (back_diff_comp_spv.h)
     out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def", "vk_paths.h",
                                           "hold_gpu.h", "page_table_census.h")]
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
