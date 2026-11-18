@@ -21,7 +21,8 @@ shows yet, and whether it would matter.
 | Is a call to D3D12 wrong? | The debug layer, `RX_D3D12_DEBUG=1` (§3). |
 | Does a shader reach a view it should not, or read a resource in the wrong state? | GPU-based validation (§3.1): the menu and the save's loading, not yet a frame of play. |
 | Why was the device removed, and by which draw? | DRED's lines in the log (on by default), `RX_D3D12_MARKERS=2` for the draw (§4). |
-| Where does the GPU's time go? | `RX_D3D12_GPU_TIMES`, by pass (§2.1). |
+| Where does the GPU's time go? | `RX_D3D12_GPU_TIMES`, by pass (§2.1); by D3D12 call, a PIX timing capture (§5.1). |
+| When does the GPU run, and what does it wait for? | A PIX timing capture, elevated (§5.1). |
 | Where does the CPU's time go? | The replay's line, every 5 s, and CPU samples (§2.1). |
 | Are the frames even, or does one stutter? | `HOS_PRESENT_TRACE`, a line a present (§2.1). |
 | Which draw or pass draws wrong? | The draw log and `RX_D3D12_DUMP_TARGETS`, against the Vulkan back end (§2.2, §8). |
@@ -39,7 +40,9 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   targets. On the walk route: 19.0 ms a frame in about 550 passes at 42.7 fps after the save, 26.9 ms in about 1050
   passes at 31.5 fps further on, 18.8 ms at 46.3 fps after that. The GPU is busy 81 to 87 % of each frame. The timers
   cost about 2 % (43, 32.5 and 46 fps without them). The bounce's copies ([d3d12.md](d3d12.md) §5) are passes of their
-  own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`.
+  own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`. In Castle Town's market, 23.4 ms a
+  frame in about 588 passes at 21 fps: the GPU is busy half of each frame, and the replay's CPU holds the rest
+  ([d3d12.md](d3d12.md) §10.1).
 - **The replay's line:** every 5 s in which the replay ran 1 s or more, or translated programs or made pipelines: the
   time it ran on the game's submitting threads, its longest run, where it went (programs translated, pipelines made,
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads and the ASTC decodes in them,
@@ -58,7 +61,7 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([cpu-profile.md](cpu-profile.md#regenerating-it)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
-  submitting threads (`sead::MainThread` at the save). A locked instruction draws more samples than its time: the lock
+  submitting threads (the game's main thread at the save). A locked instruction draws more samples than its time: the lock
   `ub_read` took had a tenth of the replay thread's samples, and taking it out saved 3 % of its time.
 
 ### 2.2 What a frame draws
@@ -184,11 +187,53 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   session of the `Microsoft-Windows-DxgKrnl` provider starts. pixtool does not say why: unelevated,
   `pixtool attach <pid> take-new-timing-capture <file.wpix> --duration=1000` stops at "Starting New Timing Capture" until
   killed, `--no-cpu-samples --no-callstacks` too (three tries, on a process that draws nothing).
-- **Procedure** (not run yet: the UAC prompt is the person's): with the game at the spot, from an elevated terminal,
-  `pixtool attach <the game's pid> take-new-timing-capture <file.wpix> --duration=3000`. The game itself runs
-  unelevated; its pid is in the run's `manifest.json`. Open the file in PIX, or ask `PixTimingCapturesMcp.exe`.
-- **What it would show** that nothing here does: each command list's start and end on the GPU's queue, the gaps
-  between them, and the CPU threads around them (§9). It copies no pools: they stay opened in place.
+- **Procedure** (run on 2026-11-18: one UAC prompt, three captures). The game runs unelevated, through the queue as
+  always; only the capturer is elevated, and it waits for the game rather than the game for it:
+  1. Start `gpu/d3d12/bench/pix_timing.ps1` elevated (the person's UAC prompt): `Start-Process powershell -Verb RunAs
+     -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','<it>','-Dir','<out>','-Runs','<the runs' root>'`.
+     For each `<out>\cap<N>.go` that appears, it takes the game's pid from the newest run's `manifest.json`, checks that
+     it is `longshot.exe`, and runs `pixtool attach <pid> take-new-timing-capture <out>\cap<N>.wpix --duration=3000`.
+  2. Run the route with the walk driver's `touch:<out>/cap<N>.go` at the spots, and `RX_D3D12_MARKERS=1`.
+  3. Read each with `gpu/d3d12/bench/pix_read.py <capture> <folder>`: it runs PIX's `PixTimingCapturesMcp.exe` (an MCP
+     server on stdin and stdout), exports the GPU's work items of the game's busiest queue, the D3D12 calls of each
+     thread that made some and those threads' CPU samples, and prints what follows (`--report-only` prints it again
+     from the folder).
+
+  A capture of 3 s is 55 to 59 MB, written 4 to 5 s after its trigger. PIX's `skills\pix-timing-capture-analysis`
+  describes the server's tools.
+- **What it records:** each D3D12 call of the process, with its thread and time on the CPU (459,380 in 3 s at the save),
+  and the GPU's work for each call, with its start and end on the same clock (455,188 items): draws, dispatches,
+  ExecuteIndirect, copies, barriers and the markers' BeginEvent and EndEvent. Every thread's context switches and CPU
+  samples (1 kHz, with stacks). No events were lost. It copies no pools: they stay opened in place.
+- **What it showed**, on the walk route at the save, further on and after the walk:
+
+  | | At the save | Further on | After the walk |
+  |---|---|---|---|
+  | fps during the capture (around it) | 37.5 (41) | 25.5 (29.5) | 36.9 (43) |
+  | GPU busy, of the time its work spans | 72.6 % | 70.8 % | 72.1 % |
+  | GPU idle a frame, median | 7.0 of 26.6 ms | 11.5 of 39.4 ms | 6.4 of 26.6 ms |
+  | GPU idle in gaps of 0.1 ms or more | 825 ms, 719 gaps | 864 ms, 341 gaps | 837 ms, 431 gaps |
+
+  - **Every gap of 0.1 ms or more is between two submits**, none inside a command list. In all but 11 of the 1491, the
+    GPU went idle while the next submit was still being recorded, and started it 0.04 to 0.09 ms (median) after its last
+    call. The GPU waits for the replay to record the next list, not for a fence, and no recorded list is held back.
+  - **In those gaps** the submitting thread ran our replay, or the D3D12 runtime and Intel's driver under it: 45 to 74 %
+    of the game's main thread's samples, 88 to 94 % of the presentation thread's. The rest of the main thread's (22 to
+    49 %) were the game's own code, before it submits.
+  - **A frame's shape** (at the save): its first lists were recorded 5 to 9 ms before the GPU ran them; at its end come
+    small lists, 0.3 to 1.3 ms of recording each, and the GPU idles 0.3 to 1.2 ms before each.
+  - **By call** (time where items overlap split between them): ExecuteIndirect (the game's indirect draws and the mesh
+    fallback's dispatches) 28 to 36 % of the GPU's busy time, Dispatch 29 to 31 %, ResourceBarrier 13 to 14 % (1250 to
+    2580 barriers a frame), DrawIndexedInstanced 12 to 16 %, CopyBufferRegion 3 to 4 % (450 to 920 a frame).
+- **Its limits:**
+  - **It costs** 10 to 15 % of the frame rate, and it slows the recording itself (each call is an ETW event): the idle it
+    shows is 6.4 to 11.5 ms a frame where `RX_D3D12_GPU_TIMES` gives 2.6 to 4.8 (§2.1). Where the GPU idles is right;
+    how long is not.
+  - **No passes.** Our markers are BeginEvent with metadata 0 (§5.2): a timing capture keeps them as calls without their
+    text (its manifest: "0 GPU event definitions"), so its times are by call, not by pass. It names events written in
+    WinPixEventRuntime's format.
+  - **Modules, not functions:** `longshot_d3d12.dll` has no PDB, so its stacks stop at the module. The host's sampler names
+    our functions (§2.1).
 
 ### 5.2 GPU captures
 
@@ -309,12 +354,15 @@ The Vulkan back end draws the game right: the same spot under both shows where t
 ## 9. What no tool shows yet
 
 What cannot be seen today, whether it would change what gets done, and the cheapest way to see it, the ones that matter
-most first. On the walk route the GPU is busy 81 to 87 % of each frame (§2.1): the frames are lost on the GPU's side.
+most first. On the walk route the GPU is busy 81 to 87 % of each frame (§2.1): those frames are lost on the GPU's side.
+In Castle Town's market it is busy half of each frame, and the replay's CPU holds the frame (§2.1).
+
+The GPU's timeline, first in this list until 2026-11-18, is seen now: a PIX timing capture (§5.1) shows the GPU idle
+between two submits, the next one still being recorded.
 
 | Not seen | Would it matter? | The cheapest way to see it |
 |---|---|---|
-| The time of each draw and dispatch in the game. Passes are timed; RenderDoc's times are the replay's, over 13 times the game's. | Yes: the GPU's 19 to 27 ms a frame are in 550 to 1050 passes, and which programs cost them is not known. | Timestamps around each draw of the draw log's frame: `RX_D3D12_GPU_TIMES`' queries, at a finer grain. Not built, about an hour. |
-| The GPU's timeline: when each list runs, the gaps between them, what the GPU waits for. `RX_D3D12_GPU_TIMES` gives the sum: the GPU does not run for 2.6 to 4.8 ms of each frame (4.4 of 23.4 ms at 42.7 fps), for no known reason. | Yes: 4.4 ms is the difference between 43 and 53 fps after the save. It says whether the gaps come from the replay, the waits for the game's signals or the present. | One elevated PIX timing capture at the save (§5.1). Unelevated: `RX_D3D12_GPU_TIMES` logging each list's start and end on the GPU's clock beside its submit on the CPU's (`GetClockCalibration`). Not built, about an hour. |
+| The time of each program's draws and dispatches in the game. Passes are timed; a PIX timing capture times each call but names none (§5.1); RenderDoc's times are the replay's, over 13 times the game's. | Yes, where the GPU holds the frame: the GPU's 19 to 27 ms a frame on the route are in 550 to 1050 passes, and which programs cost them is not known. | Timestamps around each draw of the draw log's frame: `RX_D3D12_GPU_TIMES`' queries, at a finer grain. Not built, about an hour. Or the markers in WinPixEventRuntime's format, which a timing capture names: not built. |
 | Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | Fix the 1358s and validate the loading again. A newer debug layer (the Agility SDK's) might reach play: not tried. |
 | Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Fix the 1358s (reads the replay need not repeat), then capture and compare again (§6.3). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
 | Why a program is slow on the B580: occupancy, stalls, caches, bandwidth. | Not until the costly draws are known. | Intel's counters (PIX's Intel plugin, or Intel GPA, not installed). RenderDoc has none on Intel. |

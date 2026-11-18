@@ -49,3 +49,13 @@ and run it in mode `gpu`.
 writes what the capture kept and what RenderDoc can do with it; `rdc_compare.py` compares the targets it saves from the
 replay with the game's own dump of the same frame. The procedure, and what they showed:
 [docs/d3d12-tools.md](../../../docs/d3d12-tools.md) §6. What they read and write is made from the game: it stays on this PC.
+
+## PIX timing captures of the game
+
+`pix_timing.ps1` takes timing captures of the running game with PIX's `pixtool`, elevated (a timing capture needs the
+kernel's trace; the person's UAC prompt), while the game runs unelevated through the queue: it waits for a file the walk
+driver touches, then attaches to the newest run's process for a few seconds. `pix_read.py <capture> <folder>` reads one
+through PIX's `PixTimingCapturesMcp.exe` and prints how busy the GPU is, its idle time a frame, the gaps and what the
+submitting threads did during them, and the GPU's time by D3D12 call. The procedure, and what they showed:
+[docs/d3d12-tools.md](../../../docs/d3d12-tools.md) §5.1. The captures and the folders made from them are made from the
+game: they stay on this PC, and go once read.
