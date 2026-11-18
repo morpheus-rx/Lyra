@@ -811,6 +811,7 @@ struct Tables {
 /// A constant buffer of the stage, copied into the upload ring: c0 / c2 the driver's banks, c1 the program's own constants, c3..
 /// its uniform buffers. false: the ring has no room (va 0: nothing bound there, a null view)
 void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap);   // (RX_D3D12_WATCH_WRITES, below)
+extern bool watch_writes_here;   // (the watched draw: its uniform buffers copied for it, each)
 
 // doc: docs/d3d12.md#41-what-a-draw-copies
 /// How many bytes of constant buffer `index` the stage reads: the IR's count, and a global fallback's descriptor words, which
@@ -911,6 +912,115 @@ bool driver_bank(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRT
     return true;
 }
 
+// doc: docs/d3d12.md#41-what-a-draw-copies
+/// (replay_mu) The open list's copies of the game's uniform buffers, by address and size (the Vulkan back end's ub_snap_slot,
+/// RX_VK_UB_SNAP_DEDUP): a draw that binds a range a draw of the same list copied is given that copy, while no CPU write was
+/// collected over it since (storage_written_since), no write of the op stream fell on it since (a uniform update, a buffer
+/// copy or clear: cbuf_stream_write), no buffer copy, clear or event word of an earlier submit landed on it since (the
+/// retirer makes those once the GPU passed the work before them, while later lists are recorded: cbuf_retired_note), and, in
+/// a virtual pool, no page of it was mapped elsewhere since. By size as well as address: an address is bound with different
+/// sizes (each stage's used size of it). The ring's room goes back with its list, so a copy is given within its list only
+/// (flushes). In Castle Town's market 91 % of the uniform buffers' bytes were copied again in the same list
+/// (RX_D3D12_COPY_CENSUS). RX_D3D12_CBUF_DEDUP=0: a copy for every draw, as before; 2 (a test): a copy for every draw all the
+/// same, each compared with the list's first copy of its range, the differences counted in the log
+struct CbufCopy {
+    uint64_t addr = 0, n = 0, list = ~0ull;
+    size_t writes = 0;            // (the open list's stream writes when made or last checked: the ones after are looked at)
+    uint32_t gen = 0, vmap = 0;   // (memory_generation and vmap_generation when made or last checked)
+    uint64_t retired = 0;         // (retired_seq when made or last checked)
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    std::vector<uint8_t> bytes;   // (RX_D3D12_CBUF_DEDUP=2: the first copy's contents)
+};
+constexpr size_t kCbufCopies = 4096;          // (a list in the market binds a few thousand distinct ranges at most)
+constexpr uint64_t kVirtualPools = 1ull << 40;   // (NVN's virtual pools, host/nvn_native.c VBASE: their pages move)
+std::vector<CbufCopy> cbuf_copies;
+std::vector<std::pair<uint64_t, uint64_t>> cbuf_writes;   // (the op stream's writes in the open list, lo and hi)
+uint64_t cbuf_writes_list = ~0ull;
+int64_t st_cbuf_asked = 0, st_cbuf_given = 0, st_cbuf_differ = 0, st_cbuf_saved = 0;   // (rings_line's window)
+int64_t st_cbuf_retired = 0;   // (copies not given again for a write the retirer made over them: rings_line's window)
+
+// (any thread) The retirer's writes to guest memory, the last kRetiredWrites of them, numbered from 1 (retired_seq: the last)
+struct RetiredWrite {
+    uint64_t seq = 0, lo = 0, hi = 0;
+};
+constexpr uint64_t kRetiredWrites = 256;
+std::mutex retired_mu;
+RetiredWrite retired_writes[kRetiredWrites];
+std::atomic<uint64_t> retired_seq{0};
+
+/// (the retirer, once it made the write: d3d_replay.cpp apply) A buffer copy, clear or event word written to guest memory
+/// once the GPU passed the work before it: the open lists' copies made before it over its bytes are not given again
+void cbuf_retired_note(uint64_t dst, uint64_t n) {
+    if (!n) return;
+    std::lock_guard<std::mutex> g(retired_mu);
+    const uint64_t s = retired_seq.load(std::memory_order_relaxed) + 1;
+    retired_writes[s % kRetiredWrites] = {s, dst, dst + n};
+    retired_seq.store(s, std::memory_order_release);
+}
+
+int cbuf_dedup_mode() {
+    static const int mode = [] {
+        const char* e = getenv("RX_D3D12_CBUF_DEDUP");
+        return e && *e ? std::clamp(atoi(e), 0, 2) : 1;
+    }();
+    return mode;
+}
+
+/// The op stream's writes to guest memory in the open list
+std::vector<std::pair<uint64_t, uint64_t>>& cbuf_writes_now() {
+    if (cbuf_writes_list != flushes) cbuf_writes_list = flushes, cbuf_writes.clear();
+    return cbuf_writes;
+}
+
+/// A write of the op stream to guest memory (homes_stream_write): the copies made before it over its bytes are not given again
+void cbuf_stream_write(uint64_t dst, uint64_t n) {
+    if (n) cbuf_writes_now().push_back({dst, dst + n});
+}
+
+/// Whether the open list's copy still holds what its range holds now
+bool cbuf_copy_stands(CbufCopy& e) {
+    if (e.addr >= kVirtualPools && vmap_generation() != e.vmap) return false;
+    if (const uint32_t g = memory_generation(); g != e.gen) {
+        if (storage_written_since(e.addr, e.n, e.gen)) return false;
+        e.gen = g;
+    }
+    const auto& w = cbuf_writes_now();
+    if (w.size() - e.writes > 64) return false;   // (many since: copied again rather than looked through)
+    for (size_t i = e.writes; i < w.size(); i++)
+        if (w[i].first < e.addr + e.n && e.addr < w[i].second) return false;
+    e.writes = w.size();
+    if (const uint64_t r = retired_seq.load(std::memory_order_acquire); r != e.retired) {
+        if (r - e.retired > kRetiredWrites) return false;   // (more than the ring keeps)
+        std::lock_guard<std::mutex> g(retired_mu);
+        for (uint64_t s = e.retired + 1; s <= r; s++) {
+            const RetiredWrite& x = retired_writes[s % kRetiredWrites];
+            if (x.seq != s || (x.lo < e.addr + e.n && e.addr < x.hi)) {   // (written over meanwhile, or over the range)
+                st_cbuf_retired++;
+                return false;
+            }
+        }
+        e.retired = r;
+    }
+    return true;
+}
+
+/// The slot of (addr, n): *hit when it holds the open list's copy of the range and that copy stands; else the slot to fill
+/// (null: 16 probes found neither the range nor a slot of another list)
+CbufCopy* cbuf_copy_slot(uint64_t addr, uint64_t n, bool* hit) {
+    *hit = false;
+    if (cbuf_copies.empty()) cbuf_copies.resize(kCbufCopies);
+    uint64_t h = (addr ^ n * 0x9E3779B97F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 31;
+    for (size_t i = 0; i < 16; i++) {
+        CbufCopy& e = cbuf_copies[(h + i) & (kCbufCopies - 1)];
+        if (e.list != flushes) return &e;
+        if (e.addr != addr || e.n != n) continue;
+        *hit = cbuf_copy_stands(e);
+        return &e;
+    }
+    return nullptr;
+}
+
 bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS* va, uint32_t* size) {
     *va = 0, *size = 0;
     if (index == 0 || index == 2) return driver_bank(s, st, index, va, size);
@@ -930,18 +1040,57 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
         const uint64_t bound = u.size ? std::min<uint64_t>(u.size, 65536) : 65536;
         const uint32_t used = whole ? 0 : cbuf_used(st, index);
         const uint64_t n = used ? std::min<uint64_t>(std::max<uint32_t>(used, 16), bound) : bound;
-        uint8_t* p = upload_take((n + 255) & ~255ull, 256, va);
-        if (!p) return false;
-        ub_read(u.addr, p, n);
-        *size = (uint32_t)n;
-        copy_census_add(kCopyCbufs, u.addr, n);
-        watch_cbuf(index, u.addr, n, p);
+        static const int dedup = cbuf_dedup_mode();   // (the open list's copy of the range: cbuf_copy_slot)
+        bool hit = false;
+        CbufCopy* e = dedup && !watch_writes_here ? cbuf_copy_slot(u.addr, n, &hit) : nullptr;
+        st_cbuf_asked++;
+        if (hit && dedup == 1) {
+            st_cbuf_given++, st_cbuf_saved += (int64_t)n;
+            *va = e->va, *size = (uint32_t)n;
+        } else {
+            uint8_t* p = upload_take((n + 255) & ~255ull, 256, va);
+            if (!p) return false;
+            const uint64_t retired = retired_seq.load(std::memory_order_acquire);   // (before the read: one landing during it counts)
+            if (dedup == 2) {   // (read into cached memory, then copied: the ring is write-combined)
+                thread_local std::vector<uint8_t> now;
+                now.resize(n);
+                ub_read(u.addr, now.data(), n);
+                std::memcpy(p, now.data(), n);
+                if (hit) {
+                    st_cbuf_given++;
+                    if (e->bytes.size() != n || std::memcmp(e->bytes.data(), now.data(), n)) {
+                        static int told;
+                        if (st_cbuf_differ++, told++ < 8) {
+                            size_t first = n, differ = 0;   // (where, and how many of its bytes)
+                            for (size_t i = 0; i < n && i < e->bytes.size(); i++)
+                                if (e->bytes[i] != now[i]) first = std::min(first, i), differ++;
+                            logf("d3d12: uniform copies (check): %#llx+%#llx differs from the list's first copy of it: %zu bytes "
+                                 "from +%#zx", (unsigned long long)u.addr, (unsigned long long)n, differ, first);
+                        }
+                    }
+                } else if (e) {
+                    e->bytes.assign(now.begin(), now.end());
+                }
+            } else {
+                ub_read(u.addr, p, n);
+            }
+            *size = (uint32_t)n;
+            copy_census_add(kCopyCbufs, u.addr, n);
+            watch_cbuf(index, u.addr, n, p);
+            if (e && !hit) {
+                e->addr = u.addr, e->n = n, e->list = flushes, e->va = *va, e->gen = memory_generation();
+                e->vmap = u.addr >= kVirtualPools ? vmap_generation() : 0;
+                e->writes = cbuf_writes_now().size();
+                e->retired = retired;
+            }
+        }
         if (dlog) {
             float f[8]{};
             ub_read(u.addr, f, std::min<uint64_t>(sizeof f, n));
             char b[200];
-            snprintf(b, sizeof b, " s%d c%u %#llx+%#llx (%g %g %g %g %g %g %g %g);", st.nvn_stage, index, (unsigned long long)u.addr,
-                     (unsigned long long)u.size, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            snprintf(b, sizeof b, " s%d c%u %#llx+%#llx%s (%g %g %g %g %g %g %g %g);", st.nvn_stage, index, (unsigned long long)u.addr,
+                     (unsigned long long)u.size, hit && dedup == 1 ? " the list's copy" : "", f[0], f[1], f[2], f[3], f[4], f[5],
+                     f[6], f[7]);
             *dlog += b;
         }
         return true;
@@ -3028,6 +3177,15 @@ std::string rings_line() {
              "after their own views took a pool another way)",
              (long long)st_geo_in_place, (long long)(st_geo_copied), (long long)st_geo_given_up);
     st_geo_in_place = st_geo_copied = st_geo_given_up = 0;
+    if (st_cbuf_asked && cbuf_dedup_mode() == 1)
+        logf("d3d12: the last window's uniform buffers: %lld of %lld given the list's earlier copy of their range, %.1f MB not "
+             "copied; %lld copies not given again after a write the GPU's progress made over them", (long long)st_cbuf_given,
+             (long long)st_cbuf_asked, (double)st_cbuf_saved / 1048576.0, (long long)st_cbuf_retired);
+    else if (st_cbuf_asked && cbuf_dedup_mode() == 2)
+        logf("d3d12: the last window's uniform buffers (RX_D3D12_CBUF_DEDUP=2): %lld of %lld compared with the list's first copy "
+             "of their range, %lld differed; %lld copies not compared after a write the GPU's progress made over them",
+             (long long)st_cbuf_given, (long long)st_cbuf_asked, (long long)st_cbuf_differ, (long long)st_cbuf_retired);
+    st_cbuf_asked = st_cbuf_given = st_cbuf_differ = st_cbuf_saved = st_cbuf_retired = 0;
     return s;
 }
 
@@ -3133,7 +3291,10 @@ void homes_collected(uint32_t before) {
     }
 }
 
+void cbuf_retired_write(uint64_t dst, uint64_t n) { cbuf_retired_note(dst, n); }
+
 void homes_stream_write(uint64_t dst, uint64_t n, const char* what) {
+    cbuf_stream_write(dst, n);   // (the uniform buffers' copies made before it, over its bytes, are not given again)
     if (n && traced(dst, dst + n))
         home_trace("the op stream: %s %#llx+%#llx", what, (unsigned long long)dst, (unsigned long long)n);
     if (!home_check_on() || !n || homes.m.empty()) return;

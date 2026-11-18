@@ -420,7 +420,10 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         }
         break;
     case NOP_REPORT_COUNTER:
-        if (const auto* c = payload<nvn_p_counter>(h)) report(*c);
+        if (const auto* c = payload<nvn_p_counter>(h)) {
+            homes_stream_write(c->addr, 16, "a counter's report");
+            report(*c);
+        }
         break;
     case NOP_COPY_B2B:
         if (const auto* c = payload<nvn_p_copy_bb>(h); c && c->size) {
@@ -792,6 +795,10 @@ void apply(const Retire& r) {
         case Deferred::copy: copy_memory(d.dst, d.src, d.size); break;
         case Deferred::fill: fill_memory(d.dst, d.size, d.value); break;
         }
+        // (the draws recorded meanwhile read guest memory as it is: their lists' uniform copies over these bytes are made
+        // again. Not a uniform update's: its overlay showed them its bytes since its op, until this write put them there)
+        if (d.kind != Deferred::write)
+            cbuf_retired_write(d.dst, d.kind == Deferred::write32 || d.kind == Deferred::add32 ? 4 : d.size);
     }
 }
 

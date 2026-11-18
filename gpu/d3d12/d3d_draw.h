@@ -44,6 +44,9 @@ void draws_frame_end();   // (at each present: the bounce's homes age)
 /// (replay_mu; RX_D3D12_HOME_CHECK) the op stream writes [dst, dst + n) from the CPU (a clear, a copy, a uniform update): logged
 /// when it is over a home
 void homes_stream_write(uint64_t dst, uint64_t n, const char* what);
+/// (any thread: the retirer, once it wrote) a buffer copy, a clear or an event word written to guest memory [dst, dst + n) once
+/// the GPU passed the work before it: the open list's uniform copies over it are not given again
+void cbuf_retired_write(uint64_t dst, uint64_t n);
 /// (replay_mu; RX_D3D12_HOME_TRACE=size:<hex>) a queue's event traced (a stop at a wait, going on)
 void homes_note(const char* what);
 /// The present the draw log's frame follows; -1 while there is none
