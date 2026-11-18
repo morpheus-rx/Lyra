@@ -458,7 +458,7 @@ void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amoun
 /// (replay_mu) d3d_draw.cpp's storage buffers in place since the last call, into kWorkInplace (work_report, before its line)
 void inplace_flush();
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU
-/// to free some and the sends of the open list to free some; the sampler heap's resets
+/// to free some and the sends of the open list to free some; the sampler heaps taken in turn
 std::string rings_line();
 /// (replay_mu, after each op) The open list goes to the GPU once it holds RX_D3D12_SEND_EVERY (128) draws and dispatches, so
 /// the GPU runs a long submit's work while the rest of it is recorded. Sent only at each submit's end, the GPU waited for the

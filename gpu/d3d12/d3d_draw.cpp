@@ -52,6 +52,7 @@ constexpr uint32_t kRuntimeWords = 12;            // (dxil_spirv_vertex_runtime_
 constexpr uint64_t kUploadBytes = 256ull << 20;   // the upload ring
 constexpr uint32_t kViews = 500000;               // shader-visible CBV / SRV / UAV descriptors
 constexpr uint32_t kSamplers = 2048;              // (the most a shader-visible sampler heap holds)
+constexpr uint32_t kSamplerHeaps = 4;             // (sampler heaps the tables go round: sampler_table)
 constexpr uint64_t kMaxCopy = 64ull << 20;        // (a vertex or index buffer's copy, at most)
 constexpr uint64_t kStorageBytes = 64ull << 20;   // the storage ring: storage buffers' snapshots, in the GPU upload heap
 constexpr uint64_t kStorageCap = 1ull << 20;      // (a storage buffer's snapshot, at most)
@@ -166,7 +167,8 @@ int blocks_number = 0;
 uint8_t* storage_cpu = nullptr;
 uint8_t* upload_cpu = nullptr;
 D3D12_GPU_VIRTUAL_ADDRESS upload_va = 0;
-Ref<ID3D12DescriptorHeap> view_heap, samp_heap;
+Ref<ID3D12DescriptorHeap> view_heap, samp_heaps[kSamplerHeaps];
+ID3D12DescriptorHeap* samp_heap = nullptr;   // (the sampler heap in use: samp_cpu and samp_gpu are its start)
 UINT view_step = 0, samp_step = 0;
 D3D12_CPU_DESCRIPTOR_HANDLE view_cpu{}, samp_cpu{};
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{}, samp_gpu{};
@@ -183,6 +185,13 @@ int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
+
+/// Heap k of the samplers' takes the new tables (samp_cpu), and the lists bind it from the next one on (set_heaps)
+void sampler_heap_use(uint32_t k) {
+    samp_heap = samp_heaps[k].get();
+    samp_cpu = cpu_start(samp_heap);
+    samp_gpu = gpu_start(samp_heap);
+}
 
 // Buffers whose state the command lists change: the pools opened in place (storage buffers, indirect arguments) and the indirect
 // arguments' copies. A buffer's state decays to COMMON when the command list it was used in has run, and its first use in the
@@ -452,15 +461,16 @@ bool setup() {
     name_object(view_heap.get(), "the shaders' views");
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
     hd.NumDescriptors = kSamplers;
-    if (!device_ok(dev.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(samp_heap.put())), "CreateDescriptorHeap (samplers)"))
-        return false;
-    name_object(samp_heap.get(), "the shaders' samplers");
+    for (uint32_t k = 0; k < kSamplerHeaps; k++) {
+        if (!device_ok(dev.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(samp_heaps[k].put())), "CreateDescriptorHeap (samplers)"))
+            return false;
+        name_object(samp_heaps[k].get(), "the shaders' samplers (heap %u)", (unsigned)k);
+    }
     view_step = dev.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     samp_step = dev.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     view_cpu = cpu_start(view_heap.get());
     view_gpu = gpu_start(view_heap.get());
-    samp_cpu = cpu_start(samp_heap.get());
-    samp_gpu = gpu_start(samp_heap.get());
+    sampler_heap_use(0);
     views.size = kViews - kReservedViews;
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
@@ -579,8 +589,9 @@ bool setup() {
     dev.dev->CreateRenderTargetView(nullptr, &nd, null_rtv);
     given_up = false;
     ready = true;
-    logf("d3d12: draws: a %llu MB upload ring, %u views, %u samplers; storage buffers: %s", (unsigned long long)(kUploadBytes >> 20),
-         kViews, kSamplers, storage.size ? "a 64 MB ring in the GPU upload heap" : "none");
+    logf("d3d12: draws: a %llu MB upload ring, %u views, %u heaps of %u samplers; storage buffers: %s",
+         (unsigned long long)(kUploadBytes >> 20), kViews, kSamplerHeaps, kSamplers,
+         storage.size ? "a 64 MB ring in the GPU upload heap" : "none");
     logf("d3d12: draws: the views' heap at GPU handle %#llx (%u bytes a view), the samplers' at %#llx (%u), the upload ring at GPU "
          "address %#llx", (unsigned long long)view_gpu.ptr, view_step, (unsigned long long)samp_gpu.ptr, samp_step,
          (unsigned long long)upload_va);
@@ -590,10 +601,13 @@ bool setup() {
 // ---------------------------------------------------------------- samplers
 
 struct SamplerTables {
-    std::unordered_map<uint64_t, uint32_t> at;   // (the samplers' contents -> the table's first slot)
+    std::unordered_map<uint64_t, uint32_t> at;   // (the samplers' contents -> the table's first slot, in the heap in use)
     uint32_t next = 0;
-    uint64_t resets = 0;
-    int64_t wait_ns = 0;   // (the resets' waits for an idle GPU, all told)
+    uint32_t heap = 0;                      // (the heap in use)
+    uint64_t left_at[kSamplerHeaps] = {};   // (each heap's last list: the GPU may read its tables until it is past that)
+    uint64_t resets = 0;                    // (the heaps taken in turn: the tables taken before are in the one left)
+    uint64_t waits = 0;                     // (rings_line's window: the heaps taken once the GPU was past their last list)
+    int64_t wait_ns = 0;                    // (and those waits, all told)
 } samplers;
 
 /// (rings_line) The samplers made and their border colours: each distinct one, and those of samplers that sample the border (an
@@ -646,8 +660,9 @@ void border_fix(D3D12_SAMPLER_DESC& d, int mode) {
     std::memcpy(c, fixed[best], sizeof fixed[best]);
 }
 
-/// A table of n samplers: its first slot, the same table for the same samplers. A full heap is used again from its start
-/// once the GPU is idle (resets moves: the tables taken before are gone)
+/// A table of n samplers: its first slot in the heap in use, the same table for the same samplers. A full heap goes to the GPU
+/// with the open list, and the next one takes the tables (resets moves: the tables taken before are in the heap left, which
+/// the lists after do not bind)
 uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
     const D3D12_SAMPLER_DESC* game = d;
     std::vector<D3D12_SAMPLER_DESC> own;
@@ -665,12 +680,22 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
         if (borders.all.size() < 1000000) borders.all.insert(c);
         if (samples_border(game[k]) && borders.sampled.size() < 1000000) borders.sampled.insert(c);
     }
+    // (full: the heaps go round. The heap left is read by the lists sent up to now, the open one last; the next is written
+    // from its start once the GPU is past the last list that read it, three heaps ago, and the tables are made again in it as
+    // they come. Used again from its start once the GPU was idle, the one heap stalled the replay and left the GPU idle: in
+    // Castle Town's market, walking, 8 to 11 times a second, up to 265 ms of 5 s)
     if (samplers.next + n > kSamplers) {
-        const int64_t t0 = work_clock();
-        gpu_wait(cmd_flush());
-        const int64_t ns = work_clock() - t0;
-        work_add(kWorkRingWait, ns);
-        samplers.wait_ns += ns;
+        samplers.left_at[samplers.heap] = cmd_flush();
+        samplers.heap = (samplers.heap + 1) % kSamplerHeaps;
+        sampler_heap_use(samplers.heap);
+        if (const uint64_t v = samplers.left_at[samplers.heap]; dev.fence && dev.fence->GetCompletedValue() < v) {
+            const int64_t t0 = work_clock();
+            gpu_wait(v);
+            const int64_t ns = work_clock() - t0;
+            work_add(kWorkRingWait, ns);
+            samplers.wait_ns += ns;
+            samplers.waits++;
+        }
         samplers.at.clear();
         samplers.next = 0;
         samplers.resets++;
@@ -2136,8 +2161,8 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     return true;
 }
 
-/// One stage's descriptors written: false when a ring has no room. samplers_reset: the sampler heap went round (the tables
-/// taken before it are gone: the caller takes them again)
+/// One stage's descriptors written: false when a ring has no room. When the sampler heap in use was full (samplers.resets
+/// moved), the tables taken before are in the heap left: the caller takes them again
 bool stage_tables(const State& s, const Stage& st, Tables* t) {
     const Shader::Info& info = st.info;
     for (int c = 0; c < kClasses; c++) t->n[c] = st.count[c];
@@ -2339,7 +2364,7 @@ void set_tables(ID3D12GraphicsCommandList* l, bool compute, const Program& p, co
 
 void set_heaps(ID3D12GraphicsCommandList* l) {
     if (heaps_set_at == flushes) return;
-    ID3D12DescriptorHeap* heaps[2] = {view_heap.get(), samp_heap.get()};
+    ID3D12DescriptorHeap* heaps[2] = {view_heap.get(), samp_heap};
     l->SetDescriptorHeaps(2, heaps);
     heaps_set_at = flushes;
 }
@@ -3162,7 +3187,8 @@ std::string rings_line() {
              (long long)(st_banks_kept), (long long)st_banks_same);
     s += b;
     st_banks_made = st_banks_kept = st_banks_same = 0;
-    snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
+    snprintf(b, sizeof b, " sampler heaps taken %lld (%llu waits %.0f ms)", (long long)st_sampler_resets.exchange(0),
+             (unsigned long long)samplers.waits, (double)samplers.wait_ns / 1e6);
     s += b;
     if (st_mesh_native || st_mesh_fallback) {
         snprintf(b, sizeof b, "; mesh draws %lld native, %lld by the fallback", (long long)st_mesh_native.exchange(0),
@@ -3173,7 +3199,7 @@ std::string rings_line() {
              "border)", (unsigned long long)borders.made, (unsigned long long)borders.tables, borders.distinct.size(),
              borders.all.size(), borders.sampled.size());
     s += b;
-    samplers.wait_ns = 0;
+    samplers.waits = 0, samplers.wait_ns = 0;
     if (copy_census_on()) logf("d3d12: the last window's copies (census):%s", copy_census_line().c_str());
     if (st_geo_in_place || st_geo_given_up)   // (its own line: the replay's is cut at about a kilobyte)
         logf("d3d12: the last window's draws: %lld read their indices and vertices in place, %lld copied them (%lld of those "
@@ -3522,12 +3548,13 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         char m[96];
         snprintf(m, sizeof m, "draw: program %llu, key %016llx, %d %s x%d", (unsigned long long)s.prog.serial,
                  (unsigned long long)p->key, a.count, a.indexed ? "indices" : "vertices", a.instances);
-        if (dlog)   // (the view ring's slots its stages' tables took, and the sampler heap's)
+        if (dlog)   // (the view ring's slots its stages' tables took, and the sampler heap's in use)
             for (size_t k = 0; k < p->stages.size() && k < 2; k++) {
                 char b[160];
-                snprintf(b, sizeof b, " stage %d tables: views %llu+%u/%u/%u of %llu, samplers %u+%u;", p->stages[k].nvn_stage,
-                         (unsigned long long)tables[k].first, tables[k].n[kCbv], tables[k].n[kSrv], tables[k].n[kUav],
-                         (unsigned long long)views.size, tables[k].samplers, tables[k].n[kSampler]);
+                snprintf(b, sizeof b, " stage %d tables: views %llu+%u/%u/%u of %llu, samplers %u+%u of heap %u;",
+                         p->stages[k].nvn_stage, (unsigned long long)tables[k].first, tables[k].n[kCbv], tables[k].n[kSrv],
+                         tables[k].n[kUav], (unsigned long long)views.size, tables[k].samplers, tables[k].n[kSampler],
+                         (unsigned)samplers.heap);
                 *dlog += b;
             }
         std::string detail;   // (and its targets, viewport and streams, which draw() logs of a logged draw in its own words)
@@ -5100,7 +5127,11 @@ void draw_spans(std::vector<VaSpan>& out) {
         if (r) out.push_back({r->GetGPUVirtualAddress(), r->GetGPUVirtualAddress() + desc_of(r).Width, what});
     // (and the shader-visible heaps, by their GPU handles: an address on drivers whose handles are one)
     if (view_gpu.ptr) out.push_back({view_gpu.ptr, view_gpu.ptr + (uint64_t)kViews * view_step, "the shaders' views (its heap)"});
-    if (samp_gpu.ptr) out.push_back({samp_gpu.ptr, samp_gpu.ptr + (uint64_t)kSamplers * samp_step, "the shaders' samplers (its heap)"});
+    for (const auto& h : samp_heaps)
+        if (h) {
+            const uint64_t at = gpu_start(h.get()).ptr;
+            out.push_back({at, at + (uint64_t)kSamplers * samp_step, "the shaders' samplers (a heap of them)"});
+        }
 }
 
 }  // namespace d3d

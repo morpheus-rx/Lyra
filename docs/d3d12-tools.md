@@ -52,10 +52,11 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   start the log says what the program cache holds (`the program cache: ... programs kept`), or why it is off.
 - **The rings** (at the end of that line): what the upload, view, storage and bounce rings handed out in those 5 s, what
   the bounce copied into VRAM and back to the pools (`copied in`, `back`), the homes it keeps (`homes`: how many, and
-  their MB), the waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heap's
-  resets. A ring that waits makes the replay and the GPU run in turn. Then the samplers made since the start, the
-  tables they were made in and how many of them were distinct (`samplers made`), and their border colours. The host
-  cuts a log line at 1 KB: the line goes on in pieces, each `d3d12:   ...`.
+  their MB), the waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heaps
+  taken in turn, with the waits for the GPU to be past one (`sampler heaps taken`). A ring that waits makes the replay
+  and the GPU run in turn. Then the samplers made since the start, the tables they were made in and how many of them
+  were distinct (`samplers made`), and their border colours. The host cuts a log line at 1 KB: the line goes on in
+  pieces, each `d3d12:   ...`.
 - **Every present:** the host's `HOS_PRESENT_TRACE=<csv>` (any back end, [cpu-profile.md](cpu-profile.md)) writes a line
   a present of the game's: its frame, the interval since the one before (`interval_ns`, the frame's time) and when the
   renderer began and ended it, on the host's clock. The fps every 5 s hides a slow frame; this does not. On the route,
