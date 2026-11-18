@@ -56,6 +56,8 @@ struct EmitContext : Sirit::Module {
     std::array<Id, 2> mesh_outputs_marker{};
     bool mesh_zero_outputs_marker{};
     std::array<Id, 4> mesh_tasks_marker{};
+    u32 cf_depth{};         // (the syntax list's nesting, and whether a return was emitted inside it: the case keeps the
+    bool cf_early_exit{};   // second, for the D3D12 back end's warp in the workgroup, emit_spirv_warp.cpp)
 };
 static void unreachable_case(EmitContext& ctx) {
 @@CASE@@
