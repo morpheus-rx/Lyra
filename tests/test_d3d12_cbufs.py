@@ -148,6 +148,8 @@ void ub_read(uint64_t gpu, void* out, size_t n) {
     std::memcpy(out, memory.data() + (gpu - kGuest), n);
 }
 void watch_cbuf(uint32_t, uint64_t, uint64_t, const uint8_t*) {}
+enum CopyKind { kCopyVertices, kCopyIndices, kCopyCbufs, kCopyKinds };   // (RX_D3D12_COPY_CENSUS's count: off here)
+void copy_census_add(int, uint64_t, uint64_t) {}
 std::string* dlog = nullptr;
 
 %(cbuf_used)s

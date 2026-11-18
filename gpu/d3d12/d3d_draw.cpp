@@ -821,6 +821,44 @@ uint32_t cbuf_used(const Stage& st, uint32_t index) {
     return used;
 }
 
+// (RX_D3D12_COPY_CENSUS=1, a diagnosis) What the draws copy into the upload ring, by kind, and how much of it the same open list,
+// or the same frame, copied before (the same bytes from the same address); and the draws whose vertex streams and index buffer
+// all lie in pools opened in place, and of those, the ones whose pools no view or copy of the open list took another way: what
+// binding them in place, as the Vulkan back end does, could save, and how often a pool would change its state for it. Logged
+// with the replay's line
+enum CopyKind { kCopyVertices, kCopyIndices, kCopyCbufs, kCopyKinds };
+struct CopyCensus {
+    int64_t n[kCopyKinds]{}, bytes[kCopyKinds]{}, list_n[kCopyKinds]{}, list_bytes[kCopyKinds]{}, frame_n[kCopyKinds]{},
+        frame_bytes[kCopyKinds]{};
+    int64_t draws = 0, in_place = 0, in_place_clean = 0;
+    std::unordered_set<uint64_t> list_seen, frame_seen;
+    uint64_t list = ~0ull, frame = ~0ull;
+} copy_census;   // (replay_mu)
+
+bool copy_census_on() {
+    static const bool on = [] {
+        const bool v = env_on("RX_D3D12_COPY_CENSUS");
+        if (v) logf("d3d12: RX_D3D12_COPY_CENSUS: the replay's line counts the draws' copies and the ones made again");
+        return v;
+    }();
+    return on;
+}
+
+uint64_t home_frame;   // (the presents so far: a home's age, and the census's frames)
+
+/// A copy of `bytes` from guest address `addr` into the upload ring, counted (and whether the open list or the frame made it
+/// already)
+void copy_census_add(int kind, uint64_t addr, uint64_t bytes) {
+    if (!copy_census_on() || !bytes) return;
+    CopyCensus& c = copy_census;
+    if (c.list != flushes) c.list = flushes, c.list_seen.clear();
+    if (c.frame != home_frame) c.frame = home_frame, c.frame_seen.clear();
+    const uint64_t key = (addr * 0x9E3779B97F4A7C15ull) ^ (bytes + ((uint64_t)kind << 60));
+    c.n[kind]++, c.bytes[kind] += (int64_t)bytes;
+    if (!c.list_seen.insert(key).second) c.list_n[kind]++, c.list_bytes[kind] += (int64_t)bytes;
+    if (!c.frame_seen.insert(key).second) c.frame_n[kind]++, c.frame_bytes[kind] += (int64_t)bytes;
+}
+
 /// (replay_mu) The last of each driver bank and stage the open list holds: its place in the upload ring and its bytes. A bank
 /// of the same bindings takes that place again: a graphics stage's c2 is made from its textures, samplers and images and its
 /// c0 from its storage buffers, so they stand while those do (State tex_gen, ssbo_gen); compute's, task's and mesh's while
@@ -893,6 +931,7 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
         if (!p) return false;
         ub_read(u.addr, p, n);
         *size = (uint32_t)n;
+        copy_census_add(kCopyCbufs, u.addr, n);
         watch_cbuf(index, u.addr, n, p);
         if (dlog) {
             float f[8]{};
@@ -1109,7 +1148,6 @@ struct HomeSet {
 };
 
 HomeSet homes;      // (replay_mu)
-uint64_t home_frame;   // (the presents so far: a home's age)
 
 /// RX_D3D12_BOUNCE_HOMES=<MB>: the homes' VRAM (256; 0: none)
 uint64_t homes_bytes() {
@@ -2370,6 +2408,83 @@ bool read_indices(const State& s, const DrawArgs& a, std::vector<uint32_t>& out,
     return true;
 }
 
+/// The largest and least of n indices of type T at b, a restart value not counted: read_indices' answer for the same indices (0
+/// and 0 when there is no other; and as there, a 32-bit 0xFFFFFFFF is no least). One pass with no branch, which the compiler
+/// turns into vector instructions
+template <class T>
+void index_bounds(const uint8_t* b, size_t n, uint32_t restart, uint32_t* largest, uint32_t* least) {
+    constexpr T kAll = (T)~T(0);
+    const bool skips = restart <= (uint32_t)kAll;   // (a 16-bit index is never a restart value past 0xFFFF)
+    const T r = (T)restart;
+    T hi = 0, lo = kAll, seen = 0;
+    for (size_t i = 0; i < n; i++) {
+        T x;
+        std::memcpy(&x, b + i * sizeof(T), sizeof x);
+        const bool cut = skips && x == r;
+        hi = std::max<T>(hi, cut ? T(0) : x);
+        lo = std::min<T>(lo, cut ? kAll : x);
+        seen |= cut ? T(0) : T(1);
+    }
+    *largest = hi;
+    *least = sizeof(T) == 4 ? (lo == kAll ? 0u : (uint32_t)lo) : (seen ? (uint32_t)lo : 0u);
+}
+
+// doc: docs/d3d12.md#41-what-a-draw-copies
+/// A draw's 16- or 32-bit indices as the game's buffer has them, read as read_indices reads them (the stream's uniform updates
+/// over them) into the thread's buffer, and their largest and least (index_bounds). read_indices widens each into a vector of
+/// 32-bit ones and upload_indices narrows them again: in the market read_indices was a tenth of the replay's time on the CPU. false:
+/// read_indices' way (8-bit indices, none, more than kMaxCopy). RX_D3D12_NO_INDEX_SCAN=1: read_indices' way for every draw
+bool scan_indices(const State& s, const DrawArgs& a, const uint8_t** p, uint32_t* largest, uint32_t* least) {
+    static const bool off = [] {
+        const bool v = env_on("RX_D3D12_NO_INDEX_SCAN");
+        if (v) logf("d3d12: RX_D3D12_NO_INDEX_SCAN: each draw's indices are widened to 32 bits and narrowed again, as before");
+        return v;
+    }();
+    const uint32_t unit = a.itype == 1 ? 2 : a.itype == 2 ? 4 : 0;
+    if (off || !unit || !a.ibuf || a.count <= 0 || (uint64_t)a.count * unit > kMaxCopy) return false;
+    thread_local std::vector<uint8_t> raw;   // (kept: grown, never shrunk, so a draw allocates nothing)
+    const size_t bytes = (size_t)a.count * unit;
+    if (raw.size() < bytes) raw.resize(bytes);
+    ub_read(a.ibuf, raw.data(), bytes);
+    const uint32_t restart = s.restart ? s.restart_index : ~0u;
+    if (unit == 2) index_bounds<uint16_t>(raw.data(), (size_t)a.count, restart, largest, least);
+    else index_bounds<uint32_t>(raw.data(), (size_t)a.count, restart, largest, least);
+    *p = raw.data();
+    return true;
+}
+
+/// n indices of type T from in to out, the restart value D3D12's 0xFFFF or 0xFFFFFFFF (upload_indices' rule)
+template <class T>
+void recut(const uint8_t* in, uint8_t* out, uint64_t n, uint32_t restart) {
+    const T r = (T)restart;
+    for (uint64_t i = 0; i < n; i++) {
+        T x;
+        std::memcpy(&x, in + i * sizeof(T), sizeof x);
+        x = x == r ? (T)~T(0) : x;
+        std::memcpy(out + i * sizeof(T), &x, sizeof x);
+    }
+}
+
+/// scan_indices' indices in the upload ring as upload_indices writes read_indices' ones: 16-bit for the game's 16-bit indices,
+/// 32-bit for its 32-bit ones, and its restart value D3D12's 0xFFFF or 0xFFFFFFFF there
+bool upload_scanned(const uint8_t* p, uint32_t unit, uint64_t n, uint32_t restart, D3D12_INDEX_BUFFER_VIEW* ibv) {
+    const uint64_t bytes = n * unit;
+    uint8_t* q = upload_take(bytes, 256, &ibv->BufferLocation);
+    if (!q) return false;
+    if (unit == 4 ? restart == ~0u : restart >= 0xFFFFu) {   // (no index is changed: no 16-bit one can be a restart past 0xFFFF)
+        std::memcpy(q, p, bytes);
+    } else {   // (made in cached memory, then copied: the ring is write-combined)
+        thread_local std::vector<uint8_t> v;
+        if (v.size() < bytes) v.resize(bytes);
+        if (unit == 4) recut<uint32_t>(p, v.data(), n, restart);
+        else recut<uint16_t>(p, v.data(), n, restart);
+        std::memcpy(q, v.data(), bytes);
+    }
+    ibv->SizeInBytes = (UINT)bytes;
+    ibv->Format = unit == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    return true;
+}
+
 /// The triangles (or lines) a primitive D3D12 has none of is drawn as, as indices into the draw's vertices: quads and polygons
 /// and fans as triangle lists, line loops as strips closed
 void convert(int prim, const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
@@ -2477,6 +2592,69 @@ bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_
         }
     }
     return true;
+}
+
+/// (RX_D3D12_COPY_CENSUS) A drawn draw's copies of its indices and vertex streams, counted; whether they all lie in pools opened
+/// in place (an index buffer of 16- or 32-bit indices not made here, each stream as far as its bound size reaches); and whether
+/// the open list's views and copies left those pools in no state of theirs (none to change for them)
+void copy_census_draw(const State& s, const DrawArgs& a, uint32_t streams, bool converted, int64_t first_vertex,
+                      int64_t last_vertex) {
+    CopyCensus& c = copy_census;
+    c.draws++;
+    bool in_place = true, clean = true;
+    const auto check = [&](uint64_t addr, uint64_t bytes) {
+        uint64_t off = 0, avail = 0;
+        ID3D12Resource* r = addr ? inplace_buffer(addr, &off, &avail) : nullptr;
+        if (!r || avail < bytes) {
+            in_place = false;
+            return;
+        }
+        const auto it = buffer_uses.find(r);
+        if (it != buffer_uses.end() && it->second.list == flushes && it->second.state != D3D12_RESOURCE_STATE_COMMON) clean = false;
+    };
+    if (a.indexed) {
+        const uint32_t unit = a.itype == 0 ? 1 : a.itype == 1 ? 2 : 4;
+        copy_census_add(kCopyIndices, a.ibuf, (uint64_t)a.count * unit);
+        if (converted || unit == 1) in_place = false;
+        else check(a.ibuf, (uint64_t)a.count * unit);
+    }
+    for (int j = 0; j < 16; j++) {
+        if (!(streams >> j & 1)) continue;
+        const NVNbufferRange& b = s.vbuf[j];
+        const nvn_vs_st& vs = s.vstream[j];
+        uint32_t reach = 16;   // (as upload_vertices)
+        for (int i = 0; i < s.nvattr && i < 16; i++) {
+            nvn_va_st at;
+            std::memcpy(&at, &s.vattr[i], sizeof at);
+            if ((int)at.stream == j) reach = std::max<uint32_t>(reach, at.offset + 16);
+        }
+        const StreamCopy sc = stream_copy(vs.stride, vs.divisor, reach, first_vertex, last_vertex, a.base_instance, a.instances, b.size);
+        if (!b.address || !sc.bytes) continue;
+        copy_census_add(kCopyVertices, b.address + sc.from, sc.bytes);
+        check(b.address, b.size ? b.size : sc.from + sc.bytes);
+    }
+    if (in_place) c.in_place++;
+    if (in_place && clean) c.in_place_clean++;
+}
+
+/// (rings_line) the census's window
+std::string copy_census_line() {
+    CopyCensus& c = copy_census;
+    std::string s;
+    const char* names[kCopyKinds] = {"vertex streams", "indices", "uniform buffers"};
+    char b[260];
+    for (int k = 0; k < kCopyKinds; k++) {
+        snprintf(b, sizeof b, " %s %lld %.1f MB (again in the list %lld %.1f MB, in the frame %lld %.1f MB),", names[k],
+                 (long long)c.n[k], c.bytes[k] / 1048576.0, (long long)c.list_n[k], c.list_bytes[k] / 1048576.0,
+                 (long long)c.frame_n[k], c.frame_bytes[k] / 1048576.0);
+        s += b;
+        c.n[k] = c.bytes[k] = c.list_n[k] = c.list_bytes[k] = c.frame_n[k] = c.frame_bytes[k] = 0;
+    }
+    snprintf(b, sizeof b, " draws %lld, all in pools opened in place %lld, those pools in no state of the list's %lld",
+             (long long)c.draws, (long long)c.in_place, (long long)c.in_place_clean);
+    s += b;
+    c.draws = c.in_place = c.in_place_clean = 0;
+    return s;
 }
 
 // ---------------------------------------------------------------- targets
@@ -2770,6 +2948,7 @@ std::string rings_line() {
              (unsigned long long)borders.made, borders.all.size(), borders.sampled.size());
     s += b;
     samplers.wait_ns = 0;
+    if (copy_census_on()) logf("d3d12: the last window's copies (census):%s", copy_census_line().c_str());
     return s;
 }
 
@@ -2983,7 +3162,9 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     // what it takes from the rings: indices, vertices, descriptors
     std::vector<uint32_t> indices, made;
     uint32_t largest = 0, least = 0;
-    if (a.indexed && !read_indices(s, a, indices, &largest, &least)) return left(st_other, "its indices");
+    const uint8_t* scanned = nullptr;   // (scan_indices': the game's indices as its buffer has them)
+    if (a.indexed && !converted) scan_indices(s, a, &scanned, &largest, &least);
+    if (a.indexed && !scanned && !read_indices(s, a, indices, &largest, &least)) return left(st_other, "its indices");
     if (converted) {
         if (!a.indexed) {   // (the draw's vertices, from its first: BaseVertexLocation puts it back)
             indices.resize((size_t)a.count);
@@ -2994,6 +3175,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         if (made.empty()) return left(st_other, "no indices made");
     }
     const std::vector<uint32_t>& draw_indices = converted ? made : indices;
+    const uint64_t index_count = scanned ? (uint64_t)a.count : (uint64_t)draw_indices.size();
     const int64_t base = a.indexed ? a.base_vertex : a.first;   // (BaseVertexLocation, and the runtime data's first vertex)
     const int64_t last_vertex = indexed ? base + (int64_t)largest : (int64_t)a.first + a.count - 1;
     // (the streams per vertex are copied from the first vertex the draw reads, and the draw's base moves back by as much: the
@@ -3013,10 +3195,13 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
     const bool taken = take_all(
         [&] {
-            if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
+            if (indexed && !(scanned ? upload_scanned(scanned, wide ? 4 : 2, index_count, restart, &ibv)
+                                     : upload_indices(draw_indices, wide, restart, &ibv)))
+                return false;
             return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
         },
         global ? 2 : 1);
+    if (taken && copy_census_on()) copy_census_draw(s, a, il.streams, converted, first_vertex, last_vertex);
     const bool depth_read = draw_depth && draw_depth_sampled;
     draw_depth = nullptr;
     if (!taken) return left(st_other, "the rings (indices, vertices, views)");
@@ -3091,7 +3276,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             snprintf(b, sizeof b, " drawn %ux%u; viewport %g,%g %gx%g; scissor %d,%d %dx%d;", tg.width, tg.height, vp[0].TopLeftX,
                      vp[0].TopLeftY, vp[0].Width, vp[0].Height, s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
             detail += b;
-            snprintf(b, sizeof b, " indices %zu (%u bytes, %s); vertices %lld..%lld, base vertex %lld (D3D's %lld);", draw_indices.size(),
+            snprintf(b, sizeof b, " indices %zu (%u bytes, %s); vertices %lld..%lld, base vertex %lld (D3D's %lld);", (size_t)index_count,
                      ibv.SizeInBytes, wide ? "32-bit" : "16-bit", (long long)first_vertex, (long long)last_vertex, (long long)base,
                      (long long)(base - first_vertex));
             detail += b;
@@ -3108,7 +3293,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     if (count_blocks && !blocks_copied) blocks_copy(l, 0);
     if (indexed) {
         l->IASetIndexBuffer(&ibv);
-        l->DrawIndexedInstanced((UINT)draw_indices.size(), (UINT)a.instances, 0, (INT)(base - first_vertex), (UINT)a.base_instance);
+        l->DrawIndexedInstanced((UINT)index_count, (UINT)a.instances, 0, (INT)(base - first_vertex), (UINT)a.base_instance);
     } else {
         l->DrawInstanced((UINT)a.count, (UINT)a.instances, (UINT)(a.first - first_vertex), (UINT)a.base_instance);
     }
