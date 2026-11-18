@@ -361,6 +361,7 @@ void work_ran(int64_t ns) {
 /// The window's line once it is 5 s old: when it had new programs or pipelines, or a second of replay
 void work_report() {
     const int64_t now = work_clock();
+    inplace_flush();
     std::lock_guard<std::mutex> g(work_mu);
     if (!work.start) work.start = now;
     if (now - work.start < 5'000'000'000) return;
@@ -917,6 +918,12 @@ void work_add(Work kind, int64_t ns, int64_t amount) {
     std::lock_guard<std::mutex> g(work_mu);
     work.ns[kind] += ns, work.n[kind]++, work.amount[kind] += amount;
     work.longest[kind] = std::max(work.longest[kind], ns);
+}
+
+void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount) {
+    std::lock_guard<std::mutex> g(work_mu);
+    work.ns[kind] += ns, work.n[kind] += n, work.amount[kind] += amount;
+    work.longest[kind] = std::max(work.longest[kind], longest);
 }
 
 uint64_t fence_now() { return pushed.load(); }

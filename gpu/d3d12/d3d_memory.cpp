@@ -22,15 +22,16 @@ struct Pool {
 };
 std::shared_mutex pools_mu;
 std::vector<Pool> pools;           // sorted by lo
-uint32_t pools_gen = 0;
-bool pools_read = false;
+// (what host/nvdrv.c's maps generation was when the table was read, 0: never: written under pools_mu, read without it)
+std::atomic<uint32_t> pools_gen{0};
 
 /// The table again when host/nvdrv.c's changed (pools_mu not held)
 void pools_refresh() {
     const uint32_t g = host->maps_generation();
+    if (g && g == pools_gen.load(std::memory_order_acquire)) return;
     {
         std::shared_lock lk(pools_mu);
-        if (pools_read && g == pools_gen) return;
+        if (g && g == pools_gen.load(std::memory_order_relaxed)) return;
     }
     std::vector<std::array<uint64_t, 2>> list(8192);
     int n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size());
@@ -45,8 +46,7 @@ void pools_refresh() {
     std::sort(next.begin(), next.end(), [](const Pool& a, const Pool& b) { return a.lo < b.lo; });
     std::unique_lock lk(pools_mu);
     pools.swap(next);
-    pools_gen = g;
-    pools_read = true;
+    pools_gen.store(g, std::memory_order_release);
 }
 
 const Pool* pool_of(uint64_t gpu) {   // (pools_mu held)
@@ -240,6 +240,7 @@ struct Opened {
 std::shared_mutex opened_mu;                       // (inplace_covers asks on the game's threads)
 std::map<uint64_t, Opened*> opened;                // (opened_mu) by the pool's start: the newest
 std::vector<std::unique_ptr<Opened>> opened_all;   // (opened_mu) every one, the replaced ones too
+std::atomic<uint64_t> opened_gen{1};               // (bumped with each entry of opened: inplace_buffer's last pool)
 std::map<uint64_t, uint64_t> open_refused;         // (replay_mu) pool start -> its end, when it did not open
 Ref<ID3D12Device13> dev13;
 bool dev13_tried = false;
@@ -385,6 +386,7 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
     std::unique_lock lk(opened_mu);
     Opened* raw = o.get();
     opened[lo] = raw;
+    opened_gen.fetch_add(1, std::memory_order_release);
     opened_all.push_back(std::move(o));
     return raw;
 }
@@ -394,6 +396,22 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
 ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) {
     static const bool off = env_on("RX_D3D12_NO_INPLACE");
     if (off || gpu >= kVirtualBase || dev.lost) return nullptr;
+    // (the thread's last pool, while the host's maps and the opened pools stay as they were: a view in it takes no lock. Three
+    // shared locks a view were 3 % of the replay thread's time in Zora's River; RX_D3D12_LOCKED_LOOKUPS=1: each takes them)
+    struct Last {
+        uint32_t maps = 0;
+        uint64_t opened = 0, lo = 0, hi = 0;
+        Opened* o = nullptr;
+    };
+    thread_local Last last;
+    const uint32_t maps = host->maps_generation();
+    if (last.o && maps && maps == last.maps && opened_gen.load(std::memory_order_acquire) == last.opened && gpu >= last.lo &&
+        gpu < last.hi && !lookups_locked()) {
+        *offset = gpu - last.o->lo;
+        *avail = last.o->hi - gpu;
+        return last.o->buf.get();
+    }
+    const uint64_t opened_then = opened_gen.load(std::memory_order_acquire);
     pools_refresh();
     uint64_t lo, hi;
     {
@@ -411,6 +429,7 @@ ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) 
         if (const auto it = open_refused.find(lo); it != open_refused.end() && it->second == hi) return nullptr;
         if (!(o = open_pool(lo, hi))) return nullptr;
     }
+    last = {maps, opened_then, lo, hi, o};   // (a pool opened just now moved opened_gen past it: the next view looks again)
     *offset = gpu - o->lo;
     *avail = o->hi - gpu;
     return o->buf.get();

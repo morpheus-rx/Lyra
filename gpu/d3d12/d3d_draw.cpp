@@ -1631,6 +1631,18 @@ void live_source(uint64_t addr, uint64_t n, ID3D12Resource** src, uint64_t* off)
     if (const LiveRange* r = live.holding(addr, addr + n)) *src = copy_buf(*r), *off = r->at + (addr - r->lo);
 }
 
+/// The views made in place since work_report's last line, added to kWorkInplace in one go there (inplace_flush): a work_add a
+/// view took work_mu 150 000 times a second in Zora's River. One view in 16 is timed, its time counted for 16 (two clock reads
+/// a view were a tenth of the views' time)
+struct {
+    int64_t n = 0, ns = 0, longest = 0, bytes = 0;
+} inplace_tally;   // (replay_mu)
+bool inplace_timed() { return (inplace_tally.n & 15) == 0; }
+void inplace_count(int64_t ns, int64_t bytes) {   // (ns < 0: not timed)
+    inplace_tally.n++, inplace_tally.bytes += bytes;
+    if (ns >= 0) inplace_tally.ns += 16 * ns, inplace_tally.longest = std::max(inplace_tally.longest, ns);
+}
+
 /// A storage buffer's raw UAV at `at` (element k of descriptor d): of the guest memory its address and size in the stage's banks
 /// name, from its 16-byte aligned base as the translated shader addresses it (HostTranslateInfo::min_ssbo_alignment). In place
 /// when its pool is opened so (inplace_buffer): what the shader stores reaches guest memory, later passes and the CPU (through
@@ -1646,7 +1658,8 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     const uint64_t base = addr & ~15ull;
     uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);   // (in place: inplace_words)
     {
-        const int64_t t0 = work_clock();
+        const bool timed = inplace_timed();
+        const int64_t t0 = timed ? work_clock() : 0;
         uint64_t offset = 0, avail = 0;
         if (ID3D12Resource* in = inplace_buffer(base, &offset, &avail)) {
             const uint64_t words = inplace_words(size + (addr - base), avail), end = base + words * 4;
@@ -1725,7 +1738,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
             // (the pool too when bounced: the stage's other views of it)
             if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            work_add(kWorkInplace, work_clock() - t0, (int64_t)words * 4);
+            inplace_count(timed ? work_clock() - t0 : -1, (int64_t)words * 4);
             if (dlog) {
                 char b[140];
                 snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx%s in place%s%s;", d.cbuf_index, off, (unsigned long long)addr,
@@ -2538,6 +2551,12 @@ Pipe* read_only_depth_pipe(const Program& p, const Fixed& fx, const InputLayout&
 }
 
 }  // namespace
+
+void inplace_flush() {
+    if (!inplace_tally.n) return;
+    work_add_n(kWorkInplace, inplace_tally.n, inplace_tally.ns, inplace_tally.longest, inplace_tally.bytes);
+    inplace_tally = {};
+}
 
 std::string rings_line() {
     std::string s = "; rings:";

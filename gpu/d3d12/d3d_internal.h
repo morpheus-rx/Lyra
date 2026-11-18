@@ -330,6 +330,7 @@ void register_texture(int id, const nvn_tex* t, const nvn_view* v);
 void register_sampler(int id, const nvn_samp_par* p);
 bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view);
 bool sampler_of(int id, nvn_samp_par* p);
+bool lookups_locked();   // (RX_D3D12_LOCKED_LOOKUPS=1: texture_of, sampler_of and inplace_buffer take their locks each time)
 uint64_t registrations_generation();   // changes whenever a texture id may resolve to another texture
 uint64_t sampler_generation();         // changes whenever a sampler id may resolve to other parameters
 /// The bound compute program's storage buffer table in c0 (its offset; count and where its c0 layout ends)
@@ -439,6 +440,9 @@ enum Work {
 };
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
+void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount);   // (n of them at once)
+/// (replay_mu) d3d_draw.cpp's storage buffers in place since the last call, into kWorkInplace (work_report, before its line)
+void inplace_flush();
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU
 /// to free some and the sends of the open list to free some; the sampler heap's resets
 std::string rings_line();

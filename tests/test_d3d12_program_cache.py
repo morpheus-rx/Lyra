@@ -56,6 +56,7 @@ NOT_TRANSLATION = {
     "RX_D3D12_MESA": "the Mesa DLL it names: its version and the DLL's size and time are in the stamp",
     "RX_D3D12_BLOCKS_NAN": "it patches only while RX_D3D12_BLOCKS is set, which turns the cache off",
     "RX_D3D12_NO_PROGRAM_CACHE": "the cache's own switch",
+    "RX_D3D12_LOCKED_LOOKUPS": "it takes the registrations' lock for each lookup: the answers are the same",
 }
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",

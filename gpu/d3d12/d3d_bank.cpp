@@ -26,6 +26,11 @@ std::vector<TexReg> tex_regs;
 std::vector<SampReg> samp_regs;
 std::atomic<uint64_t> reg_gen{1};    // (bumped by every texture registration: what a handle resolves to may have changed)
 std::atomic<uint64_t> samp_gen{1};   // (bumped when a sampler registration's contents change)
+// (and a version an id, bumped (reg_mu) by each registration of it: a thread's copies of what ids resolve to are checked against
+// theirs, so a lookup takes no lock while its id stays as it was; gpu/vk/vk_bank.cpp's slot_versions)
+constexpr int kTexIds = 1 << 20, kSampIds = 1 << 12;
+std::unique_ptr<std::atomic<uint32_t>[]> tex_versions{new std::atomic<uint32_t>[kTexIds]()};
+std::unique_ptr<std::atomic<uint32_t>[]> samp_versions{new std::atomic<uint32_t>[kSampIds]()};
 
 // NVN2 compute's c0: the workgroup counts at 0, its push constants (+0xa9: their size in words, the area rounded to 16 bytes),
 // then the uniform buffer table, the storage buffer table, texture handles and image handles, as many slots of each as the
@@ -45,10 +50,18 @@ CsLayout cs_layout_of(const uint8_t* c) {   // (c: the control section from +0x5
     return l;
 }
 CsLayout cs_layout(const State& s) {
+    // (a thread's last program's: a compute bank asks for each of its words, and the lock for each was 1 % of the replay's time)
+    thread_local uint64_t last_serial = 0;
+    thread_local CsLayout last;
+    thread_local bool have_last = false;
+    if (have_last && last_serial == s.prog.serial) return last;
     static std::mutex mu;
     static std::unordered_map<uint64_t, CsLayout> by_serial;
     std::lock_guard<std::mutex> lk(mu);
-    if (auto it = by_serial.find(s.prog.serial); it != by_serial.end()) return it->second;
+    if (auto it = by_serial.find(s.prog.serial); it != by_serial.end()) {
+        last_serial = s.prog.serial, last = it->second, have_last = true;
+        return it->second;
+    }
     CsLayout l;
     for (uint32_t i = 0; i < s.prog.nstage && i < 6; i++) {
         uint8_t c[0x60];
@@ -63,6 +76,7 @@ CsLayout cs_layout(const State& s) {
     }
     if (by_serial.size() > 4096) by_serial.clear();
     by_serial[s.prog.serial] = l;
+    last_serial = s.prog.serial, last = l, have_last = true;
     return l;
 }
 
@@ -149,7 +163,7 @@ const void* descriptor_ok(const void* p, size_t n) {
 }
 
 void register_texture(int id, const nvn_tex* t, const nvn_view* v) {
-    if (id < 0 || id >= (1 << 20) || !(t = (const nvn_tex*)descriptor_ok(t, sizeof(nvn_tex)))) return;
+    if (id < 0 || id >= kTexIds || !(t = (const nvn_tex*)descriptor_ok(t, sizeof(nvn_tex)))) return;
     v = (const nvn_view*)descriptor_ok(v, sizeof(nvn_view));   // (a bad view only loses the view)
     std::lock_guard<std::mutex> lk(reg_mu);
     if ((size_t)id >= tex_regs.size()) tex_regs.resize((size_t)id + 1024);
@@ -158,28 +172,70 @@ void register_texture(int id, const nvn_tex* t, const nvn_view* v) {
     r.has_view = v != nullptr;
     r.v = v ? *v : nvn_view{};
     r.ok = true;
+    tex_versions[id].fetch_add(1, std::memory_order_release);
     reg_gen++;
 }
 void register_sampler(int id, const nvn_samp_par* p) {
-    if (id < 0 || id >= (1 << 12) || !(p = (const nvn_samp_par*)descriptor_ok(p, sizeof(nvn_samp_par)))) return;
+    if (id < 0 || id >= kSampIds || !(p = (const nvn_samp_par*)descriptor_ok(p, sizeof(nvn_samp_par)))) return;
     std::lock_guard<std::mutex> lk(reg_mu);
     if ((size_t)id >= samp_regs.size()) samp_regs.resize((size_t)id + 256);
     const bool same = samp_regs[id].ok && !std::memcmp(&samp_regs[id].p, p, sizeof *p);
     samp_regs[id].p = *p;
     samp_regs[id].ok = true;
-    if (!same) samp_gen++;
+    if (!same) samp_versions[id].fetch_add(1, std::memory_order_release), samp_gen++;
 }
+
+bool lookups_locked() {
+    static const bool on = [] {
+        const bool v = env_on("RX_D3D12_LOCKED_LOOKUPS");
+        if (v) logf("d3d12: RX_D3D12_LOCKED_LOOKUPS: each texture, sampler and pool lookup takes its lock");
+        return v;
+    }();
+    return on;
+}
+
+// doc: docs/d3d12.md#42-what-a-draw-looks-up
+/// A texture id's registration: a thread's copy of it while the id's version stays (a draw looks up each texture it binds, and
+/// reg_mu taken for each was about 6 % of the replay thread's time in Zora's River). A miss takes the lock and copies the
+/// registration with the version it had then. RX_D3D12_LOCKED_LOOKUPS=1: each lookup under the lock, as before
 bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view) {
-    std::lock_guard<std::mutex> lk(reg_mu);
-    if (id < 0 || (size_t)id >= tex_regs.size() || !tex_regs[id].ok) return false;
-    const TexReg& r = tex_regs[id];
-    *t = r.t, *v = r.v, *has_view = r.has_view;
+    if (id < 0 || id >= kTexIds) return false;
+    struct Seen {
+        int id = -1;
+        uint32_t version = 0;
+        TexReg r;
+    };
+    constexpr int kSeen = 4096;   // (direct-mapped by id)
+    thread_local std::unique_ptr<Seen[]> seen;
+    if (!seen) seen.reset(new Seen[kSeen]);
+    Seen& e = seen[id & (kSeen - 1)];
+    if (e.id != id || e.version != tex_versions[id].load(std::memory_order_acquire) || lookups_locked()) {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        e.id = id;
+        e.version = tex_versions[id].load(std::memory_order_relaxed);   // (with the copy: a registration bumps it under reg_mu)
+        e.r = (size_t)id < tex_regs.size() ? tex_regs[id] : TexReg{};
+    }
+    if (!e.r.ok) return false;
+    *t = e.r.t, *v = e.r.v, *has_view = e.r.has_view;
     return true;
 }
+/// A sampler id's registration: the same, a thread's copy of every id's (an id never registered is version 0, no sampler)
 bool sampler_of(int id, nvn_samp_par* p) {
-    std::lock_guard<std::mutex> lk(reg_mu);
-    if (id < 0 || (size_t)id >= samp_regs.size() || !samp_regs[id].ok) return false;
-    *p = samp_regs[id].p;
+    if (id < 0 || id >= kSampIds) return false;
+    struct Seen {
+        uint32_t version = 0;
+        SampReg r;
+    };
+    thread_local std::unique_ptr<Seen[]> seen;
+    if (!seen) seen.reset(new Seen[kSampIds]);
+    Seen& e = seen[id];
+    if (e.version != samp_versions[id].load(std::memory_order_acquire) || lookups_locked()) {
+        std::lock_guard<std::mutex> lk(reg_mu);
+        e.version = samp_versions[id].load(std::memory_order_relaxed);
+        e.r = (size_t)id < samp_regs.size() ? samp_regs[id] : SampReg{};
+    }
+    if (!e.r.ok) return false;
+    *p = e.r.p;
     return true;
 }
 uint64_t registrations_generation() { return reg_gen.load(); }
