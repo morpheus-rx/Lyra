@@ -186,6 +186,9 @@ void diag_list_named(ID3D12GraphicsCommandList* l, const char* name);   // (cmd)
 void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`
 /// (replay_mu, after each present) the frame ended: the GPU times read and reported, the draw log's frame's captures begun or ended
 void diag_present(int64_t number, int64_t logged);
+/// (d3d_memory.cpp open_pool) RenderDoc is in the process: the pools opened in place stay mapped, so that its capture takes what
+/// the game's CPU writes into them during the frame (docs/d3d12-tools.md section 6)
+bool diag_maps_pools();
 
 // Render target and depth views, in CPU-only descriptor heaps
 struct ViewHeap {

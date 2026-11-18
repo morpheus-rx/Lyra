@@ -369,6 +369,17 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
                                                       IID_PPV_ARGS(o->buf.put()))))
             why = "no buffer could be placed in it";
     }
+    // (RenderDoc in the process: the buffer stays mapped. Its capture takes what the CPU writes into mapped memory at each submit,
+    // and a heap opened in place is not mapped otherwise: a capture at the save took none of the game's writes into its pools,
+    // mapped 79. Its replay still draws some targets otherwise than the game did: docs/d3d12-tools.md section 6.2)
+    if (!why && diag_maps_pools()) {
+        void* mapped = nullptr;
+        const D3D12_RANGE none{0, 0};
+        static bool map_told;
+        if (FAILED(hr = o->buf->Map(0, &none, &mapped)) && !map_told)
+            map_told = true, logf("d3d12: pool %#llx could not be mapped (%#lx): a RenderDoc capture misses the game's writes into it",
+                                  (unsigned long long)lo, (unsigned long)hr);
+    }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     static int told;
     if (why) {

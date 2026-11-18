@@ -2,7 +2,8 @@
 
 What finds what the Direct3D 12 back end ([d3d12.md](d3d12.md)) draws wrong, and where its time goes: the diagnostics
 built into it, Windows' debug layer, DRED, PIX, RenderDoc and the shader tools. For each: what it needs, how to turn it on,
-what it showed on the B580 (driver 32.0.101.9175, Windows build 29704) and where it falls short.
+what it showed on the B580 (driver 32.0.101.9175, Windows build 29704) and where it falls short. §9 lists what none of them
+shows yet, and whether it would matter.
 
 - **Every tool is optional.** `longshot_d3d12.dll` loads one only when its switch asks for it, logs a missing one and goes
   on. None ships with the game.
@@ -11,18 +12,21 @@ what it showed on the B580 (driver 32.0.101.9175, Windows build 29704) and where
 - **Game runs go through the job queue** ([Sharing a PC](development.md#sharing-a-pc-the-job-queue)), `--mode timing` for
   numbers. The switches are the game's environment variables (`scripts/longshot_ctl.py launch --env NAME=VALUE`); each
   has its row in `gpu/vk/switches.def`.
+- **Checked on 2026-11-18** at the save of the walk route (Kokiri Forest to Zora's River), unless a line says otherwise.
 
 ## 1. Which tool answers what
 
 | Question | Start with |
 |---|---|
 | Is a call to D3D12 wrong? | The debug layer, `RX_D3D12_DEBUG=1` (§3). |
-| Why was the device removed? | DRED's lines in the log (on by default), `RX_D3D12_MARKERS=1` for the pass (§4). |
-| Where does the GPU's time go? | `RX_D3D12_GPU_TIMES` (§2.1). |
-| Where does the CPU's time go? | The replay's line, every 5 s (§2.1). |
+| Does a shader reach a view it should not, or read a resource in the wrong state? | GPU-based validation (§3.1): the menu and the save's loading, not yet a frame of play. |
+| Why was the device removed, and by which draw? | DRED's lines in the log (on by default), `RX_D3D12_MARKERS=2` for the draw (§4). |
+| Where does the GPU's time go? | `RX_D3D12_GPU_TIMES`, by pass (§2.1). |
+| Where does the CPU's time go? | The replay's line, every 5 s, and CPU samples (§2.1). |
+| Are the frames even, or does one stutter? | `HOS_PRESENT_TRACE`, a line a present (§2.1). |
 | Which draw or pass draws wrong? | The draw log and `RX_D3D12_DUMP_TARGETS`, against the Vulkan back end (§2.2, §8). |
-| What does a shader do, by thread or by pixel? | `RX_D3D12_BLOCKS`, `RX_D3D12_BLOCKS_NAN`, `RX_D3D12_PROBE` (§2.3). |
-| What does a whole frame do, call by call? | A PIX capture, within its limit (§5). |
+| What does a shader do, by thread or by pixel? | RenderDoc's shader stepping and pixel history (§6); in the game, `RX_D3D12_BLOCKS`, `RX_D3D12_PROBE` (§2.3). |
+| What does a whole frame do, call by call? | A RenderDoc capture (§6). A PIX capture leaves out what the pools hold (§5). |
 
 ## 2. In the renderer
 
@@ -32,8 +36,10 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 
 - **`RX_D3D12_GPU_TIMES=<presents>`:** timestamps at each pass's edges (19.2 MHz on the B580). Every that many presents
   the log gives the GPU time a frame took in its command lists and in its passes, and the longest passes by their
-  targets. At the save: 46 ms a frame in about 240 passes. The bounce's copies ([d3d12.md](d3d12.md) §5) are passes of
-  their own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`.
+  targets. On the walk route: 19.0 ms a frame in about 550 passes at 42.7 fps after the save, 26.9 ms in about 1050
+  passes at 31.5 fps further on, 18.8 ms at 46.3 fps after that. The GPU is busy 81 to 87 % of each frame. The timers
+  cost about 2 % (43, 32.5 and 46 fps without them). The bounce's copies ([d3d12.md](d3d12.md) §5) are passes of their
+  own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`.
 - **The replay's line:** every 5 s in which the replay ran 1 s or more, or translated programs or made pipelines: the
   time it ran on the game's submitting threads, its longest run, where it went (programs translated, pipelines made,
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads and the ASTC decodes in them,
@@ -45,6 +51,10 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   the bounce copied into VRAM and back to the pools (`copied in`, `back`), the homes it keeps (`homes`: how many, and
   their MB), the waits for the GPU to free room in one and the sends of the open list it forced, and the sampler heap's
   resets. A ring that waits makes the replay and the GPU run in turn.
+- **Every present:** the host's `HOS_PRESENT_TRACE=<csv>` (any back end, [cpu-profile.md](cpu-profile.md)) writes a line
+  a present of the game's: its frame, the interval since the one before (`interval_ns`, the frame's time) and when the
+  renderer began and ended it, on the host's clock. The fps every 5 s hides a slow frame; this does not. On the route,
+  from 120 to 175 s: 2064 frames, median 27.6 ms, 99th percentile 43.0 ms, 3 over 50 ms.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([cpu-profile.md](cpu-profile.md#regenerating-it)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
@@ -93,8 +103,11 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   PowerShell: `Add-WindowsCapability -Online -Name Tools.Graphics.DirectX~~~~0.0.1.0`. About 2 minutes, one UAC prompt, no
   restart. It adds `d3d12SDKLayers.dll` to System32, matching the OS's D3D12 runtime, which this back end uses (no
   Agility SDK).
-- **Turn on:** `RX_D3D12_DEBUG=1`; `2` adds GPU-based validation. Messages go to the log as they are made, as
-  `d3d12: debug layer: <severity> <id>: <text>` (the first 1000), beside the draw log's line of the draw that made them.
+- **Turn on:** `RX_D3D12_DEBUG=1` the layer; `2` adds GPU-based validation of every command list; `3` validates the draw
+  log's frame alone (`RX_D3D12_LOG_DRAWS` or `_BUSY`), the other lists' shaders patched to track resource states only
+  (`3:none`: not patched). Neither validates a frame of play on this PC yet (§3.1). Messages go to the log as they are
+  made, as `d3d12: debug layer: <severity> <id>: <text>` (the first 1000), beside the draw log's line of the draw that
+  made them.
 - **Left out:** INFO and MESSAGE; 989 (`CheckFeatureSupport1` takes an Agility SDK version, and this back end runs on
   the OS's runtime); 820 and 821 (a clear to another value than the target's optimized one: a hint about speed, over 1000
   in two minutes).
@@ -106,7 +119,43 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   outside COMMON.
 - **After a device removal** the layer raises exception 0x87D, which the game's crash handler logs as a crash: the
   layer's errors before it say why.
-- **GPU-based validation** has not run in the game yet. Its cost, and the layer's, are not measured.
+
+### 3.1 GPU-based validation
+
+- **What only it sees.** Most views reach the shaders through the view heap by index: shader model 6.6's
+  `ResourceDescriptorHeap`, through which Mesa's DXIL follows the page table into the pools. The layer on the CPU cannot
+  see which views such a shader reaches. GPU-based validation patches the shaders: an index past the heap, a view never
+  written, and a resource read in a state or layout it is not in, each a message.
+- **Where its time goes.** The layer patches a pipeline's shaders for the mode a list validates in when a list in that
+  mode first binds the pipeline: inside `SetPipelineState`, on the replay's thread (the crash's stack below). The
+  device's `PipelineStateCreateFlags` have them made with each pipeline instead, on the worker that makes it. From the
+  save's loading on the game binds hundreds of new pipelines, and either way they wait for their patches.
+- **What each setting did** on the walk route, 2026-11-18:
+
+  | `RX_D3D12_DEBUG` | Shaders patched | The route |
+  |---|---|---|
+  | `2` | When bound (the layer's default). | The title menu at 110 to 153 fps, then 0.1 fps from the save's loading on (396 s; one replay run took 228 s). |
+  | `2` | With each pipeline (a test build). | 66 compute pipelines took 192 s to make, one 167 s: 0 fps at the loading for 150 s. |
+  | `3` | When bound. | The menu at 75 fps, then one frame in 44 s from the loading on. |
+  | `3` | The other lists' with each pipeline, the frame's when bound (the default now). | Play from about 115 s at 4 to 10 fps (43 without); at the validated frame's first `SetPipelineState` the layer crashed. The frame's made with each pipeline too: the same crash. |
+
+- **The crash:** an access violation in `D3D12SDKLayers.dll` 10.0.29704.1000, at the same place in both runs:
+  `SetPipelineState` → `GBVPatchPipelineState` → `CreatePatchedPipelineState` → `CreatePatchedShaderBytecode<CShader>`,
+  which reads through a null pointer it took from the shader, at the first pipeline the validated list binds. Under `2`
+  the menu's and the loading's pipelines were patched when bound without it. Whether something in our shaders sets it
+  off is not known.
+- **What it found:** error 1358 in the save's loading, in both `2` runs: pixel stages reading through SRVs textures in the
+  RENDER_TARGET layout, subresources 1, 6 and 7 of a 128x128x6 cube target and a 1920x1080 target. Not fixed yet
+  ([d3d12.md](d3d12.md) §11).
+- **So:** on this PC it validates the title menu and the save's loading, not a frame of play. A newer layer, the Agility
+  SDK's (which this back end would load through `ID3D12SDKConfiguration1::CreateDeviceFactory`), is not tried.
+- **Naming a crash in the layer** (or in another Windows DLL): Microsoft's public symbols name its functions.
+  1. `llvm-readobj --coff-debug-directory C:\Windows\System32\D3D12SDKLayers.dll` gives the PDB's GUID and age,
+     `llvm-objdump -p` its `ImageBase` (0x180000000).
+  2. Fetch `https://msdl.microsoft.com/download/symbols/d3d12SDKLayers.pdb/<GUID without dashes><age>/d3d12SDKLayers.pdb`.
+     The request names the DLL's build alone.
+  3. `llvm-symbolizer --obj=<the DLL> --pdb=<the PDB> -C <ImageBase + offset - 1>` for each `D3D12SDKLayers.dll+<offset>`
+     of the log's host backtrace (llvm-mingw's tools).
 
 ## 4. DRED
 
@@ -114,13 +163,35 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   with `RX_D3D12_MARKERS` the passes are breadcrumb contexts.
 - **A removed device** logs what DRED kept: each unfinished command list's operations around the one that failed, its
   pass, and the allocations at a page fault's address.
-- **Seen once:** a removal by an invalid call at the first present, where DRED had nothing (the GPU had not failed) and
-  the debug layer named the cause. A hang or a page fault has not come up, and its cost is not measured.
+- **A hang** (2026-11-18, a native mesh shader, [d3d12.md](d3d12.md) §11): DRED said the device hung, with no page fault.
+  With `RX_D3D12_MARKERS=2` (a marker before each draw and dispatch) its report named the draw: list 0, 670 of 933
+  operations done, after mark 25 of 29, `native mesh: program <n>, key <key>, indirect`. Without the markers it names
+  the operation and the pass only. What in the draw hung (which loop, which branch) no tool shows (§9).
+- **Seen too:** a removal by an invalid call at the first present, where DRED had nothing (the GPU had not failed) and
+  the debug layer named the cause. The B580 gave no page-fault address for the hang. DRED's cost is not measured.
 
 ## 5. PIX
 
 - **Install:** `winget install --id Microsoft.PIX --exact` (about 2 minutes). Version 2610.28 goes to
-  `%ProgramFiles%\Microsoft PIX\2610.28\`, with `pixtool.exe` and the GPU and timing capturers.
+  `%ProgramFiles%\Microsoft PIX\2610.28\`, with `pixtool.exe`, the GPU and timing capturers, and
+  `PixTimingCapturesMcp.exe` (an MCP server that reads timing captures, with its skill in `skills\`).
+
+### 5.1 Timing captures
+
+- **They need an elevated pixtool on this PC.** A timing capture records the kernel's trace (processes, threads,
+  context switches), and Windows refuses that session to this account although it is in *Performance Log Users*:
+  `logman start "NT Kernel Logger" -p "Windows Kernel Trace" (process,thread,cswitch) -ets -o k.etl` is denied, while a
+  session of the `Microsoft-Windows-DxgKrnl` provider starts. pixtool does not say why: unelevated,
+  `pixtool attach <pid> take-new-timing-capture <file.wpix> --duration=1000` stops at "Starting New Timing Capture" until
+  killed, `--no-cpu-samples --no-callstacks` too (three tries, on a process that draws nothing).
+- **Procedure** (not run yet: the UAC prompt is the person's): with the game at the spot, from an elevated terminal,
+  `pixtool attach <the game's pid> take-new-timing-capture <file.wpix> --duration=3000`. The game itself runs
+  unelevated; its pid is in the run's `manifest.json`. Open the file in PIX, or ask `PixTimingCapturesMcp.exe`.
+- **What it would show** that nothing here does: each command list's start and end on the GPU's queue, the gaps
+  between them, and the CPU threads around them (§9). It copies no pools: they stay opened in place.
+
+### 5.2 GPU captures
+
 - **Capture:** `RX_D3D12_PIX=<file.wpix>`, with the draw log's frame (`RX_D3D12_LOG_DRAWS` or `_BUSY`). The back end loads
   the newest PIX's GPU capturer before it makes its device and captures that frame, so its events and the log's lines are
   the same draws. `RX_D3D12_MARKERS` is on under a capturer: the events are named by pass.
@@ -133,22 +204,76 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   command. Nothing exports 3D textures: `RX_D3D12_DUMP_TARGETS` writes them.
 - **The limit:** under the capturer `OpenExistingHeapFromAddress1` fails (E_NOTIMPL), so the game's pools are copies, not
   opened in place. At the save, 45 of 52 mesh draws and 14 indirect dispatches were left out, and what shaders wrote to
-  the copies was lost. A capture is not the frame the game draws without it.
+  the copies was lost. A capture is not the frame the game draws without it: RenderDoc's is (§6).
 - **Cost:** one frame at the save: a 2.1 GB capture of about 7000 events, about 3 minutes a run.
-- **Not tried yet:** timing captures (`WinPixTimingCapturer.dll`, no pools copied), counters
-  (`save-event-list --counters=*`) and Intel's counters in PIX.
+- **Not tried:** counters (`save-event-list --counters=*`) and Intel's counters in PIX.
 
 ## 6. RenderDoc
 
 - **Install:** the portable zip of 1.47 from renderdoc.org, unpacked to `%LOCALAPPDATA%\Programs\RenderDoc\` (its folder
   `RenderDoc_1.47_64`; the newest such folder is used). It needs no administrator and registers no Vulkan layer, so the
   Vulkan back end is untouched. Its Authenticode signature checks.
+- **Its UI, once:** the first start of `qrenderdoc.exe` asks about analytics in a window, and that window holds any
+  `--python` script until it is answered. Answer it, or set `"Analytics_TotalOptOut": true` and
+  `"CheckUpdate_AllowChecks": false` in `%APPDATA%\qrenderdoc\UI.config`, so that nothing leaves the PC. It starts an adb
+  server (`plugins\android\adb.exe`) that outlives it: stop that one.
 - **Capture:** `RX_D3D12_RENDERDOC=<path template>`, with the draw log's frame. `renderdoc.dll` comes from
   `RX_D3D12_RENDERDOC_DLL`, else the installer's in Program Files, else the portable one; a game RenderDoc launched uses
   the one in it. The overlay is off; RenderDoc's API validation is on with `RX_D3D12_DEBUG`. With `RX_D3D12_PIX` set too,
   PIX captures and RenderDoc is not loaded.
-- **Not run in the game yet.** Open: whether it opens the pools in place (`OpenExistingHeapFromAddress1`) and takes the
-  heap-indexed descriptors of shader model 6.6 the back end binds with.
+
+### 6.1 What it keeps of a frame
+
+- **The pools stay opened in place.** RenderDoc 1.47 wraps `ID3D12Device13::OpenExistingHeapFromAddress1`: the capture
+  holds each pool's heap (4465 of them at the save) with its contents. One frame at the save: 3119 actions (749 draws,
+  259 dispatches, 140 indirect, 618 copies), a 6912 MB file (7374 MB with the pools mapped), 7.7 s for that frame.
+- **What the game writes into its pools during the frame.** RenderDoc takes what the CPU wrote into *mapped* memory at
+  each submit (`Coherent Mapped Memory Write` in the capture), and a heap opened in place is not mapped: the first
+  capture took the upload and storage rings' writes alone. While RenderDoc is in the process the back end now keeps each
+  pool's buffer mapped (`open_pool` in `d3d_memory.cpp`), and the capture takes the pools' writes too (79 at the save).
+- **Shader model 6.6's heap indexing:** a dispatch's storage buffers, reached by index into the view heap, are its
+  descriptors in RenderDoc (`GetDescriptorAccess`: 3 read-write buffers and 2 constant buffers for one). For the tables
+  over the whole heap its log says `Skipping large, most likely 'bindless', descriptor range`, and lists the views the
+  shaders reached instead.
+- **Works:** replay on the B580 (not degraded, 12 to 37 s to open, 6.6 GB of memory), pixel history (a pixel of the
+  frame's largest target: 2 changes, 4.3 s), stepping a pixel shader (140 steps) and a compute thread (64 steps) in the
+  DXIL Mesa makes, without debug information. Mesh and amplification shaders are not tried (native mesh shaders are off,
+  [d3d12.md](d3d12.md) §7.1).
+
+### 6.2 Whether the replay draws what the game drew
+
+- **The check:** the game's own dump of the captured frame (`RX_D3D12_DUMP_TARGETS`, as the frame left each target)
+  against each target as the replay leaves it, matched by guest address and size (§6.3).
+- **Two replays of one capture agree:** 73 and 77 of the 83 and 88 targets alike to the byte, the rest in a few texels
+  (0.004 % at most): the atomics' order.
+- **The replay and the game do not:** of 83 targets, 64 alike in the first capture and 48 in the second (pools mapped).
+  The rest are the lit and post-processed images (1920x1080, 960x540, 2560x1440: nearly every texel, by about 0.006 to
+  0.02 on a 0 to 1 scale, and the HDR image's infinities in other places), the fog's volumes (36 % of texels), one face of
+  a cube target, and in the second capture depth targets in 6 % of texels by under 0.02. Mapping the pools did not
+  change the lit images: why they differ is not known. What the game does that the replay need not repeat: textures read
+  while still in the RENDER_TARGET layout (§3.1's error 1358, undefined), and the game's CPU rewriting a pool after a
+  submit and before the GPU reads it (the replay has each pool as it was at the submit). §9 says how to tell them apart.
+- **So:** a replay is right about the calls, the state, the resources, the views a shader reaches, what a shader does
+  with its inputs, and the geometry. The values in the lit and post passes are the replay's: check them against
+  `RX_D3D12_DUMP_TARGETS` before taking them for the game's.
+- **Not for numbers.** Its GPU durations add up to 256 ms for the frame, where the game's GPU takes about 19 ms one there
+  (`RX_D3D12_GPU_TIMES`): the replay times each event alone. Its counters on the B580 are the 15 of D3D12's pipeline
+  statistics and the GPU duration; no hardware counters.
+- **It costs frames while it waits.** From 120 to 175 s of the route, after its capture: 31.8 fps and 81 frames over 50 ms
+  with RenderDoc in the process, 37.5 fps and 3 without (one run each). Measure without it.
+
+### 6.3 Procedure
+
+1. **Capture** (mode `shared`): the route with `RX_D3D12_RENDERDOC=<folder>/cap RX_D3D12_LOG_DRAWS_BUSY=1000:150
+   RX_D3D12_LOG_DRAWS_MAX=3000 RX_D3D12_DUMP_TARGETS=<folder>/dump`. The log says when the capture begins and where it
+   was written (`<folder>/cap_capture.rdc`).
+2. **Check** (mode `gpu`, 2 to 4 minutes): `RDC_CAPTURE=<folder>/cap_capture.rdc RDC_OUT=<folder>/check
+   RDC_DUMP=<folder>/dump qrenderdoc.exe --python gpu/d3d12/bench/rdc_check.py`. `report.txt` gives the actions, the
+   pools opened, the CPU writes taken (by what they wrote), and with probes on (`RDC_PROBES=0` turns them off) a draw's and
+   a dispatch's views, pixel history, a shader stepped and the counters; it saves the dump's targets from the replay.
+3. **Compare:** `python -I gpu/d3d12/bench/rdc_compare.py <folder>/check <folder>/dump`: each target alike, alike within
+   1e-3, or the share of texels and the values that differ. `--pair <check A> <check B>` compares two replays.
+4. **Delete** the capture, the dump and the check folder: they are made from the game.
 
 ## 7. Shader and system tools
 
@@ -160,9 +285,13 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   stages with variable pointers.
 - **SPIRV-Tools** (`spirv-dis`, `spirv-val`): `tests/test_d3d12_snorm_attributes.py` validates with `spirv-val` when it is
   on PATH.
-- **PresentMon 2.6.0** comes with Intel's graphics software (`%ProgramFiles%\Intel\PresentMon\`), for frame times and
-  present modes. **WPR** is built into Windows. **WPA and GPUView** (Windows ADK) are not needed next to PIX's timing
-  captures, unless the GPU's queues need kernel-level detail. None of these has been run on this back end yet.
+- **PresentMon 2.6.0** comes with Intel's graphics software
+  (`%ProgramFiles%\Intel\PresentMon\PresentMonConsoleApplication\PresentMon-2.6.0-x64.exe`), for each frame's time on
+  the display, the GPU's busy time in it and the present mode. Unelevated it starts and stops its trace and writes no CSV:
+  it saw no present, not the game's (`--process_id`, 20 s of the route) nor any other process's (6 s over all of them).
+  Elevated: not tried. Intel's PresentMon app, installed with it, reads through its own Windows service: not tried.
+- **WPR** is built into Windows; **WPA and GPUView** (Windows ADK) are not installed. Both record the same kernel trace as
+  a PIX timing capture, and need the same elevation (§5.1).
 
 ## 8. Against the Vulkan back end
 
@@ -176,3 +305,18 @@ The Vulkan back end draws the game right: the same spot under both shows where t
    wrote. Compare a target with the Vulkan step that last wrote the same address: mean, minimum and maximum. The two
    back ends can draw at different sizes, so compare statistics, not pixels.
 4. **A screenshot's mean luma** at the same spot is the first check: at the save, about 100 under Vulkan and 102 here.
+
+## 9. What no tool shows yet
+
+What cannot be seen today, whether it would change what gets done, and the cheapest way to see it, the ones that matter
+most first. On the walk route the GPU is busy 81 to 87 % of each frame (§2.1): the frames are lost on the GPU's side.
+
+| Not seen | Would it matter? | The cheapest way to see it |
+|---|---|---|
+| The time of each draw and dispatch in the game. Passes are timed; RenderDoc's times are the replay's, over 13 times the game's. | Yes: the GPU's 19 to 27 ms a frame are in 550 to 1050 passes, and which programs cost them is not known. | Timestamps around each draw of the draw log's frame: `RX_D3D12_GPU_TIMES`' queries, at a finer grain. Not built, about an hour. |
+| The GPU's timeline: when each list runs, the gaps between them, what the GPU waits for. `RX_D3D12_GPU_TIMES` gives the sum: the GPU does not run for 2.6 to 4.8 ms of each frame (4.4 of 23.4 ms at 42.7 fps), for no known reason. | Yes: 4.4 ms is the difference between 43 and 53 fps after the save. It says whether the gaps come from the replay, the waits for the game's signals or the present. | One elevated PIX timing capture at the save (§5.1). Unelevated: `RX_D3D12_GPU_TIMES` logging each list's start and end on the GPU's clock beside its submit on the CPU's (`GetClockCalibration`). Not built, about an hour. |
+| Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | Fix the 1358s and validate the loading again. A newer debug layer (the Agility SDK's) might reach play: not tried. |
+| Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Fix the 1358s (reads the replay need not repeat), then capture and compare again (§6.3). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
+| Why a program is slow on the B580: occupancy, stalls, caches, bandwidth. | Not until the costly draws are known. | Intel's counters (PIX's Intel plugin, or Intel GPA, not installed). RenderDoc has none on Intel. |
+| What in a draw hangs the GPU. DRED with markers names the draw, nothing inside it. | For native mesh shaders, off until their hang is understood ([d3d12.md](d3d12.md) §11). | The program writing how far each thread got into memory the CPU reads after the removal. Not built. |
+| The frame on the display: present mode, when it was shown, the GPU's busy time in each frame. | Some: the stutters are the replay's (`HOS_PRESENT_TRACE`) until the frame rate is steady. | PresentMon, elevated (§7). |

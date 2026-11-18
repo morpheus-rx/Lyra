@@ -1,5 +1,6 @@
 // (longshot) The Direct3D 12 back end's diagnostics. docs/d3d12-tools.md has the tools, how to set them up and how to use them.
-//  - the debug layer and GPU-based validation (RX_D3D12_DEBUG=1 / 2): its messages logged as they come
+//  - the debug layer and GPU-based validation (RX_D3D12_DEBUG=1 / 2, 3 for the draw log's frame alone): its messages logged as
+//    they come
 //  - DRED (on unless RX_D3D12_DRED=0): a removed device logs each unfinished command list's operations around the one that failed,
 //    the pass it was in, and the allocations at a page fault's address
 //  - names on the device's objects, which DRED, the debug layer and the capture tools show
@@ -237,7 +238,58 @@ void debug_layer_on() {
     if (level >= 2 && SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(d1.put())))) d1->SetEnableGPUBasedValidation(TRUE);
     Ref<ID3D12Debug5> d5;   // (objects this back end leaves unnamed get the layer's names in its messages)
     if (SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(d5.put())))) d5->SetEnableAutoName(TRUE);
-    logf("d3d12: the debug layer is on%s", level >= 2 ? ", with GPU-based validation" : "");
+    logf("d3d12: the debug layer is on%s", level >= 3   ? ", with GPU-based validation of the draw log's frame"
+                                            : level >= 2 ? ", with GPU-based validation"
+                                                         : "");
+}
+
+// RX_D3D12_DEBUG=3: GPU-based validation of the draw log's frame alone (RX_D3D12_LOG_DRAWS or _BUSY). The layer patches a
+// pipeline's shaders for a list's mode when a list in that mode first binds it (SetPipelineState, on the replay's thread),
+// unless the device's PipelineStateCreateFlags have them made with the pipeline. Every list validated (=2) ran the walk route
+// at 0.1 fps from the save's loading on, one replay run taking 228 s. Here the other lists' shaders track resource states
+// only, made with each pipeline on the workers that make it (patched when bound instead, the route stopped at the save's
+// loading as under =2), and the frame's lists are validated as =2 validates every list. "3:none" leaves the other lists'
+// shaders unpatched (the states their shaders change are then unknown to it). With the layer of OS build 29704 the route
+// reaches play at 4 to 10 fps, and the layer crashes at the frame's first SetPipelineState. docs/d3d12-tools.md section 3.1
+bool gbv_one_frame;
+D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE gbv_others = D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_STATE_TRACKING_ONLY;
+int64_t gbv_presents, gbv_logged = -1;   // (diag_present's: the presents so far, and the draw log's frame)
+int gbv_lists;                           // (the frame's lists validated)
+
+void gbv_setup() {
+    if (debug_level() < 3) return;
+    const char* e = getenv("RX_D3D12_DEBUG");
+    if (e && strstr(e, ":none")) gbv_others = D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_NONE;
+    D3D12_DEBUG_DEVICE_GPU_BASED_VALIDATION_SETTINGS s{};
+    s.MaxMessagesPerCommandList = 256;
+    s.DefaultShaderPatchMode = gbv_others;
+    if (gbv_others == D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_STATE_TRACKING_ONLY)
+        s.PipelineStateCreateFlags = D3D12_GPU_BASED_VALIDATION_PIPELINE_STATE_CREATE_FLAG_FRONT_LOAD_CREATE_TRACKING_ONLY_SHADERS;
+    Ref<ID3D12DebugDevice1> d;
+    HRESULT hr = E_NOINTERFACE;
+    if (SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(d.put()))))
+        hr = d->SetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_BASED_VALIDATION_SETTINGS, &s, sizeof s);
+    gbv_one_frame = SUCCEEDED(hr);
+    logf("d3d12: GPU-based validation: %s (%#lx)",
+         !gbv_one_frame ? "not limited to one frame: every list is validated"
+         : gbv_others == D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_NONE
+             ? "the draw log's frame alone, the other lists' shaders unpatched"
+             : "the draw log's frame alone, the other lists' shaders tracking resource states",
+         (unsigned long)hr);
+}
+
+/// (RX_D3D12_DEBUG=3) a list opened: validated in the draw log's frame, else as the other lists are
+void gbv_list_opened(ID3D12GraphicsCommandList* l) {
+    if (!gbv_one_frame) return;
+    Ref<ID3D12DebugCommandList1> d;
+    if (FAILED(l->QueryInterface(IID_PPV_ARGS(d.put())))) return;
+    const bool frame = gbv_logged >= 0 && gbv_presents == gbv_logged;
+    D3D12_DEBUG_COMMAND_LIST_GPU_BASED_VALIDATION_SETTINGS s{};
+    s.ShaderPatchMode = frame ? D3D12_GPU_BASED_VALIDATION_SHADER_PATCH_MODE_UNGUARDED_VALIDATION : gbv_others;
+    const HRESULT hr = d->SetDebugParameter(D3D12_DEBUG_COMMAND_LIST_PARAMETER_GPU_BASED_VALIDATION_SETTINGS, &s, sizeof s);
+    if (frame && !gbv_lists++)
+        logf("d3d12: GPU-based validation: the frame after present %lld is validated (%#lx)", (long long)gbv_presents,
+             (unsigned long)hr);
 }
 
 void info_queue_setup() {
@@ -750,8 +802,14 @@ void diag_before_device() {
     dred_settings();
 }
 
+bool diag_maps_pools() {
+    static const bool on = rdoc || GetModuleHandleW(L"renderdoc.dll");   // (loaded here, or by RenderDoc's launch)
+    return on;
+}
+
 void diag_device_made() {
     info_queue_setup();
+    gbv_setup();
     name_object(dev.queue.get(), "the replay's queue");
     name_object(dev.fence.get(), "the replay's timeline");
     // (markers: RX_D3D12_MARKERS, else on at 1 when a capture tool is in the process: PIX's capturer, loaded here or by PIX's
@@ -838,6 +896,7 @@ void diag_list_named(ID3D12GraphicsCommandList* l, const char* name) {
 }
 
 void diag_list_opened(ID3D12GraphicsCommandList* l) {
+    gbv_list_opened(l);
     if (markers >= 2) {
         std::lock_guard<std::mutex> g(marks_mu);
         auto& recordings = marks_of[l];
@@ -875,6 +934,7 @@ void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value) {
 }
 
 void diag_present(int64_t number, int64_t logged) {
+    gbv_presents = number, gbv_logged = logged;
     if (pass_tracking) {
         now = PassNow{};   // (the present's list closed: its pass ended there)
         aside.on = false;

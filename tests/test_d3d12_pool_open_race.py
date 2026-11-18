@@ -110,8 +110,15 @@ struct ID3D12Heap {
     int id;
     bool hole;   // (made over a page that was not committed: the GPU faults where it reads it)
 };
+struct D3D12_RANGE {
+    SIZE_T Begin, End;
+};
 struct ID3D12Resource {
     int id;
+    HRESULT Map(unsigned, const D3D12_RANGE*, void** out) {   // (open_pool maps the pools while RenderDoc is in the process)
+        *out = nullptr;
+        return S_OK;
+    }
 };
 enum { D3D12_RESOURCE_DIMENSION_BUFFER = 1, D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS = 0x4,
        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER = 0x10, D3D12_RESOURCE_STATE_COMMON = 0 };
@@ -170,6 +177,7 @@ void logf(const char* f, ...) {
 template <class... A> void name_object(const void*, const char*, A...) {}
 
 namespace d3d {
+bool diag_maps_pools() { return false; }   // (RenderDoc is not in the process)
 namespace {
 %(globals)s
 %(commit)s

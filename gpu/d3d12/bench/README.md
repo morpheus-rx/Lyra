@@ -42,3 +42,10 @@ compute shader with a `RWByteAddressBuffer` at `u0` storing `i ^ 0xA5A5A5A5` at 
         -isystem third_party/directx-headers/include gpu/d3d12/bench/dxprobe.cpp -o dxprobe.exe -static -ld3d12 -ldxgi -lversion
 
 and run it in mode `gpu`.
+
+## RenderDoc's replay against the game
+
+`rdc_check.py` opens a RenderDoc capture of the back end's frame in RenderDoc's UI process (`qrenderdoc.exe --python`) and
+writes what the capture kept and what RenderDoc can do with it; `rdc_compare.py` compares the targets it saves from the
+replay with the game's own dump of the same frame. The procedure, and what they showed:
+[docs/d3d12-tools.md](../../../docs/d3d12-tools.md) §6. What they read and write is made from the game: it stays on this PC.
