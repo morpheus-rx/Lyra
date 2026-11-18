@@ -579,9 +579,10 @@ bool create_image_in_class(ImageNeed& need, VkImage& image, VmaAllocation& alloc
 /// use. The allocation stays the caller's: destroy_image frees it with the new image
 bool create_aliasing_image(const VkImageCreateInfo& ci, VmaAllocation allocation, VkImage& image);
 /// (dedicated: its own memory object, not a share of a 64 MB block: for the 16 to 32 MB ones that fit two to a block and leave
-/// the rest of it free)
+/// the rest of it free) (min_align: demand this minimum alignment from the allocator, 0 = VMA's choice; the fallback records
+/// demand 16 because the packed4 layout's vector accesses promise Aligned 16 to SPIR-V, #1477 CS-1)
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer,
-                   VmaAllocation& allocation, void** mapped, bool dedicated = false);
+                   VmaAllocation& allocation, void** mapped, bool dedicated = false, uint64_t min_align = 0);
 void destroy_buffer(VkBuffer buffer, VmaAllocation allocation);
 /// A buffer in VRAM only (within the driver's budget), or false
 bool create_device_buffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation, bool dedicated = false);

@@ -163,9 +163,10 @@ Id BufferWordAt(EmitContext& ctx, Id base, Id word) {
     return ctx.MeshFallbackWord(address);
 }
 
-/// The four words at a device address whose word number is a multiple of four (BC-1a's runs of four lines). (The declared
-/// alignment stays 4 as every fallback access declares: the address is 16-byte aligned inside the buffer, and what the
-/// driver makes of that against a buffer address of unknown alignment is exactly what the BC-1a Deck run measures.)
+/// The four words at a device address whose word number is a multiple of four (BC-1a's runs of four lines). (#1477 CS-1:
+/// the declaration says 16 now, because both halves of the promise are made: the word arithmetic lands every vector access
+/// at (base + 16k), and fallback_buffers_of() demands and checks 16-byte alignment on the records buffer's device address,
+/// so the base is 16 too. The word accesses below keep their 4: the tail lines' addresses are not multiples of 16.)
 Id BufferVecAt(EmitContext& ctx, Id base, Id word) {
     const Id address{
         ctx.OpIAdd(ctx.U64, base,
@@ -174,11 +175,11 @@ Id BufferVecAt(EmitContext& ctx, Id base, Id word) {
 }
 
 Id LoadVec(EmitContext& ctx, Id pointer) {
-    return ctx.OpLoad(ctx.U32[4], pointer, spv::MemoryAccessMask::Aligned, 4U);
+    return ctx.OpLoad(ctx.U32[4], pointer, spv::MemoryAccessMask::Aligned, 16U);
 }
 
 void StoreVec(EmitContext& ctx, Id pointer, Id value) {
-    ctx.OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 4U);
+    ctx.OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 16U);
 }
 
 /// The word at a pushed device address.

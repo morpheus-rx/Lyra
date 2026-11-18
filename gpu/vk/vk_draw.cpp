@@ -8071,7 +8071,8 @@ bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {
     const uint64_t payload = p.fallback_task ? capacity * 4 + (capacity + threads - 1) / threads * (uint64_t)p.fallback_payload_words * 4 : 0;
     auto& sets = fallback_buffers();
     for (auto it = sets.rbegin(); it != sets.rend(); ++it) {
-        if (it->records && it->records_bytes >= records && (!payload || (it->payload && it->payload_bytes >= payload))) {
+        if (it->records && it->records_bytes >= records && !(it->records_address & 15) &&
+            (!payload || (it->payload && it->payload_bytes >= payload))) {
             out = &*it;
             return true;
         }
@@ -8083,7 +8084,8 @@ bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | (warp_counters ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0);
     // (only the payload outgrown: the newest pair's records, which every program takes from, go with the bigger payload. Made
     // again, each growth left another records area on the thread for the session, that no draw used again)
-    const bool shared = !sets.empty() && sets.back().records && sets.back().records_bytes >= records;
+    const bool shared = !sets.empty() && sets.back().records && sets.back().records_bytes >= records &&
+                        !(sets.back().records_address & 15);
     const auto drop_records = [&] {
         if (!shared) destroy_buffer(f.records, f.records_mem);
     };
@@ -8093,11 +8095,21 @@ bool fallback_buffers_of(const Program& p, FallbackBuffers*& out) {
         f.records_address = last.records_address, f.records_bytes = last.records_bytes;
         f.warp_counters_cleared = last.warp_counters_cleared;   // (the shared warp's counters are in those records: not zeroed again)
     } else {
-        // (the records' header is the vertex stage's indirect draw and the mesh stage's indirect dispatch)
-        if (!create_buffer(records, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped)) return false;
+        // (the records' header is the vertex stage's indirect draw and the mesh stage's indirect dispatch). Demand 16-byte
+        // alignment (#1477 CS-1): the packed4 layout's vector record accesses promise Aligned 16 to SPIR-V, and their word
+        // arithmetic lands every vector access at (records base + 16k), so the promise is only as good as the base. A base
+        // that comes back unaligned (a driver not honouring the request) is rejected like a failed allocation: the draw is
+        // left out, which is how every other impossible fallback case already reads
+        if (!create_buffer(records, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped,
+                           false, 16))
+            return false;
         f.records_address = fallback_buffer_address(f.records);
         f.records_bytes = records;
-        if (!f.records_address) {
+        if (!f.records_address || (f.records_address & 15)) {
+            static std::atomic<int> told_align{0};
+            if (told_align++ < 2)
+                logf("vk: fallback: the records buffer's address %llx is not 16-aligned: draws left out",
+                     (unsigned long long)f.records_address);
             drop_records();
             return false;
         }
