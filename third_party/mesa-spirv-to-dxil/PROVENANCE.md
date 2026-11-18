@@ -15,9 +15,11 @@ Unmodified, in one folder (`spirv_to_dxil.h` includes `"dxil_versions.h"` by nam
 
 Used by the Direct3D 12 back end (`gpu/d3d12/d3d_shader.cpp`, docs/d3d12.md §3): it loads `spirv_to_dxil.dll` at run
 time (LoadLibrary, GetProcAddress) and calls it through these declarations. Nothing of Mesa's is linked into the game or
-shipped with it; the DLL is mesa-dist-win's build of the same tag (`spirv_to_dxil.dll` of
-`mesa3d-26.2.6-release-msvc.7z`), placed beside the game for development. The bench (`gpu/d3d12/bench`) measured that
-route against the others.
+shipped with it; the DLL is mesa-dist-win's build of the same tag, placed beside the game for development: `x64/spirv_to_dxil.dll`
+(10,407,936 bytes, SHA-256 `8c6e6f8e1810c8aa530a9266ee8125af7b1d394608bbfbdbace0463c40fcff6a`) of
+<https://github.com/pal1000/mesa-dist-win/releases/download/26.2.6/mesa3d-26.2.6-release-msvc.7z> (55,964,101 bytes,
+SHA-256 `b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877`, the digest the release gives it). The bench
+(`gpu/d3d12/bench`) measured that route against the others.
 
 Nothing in this folder is edited. A change belongs in a new folder with its own note, per `CONTRIBUTING.md`.
 
