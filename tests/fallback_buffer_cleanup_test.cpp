@@ -48,7 +48,7 @@ static std::unordered_map<VkBuffer, VmaAllocation> live;
 static unsigned create_calls, destroy_calls, address_calls;
 static unsigned fail_create, zero_address, crooked_address;
 static VkBufferUsageFlags records_usage;   // (the first buffer made: the records)
-static void logf(const char*, ...) {}   // (the rejected-base note; the fixture reads outcome through the returns)
+[[maybe_unused]] static void logf(const char*, ...) {}   // (the rejected-base note; the fixture reads outcome through the returns)
 static void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
