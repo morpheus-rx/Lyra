@@ -407,21 +407,29 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
 ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) {
     static const bool off = env_on("RX_D3D12_NO_INPLACE");
     if (off || gpu >= kVirtualBase || dev.lost) return nullptr;
-    // (the thread's last pool, while the host's maps and the opened pools stay as they were: a view in it takes no lock. Three
-    // shared locks a view were 3 % of the replay thread's time in Zora's River; RX_D3D12_LOCKED_LOOKUPS=1: each takes them)
+    // (the thread's last pools, while the host's maps and the opened pools stay as they were: a view in one of them takes no
+    // lock. Three shared locks a view were 3 % of the replay thread's time in Zora's River; RX_D3D12_LOCKED_LOOKUPS=1: each
+    // takes them. One pool kept was not enough: a draw's views go from pool to pool, and in Castle Town's market the locks of
+    // those that missed it were 2-3.7 % of the replay threads' time on the CPU)
     struct Last {
-        uint32_t maps = 0;
-        uint64_t opened = 0, lo = 0, hi = 0;
+        uint64_t lo = 0, hi = 0;
         Opened* o = nullptr;
     };
-    thread_local Last last;
+    struct Kept {
+        uint32_t maps = 0;
+        uint64_t opened = 0;
+        Last pools[8];
+        unsigned next = 0;   // (the one the next miss takes)
+    };
+    thread_local Kept kept;
     const uint32_t maps = host->maps_generation();
-    if (last.o && maps && maps == last.maps && opened_gen.load(std::memory_order_acquire) == last.opened && gpu >= last.lo &&
-        gpu < last.hi && !lookups_locked()) {
-        *offset = gpu - last.o->lo;
-        *avail = last.o->hi - gpu;
-        return last.o->buf.get();
-    }
+    if (maps && maps == kept.maps && opened_gen.load(std::memory_order_acquire) == kept.opened && !lookups_locked())
+        for (const Last& last : kept.pools)
+            if (last.o && gpu >= last.lo && gpu < last.hi) {
+                *offset = gpu - last.o->lo;
+                *avail = last.o->hi - gpu;
+                return last.o->buf.get();
+            }
     const uint64_t opened_then = opened_gen.load(std::memory_order_acquire);
     pools_refresh();
     uint64_t lo, hi;
@@ -440,7 +448,11 @@ ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) 
         if (const auto it = open_refused.find(lo); it != open_refused.end() && it->second == hi) return nullptr;
         if (!(o = open_pool(lo, hi))) return nullptr;
     }
-    last = {maps, opened_then, lo, hi, o};   // (a pool opened just now moved opened_gen past it: the next view looks again)
+    if (kept.maps != maps || kept.opened != opened_then) {   // (the maps or the opened pools changed: none of the kept ones holds)
+        kept = Kept{};
+        kept.maps = maps, kept.opened = opened_then;
+    }
+    kept.pools[kept.next++ % 8] = {lo, hi, o};   // (a pool opened just now moved opened_gen past opened_then: the next view looks again)
     *offset = gpu - o->lo;
     *avail = o->hi - gpu;
     return o->buf.get();
