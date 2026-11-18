@@ -92,7 +92,9 @@ inline bool task_mesh_fallback_default(uint32_t vendor, uint32_t device) {
 
 /// RX_VK_MESH_FB_LAYOUT: how the compute fallback's mesh stage lays out its records (Shader::Backend::SPIRV::MeshFallbackLayout):
 /// aos 0, record after record (as it was before soa); unset, empty or soa 1, line after line: the default, faster on every GPU
-/// measured that takes the fallback (a Steam Deck, an RX 580) and no slower where it was forced (an RTX 3090). Anything else:
+/// measured that takes the fallback (a Steam Deck, an RX 580) and no slower where it was forced (an RTX 3090); packed4 2, a
+/// record its vertex lines alone, runs of four lines then any one-line tail, so the writes and reads are 16-byte wide
+/// (#1477 BC-1a): a program with per-primitive lines cannot take it and is laid out soa instead. Anything else:
 /// the default, and why says so. It changes the translation: a name under RX_VK_MESH, so the program cache's stamp takes the
 /// switch's text (vk_shader.cpp translator_stamp). This file is not one of the stamp's sources (nx2/translator_files.py): a
 /// change of the default here alone keeps the programs already translated in the old layout (each program's mesh and vertex

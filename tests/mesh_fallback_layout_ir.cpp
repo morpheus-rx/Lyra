@@ -204,7 +204,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: mesh_fallback_layout_ir <folder>\n");
         return 2;
     }
-    const std::pair<const char*, int> layouts[] = {{"default", -1}, {"aos", 0}, {"soa", 1}};
+    const std::pair<const char*, int> layouts[] = {{"default", -1}, {"aos", 0}, {"soa", 1}, {"packed4", 2}};
     for (const Shape& s : Shapes()) {
         for (const auto& [layout_name, layout] : layouts) {
             for (int v = 0; v < 2; v++) {

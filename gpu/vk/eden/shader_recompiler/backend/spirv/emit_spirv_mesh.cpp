@@ -163,6 +163,24 @@ Id BufferWordAt(EmitContext& ctx, Id base, Id word) {
     return ctx.MeshFallbackWord(address);
 }
 
+/// The four words at a device address whose word number is a multiple of four (BC-1a's runs of four lines). (The declared
+/// alignment stays 4 as every fallback access declares: the address is 16-byte aligned inside the buffer, and what the
+/// driver makes of that against a buffer address of unknown alignment is exactly what the BC-1a Deck run measures.)
+Id BufferVecAt(EmitContext& ctx, Id base, Id word) {
+    const Id address{
+        ctx.OpIAdd(ctx.U64, base,
+                   ctx.OpUConvert(ctx.U64, ctx.OpIMul(ctx.U32[1], word, ctx.Const(4U))))};
+    return ctx.MeshFallbackVec4(address);
+}
+
+Id LoadVec(EmitContext& ctx, Id pointer) {
+    return ctx.OpLoad(ctx.U32[4], pointer, spv::MemoryAccessMask::Aligned, 4U);
+}
+
+void StoreVec(EmitContext& ctx, Id pointer, Id value) {
+    ctx.OpStore(pointer, value, spv::MemoryAccessMask::Aligned, 4U);
+}
+
 /// The word at a pushed device address.
 Id BufferWord(EmitContext& ctx, u32 member, Id word) {
     return BufferWordAt(ctx, PushU64(ctx, member), word);
@@ -294,6 +312,75 @@ void WriteFallbackLines(EmitContext& ctx, Id base, Id taken) {
     });
 }
 
+/// (longshot #1477 BC-1a) the layout a program is laid out in: Packed4 where its records are only their vertex lines,
+/// and Soa where Packed4 was asked but the program has per-primitive lines (its records have no fixed vertex part to
+/// pack, and Soa's line columns are the wide form it can have). Both the mesh stage's epilogue and the generated vertex
+/// stage ask this of the same program's MeshInfo, translated in one call, so a program's write and read cannot disagree;
+/// asked Packed4 where it cannot apply, the translation is Soa's bytes, the same module the switch's own soa gives.
+
+/// The Packed4 layout's records (#1477 BC-1a): record k of the workgroup's, base + k, is corner k % corners of primitive
+/// k / corners, its index byte at 4 + k, exactly as the Soa one, but a record is its vertex lines alone (no validity word:
+/// the draw's count is the records taken, and every one of them was written). The threads take the records in turn; the
+/// lines go out in groups of four a record at a time, 16 bytes a store, and any remainder keeps Soa's line columns. Group
+/// g's words of record r are at H + g * 4 * fit + r * 4 (a whole number of 16-byte units, H the header's 8); tail line
+/// 4 * groups + t of record r at H + (4 * groups + t) * fit + r. fit = the area's words / V, so the area holds a few more
+/// records than Soa's (its records hold no validity word). (Why the groups: the hot programs' records are 21 to 26 lines,
+/// their lines of a record read and written one word each; four at a time is the widest access the layout can offer
+/// without an index buffer, which #906 measured as worth nothing.)
+MeshFallbackLayout LaidOutLayout(const RuntimeInfo& rt, const MeshInfo& mesh) {
+    if (rt.mesh_fallback_layout != static_cast<u32>(MeshFallbackLayout::Packed4))
+        return static_cast<MeshFallbackLayout>(rt.mesh_fallback_layout);
+    return mesh.primitive_lines.empty() ? MeshFallbackLayout::Packed4 : MeshFallbackLayout::Soa;
+}
+
+void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
+    const MeshInfo& mesh{ctx.mesh_info};
+    const u32 vertex_lines{static_cast<u32>(mesh.vertex_lines.size())};
+    const u32 groups{vertex_lines / 4};
+    const u32 tail{vertex_lines % 4};
+    const u32 fit{MeshFallbackFitPacked4(vertex_lines)};
+    const Id records{PushU64(ctx, ctx.mesh_fallback_records_member_index)};
+    Loop(ctx, ctx.mesh_fallback_epilogue_word, LocalInvocation(ctx), taken, ctx.mesh_threads, [&](Id k) {
+        // (an index byte the program left unwritten is held to the vertex count; the record's primitive, for its lines,
+        // which Packed4 programs have none of)
+        const Id vertex{Clamped(ctx, ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_map, ctx.OpIAdd(ctx.U32[1], k, ctx.Const(4U)))),
+                                mesh.max_vertices)};
+        // (the record's own number in the area, as the Soa one has it: the allocator's check above holds base + taken within
+        // fit, so every record written here has room in both regions: the groups' words end at 4 * groups * fit and the
+        // tail's at V * fit, the area's words)
+        const Id record{ctx.OpIAdd(ctx.U32[1], base, k)};
+        {
+            for (u32 g = 0; g < groups; ++g) {
+                const Id values{ctx.OpCompositeConstruct(
+                    ctx.U32[4],
+                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g)))),
+                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 1)))),
+                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 2)))),
+                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 3)))))};
+                StoreVec(ctx, BufferVecAt(ctx, records,
+                                          ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + g * 4 * fit),
+                                                     ctx.OpIMul(ctx.U32[1], record, ctx.Const(4)))),
+                         values);
+            }
+            // (the remainder's lines: Soa's columns, one word a store)
+            for (u32 t = 0; t < tail; ++t) {
+                const Id value{ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
+                                                                 LineIndex(ctx, vertex, 0, vertex_lines,
+                                                                           ctx.Const(4 * groups + t))))};
+                StoreWord(ctx,
+                          BufferWordAt(ctx, records,
+                                       ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + (4 * groups + t) * fit),
+                                                  record)),
+                          value);
+            }
+        });
+    });
+}
+
 /// A mesh workgroup takes records for its primitives' corners from the records buffer's allocator and writes them; the vertex
 /// stage's indirect draw covers the records taken (MESH_FALLBACK_DRAW_WORD). A task's flag first bounds its count.
 /// (longshot) The records are written by one loop over their words, the workgroup's threads side by side: thread t writes
@@ -305,7 +392,11 @@ void MeshFallbackEpilogue(EmitContext& ctx) {
     const MeshInfo& mesh{ctx.mesh_info};
     const u32 corners{mesh.Corners()};
     const u32 words{FallbackRecordWords(mesh)};
-    const u32 fit{MeshFallbackFit(words)};   // (this program's records the buffer holds)
+    // (BC-1a: a Packed4 program's records are its vertex lines alone, so its area holds a few more records; the gate and
+    // the writer must use the same count, and the vertex stage reads through the same answer (LaidOutLayout))
+    const MeshFallbackLayout layout{LaidOutLayout(ctx.runtime_info, mesh)};
+    const bool packed{layout == MeshFallbackLayout::Packed4};
+    const u32 fit{packed ? MeshFallbackFitPacked4(static_cast<u32>(mesh.vertex_lines.size())) : MeshFallbackFit(words)};
     const Id none{ctx.Const(0xFFFFFFFFU)};
     Barrier(ctx);
     // (with a task program every workgroup dispatched was started by it: the dispatch is the map's, TaskEpilogue)
@@ -338,7 +429,11 @@ void MeshFallbackEpilogue(EmitContext& ctx) {
     Barrier(ctx);
     const Id base{ctx.OpLoad(ctx.U32[1], ctx.mesh_primitive_count)};
     If(ctx, ctx.OpINotEqual(ctx.U1, base, none), [&] {
-        if (ctx.runtime_info.mesh_fallback_layout == static_cast<u32>(MeshFallbackLayout::Soa)) {
+        if (packed) {   // (#1477 BC-1a) asked Packed4 and no per-primitive lines: the wide one
+            WritePackedRecords(ctx, base, taken);
+            return;
+        }
+        if (layout == MeshFallbackLayout::Soa) {
             WriteFallbackLines(ctx, base, taken);
             return;
         }
@@ -595,11 +690,65 @@ void EmitMeshFallbackVertexBody(EmitContext& ctx) {
     const u32 vertex_lines{static_cast<u32>(mesh.vertex_lines.size())};
     const u32 primitive_lines{static_cast<u32>(mesh.primitive_lines.size())};
     const u32 words{FallbackRecordWords(mesh)};
+    // (BC-1a: the same answer the mesh stage's epilogue took for this program (LaidOutLayout of the same MeshInfo), so a
+    // record's read and write agree whatever the switch said)
+    const MeshFallbackLayout layout{LaidOutLayout(ctx.runtime_info, mesh)};
+    const bool packed{layout == MeshFallbackLayout::Packed4};
     // (a record a vertex, in the order the mesh workgroups took them (MeshFallbackEpilogue): the indirect draw's count is the
     // records taken, so every one it reaches was written. Its words a record apart (Aos) or a line apart (Soa))
-    const bool lines{ctx.runtime_info.mesh_fallback_layout == static_cast<u32>(MeshFallbackLayout::Soa)};
+    const bool lines{layout == MeshFallbackLayout::Soa};
     const u32 stride{lines ? MeshFallbackFit(words) : 1U};
     const Id vertex{ctx.OpLoad(ctx.U32[1], ctx.vertex_index)};
+    if (packed) {
+        // (#1477 BC-1a) the record its vertex lines alone: each group of four lines one vec4 load of the groups' region
+        // (H + g * 4 * fit + r * 4: four lines' 16 bytes together), the remainder Soa's columns. No validity word: the
+        // draw's count is the records the workgroups took, and every one of them wrote its lines
+        const u32 groups{vertex_lines / 4};
+        const u32 fit{MeshFallbackFitPacked4(vertex_lines)};
+        const Id records{PushU64(ctx, ctx.mesh_fallback_records_member_index)};
+        const auto read4 = [&](u32 g) {
+            return LoadVec(ctx, BufferVecAt(ctx, records,
+                                            ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + g * 4 * fit),
+                                                       ctx.OpIMul(ctx.U32[1], vertex, ctx.Const(4)))));
+        };
+        const auto read1 = [&](u32 line_col) {
+            return LoadWord(ctx, BufferWordAt(ctx, records,
+                                              ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + line_col * fit),
+                                                         vertex)));
+        };
+        std::array<Id, 4> position{};
+        const auto take = [&](u32 line, Id word_value) {
+            const u32 raw{static_cast<u32>(mesh.vertex_lines[line])};
+            if (raw >= static_cast<u32>(IR::Attribute::PositionX) &&
+                raw <= static_cast<u32>(IR::Attribute::PositionW)) {
+                position[raw - static_cast<u32>(IR::Attribute::PositionX)] = ctx.OpBitcast(ctx.F32[1], word_value);
+            } else {
+                StoreFallbackOutput(ctx, mesh.vertex_lines[line], ctx.OpBitcast(ctx.F32[1], word_value));
+            }
+        };
+        for (u32 g = 0; g < groups; ++g) {
+            const Id four{read4(g)};
+            for (u32 c = 0; c < 4; ++c) {
+                take(4 * g + c, ctx.OpCompositeExtract(ctx.U32[1], four, ctx.Const(c)));
+            }
+        }
+        for (u32 t = 0; t < vertex_lines % 4; ++t) {
+            take(4 * groups + t, read1(4 * groups + t));
+        }
+        // (OpenGL-style clip space, as the mesh epilogue's ConvertDepth). A record no workgroup wrote, which the draw's
+        // count should never reach, holds the area's old bytes: what the vertex outputs from them does not matter
+        if (ctx.runtime_info.convert_depth_mode && !ctx.profile.support_native_ndc &&
+            Sirit::ValidId(position[2]) && Sirit::ValidId(position[3])) {
+            position[2] = ctx.OpFMul(ctx.F32[1], ctx.OpFAdd(ctx.F32[1], position[2], position[3]),
+                                     ctx.Const(0.5f));
+        }
+        for (u32 element = 0; element < 4; ++element) {
+            if (Sirit::ValidId(position[element])) {
+                StorePosition(ctx, element, position[element]);
+            }
+        }
+        return;
+    }
     const Id first{lines ? ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS), vertex)
                          : ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS),
                                       ctx.OpIMul(ctx.U32[1], vertex, ctx.Const(words)))};

@@ -126,6 +126,14 @@ def main():
                     fails.append("%s: RuntimeInfo's layout unset is not aos's translation" % m("default"))
                 if same(m("aos"), m("soa")):
                     fails.append("%s: soa translates as aos" % m("soa"))
+                packed_of_its_own = not same(m("packed4"), m("soa")) and not same(m("packed4"), m("aos"))
+                if shape == "tri-pos-later-prim":
+                    # (per-primitive lines: asked packed4, emitted soa. Same module, so the draw and the reader cannot
+                    # disagree about a program the switch cannot make packed)
+                    if not same(m("packed4"), m("soa")):
+                        fails.append("%s: packed4 with per-primitive lines is not the soa translation" % m(stage))
+                elif not packed_of_its_own:
+                    fails.append("%s-%s: packed4 translates as another layout" % (shape, stage))
         r = subprocess.run([str(model)], capture_output=True, text=True)
         print(r.stdout.strip())
         if r.returncode or "0 failed" not in r.stdout:
@@ -133,7 +141,7 @@ def main():
     if fails:
         print("\n".join("FAIL: " + f for f in fails))
         sys.exit(1)
-    print("PASS: %d modules spirv-val clean; aos as main, soa its own; the model's layouts draw the same" % count)
+    print("PASS: %d modules spirv-val clean; aos as main, soa and packed4 their own (soa where packed4 cannot apply); the model's layouts draw the same" % count)
 
 
 if __name__ == "__main__":

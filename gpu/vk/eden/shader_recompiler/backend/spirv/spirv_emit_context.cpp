@@ -1849,6 +1849,18 @@ Id EmitContext::MeshFallbackWord(Id address) {
     return OpAccessChain(pointer_type, OpConvertUToPtr(mesh_fallback_word_ptr, address), Const(0U));
 }
 
+/// (longshot #1477 BC-1a) the same, for four words at once: a block of four, member 0 of which the vec4's address is
+Id EmitContext::MeshFallbackVec4(Id address) {
+    if (!Sirit::ValidId(mesh_fallback_vec4_ptr)) {
+        const Id block{TypeStruct(U32[4])};
+        Decorate(block, spv::Decoration::Block);
+        MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        mesh_fallback_vec4_ptr = TypePointer(spv::StorageClass::PhysicalStorageBuffer, block);
+    }
+    const Id pointer_type{TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[4])};
+    return OpAccessChain(pointer_type, OpConvertUToPtr(mesh_fallback_vec4_ptr, address), Const(0U));
+}
+
 void EmitContext::DefineRescalingInputUniformConstant() {
     const Id pointer_type{TypePointer(spv::StorageClass::UniformConstant, F32[4])};
     rescaling_uniform_constant =

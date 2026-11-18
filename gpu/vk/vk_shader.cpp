@@ -1281,7 +1281,10 @@ uint32_t mesh_fallback_layout() {
     static const uint32_t layout = [] {
         const mesh_rule::Choice c = mesh_rule::fb_layout(getenv("RX_VK_MESH_FB_LAYOUT"));
         // (once, on a GPU that translates a fallback program: which layout its records take, set or not)
-        logf("vk: mesh fallback records: %s (%s)", c.mode == 1 ? "line after line (soa)" : "record after record (aos)", c.why);
+        logf("vk: mesh fallback records: %s (%s)",
+             c.mode == 2 ? "packed four lines (#1477 BC-1a; programs with per-primitive lines take line after line)"
+                         : c.mode == 1 ? "line after line (soa)" : "record after record (aos)",
+             c.why);
         return (uint32_t)c.mode;
     }();
     return layout;

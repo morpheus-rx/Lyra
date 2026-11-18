@@ -90,27 +90,38 @@ struct Area {
     }
 };
 
-/// The records layouts, Aos and Soa: a workgroup takes a record a corner
+/// The records layouts, Aos and Soa: a workgroup takes a record a corner. Packed4 (#1477 BC-1a) too, where it may: a
+/// record its vertex lines alone (no per-primitive lines, no validity word), four of a record's lines together in the
+/// groups' region, the remainder in Soa's columns
 void WriteRecords(const Program& p, u32 layout, const std::vector<Meshlet>& ms, Area& a) {
     const u32 corners{p.mesh.Corners()}, words{p.words()}, fit{MeshFallbackFit(words)};
+    const bool packed{layout == static_cast<u32>(MeshFallbackLayout::Packed4) && p.primitive_lines() == 0};
+    const u32 v{p.vertex_lines()};
+    const u32 pfit{MeshFallbackFitPacked4(v)};          // (records the Packed4 area holds: V words a record)
+    const u32 groups{v / 4}, tail{v % 4};
+    const auto slot = [&](u32 record, u32 line) {
+        if (!packed) return layout == static_cast<u32>(MeshFallbackLayout::Aos)
+                               ? MESH_FALLBACK_HEADER_WORDS + record * words + line
+                               : MESH_FALLBACK_HEADER_WORDS + line * fit + record;
+        const u32 l{line - 1};   // (the record's vertex line index: the model's line 1 is the emitter's line 0; Packed4 has no validity word)
+        if (l < 4 * groups) return MESH_FALLBACK_HEADER_WORDS + (l / 4) * 4 * pfit + record * 4 + l % 4;
+        return MESH_FALLBACK_HEADER_WORDS + l * pfit + record;   // (the remainder's columns, records below pfit)
+    };
     for (const Meshlet& m : ms) {
         const u32 count{std::min(m.count, p.mesh.max_primitives)};
         const u32 taken{count * corners};
         if (!taken) continue;
         const u32 base{a.w[MESH_FALLBACK_ALLOC_WORD]};
         a.w[MESH_FALLBACK_ALLOC_WORD] += taken;
-        if (!(base <= fit && taken <= fit - base)) continue;
+        const u32 cap{packed ? pfit : fit};
+        if (!(base <= cap && taken <= cap - base)) continue;
         a.w[MESH_FALLBACK_DRAW_WORD] += taken;
         for (u32 k = 0; k < taken; k++) {
-            const u32 q{k / corners}, v{Held(m.bytes[k], p.mesh.max_vertices)}, record{base + k};
-            const auto at = [&](u32 line) {
-                return layout == static_cast<u32>(MeshFallbackLayout::Aos) ? MESH_FALLBACK_HEADER_WORDS + record * words + line
-                                                                           : MESH_FALLBACK_HEADER_WORDS + line * fit + record;
-            };
-            a.w[at(0)] = 1;
-            for (u32 l = 0; l < p.vertex_lines(); l++) a.w[at(1 + l)] = m.vertex[v * p.vertex_lines() + l];
+            const u32 q{k / corners}, v0{Held(m.bytes[k], p.mesh.max_vertices)}, record{base + k};
+            if (!packed) a.w[slot(record, 0)] = 1;   // (the Packed4 record has no validity word)
+            for (u32 l = 0; l < p.vertex_lines(); l++) a.w[slot(record, 1 + l)] = m.vertex[v0 * p.vertex_lines() + l];
             for (u32 l = 0; l < p.primitive_lines(); l++)
-                a.w[at(1 + p.vertex_lines() + l)] = m.primitive[q * p.primitive_lines() + l];
+                a.w[slot(record, 1 + p.vertex_lines() + l)] = m.primitive[q * p.primitive_lines() + l];
         }
     }
 }
@@ -119,24 +130,33 @@ void WriteRecords(const Program& p, u32 layout, const std::vector<Meshlet>& ms, 
 /// read that was not written this draw, a record not marked valid
 std::vector<Primitive> Drawn(const Program& p, u32 layout, const Area& a, bool& bad) {
     const u32 corners{p.mesh.Corners()}, words{p.words()}, fit{MeshFallbackFit(words)};
+    const bool packed{layout == static_cast<u32>(MeshFallbackLayout::Packed4) && p.primitive_lines() == 0};
+    const u32 v{p.vertex_lines()};
+    const u32 pfit{MeshFallbackFitPacked4(v)};
+    const u32 groups{v / 4};
+    const auto slot = [&](u32 record, u32 line) {
+        if (!packed) return layout == static_cast<u32>(MeshFallbackLayout::Aos)
+                               ? MESH_FALLBACK_HEADER_WORDS + (size_t)record * words + line
+                               : MESH_FALLBACK_HEADER_WORDS + (size_t)line * fit + record;
+        const size_t l{line - 1};   // (as WriteRecords: the emitter's line 0, no validity word)
+        if (l < 4 * groups) return MESH_FALLBACK_HEADER_WORDS + (l / 4) * 4 * pfit + (size_t)record * 4 + l % 4;
+        return MESH_FALLBACK_HEADER_WORDS + l * pfit + record;
+    };
     std::vector<Primitive> out;
     const auto word = [&](size_t at) {
         if (at >= a.w.size() || a.w[at] == kUnwritten) bad = true;
         return at < a.w.size() ? a.w[at] : 0U;
     };
     const u32 drawn{a.w[MESH_FALLBACK_DRAW_WORD]};
-    if (drawn > fit) bad = true;
+    if (drawn > (packed ? pfit : fit)) bad = true;
     for (u32 first = 0; first < drawn; first += corners) {
         Primitive prim;
         for (u32 c = 0; c < corners; c++) {
             const u32 r{first + c};
-            const auto at = [&](u32 line) {
-                return layout == static_cast<u32>(MeshFallbackLayout::Aos) ? MESH_FALLBACK_HEADER_WORDS + (size_t)r * words + line
-                                                                           : MESH_FALLBACK_HEADER_WORDS + (size_t)line * fit + r;
-            };
-            if (word(at(0)) != 1) bad = true;
+            if (!packed && word(slot(r, 0)) != 1) bad = true;
             Corner corner;
-            for (u32 l = 1; l < words; l++) corner.push_back(word(at(l)));
+            // (the Packed4 record's lines start at 1 as ever: its word 0 in the model's slot() is its first vertex line)
+            for (u32 l = 1; l < words; l++) corner.push_back(word(slot(r, l)));
             prim.push_back(corner);
         }
         out.push_back(prim);
@@ -204,10 +224,15 @@ std::vector<Meshlet> MakeMeshlets(std::mt19937& rng, const Program& p, size_t n,
 void RunCase(const char* name, const Program& p, const std::vector<Meshlet>& ms) {
     const auto expected{Expected(p, ms)};
     const u32 corners{p.mesh.Corners()};
+    const bool may_pack{p.primitive_lines() == 0};
     const u32 fit{MeshFallbackFit(p.words())};
-    const size_t fit_records{Fitting(ms.size(), fit, [&](size_t i) { return std::min(ms[i].count, p.mesh.max_primitives) * corners; })};
+    const u32 pfit{MeshFallbackFitPacked4(p.vertex_lines())};
     std::vector<Primitive> records_drawn;
-    for (u32 layout : {0U, 1U}) {
+    for (u32 layout : {0U, 1U, 2U}) {
+        // (each layout's own cap: Packed4's records hold no validity word, so its area takes a few more records; a program
+        // asked Packed4 that cannot take it (per-primitive lines) is laid out Soa, its own cap too)
+        const u32 cap{layout == 2 && may_pack ? pfit : fit};
+        const size_t fit_records{Fitting(ms.size(), cap, [&](size_t i) { return std::min(ms[i].count, p.mesh.max_primitives) * corners; })};
         Area a{MESH_FALLBACK_HEADER_WORDS};
         WriteRecords(p, layout, ms, a);
         bool bad{false};
@@ -216,7 +241,9 @@ void RunCase(const char* name, const Program& p, const std::vector<Meshlet>& ms)
         Check(!bad, what + ": the draw reads a word not written or a record not valid");
         Check(drawn == Flat(expected, fit_records), what + ": not the workgroups' primitives in order, as a record a corner");
         if (layout == 0) records_drawn = drawn;
-        else Check(drawn == records_drawn, what + ": not what the record-after-record layout draws");
+        else if (cap == fit) Check(drawn == records_drawn, what + ": not what the record-after-record layout draws");
+        // (Packed4's area holds more records than the others' (no validity word), so on a case where the last workgroups
+        // straddle the cap it draws more: the check above only applies where the caps match)
     }
 }
 } // namespace
@@ -229,11 +256,14 @@ int main(int argc, char** argv) {
     Check(mesh_rule::fb_layout(nullptr).mode == 1 && mesh_rule::fb_layout("").mode == 1, "RX_VK_MESH_FB_LAYOUT unset is not soa");
     Check(mesh_rule::fb_layout("aos").mode == 0 && mesh_rule::fb_layout("AoS").mode == 0, "aos");
     Check(mesh_rule::fb_layout("soa").mode == 1 && mesh_rule::fb_layout("SOA").mode == 1, "soa");
-    for (const char* other : {"1", "2", "lines", "index", "soa ", "indexed"})
+    Check(mesh_rule::fb_layout("packed4").mode == 2 && mesh_rule::fb_layout("PACKED4").mode == 2, "packed4");
+    for (const char* other : {"1", "2", "lines", "index", "soa ", "indexed", "packed3", "packed44", "packed4 "})
         Check(mesh_rule::fb_layout(other).mode == 1 && std::string(mesh_rule::fb_layout(other).why).find("RX_VK_MESH_FB_LAYOUT") !=
                                                             std::string::npos,
               std::string("RX_VK_MESH_FB_LAYOUT=") + other + " is not the default (soa), named");
     Check(MeshFallbackLayout::Aos == MeshFallbackLayout{0}, "aos is RuntimeInfo's 0");
+    // (a Packed4 program of no vertex lines at all keeps drawing nothing: its records are empty and the draw's count follows
+    // the workgroups' own counts, as the others' do. Checked at the fixture level, not here)
     // (random programs and meshlets: triangles with and without per-primitive lines, lines, points; record widths 2 to 31)
     for (int i = 0; i < 60; i++) {
         const u32 topology{i % 6 == 4 ? 1U : i % 6 == 5 ? 0U : 4U};
