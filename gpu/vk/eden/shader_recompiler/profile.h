@@ -112,6 +112,11 @@ struct Profile {
     /// (longshot) The host has no point sprite coordinate (Direct3D 12, whose points are a pixel each): the fragment stage
     /// declares no PointCoord, and its reads are the pixel's centre, (0.5, 0.5)
     bool has_no_point_coord{};
+    /// (longshot) The Direct3D 12 back end's native mesh route (docs/d3d12.md section 7): its task and mesh stages go through
+    /// SPIRV-Cross's HLSL and DXC. The task payload is a struct (HLSL's must be one); a mesh stage with no task stage
+    /// (RuntimeInfo::mesh_without_task) reads a private payload of zeros; no PointSize output; OpIAddCarry written out
+    /// (HLSL has none); and the guest's warp is the workgroup (EmitContext::warp_in_workgroup)
+    bool hlsl_mesh{};
     u32 max_subgroup_size{};
 
     u32 gl_max_compute_smem_size{};

@@ -359,7 +359,7 @@ struct Elem {
     D3D_REGISTER_COMPONENT_TYPE ct = D3D_REGISTER_COMPONENT_FLOAT32;
     BYTE mask = 0;
 };
-struct Binding { D3D_SHADER_INPUT_TYPE type; UINT reg, count, space; };
+struct Binding { D3D_SHADER_INPUT_TYPE type; UINT reg, count, space; D3D_SRV_DIMENSION dim = D3D_SRV_DIMENSION_UNKNOWN; };
 struct Reflected {
     bool ok = false;
     std::vector<Elem> in, out;
@@ -422,7 +422,8 @@ static Reflected reflect(Dxc& dxc, const std::vector<uint8_t>& d) {
     }
     for (UINT i = 0; i < sd.BoundResources; i++) {
         D3D12_SHADER_INPUT_BIND_DESC bd{};
-        if (SUCCEEDED(refl->GetResourceBindingDesc(i, &bd))) r.binds.push_back({bd.Type, bd.BindPoint, bd.BindCount, bd.Space});
+        if (SUCCEEDED(refl->GetResourceBindingDesc(i, &bd)))
+            r.binds.push_back({bd.Type, bd.BindPoint, bd.BindCount, bd.Space, bd.Dimension});
     }
     r.payload = psv_payload(d);
     r.ok = true;
@@ -538,7 +539,7 @@ static std::string trivial_ps() { return "float4 main(float4 p : SV_Position) : 
 
 // ---------------------------------------------------------------- root signature from the stages' bindings
 static bool make_root(ID3D12Device* dev, const std::vector<const Reflected*>& stages, bool ia, Com<ID3D12RootSignature>& out,
-                      std::string& err) {
+                      std::string& err, std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>>* tables = nullptr) {
     std::map<std::tuple<int, UINT, UINT>, UINT> ranges;   // (range type, space, base register) -> count (0: unbounded)
     for (const Reflected* r : stages) {
         for (const Binding& b : r->binds) {
@@ -592,6 +593,12 @@ static bool make_root(ID3D12Device* dev, const std::vector<const Reflected*>& st
     if (!res.empty()) table(res);
     if (!smp.empty()) table(smp);
     for (auto& v : own) table(v);
+    if (tables) {
+        tables->clear();
+        if (!res.empty()) tables->push_back(res);
+        if (!smp.empty()) tables->push_back(smp);
+        for (auto& v : own) tables->push_back(v);
+    }
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
     desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
     desc.Desc_1_1.NumParameters = (UINT)params.size();
@@ -928,6 +935,216 @@ static int cmd_pso(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------- meshrun
+// How many lanes the GPU runs a mesh shader (and its amplification shader) with: the HLSL given, a probe put at the top of
+// each main (each wave's first lane keeps the most lanes it saw at byte 0 and counts the waves at byte 4; the amplification
+// shader's at 8 and 12), every descriptor they bind a zeroed buffer or a null view, one workgroup run, three times.
+//   dxbench meshrun <ms.hlsl> --dxc <dir> [--as <as.hlsl>] [--adapter Arc]
+static std::string with_probe(std::string src, uint32_t at) {
+    const size_t m = src.find("void main(");
+    const size_t brace = m == std::string::npos ? m : src.find('{', m);
+    if (brace == std::string::npos) return "";
+    char probe[320];
+    snprintf(probe, sizeof probe,
+             "\n    if (WaveIsFirstLane()) { uint lp_; lanes_probe_.InterlockedMax(%u, WaveGetLaneCount(), lp_); "
+             "lanes_probe_.InterlockedAdd(%u, 1u, lp_); }\n",
+             at, at + 4);
+    src.insert(brace + 1, probe);
+    return "RWByteAddressBuffer lanes_probe_ : register(u0, space9);\n" + src;
+}
+static bool read_text(const std::string& p, std::string& out) {
+    std::vector<uint8_t> b;
+    if (!read_file(p, b)) return false;
+    out.assign(b.begin(), b.end());
+    return true;
+}
+static int cmd_meshrun(int argc, char** argv) {
+    Dxc dxc;
+    if (!dxc.load(arg_of(argc, argv, "--dxc"))) { fprintf(stderr, "dxc did not load\n"); return 2; }
+    Gpu g;
+    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"), flag_of(argc, argv, "--debug"))) return 3;
+    std::string ms_src, as_src;
+    const std::string as_path = arg_of(argc, argv, "--as");
+    if (!read_text(argv[2], ms_src) || (!as_path.empty() && !read_text(as_path, as_src))) { printf("cannot read the HLSL\n"); return 2; }
+    std::vector<uint8_t> ms, as;
+    std::string err;
+    if (!dxc.compile(with_probe(ms_src, 0), L"ms_6_5", ms, err)) { printf("mesh: %s\n", one_line(err).c_str()); return 4; }
+    if (!as_src.empty() && !dxc.compile(with_probe(as_src, 8), L"as_6_5", as, err)) { printf("task: %s\n", one_line(err).c_str()); return 4; }
+    const Reflected rm = reflect(dxc, ms), ra = as.empty() ? Reflected{} : reflect(dxc, as);
+    std::vector<const Reflected*> stages{&rm};
+    if (!as.empty()) stages.push_back(&ra);
+    Com<ID3D12RootSignature> root;
+    std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> tables;
+    if (!make_root(g.dev.p, stages, false, root, err, &tables)) { printf("root: %s\n", one_line(err).c_str()); return 4; }
+    // the pipeline: no targets, nothing drawn that matters (a subobject: its type, then its struct at that struct's alignment,
+    // the whole aligned to a pointer)
+    std::vector<uint8_t> stream;
+    const auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const void* data, size_t size, size_t align) {
+        const size_t at = (stream.size() + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
+        const size_t body = (at + sizeof type + align - 1) & ~(align - 1);
+        stream.resize((body + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1));
+        memcpy(stream.data() + at, &type, sizeof type);
+        memcpy(stream.data() + body, data, size);
+    };
+    ID3D12RootSignature* rp = root.p;
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &rp, sizeof rp, alignof(ID3D12RootSignature*));
+    const D3D12_SHADER_BYTECODE a{as.data(), as.size()}, m{ms.data(), ms.size()};
+    if (!as.empty()) add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, &a, sizeof a, alignof(D3D12_SHADER_BYTECODE));
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &m, sizeof m, alignof(D3D12_SHADER_BYTECODE));
+    const D3D12_RT_FORMAT_ARRAY rts{};
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rts, sizeof rts, alignof(D3D12_RT_FORMAT_ARRAY));
+    const D3D12_DEPTH_STENCIL_DESC dsd{};
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &dsd, sizeof dsd, alignof(D3D12_DEPTH_STENCIL_DESC));
+    const D3D12_RASTERIZER_DESC rsd = raster_default();
+    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rsd, sizeof rsd, alignof(D3D12_RASTERIZER_DESC));
+    D3D12_PIPELINE_STATE_STREAM_DESC sd{stream.size(), stream.data()};
+    Com<ID3D12PipelineState> pso;
+    const HRESULT hr = g.dev->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void**)pso.put());
+    if (FAILED(hr)) { printf("%s %s\n", hr_text("CreatePipelineState", hr).c_str(), debug_messages(g).c_str()); return 5; }
+    // the buffers: a zeroed one every view reads, the probe's
+    const auto make = [&](D3D12_HEAP_TYPE type, UINT64 size, D3D12_RESOURCE_STATES st, D3D12_RESOURCE_FLAGS f, Com<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES hp{type};
+        D3D12_RESOURCE_DESC rd{D3D12_RESOURCE_DIMENSION_BUFFER, 0, size, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0},
+                               D3D12_TEXTURE_LAYOUT_ROW_MAJOR, f};
+        return SUCCEEDED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, st, nullptr, __uuidof(ID3D12Resource),
+                                                        (void**)out.put()));
+    };
+    Com<ID3D12Resource> zero, probe, readback;
+    const UINT64 kZero = 1 << 20;
+    if (!make(D3D12_HEAP_TYPE_DEFAULT, kZero, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, zero) ||
+        !make(D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, probe) ||
+        !make(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE, readback))
+        return 2;
+    // the heaps: each table's views, an unbounded range 64 long
+    UINT n_res = 0, n_smp = 0;
+    for (auto& t : tables)
+        for (auto& r : t)
+            (r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER ? n_smp : n_res) += r.NumDescriptors == UINT_MAX ? 64 : r.NumDescriptors;
+    Com<ID3D12DescriptorHeap> rh, sh;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, std::max(1u, n_res), D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    if (FAILED(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)rh.put()))) return 2;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, hd.NumDescriptors = std::max(1u, n_smp);
+    if (FAILED(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void**)sh.put()))) return 2;
+    const UINT rs_inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT ss_inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+#if defined(_MSC_VER)
+    const D3D12_CPU_DESCRIPTOR_HANDLE rc0 = rh->GetCPUDescriptorHandleForHeapStart(), sc0 = sh->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_GPU_DESCRIPTOR_HANDLE rg0 = rh->GetGPUDescriptorHandleForHeapStart(), sg0 = sh->GetGPUDescriptorHandleForHeapStart();
+#else
+    D3D12_CPU_DESCRIPTOR_HANDLE rc0, sc0;
+    D3D12_GPU_DESCRIPTOR_HANDLE rg0, sg0;
+    rh->GetCPUDescriptorHandleForHeapStart(&rc0), sh->GetCPUDescriptorHandleForHeapStart(&sc0);
+    rh->GetGPUDescriptorHandleForHeapStart(&rg0), sh->GetGPUDescriptorHandleForHeapStart(&sg0);
+#endif
+    const auto kind_at = [&](UINT space, UINT reg, Binding* out) {
+        for (const Reflected* r : stages)
+            for (const Binding& bd : r->binds)
+                if (bd.space == space && reg >= bd.reg && (bd.count == UINT_MAX || bd.count == 0 || reg < bd.reg + bd.count)) {
+                    *out = bd;
+                    return true;
+                }
+        return false;
+    };
+    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> table_at;
+    UINT ri = 0, si = 0;
+    for (auto& t : tables) {
+        const bool samplers = t[0].RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+        table_at.push_back({samplers ? sg0.ptr + (UINT64)si * ss_inc : rg0.ptr + (UINT64)ri * rs_inc});
+        for (auto& r : t) {
+            const UINT n = r.NumDescriptors == UINT_MAX ? 64 : r.NumDescriptors;
+            for (UINT k = 0; k < n; k++) {
+                if (samplers) {
+                    D3D12_SAMPLER_DESC smp{D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                           D3D12_TEXTURE_ADDRESS_MODE_WRAP};
+                    smp.MaxLOD = D3D12_FLOAT32_MAX;
+                    g.dev->CreateSampler(&smp, {sc0.ptr + (SIZE_T)si++ * ss_inc});
+                    continue;
+                }
+                const D3D12_CPU_DESCRIPTOR_HANDLE h{rc0.ptr + (SIZE_T)ri++ * rs_inc};
+                Binding bd{};
+                const bool known = kind_at(r.RegisterSpace, r.BaseShaderRegister + k, &bd);
+                if (r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV) {
+                    D3D12_CONSTANT_BUFFER_VIEW_DESC c{zero->GetGPUVirtualAddress(), 65536};
+                    g.dev->CreateConstantBufferView(&c, h);
+                } else if (r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                    if (known && (bd.type == D3D_SIT_UAV_RWBYTEADDRESS || bd.type == D3D_SIT_UAV_RWSTRUCTURED)) {
+                        const bool is_probe = r.RegisterSpace == 9;
+                        u.Format = DXGI_FORMAT_R32_TYPELESS, u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                        u.Buffer.NumElements = is_probe ? 64 : (UINT)(kZero / 4), u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                        g.dev->CreateUnorderedAccessView(is_probe ? probe.p : zero.p, nullptr, &u, h);
+                    } else {
+                        u.Format = DXGI_FORMAT_R32_UINT, u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                        g.dev->CreateUnorderedAccessView(nullptr, nullptr, &u, h);
+                    }
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+                    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    if (known && bd.type == D3D_SIT_BYTEADDRESS) {
+                        v.Format = DXGI_FORMAT_R32_TYPELESS, v.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        v.Buffer.NumElements = (UINT)(kZero / 4), v.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                        g.dev->CreateShaderResourceView(zero.p, &v, h);
+                    } else {
+                        v.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                        v.ViewDimension = known && bd.dim == D3D_SRV_DIMENSION_TEXTURE2DARRAY ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY
+                                          : known && bd.dim == D3D_SRV_DIMENSION_TEXTURECUBE   ? D3D12_SRV_DIMENSION_TEXTURECUBE
+                                          : known && bd.dim == D3D_SRV_DIMENSION_TEXTURE3D     ? D3D12_SRV_DIMENSION_TEXTURE3D
+                                          : known && bd.dim == D3D_SRV_DIMENSION_BUFFER        ? D3D12_SRV_DIMENSION_BUFFER
+                                                                                               : D3D12_SRV_DIMENSION_TEXTURE2D;
+                        if (v.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) v.Format = DXGI_FORMAT_R32_UINT;
+                        g.dev->CreateShaderResourceView(nullptr, &v, h);
+                    }
+                }
+            }
+        }
+    }
+    // the runs
+    Com<ID3D12CommandQueue> q;
+    D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    Com<ID3D12CommandAllocator> alloc;
+    Com<ID3D12GraphicsCommandList6> l;
+    Com<ID3D12Fence> fence;
+    if (FAILED(g.dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)q.put())) ||
+        FAILED(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)alloc.put())) ||
+        FAILED(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.p, nullptr, __uuidof(ID3D12GraphicsCommandList6),
+                                        (void**)l.put())) ||
+        FAILED(g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)fence.put())))
+        return 2;
+    l->Close();
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    for (int round = 0; round < 3; round++) {
+        alloc->Reset();
+        l->Reset(alloc.p, nullptr);
+        ID3D12DescriptorHeap* heaps[2] = {rh.p, sh.p};
+        l->SetDescriptorHeaps(2, heaps);
+        l->SetGraphicsRootSignature(root.p);
+        for (UINT i = 0; i < (UINT)table_at.size(); i++) l->SetGraphicsRootDescriptorTable(i, table_at[i]);
+        l->SetPipelineState(pso.p);
+        l->DispatchMesh(1, 1, 1);
+        D3D12_RESOURCE_BARRIER t{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        t.Transition = {probe.p, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        l->ResourceBarrier(1, &t);
+        l->CopyBufferRegion(readback.p, 0, probe.p, 0, 256);
+        t.Transition = {probe.p, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+        l->ResourceBarrier(1, &t);
+        l->Close();
+        ID3D12CommandList* cl = l.p;
+        q->ExecuteCommandLists(1, &cl);
+        q->Signal(fence.p, round + 1);
+        fence->SetEventOnCompletion(round + 1, ev);
+        if (WaitForSingleObject(ev, 10000) != WAIT_OBJECT_0) { printf("timed out\n"); return 6; }
+        if (FAILED(g.dev->GetDeviceRemovedReason())) { printf("device removed\n"); return 6; }
+        uint32_t* r = nullptr;
+        D3D12_RANGE all{0, 256};
+        readback->Map(0, &all, (void**)&r);
+        printf("round %d: mesh %u lanes (%u waves so far)", round, r[0], r[1]);
+        if (!as.empty()) printf(", task %u lanes (%u waves so far)", r[2], r[3]);
+        printf("\n");
+        readback->Unmap(0, nullptr);
+    }
+    return 0;
+}
+
 int main() {
     // (the arguments as UTF-8, from the wide command line)
     int argc = 0;
@@ -942,6 +1159,7 @@ int main() {
     if (argc >= 4 && !strcmp(argv[1], "translate")) return cmd_translate(argc, argv);
     if (argc >= 4 && !strcmp(argv[1], "pso")) return cmd_pso(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "caps")) return cmd_caps(argc, argv);
+    if (argc >= 3 && !strcmp(argv[1], "meshrun")) return cmd_meshrun(argc, argv);
     fprintf(stderr, "usage: dxbench translate|pso <spvdir> <outdir> ... | caps\n");
     return 1;
 }

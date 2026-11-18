@@ -171,6 +171,7 @@ UINT view_step = 0, samp_step = 0;
 D3D12_CPU_DESCRIPTOR_HANDLE view_cpu{}, samp_cpu{};
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{}, samp_gpu{};
 Ref<ID3D12RootSignature> root_graphics, root_compute;
+Ref<ID3D12RootSignature> root_mesh;   // (the native mesh shaders', with caps.mesh_shaders: make_root's third kind)
 Ref<ID3D12Resource> constants_buf;   // (the unset attributes' (0, 0, 0, 1), as float, unsigned and signed)
 D3D12_CPU_DESCRIPTOR_HANDLE null_rtv{};
 bool ready = false, given_up = false;
@@ -180,6 +181,7 @@ uint64_t copied_at = ~0ull;    // (the flushes count of the list a copy was reco
 int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent before a draw for a copy, of draws with no global memory)
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
+std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
 
 // Buffers whose state the command lists change: the pools opened in place (storage buffers, indirect arguments) and the indirect
@@ -293,9 +295,12 @@ uint8_t* upload_take(uint64_t n, uint64_t align, D3D12_GPU_VIRTUAL_ADDRESS* va) 
 
 // ---------------------------------------------------------------- setup
 
-ID3D12RootSignature* make_root(bool compute) {
-    D3D12_DESCRIPTOR_RANGE1 ranges[2][kTables]{};
-    D3D12_ROOT_PARAMETER1 params[2 + 2 * kTables]{};
+/// A root signature: the push block and Mesa's runtime data, then each stage's four tables, as set_stage_tables sets them. The
+/// graphics one's stages: vertex, fragment; the compute one's: its one; mesh (docs/d3d12.md section 7): the amplification stage,
+/// the mesh stage, the fragment stage
+ID3D12RootSignature* make_root(bool compute, bool mesh = false) {
+    D3D12_DESCRIPTOR_RANGE1 ranges[3][kTables]{};
+    D3D12_ROOT_PARAMETER1 params[2 + 3 * kTables]{};
     UINT n = 0;
     for (UINT space : {kPushSpace, kRuntimeSpace}) {
         D3D12_ROOT_PARAMETER1& p = params[n++];
@@ -305,11 +310,14 @@ ID3D12RootSignature* make_root(bool compute) {
         p.Constants.Num32BitValues = space == kPushSpace ? kPushWords : kRuntimeWords;
         p.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
-    const D3D12_SHADER_VISIBILITY vis[2] = {compute ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_VERTEX,
+    const D3D12_SHADER_VISIBILITY vis[3] = {compute ? D3D12_SHADER_VISIBILITY_ALL
+                                            : mesh  ? D3D12_SHADER_VISIBILITY_AMPLIFICATION
+                                                    : D3D12_SHADER_VISIBILITY_VERTEX,
+                                            mesh ? D3D12_SHADER_VISIBILITY_MESH : D3D12_SHADER_VISIBILITY_PIXEL,
                                             D3D12_SHADER_VISIBILITY_PIXEL};
     const D3D12_DESCRIPTOR_RANGE_TYPE types[kTables] = {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                                                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER};
-    for (int st = 0; st < (compute ? 1 : 2); st++)
+    for (int st = 0; st < (compute ? 1 : mesh ? 3 : 2); st++)
         for (UINT c = 0; c < kTables; c++) {
             D3D12_DESCRIPTOR_RANGE1& r = ranges[st][c];
             r.RangeType = types[c];
@@ -331,20 +339,20 @@ ID3D12RootSignature* make_root(bool compute) {
     d.Desc_1_1.NumParameters = n;
     d.Desc_1_1.pParameters = params;
     // (heap indexing: Mesa's lowered pointers, kReservedViews)
-    d.Desc_1_1.Flags = compute ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                               : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
-                                     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    d.Desc_1_1.Flags = compute || mesh ? D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                                       : D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+                                             D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    const char* kind = compute ? "compute" : mesh ? "mesh" : "graphics";
     Ref<ID3DBlob> blob, err;
     if (FAILED(D3D12SerializeVersionedRootSignature(&d, blob.put(), err.put()))) {
-        logf("d3d12: draws: the %s root signature does not serialize: %s", compute ? "compute" : "graphics",
-             err ? (const char*)err->GetBufferPointer() : "?");
+        logf("d3d12: draws: the %s root signature does not serialize: %s", kind, err ? (const char*)err->GetBufferPointer() : "?");
         return nullptr;
     }
     ID3D12RootSignature* rs = nullptr;
     if (!device_ok(dev.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs)),
                    "CreateRootSignature"))
         return nullptr;
-    name_object(rs, "the %s root signature", compute ? "compute" : "graphics");
+    name_object(rs, "the %s root signature", kind);
     return rs;
 }
 
@@ -559,6 +567,7 @@ bool setup() {
     root_graphics.p = make_root(false);
     root_compute.p = make_root(true);
     if (!root_graphics || !root_compute) return false;
+    if (dev.caps.mesh_shaders) root_mesh.p = make_root(false, true);   // (none: the fallback draws every mesh program)
 
     if (!rtv_heap.alloc(&null_rtv)) return false;
     D3D12_RENDER_TARGET_VIEW_DESC nd{};
@@ -2752,6 +2761,11 @@ std::string rings_line() {
     st_banks_made = st_banks_kept = st_banks_same = 0;
     snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
     s += b;
+    if (st_mesh_native || st_mesh_fallback) {
+        snprintf(b, sizeof b, "; mesh draws %lld native, %lld by the fallback", (long long)st_mesh_native.exchange(0),
+                 (long long)st_mesh_fallback.exchange(0));
+        s += b;
+    }
     snprintf(b, sizeof b, "; samplers made %llu, border colours %zu (%zu of samplers that sample the border)",
              (unsigned long long)borders.made, borders.all.size(), borders.sampled.size());
     s += b;
@@ -3958,6 +3972,220 @@ void compute_runtime(ID3D12GraphicsCommandList* l, uint32_t x, uint32_t y, uint3
     std::memcpy(words, &rt, sizeof rt);
     l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
 }
+// ---------------------------------------------------------------- the native mesh shaders (docs/d3d12.md section 7)
+
+// (replay_mu) the native mesh draws' indirect command signature: the push block's first task workgroup, then DispatchMesh's
+// counts, 16 bytes a draw in a slot of the indirect ring; and the two 1s an indirect draw's y and z are copied from
+Ref<ID3D12CommandSignature> mesh_signature;
+Ref<ID3D12Resource> mesh_ones;
+uint64_t mesh_root_at = ~0ull;
+
+bool mesh_native_ready() {
+    static int ready = -1;
+    if (ready >= 0) return ready != 0;
+    ready = 0;
+    if (!root_mesh || !dev.dev2 || !indirect_ready()) return false;
+    if (!make_buffer(mesh_ones, 256, D3D12_HEAP_TYPE_UPLOAD, "CreateCommittedResource (the native mesh draws' ones)")) return false;
+    uint32_t* w = nullptr;
+    const D3D12_RANGE none{0, 0};
+    if (!device_ok(mesh_ones->Map(0, &none, reinterpret_cast<void**>(&w)), "Map (the native mesh draws' ones)")) return false;
+    w[0] = w[1] = 1;
+    mesh_ones->Unmap(0, nullptr);
+    D3D12_INDIRECT_ARGUMENT_DESC a[2]{};
+    a[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    a[0].Constant.RootParameterIndex = 0;   // (the push block)
+    a[0].Constant.DestOffsetIn32BitValues = Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET / 4;
+    a[0].Constant.Num32BitValuesToSet = 1;
+    a[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+    D3D12_COMMAND_SIGNATURE_DESC d{};
+    d.ByteStride = 16;
+    d.NumArgumentDescs = 2;
+    d.pArgumentDescs = a;
+    if (!device_ok(dev.dev->CreateCommandSignature(&d, root_mesh.get(), IID_PPV_ARGS(mesh_signature.put())),
+                   "CreateCommandSignature (the native mesh draws)")) {
+        debug_messages();
+        return false;
+    }
+    logf("d3d12: mesh draws: native mesh shaders where a mesh program's translate, with RX_D3D12_MESH_NATIVE=1 (else the fallback's)");
+    ready = 1;
+    return true;
+}
+
+/// A pipeline state stream (D3D12_PIPELINE_STATE_STREAM_DESC's): each subobject its type, then its description at that
+/// description's alignment, the next subobject at a pointer's
+struct PipeStream {
+    alignas(8) uint8_t b[1024]{};
+    size_t n = 0;
+    template <class T>
+    void add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const T& v) {
+        n = (n + 7) & ~(size_t)7;
+        const size_t at = (n + sizeof type + alignof(T) - 1) & ~(alignof(T) - 1);
+        if (at + sizeof v > sizeof b) std::abort();
+        std::memcpy(b + n, &type, sizeof type);
+        std::memcpy(b + at, &v, sizeof v);
+        n = at + sizeof v;
+    }
+    size_t size() const { return (n + 7) & ~(size_t)7; }
+};
+
+// doc: docs/d3d12.md#71-native-mesh-shaders
+/// The native pipeline of a mesh program with its native half, for the draw's state (graphics_pipeline's key, with a seed of its
+/// own): its amplification stage (if any), its mesh stage, the fallback's fragment stage; made on a worker from copies
+Pipe* mesh_native_pipeline(const Program& p, const Fixed& fx, const DrawTargets& tg) {
+    uint64_t key = hash_of(&p, 0x6a09e667f3bcc909ull);
+    key = fixed_key(fx, key);
+    key = hash_bytes(tg.rtv, sizeof(DXGI_FORMAT) * 8, key);
+    key = hash_of(tg.nrt, key);
+    key = hash_of(tg.dsv, key);
+    key = hash_of(tg.samples, key);
+    if (const auto it = pipelines.find(key); it != pipelines.end()) return it->second.get();
+    auto made = std::make_unique<Pipe>();
+    Pipe* pe = made.get();
+    PipeStream st;
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root_mesh.get());
+    const Stage& ms = p.mesh_native.back();
+    if (p.mesh_task) st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE{p.mesh_native[0].dxil.data(), p.mesh_native[0].dxil.size()});
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE{ms.dxil.data(), ms.dxil.size()});
+    if (p.stages.size() > 1)
+        st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{p.stages[1].dxil.data(), p.stages[1].dxil.size()});
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, fx.blend);
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, fx.sample_mask);
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, fx.raster);
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, fx.depth);
+    D3D12_RT_FORMAT_ARRAY rts{};
+    rts.NumRenderTargets = tg.nrt;
+    for (UINT i = 0; i < 8; i++) rts.RTFormats[i] = i < tg.nrt ? tg.rtv[i] : DXGI_FORMAT_UNKNOWN;
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, rts);
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, tg.dsv);
+    st.add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC{(UINT)std::max(tg.samples, 1), 0});
+    const uint64_t pkey = p.key;
+    pe->job = job_push([pe, st, pkey] {
+        const int64_t t0 = work_clock();
+        D3D12_PIPELINE_STATE_STREAM_DESC d{st.size(), const_cast<uint8_t*>(st.b)};
+        const HRESULT hr = dev.dev2->CreatePipelineState(&d, IID_PPV_ARGS(pe->pso.put()));
+        const int64_t ns = work_clock() - t0;
+        work_add(kWorkPipeline, ns);
+        if (SUCCEEDED(hr)) {
+            name_object(pe->pso.get(), "program %016llx (native mesh shaders)", (unsigned long long)pkey);
+            return;
+        }
+        pe->pso.reset();
+        static std::atomic<int> told{0};
+        if (told++ < 40) {
+            logf("d3d12: draws: program %016llx: no native mesh pipeline (%#lx): the fallback draws it", (unsigned long long)pkey,
+                 (unsigned long)hr);
+            debug_messages();
+        }
+    });
+    pipelines.emplace(key, std::move(made));
+    return pe;
+}
+
+/// The open list as ID3D12GraphicsCommandList6 (DispatchMesh): asked once a list
+ID3D12GraphicsCommandList6* list6(ID3D12GraphicsCommandList* l) {
+    static ID3D12GraphicsCommandList* asked = nullptr;
+    static Ref<ID3D12GraphicsCommandList6> as6;
+    if (l != asked) {
+        asked = l;
+        if (FAILED(l->QueryInterface(IID_PPV_ARGS(as6.put())))) as6.reset();
+    }
+    return as6.get();
+}
+
+// doc: docs/d3d12.md#71-native-mesh-shaders
+/// A mesh draw by its program's native half: its amplification stage (if any) and mesh stage as D3D12's, the fallback's fragment
+/// stage after them. 1: drawn. 0: not, the fallback draws it (its pipeline is being made or was refused, more workgroups than
+/// DispatchMesh takes). -1: left out (left counts why). args, arg_off: an indirect draw's {count, first}, opened in place
+int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, const Program& p, const DrawTargets& tg,
+                    const Fixed& fx, ID3D12Resource* args, uint64_t arg_off) {
+    using namespace Shader::Backend::SPIRV;
+    const bool indirect = m.kind != 0;
+    const uint32_t groups = indirect ? 0u : (uint32_t)std::max(m.y, 0);
+    if (!indirect && !groups) return 1;   // (nothing to draw)
+    if (groups > 65535 || !mesh_native_ready()) return 0;
+    Pipe* pipe = mesh_native_pipeline(p, fx, tg);
+    if (!pipe_made(*pipe) || !pipe->pso) return 0;
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return left(st_other, "no command list"), -1;
+    ID3D12GraphicsCommandList6* l6 = list6(l);
+    if (!l6) return 0;
+    const Stage* as = p.mesh_task ? &p.mesh_native[0] : nullptr;
+    const Stage& ms = p.mesh_native.back();
+    const Stage* ps = p.stages.size() > 1 ? &p.stages[1] : nullptr;
+    Tables t[3];
+    live_prepare(s, p, indirect ? m.indirect : 0, indirect ? 8 : 0, false);
+    bool depth_read = false;   // (its fragment stage samples the level of its depth target it tests against: draw_one's)
+    const bool taken = take_all([&] {
+        if (as && !stage_tables(s, *as, &t[0])) return false;
+        if (!stage_tables(s, ms, &t[1])) return false;
+        draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
+        const bool drawn = !ps || stage_tables(s, *ps, &t[2]);
+        depth_read = draw_depth && draw_depth_sampled, draw_depth = nullptr;
+        return drawn;
+    });
+    if (!taken) return left(st_other, "the rings (views)"), -1;
+    ID3D12PipelineState* pso = pipe->pso.get();
+    if (depth_read && fx.depth.DepthEnable &&
+        (fx.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || (fx.depth.StencilEnable && fx.depth.StencilWriteMask))) {
+        Fixed ro = fx;   // (bound read-only, as read_only_depth_pipe has it: its depth and stencil writes dropped)
+        ro.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        ro.depth.StencilWriteMask = 0;
+        Pipe* rp = mesh_native_pipeline(p, ro, tg);
+        if (!pipe_made(*rp) || !rp->pso) return 0;
+        pso = rp->pso.get();
+    }
+    l = cmd();   // (the take may have sent the list on its way)
+    if (!l || !(l6 = list6(l))) return left(st_other, "no command list"), -1;
+    set_heaps(l);
+    uint32_t push[kPushWords];
+    push_block(p, tg.width, tg.height, push);
+    const uint32_t first = indirect ? 0u : (uint32_t)std::max(m.x, 0);
+    std::memcpy(reinterpret_cast<uint8_t*>(push) + MESH_FIRST_PUSH_OFFSET, &first, 4);
+    uint64_t slot = 0;
+    if (indirect) {   // (its {count, first} as {first, count, 1, 1}: the push block's first task workgroup, DispatchMesh's counts)
+        live_source(m.indirect, 8, &args, &arg_off);
+        slot = indirect_slot();
+        buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off + 4, 4);
+        l->CopyBufferRegion(indirect_args.get(), slot + 4, args, arg_off, 4);
+        l->CopyBufferRegion(indirect_args.get(), slot + 8, mesh_ones.get(), 0, 8), list_copied();
+        buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        buffer_use(l, args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    if (mesh_root_at != flushes || graphics_root_at == flushes) {
+        l->SetGraphicsRootSignature(root_mesh.get());
+        mesh_root_at = flushes;
+        graphics_root_at = ~0ull;   // (the next draw sets the graphics one again)
+    }
+    l->SetPipelineState(pso);
+    D3D12_VIEWPORT vp[16];
+    bind_targets(l, s, tg, depth, vp, depth_read);
+    l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
+    {
+        dxil_spirv_vertex_runtime_data rt{};   // (Mesa's runtime data for the fragment stage, as the fallback's draw sets it)
+        rt.viewport_width = vp[0].Width;
+        rt.viewport_height = vp[0].Height;
+        uint32_t words[kRuntimeWords]{};
+        std::memcpy(words, &rt, sizeof rt);
+        l->SetGraphicsRoot32BitConstants(1, kRuntimeWords, words, 0);
+    }
+    if (as) set_stage_tables(l, false, 0, t[0]);
+    set_stage_tables(l, false, 1, t[1]);
+    if (ps) set_stage_tables(l, false, 2, t[2]);
+    if (markers >= 2) {   // (a removed device's report names the draw: RX_D3D12_MARKERS=2)
+        char mk[112];
+        snprintf(mk, sizeof mk, "native mesh: program %llu, key %016llx, %s %u%s", (unsigned long long)s.prog.serial,
+                 (unsigned long long)p.key, indirect ? "indirect" : "workgroups", groups, as ? ", with its task stage" : "");
+        diag_mark(mk);
+    }
+    if (indirect) l->ExecuteIndirect(mesh_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
+    else l6->DispatchMesh(groups, 1, 1);
+    serial_barrier(l);
+    st_drawn++;
+    st_mesh_native++;
+    return 1;
+}
 }  // namespace
 
 static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {
@@ -4001,6 +4229,14 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);
     if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))
         return left_pending("its list's colour draw is left out", kWorkLeftMesh);
+    // its native half where it has one and its pipeline is made (docs/d3d12.md section 7); the fallback's below otherwise
+    // (RX_D3D12_MESH_NATIVE=1: off until no native mesh program hangs the B580, docs/d3d12.md section 11)
+    static const bool native_on = env_on("RX_D3D12_MESH_NATIVE");
+    if (native_on && job_done(p->mesh_native_making) && !p->mesh_native.empty()) {
+        const int native = mesh_native_one(s, depth, m, *p, tg, fx, args, arg_off);
+        if (native > 0 && role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
+        if (native) return native > 0;
+    }
     Pipe* pipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
     Pipe* cpipe[2]{};
     bool fresh[2]{};
@@ -4054,6 +4290,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return left(st_other, "no command list");
     set_heaps(l);
+    diag_aside("the mesh fallback: its task and mesh stages");   // (RX_D3D12_GPU_TIMES: the halves timed apart)
     // the push block, and the fallback's pointers in it: the draw's first workgroup for the task stage (an indirect draw's: the task
     // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
     uint32_t push[kPushWords];
@@ -4129,6 +4366,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         compute_runtime(l, groups, 1, 1);
         l->Dispatch(groups, 1, 1);
     }
+    diag_aside_end();
+    diag_aside("the mesh fallback: its draw");
     // 4. the draw: the records taken, a vertex each (its arguments copied out of the header once the mesh stage is done with them)
     const uint64_t draw_slot = indirect_slot();
     buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -4156,7 +4395,9 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     set_tables(l, false, *p, gt);
     l->ExecuteIndirect(draw_signature.get(), 1, indirect_args.get(), draw_slot, nullptr, 0);
     serial_barrier(l);
+    diag_aside_end();
     st_drawn++;
+    st_mesh_fallback++;
     return true;
 }
 
@@ -4389,6 +4630,7 @@ void draw_spans(std::vector<VaSpan>& out) {
         {pages_buf.get(), "guest memory's page table"}, {constants_buf.get(), "the attributes' constants"},
         {indirect_args.get(), "the indirect arguments"}, {fb.records.get(), "the mesh draws' records"},
         {fb.payload.get(), "the mesh draws' payloads"}, {fb.consts.get(), "the mesh draws' header"},
+        {mesh_ones.get(), "the native mesh draws' ones"},
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
         {check_buf.get(), "the home check's copies"},   {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},

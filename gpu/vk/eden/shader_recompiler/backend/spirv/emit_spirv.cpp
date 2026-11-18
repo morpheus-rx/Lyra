@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -177,7 +179,12 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                         continue;
                     }
                 }
-                EmitInst(ctx, &inst);
+                try {
+                    EmitInst(ctx, &inst);
+                } catch (const std::runtime_error& e) {
+                    // (longshot) sirit's errors name the IR instruction they came from (an operand with no definition)
+                    throw std::runtime_error(std::string(e.what()) + " in " + std::string(IR::NameOf(inst.GetOpcode())));
+                }
             }
             break;
         }
@@ -188,6 +195,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             WarpOpenRegion(ctx, node.data.if_node.body, ctx.Def(node.data.if_node.cond));
             ctx.OpSelectionMerge(endif_label, spv::SelectionControlMask::MaskNone);
             ctx.OpBranchConditional(ctx.Def(node.data.if_node.cond), if_label, endif_label);
+            ++ctx.cf_depth;
             break;
         }
         case IR::AbstractSyntaxNode::Type::Loop: {
@@ -197,6 +205,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
 
             ctx.OpLoopMerge(endloop_label, continue_label, spv::LoopControlMask::MaskNone);
             ctx.OpBranch(body_label);
+            ++ctx.cf_depth;
             break;
         }
         case IR::AbstractSyntaxNode::Type::Break: {
@@ -210,6 +219,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             if (current_block) {
                 ctx.OpBranch(node.data.end_if.merge->Definition<Id>());
             }
+            ctx.cf_depth -= ctx.cf_depth ? 1 : 0;
             break;
         case IR::AbstractSyntaxNode::Type::Repeat: {
             Id cond{ctx.Def(node.data.repeat.cond)};
@@ -231,9 +241,11 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             const Id loop_header_label{node.data.repeat.loop_header->Definition<Id>()};
             const Id merge_label{node.data.repeat.merge->Definition<Id>()};
             ctx.OpBranchConditional(cond, loop_header_label, merge_label);
+            ctx.cf_depth -= ctx.cf_depth ? 1 : 0;
             break;
         }
         case IR::AbstractSyntaxNode::Type::Return:
+            ctx.cf_early_exit = ctx.cf_early_exit || ctx.cf_depth > 0;
             ctx.OpReturn();
             break;
         case IR::AbstractSyntaxNode::Type::Unreachable:
@@ -244,6 +256,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                 // (PatchMeshInstructions); the epilogue writes the outputs, so none were written yet
                 ctx.OpStore(ctx.u32_zero_value, ctx.u32_zero_value);
                 ctx.mesh_zero_outputs_marker = true;
+                ctx.cf_early_exit = ctx.cf_early_exit || ctx.cf_depth > 0;
                 ctx.OpReturn();
             } else {
                 ctx.OpUnreachable();
@@ -516,7 +529,7 @@ void SetupCapabilities(const Profile& profile, const Info& info, EmitContext& ct
     if ((!profile.support_vertex_instance_id &&
          (info.loads[IR::Attribute::InstanceId] || info.loads[IR::Attribute::VertexId])) ||
         info.loads[IR::Attribute::BaseInstance] || info.loads[IR::Attribute::BaseVertex] ||
-        info.loads[IR::Attribute::DrawID] || (ctx.wants_mesh_first && !ctx.mesh_fallback)) {
+        info.loads[IR::Attribute::DrawID] || (ctx.wants_mesh_first && !ctx.mesh_fallback && !ctx.profile.hlsl_mesh)) {
         ctx.AddExtension("SPV_KHR_shader_draw_parameters");
         ctx.AddCapability(spv::Capability::DrawParameters);
     }

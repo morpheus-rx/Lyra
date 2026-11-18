@@ -271,8 +271,11 @@ bool device_create() {
     // R11G11B10F and RGBA8 render targets that take storage: a shader stores 32-bit integers over them. RX_D3D12_NO_CASTING=1: none)
     dev.caps.relaxed_casting = o12.RelaxedFormatCastingSupported != FALSE && !env_on("RX_D3D12_NO_CASTING") &&
                                SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev10.put())));
-    logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d",
-         dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any);
+    // (mesh shaders: a mesh program's task and mesh stages as D3D12's, docs/d3d12.md section 7; shader model 6.5 is theirs)
+    dev.caps.mesh_shaders = o7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 && dev.caps.shader_model_minor >= 5 &&
+                            SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev2.put())));
+    logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d, mesh shaders %d",
+         dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any, dev.caps.mesh_shaders);
     logf("d3d12: %s (vendor %#x, device %#x), driver %s: shader model %d.%d, binding tier %d, waves of %u to %u lanes, mesh "
          "shader tier %d, enhanced barriers %s, relaxed format casting %s, tearing %s",
          dev.name.c_str(), dev.vendor, dev.device_id, dev.driver.empty() ? "?" : dev.driver.c_str(), sm.HighestShaderModel >> 4,

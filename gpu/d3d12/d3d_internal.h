@@ -90,6 +90,7 @@ struct Device {
     Ref<IDXGIFactory6> factory;
     Ref<IDXGIAdapter1> adapter;
     Ref<ID3D12Device> dev;
+    Ref<ID3D12Device2> dev2;     // (caps.mesh_shaders) CreatePipelineState: the native mesh shaders' pipelines
     Ref<ID3D12Device10> dev10;   // (caps.relaxed_casting) CreateCommittedResource3: render targets castable to other formats
     Ref<ID3D12CommandQueue> queue;
     Ref<ID3D12Fence> fence;      // the queue's timeline: each execution signals the next value
@@ -108,6 +109,7 @@ struct Device {
         bool vp_rt_index_any = false;      // SV_ViewportArrayIndex / SV_RenderTargetArrayIndex from any stage
         uint32_t wave_min = 0, wave_max = 0;
         bool relaxed_casting = false;      // RelaxedFormatCastingSupported, with ID3D12Device10: castable render targets (target_for)
+        bool mesh_shaders = false;         // MeshShaderTier 1, with ID3D12Device2: native mesh shaders (docs/d3d12.md section 7)
     } caps;
 };
 extern Device dev;

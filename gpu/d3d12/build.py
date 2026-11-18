@@ -8,7 +8,9 @@ packages, for the SPIR-V headers (default RX_CPM, set there too).
 
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
 and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
-(nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp. The back end's own objects go to DIR/obj. An
+(nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp; and SPIRV-Cross's HLSL back end
+(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. The back end's own objects go to
+DIR/obj. An
 object is compiled again when its source, a header it may include or its flags are newer than it: a change to this script
 that leaves the translator's flags alone does not compile its 165 files again.
 """
@@ -30,6 +32,10 @@ TARGET = ["--target=x86_64-w64-mingw32"]
 DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
 # (Mesa's spirv_to_dxil interface: the DLL is loaded at run time, nothing of Mesa's is linked)
 MESA_HEADERS = os.path.join(ROOT, "third_party", "mesa-spirv-to-dxil", "include")
+# (SPIRV-Cross, built in: SPIR-V to HLSL for the native mesh shaders; and DXC's interface, whose dxcompiler.dll is loaded at
+# run time like Mesa's)
+SPIRV_CROSS = os.path.join(ROOT, "third_party", "spirv-cross")
+DXC_HEADERS = os.path.join(ROOT, "third_party", "dxc-api", "inc")
 # (what Eden's code takes for granted, which newer C++ libraries bring in by themselves: nx2/build.py's vflags, issue 48)
 FORCED = ["-include", "algorithm", "-include", "cstdio", "-include", "cstdlib", "-include", "cstring", "-include", "functional",
           "-include", "string", "-include", "vector"]
@@ -50,10 +56,17 @@ def tp_flags(spirv_headers):
         ["-I" + d for d in translator_includes(spirv_headers)]
 
 
+def sc_flags():
+    """SPIRV-Cross's flags: its own warnings off, exceptions on (it reports a shader it cannot express by throwing)"""
+    return TARGET + ["-march=x86-64-v3", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-fexceptions",
+                     "-I" + SPIRV_CROSS]
+
+
 def own_flags(spirv_headers):
     """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off), and
     the translator's stamp"""
-    return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS] + \
+    return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS,
+                     "-isystem", SPIRV_CROSS, "-isystem", DXC_HEADERS] + \
         [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
         "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
         "-DLONGSHOT_D3D12_SHADER_STAMP=0x%sull" % shader_stamp(),
@@ -61,8 +74,8 @@ def own_flags(spirv_headers):
 
 
 # (what drives the translator here, after nx2/translator_files.py's folders: the program cache's stamp. d3d_progcache.cpp too, which
-# reads and writes the records: a record made by another build's code is not read)
-STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp")
+# reads and writes the records: a record made by another build's code is not read; and d3d_hlsl.cpp, the native mesh shaders' HLSL)
+STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp", "d3d_hlsl.cpp", "d3d_hlsl.h")
 
 
 def shader_stamp():
@@ -70,6 +83,7 @@ def shader_stamp():
     nx2/translator_files.py has them) and what drives it here (STAMPED). The program cache (d3d_progcache.cpp) is dropped whole
     when one changes, and translator_stamp (d3d_shader.cpp) adds what the translator is told of the GPU and the environment"""
     found = [os.path.join(d, f) for top in ("eden", "sirit", "compat") for d, _, fs in os.walk(os.path.join(VK, top)) for f in fs]
+    found.append(os.path.join(SPIRV_CROSS, "PROVENANCE.md"))   # (SPIRV-Cross's version: its tree-sha256)
     h = hashlib.sha1(usedforsecurity=False)
     for f in sorted(found) + [os.path.join(HERE, n) for n in STAMPED]:
         with open(f, "rb") as src:
@@ -99,6 +113,10 @@ def translator_sources():
     return sorted(out)
 
 
+def sc_sources():
+    return sorted(os.path.join(SPIRV_CROSS, f) for f in os.listdir(SPIRV_CROSS) if f.endswith(".cpp"))
+
+
 def tp_name(src):
     """A translator object's name: its path under gpu/vk (suyu's, under gpu), with _ for the separators"""
     under = os.path.relpath(src, VK)
@@ -124,7 +142,7 @@ def own_headers(spirv_headers):
                                           "hold_gpu.h", "page_table_census.h")]
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
-    return out + tree(DX_HEADERS, MESA_HEADERS) + translator_headers(spirv_headers)
+    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS) + translator_headers(spirv_headers)
 
 
 def flags_stamp(path, flags):
@@ -170,11 +188,14 @@ def main():
         sys.exit("build.py: no SPIR-V headers: --cpm <folder> with spirv-headers in it, or RX_CPM (python -I scripts/dev_build.py env)")
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
+    sc_dir = os.path.join(obj_dir, "sc")
     os.makedirs(tp_dir, exist_ok=True)
+    os.makedirs(sc_dir, exist_ok=True)
     jobs, objs = [], []
     sets = ((own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), lambda s: os.path.basename(s)),
             (translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers),
-             tp_name))
+             tp_name),
+            (sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), lambda s: os.path.basename(s)))
     for srcs, d, flags, deps, name in sets:
         newest = max([os.path.getmtime(h) for h in deps if os.path.exists(h)] + [flags_stamp(os.path.join(d, "flags.txt"), flags)])
         for src in srcs:

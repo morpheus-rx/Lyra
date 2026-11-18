@@ -10,6 +10,7 @@
 #include <span>
 #include <cassert>
 #include <stdexcept>
+#include <string>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -161,7 +162,8 @@ public:
         if (value.value == 0) {
             // (super build) thrown, not std::abort(): a program whose SPIR-V would name an undefined value is not
             // translated (the caller's catch says so), rather than ending the process with nothing in the log
-            throw std::runtime_error("sirit: an operand with no SPIR-V definition (null Id)");
+            throw std::runtime_error("sirit: an operand with no SPIR-V definition (null Id), SPIR-V op " +
+                                     std::to_string(words[op_index] & 0xffffU));
         }
         return *this << value.value;
     }

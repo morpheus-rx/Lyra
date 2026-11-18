@@ -189,7 +189,7 @@ std::vector<uint8_t> record_of(const Program& p) {
     put(o, p.mesh_payload_words);
     put(o, p.mesh_prim);
     put_list(o, p.answers);
-    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs}) {
+    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs, &p.mesh_native}) {
         put(o, (uint64_t)stages->size());
         for (const Stage& st : *stages) put_stage(o, st);
     }
@@ -210,7 +210,7 @@ std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
     p->mesh_payload_words = r.get<uint32_t>();
     p->mesh_prim = r.get<int>();
     r.list(p->answers);
-    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs}) {
+    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs, &p->mesh_native}) {
         stages->resize((size_t)r.count(sizeof(Shader::Info)));   // (each stage at least its Shader::Info's bytes)
         for (Stage& st : *stages) get_stage(r, st);
     }

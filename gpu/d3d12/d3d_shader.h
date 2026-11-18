@@ -66,6 +66,12 @@ struct Program {
     uint32_t mesh_task_threads = 1;    // (its threads: task workgroup w starts the mesh slots w * threads + i)
     uint32_t mesh_payload_words = 0;   // (a task workgroup's payload)
     int mesh_prim = 4;                 // (the NVN primitive the records are drawn as: 0 points, 1 lines, 4 triangles)
+    // Its native half (docs/d3d12.md section 7): the task stage if it has one, then the mesh stage, as D3D12's amplification and
+    // mesh shaders (SPIRV-Cross's HLSL, DXC's DXIL), drawn with the fallback's fragment stage (stages' last). Empty: they do not
+    // translate, or there is no DXC or no mesh shader tier; the fallback draws the program. A worker makes it after the
+    // fallback's stages (mesh_native_making): read once job_done says so
+    std::vector<Stage> mesh_native;
+    JobRef mesh_native_making;
     // The back half of its translation (each stage's SPIR-V, then Mesa's DXIL) while a worker makes it (docs/d3d12.md section
     // 3.6). Until program_made, only what the front end made is read: key, compute, workgroup, answers, and its stages'
     // nvn_stage, info and c1; the rest (DXIL, registers, vertex_inputs, failed) is the worker's. Null: made where it was

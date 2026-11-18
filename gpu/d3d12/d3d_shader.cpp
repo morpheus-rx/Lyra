@@ -5,11 +5,13 @@
 //
 // What is the Vulkan back end's here, simplified for M2: the program reading and lowering, the environment the translator asks,
 // the texture answers that make a program's variants. Mesh programs (NVN2's task and mesh stages) take Eden's compute fallback,
-// as the Vulkan back end on a GPU without mesh shaders (translate_mesh_into). What translation makes is kept between runs
-// (d3d_progcache.cpp, good for translator_stamp below). Not yet: translations on worker threads.
+// as the Vulkan back end on a GPU without mesh shaders (translate_mesh_into), and are translated again as native mesh shaders
+// where the device has them: Eden's SPIR-V for HLSL, SPIRV-Cross, DXC (mesh_native_back, d3d_hlsl.cpp). What translation makes
+// is kept between runs (d3d_progcache.cpp, good for translator_stamp below).
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -36,6 +38,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/program_header.h"
 
+#include "d3d_hlsl.h"
 #include "d3d_shader.h"
 
 #include "spirv_to_dxil.h"   // (third_party/mesa-spirv-to-dxil: the DLL's interface)
@@ -346,6 +349,21 @@ const Shader::Profile& profile() {
     return p;
 }
 
+/// The native mesh shaders' profile (docs/d3d12.md section 7): the D3D12 profile for HLSL. No descriptor aliasing (HLSL has one
+/// view of a buffer) and no 8-bit types (HLSL has none); Profile::hlsl_mesh's task and mesh stages: the payload a struct, the
+/// guest's warp in the workgroup, the draw's first workgroup in the push block
+const Shader::Profile& native_profile() {
+    static const Shader::Profile p = [] {
+        Shader::Profile q = profile();
+        q.support_descriptor_aliasing = false;
+        q.support_int8 = false;
+        q.support_uniform_and_storage_buffer_8bit = q.support_storage_buffer_8bit = false;
+        q.hlsl_mesh = true;
+        return q;
+    }();
+    return p;
+}
+
 Shader::HostTranslateInfo host_info() {
     Shader::HostTranslateInfo h{};
     h.support_handle_table_arrays = true;
@@ -412,6 +430,13 @@ struct WorkTimer {
 std::vector<uint32_t> emit_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program, Shader::Backend::Bindings& b) {
     const WorkTimer timed{kWorkEmit};
     return Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, program, b);
+}
+
+/// A native task or mesh stage's SPIR-V (native_profile), timed as emit_spirv's
+std::vector<uint32_t> emit_native_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program) {
+    const WorkTimer timed{kWorkEmit};
+    Shader::Backend::Bindings b{};
+    return Shader::Backend::SPIRV::EmitSPIRV(native_profile(), rt, program, b);
 }
 
 /// (one_exit: NVN2's task and mesh programs, whose counts are set at their one exit, as Eden's pipeline cache does)
@@ -742,6 +767,8 @@ void mesa_log(void* priv, const char* msg) {
     if (s.size() < 2000) s += msg;
 }
 
+bool dxil_binds_given(Stage& st, std::string& why);
+
 /// SPIR-V to DXIL, the hash set to the BYPASS value; the stage's register facts from the DXIL's own description
 bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, Stage& st, std::string& why) {
     const Mesa& m = mesa();
@@ -771,6 +798,12 @@ bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, 
     m.release(&obj);
     if (st.dxil.size() < 32 || memcmp(st.dxil.data(), "DXBC", 4)) return why = "spirv_to_dxil made no DXIL container", false;
     std::memset(st.dxil.data() + 4, 1, 16);   // (the BYPASS hash: docs/d3d12.md section 3.5)
+    return dxil_binds_given(st, why);
+}
+
+/// What a stage's DXIL binds (its PSV0 part) against the registers it was given: each class in its space, below its count; the
+/// push block and Mesa's runtime data noted
+bool dxil_binds_given(Stage& st, std::string& why) {
     std::vector<BoundResource> res;
     if (!dxil_resources(st.dxil, res)) return why = "the DXIL has no resource description (PSV0)", false;
     for (const BoundResource& r : res) {
@@ -1441,6 +1474,40 @@ bool finish_stage(std::vector<uint32_t> spirv, dxil_spirv_shader_stage stage, co
     return true;
 }
 
+/// (RX_D3D12_DUMP_SPV, RX_D3D12_DUMP_DXIL) a native stage's SPIR-V and HLSL, or its DXIL: <key>_<as|ms>_<SPIR-V's hash>.<ext>
+void dump_native(const char* env, const char* tag, uint64_t hash, const char* ext, const void* d, size_t n) {
+    const char* dir = getenv(env);
+    if (!dir || !*dir) return;
+    char path[600];
+    snprintf(path, sizeof path, "%s/%016llx_%s_%016llx.%s", dir, (unsigned long long)dump_key, tag, (unsigned long long)hash, ext);
+    if (FILE* f = fopen(path, "wb")) fwrite(d, 1, n, f), fclose(f);
+}
+
+// doc: docs/d3d12.md#71-native-mesh-shaders
+/// A native task or mesh stage: its registers as finish_stage gives them (rebind, registers_of), then HLSL (SPIRV-Cross) and
+/// DXIL (DXC) in place of Mesa's, and what the DXIL binds checked as Mesa's is
+bool finish_native(std::vector<uint32_t> spirv, bool task, const Shader::Info& info, Stage& st, std::string& why) {
+    Rebound rb;
+    if (!rebind(spirv, rb, why)) return false;
+    std::memcpy(st.count, rb.count, sizeof st.count);
+    registers_of(info, rb, st);
+    st.storage_atomics = storage_atomics(spirv);
+    const char* tag = task ? "as" : "ms";
+    const uint64_t h = hash_bytes(spirv.data(), spirv.size() * 4);
+    dump_native("RX_D3D12_DUMP_SPV", tag, h, "spv", spirv.data(), spirv.size() * 4);
+    std::string hlsl;
+    {
+        const WorkTimer timed{kWorkDxil};
+        if (!hlsl_of(spirv, kPushSpace, hlsl, why)) return false;
+        dump_native("RX_D3D12_DUMP_SPV", tag, h, "hlsl", hlsl.data(), hlsl.size());
+        if (!dxil_of_hlsl(hlsl, task ? L"as_6_5" : L"ms_6_5", st.dxil, why)) return false;
+    }
+    dump_native("RX_D3D12_DUMP_DXIL", tag, h, "dxil", st.dxil.data(), st.dxil.size());
+    if (!dxil_binds_given(st, why)) return false;
+    if (st.runtime_data) return why = "it reads Mesa's runtime data", false;
+    return true;
+}
+
 /// What a program's front end leaves its back half: each stage's IR and how its SPIR-V is made, in the program's stages' order.
 /// Nothing in it reads the bound state or guest memory: what the front end took of them is in it
 struct Back {
@@ -1634,6 +1701,87 @@ uint64_t mesh_key(const Code* task, const Code& mesh, const Code* fs, const Code
     return hash_bytes(written, 8, key);
 }
 
+std::atomic<int64_t> st_native{0}, st_native_failed{0};
+
+/// What a mesh program's native half takes to its worker (mesh_native_back): its task and mesh stages' IR, translated again from
+/// the guest's code (the emitter writes into the IR: the fallback's is spent), and how each is emitted
+struct NativeBack {
+    std::unique_ptr<Translation> task, mesh;
+    Shader::RuntimeInfo task_rt{}, mesh_rt{};
+    std::vector<uint8_t> task_c1, mesh_c1;
+};
+
+// doc: docs/d3d12.md#71-native-mesh-shaders
+/// A mesh program's native half, on a worker: its task stage (if any) and mesh stage as D3D12's amplification and mesh shaders,
+/// into p.mesh_native; then the program, whole, kept in the cache. Left empty when they do not translate (why is logged): the
+/// fallback draws the program
+void mesh_native_back(Program& p, NativeBack& nb) {
+    dump_key = p.key;   // (thread_local: this thread's)
+    const int64_t t0 = work_clock();
+    std::string why;
+    try {
+        std::vector<Stage> made;
+        for (const bool task : {true, false}) {
+            std::unique_ptr<Translation>& t = task ? nb.task : nb.mesh;
+            if (!t) continue;
+            std::vector<uint32_t> spirv = emit_native_spirv(task ? nb.task_rt : nb.mesh_rt, t->program);
+            Stage st;
+            st.nvn_stage = task ? 6 : 7;
+            st.info = t->program.info;
+            st.c1 = task ? nb.task_c1 : nb.mesh_c1;
+            t.reset();   // (the IR's pools: done with)
+            if (!finish_native(std::move(spirv), task, st.info, st, why)) throw std::runtime_error((task ? "task: " : "mesh: ") + why);
+            made.push_back(std::move(st));
+        }
+        p.mesh_native = std::move(made);
+        st_native++;
+        static std::atomic<int> told{0};
+        if (told++ < 40)
+            logf("d3d12: mesh program %016llx: native mesh shaders, %zu bytes of DXIL (%s)", (unsigned long long)p.key,
+                 p.mesh_native.back().dxil.size(), p.mesh_task ? "amplification and mesh" : "mesh alone");
+    } catch (const std::exception& e) {
+        p.mesh_native.clear();
+        st_native_failed++;
+        static std::atomic<int> told{0};
+        if (told++ < 60)
+            logf("d3d12: mesh program %016llx: no native mesh shaders, the fallback draws it: %s", (unsigned long long)p.key,
+                 e.what());
+    }
+    work_add(kWorkTranslate, work_clock() - t0);
+    progcache_save(p);   // (whole: the fallback's stages and the native half, made or not)
+}
+
+// doc: docs/d3d12.md#71-native-mesh-shaders
+/// The native half's front end, where the fallback's is: the task and mesh programs translated again (Eden's front end reads the
+/// bound state), their back half pushed to a worker (mesh_native_back). outputs: the generics the fallback's fragment stage reads
+/// (the made vertex stage's), which the mesh stage writes at locations from 0 in their order, as Mesa numbers the fragment stage's
+/// inputs; a generic the fragment stage reads and no line writes is (0, 0, 0, 1)
+void mesh_native_front(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const std::array<u32, 3>& regs,
+                       const Shader::VaryingState* task_stores, const std::bitset<32>& outputs) {
+    auto nb = std::make_shared<NativeBack>();
+    if (task) {
+        Env env{s, *task, Shader::Stage::Task};
+        env.set_mesh(regs, nullptr);
+        nb->task = translate(env, true, true);
+        nb->task_rt.previous_stage_stores.mask.set();
+        nb->task_c1 = task->c1;
+    }
+    Env menv{s, mesh, Shader::Stage::Mesh};
+    menv.set_mesh(regs, prim ? prim->sph : nullptr);
+    nb->mesh = translate(menv, true, true);
+    Shader::RuntimeInfo& mrt = nb->mesh_rt;
+    if (task_stores) mrt.previous_stage_stores = *task_stores;
+    else mrt.previous_stage_stores.mask.set();
+    mrt.convert_depth_mode = host->depth_minus_w() != 0;
+    mrt.mesh_without_task = task == nullptr;
+    mrt.mesh_output_remap = true;
+    s8 next = 0;
+    for (size_t i = 0; i < 32; i++) mrt.mesh_output_locations[i] = outputs.test(i) ? next++ : static_cast<s8>(-1);
+    nb->mesh_c1 = mesh.c1;
+    Program* pp = &p;   // (it stays where it is: programs keeps it for the run)
+    p.mesh_native_making = job_push([pp, nb] { mesh_native_back(*pp, *nb); });
+}
+
 /// How the records lie, for the mesh stage that writes them and the vertex stage that reads them (MeshFallbackLayout): line after
 /// line, the Vulkan back end's default
 constexpr u32 kMeshLayout = static_cast<u32>(Shader::Backend::SPIRV::MeshFallbackLayout::Soa);
@@ -1698,6 +1846,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
         }
         const Shader::MeshInfo mi = mesh_t->program.mesh;
         const Shader::VaryingState mesh_stores = mesh_t->program.info.stores;
+        const bool mesh_indexed_stores = mesh_t->program.info.stores_indexed_attributes;   // (the native half's: below)
         std::unique_ptr<Translation> fs;
         if (fsc) {
             Env fenv{s, *fsc, Shader::Stage::Fragment};
@@ -1778,6 +1927,32 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
         p.mesh_prim = (int)mi.topology;
         p.workgroup[0] = mesh_t->program.workgroup_size[0];
         if (questions) record_answers(p, s);
+        // the native half (docs/d3d12.md section 7), where the device has mesh shaders and DXC is there: not for points (D3D12
+        // draws a point as a pixel, the fallback as the sprite), per-primitive generics or generics written or read by an index
+        // (the outputs are given locations one by one)
+        const char* native_not = !dev.caps.mesh_shaders ? "no mesh shader tier"
+                                 : !dxc_stamp()         ? "no DXC"
+                                 : mi.topology == 0     ? "points"
+                                 : !mi.primitive_lines.empty() ? "per-primitive outputs"
+                                 : mesh_indexed_stores || (fs && fs->program.info.loads_indexed_attributes)
+                                     ? "generics by an index"
+                                     : nullptr;
+        if (!native_not) {
+            try {
+                std::bitset<32> outputs;
+                for (size_t i = 0; i < 32; i++) outputs[i] = stores.Generic(i);
+                mesh_native_front(p, s, task, mesh, prim, regs, task_t ? &task_t->program.info.stores : nullptr, outputs);
+            } catch (const std::exception& e) {
+                static std::atomic<int> told{0};
+                if (told++ < 30)
+                    logf("d3d12: mesh program %016llx: no native mesh shaders, the fallback draws it: %s", (unsigned long long)p.key,
+                         e.what());
+            }
+        } else if (dev.caps.mesh_shaders && dxc_stamp()) {
+            static std::atomic<int> told{0};
+            if (told++ < 30)
+                logf("d3d12: mesh program %016llx: the fallback draws it (%s)", (unsigned long long)p.key, native_not);
+        }
         st_translated++;
         static std::atomic<int> told{0};
         if (told++ < 40)
@@ -1911,7 +2086,9 @@ uint64_t translator_stamp() {
         // (what the translator is told of the GPU: profile, host_info, the shader model to_dxil lets Mesa use)
         dev.vendor, (uint64_t)dev.caps.shader_model_minor,
         (uint64_t)dev.caps.vp_rt_index_any | (uint64_t)dev.caps.int64_atomics << 1 | (uint64_t)dev.caps.fp64 << 2 |
-            (uint64_t)dev.caps.fp16 << 3 | (uint64_t)dev.caps.int64 << 4,
+            (uint64_t)dev.caps.fp16 << 3 | (uint64_t)dev.caps.int64 << 4 | (uint64_t)dev.caps.mesh_shaders << 5,
+        // (the native mesh shaders' compiler: DXC's version and DLL, 0 with none)
+        dxc_stamp(),
         // (and of the environment: the depth mode, translator_init's settings)
         (uint64_t)(host->depth_minus_w() != 0),
         (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
@@ -1957,7 +2134,7 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
         auto p = std::make_unique<Program>();
         p->key = key;
         translate_mesh_into(*p, s, stage_code[6], *stage_code[7], prim, stage_code[1], color_types);
-        progcache_save(*p);
+        if (!p->mesh_native_making) progcache_save(*p);   // (else its native half's worker keeps it, whole: mesh_native_back)
         variants.push_back(std::move(p));
         return variants.back()->failed ? nullptr : variants.back().get();
     }
