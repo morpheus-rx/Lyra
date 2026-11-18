@@ -612,41 +612,6 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     ai.priority = memory_tiers().rest;
     if (host_visible) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-    // (a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT gets VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT from VMA:
-    // vma_init sets VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
-    if (min_align && !dedicated) {
-        // (#1477 CS-1: an address that must be a multiple of min_align — the fallback records, whose packed4 vectors promise
-        // Aligned 16 from the base up). VMA takes the request on a pool, not on one allocation (VmaAllocationCreateInfo has
-        // no alignment member; VmaPoolCreateInfo::minAllocationAlignment is the documented answer, and a pool's blocks need
-        // the device-address flag passed down, which plain allocations get from vma_init's flag — the pool's own
-        // VmaAllocationCreateInfo must NOT carry DEVICE_ADDRESS or DEDICATED flags, DEVICE_LOCALE or a pool: VMA asserts and
-        // the process aborts. One pool for the one alignment ever asked for; a dedicated request skips the pool, and
-        // vk_draw.cpp's address check rejects whatever crooked base the plain path returns)
-        static VmaPool aligned_pool = VK_NULL_HANDLE;
-        static VkMemoryAllocateFlagsInfo addr_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};   // (lives as long as the pool: pMemoryAllocateNext is kept)
-        if (!aligned_pool) {
-            addr_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-            VmaAllocationCreateInfo find{};
-            find.usage = VMA_MEMORY_USAGE_AUTO;
-            uint32_t type = 0;
-            if (vmaFindMemoryTypeIndexForBufferInfo(vma, &bi, &find, &type) == VK_SUCCESS) {
-                VmaPoolCreateInfo pi{};
-                pi.memoryTypeIndex = type;
-                pi.minAllocationAlignment = min_align;   // (a power of two; VMA's own alignment for every block's allocations)
-                pi.priority = memory_tiers().rest;       // (a block's priority is stuck at creation: vkSetAllocationPriority reaches
-                                                        // allocations, not pool blocks, and the tiers' rest is where these arenas live —
-                                                        // same as the images' pools, which name their tier on the pool too)
-                pi.pMemoryAllocateNext = &addr_flags;
-                if (vmaCreatePool(vma, &pi, &aligned_pool) != VK_SUCCESS) aligned_pool = VK_NULL_HANDLE;
-            }
-            logf("vk: buffers aligned to %llu come from blocks of their own%s", (unsigned long long)min_align,
-                 aligned_pool ? "" : ": no pool, the address check alone");
-        }
-        if (aligned_pool) {
-            ai.pool = aligned_pool;
-            ai.usage = VMA_MEMORY_USAGE_UNKNOWN;   // (the pool's memory type decides; blocks carry the pool's priority)
-        }
-    }
     if (dedicated) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     VmaAllocationInfo info{};
     // (longshot, #1879) a host-visible buffer first where its heap's budget has room: asked to stay within the budgets, VMA takes
@@ -656,13 +621,24 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     // driver allows 243 MB; a save load's or an area's staging took it to 252-277 MB while VRAM as a whole stood at 1.9 of 7.8 GB,
     // and the driver refused every submit after (VK_ERROR_OUT_OF_DEVICE_MEMORY): a black screen, the sound going on. Now such an
     // arena goes to system memory, which the GPU reads as well (the same RAM on an APU). Where no heap has room, made as before
+    // (#1477 CS-1: an address that must be a multiple of min_align — the fallback records, whose packed4 vectors promise
+    // Aligned 16 from the base up. VMA 3.3.0 takes the request per buffer: vmaCreateBufferWithAlignment raises the
+    // requirements' alignment before allocating (the documented answer, and its docs warn default pools away from it).
+    // It aligns where the buffer sits inside a block: the block's own base is Vulkan's, not VMA's, which is why
+    // vk_draw.cpp still checks the address and rejects a crooked base. A pool carrying the alignment through
+    // pMemoryAllocateNext was tried and dropped: the allocator already prepends its own device-address flags then
+    // (vma_init's flag), so the chain repeats a structure type, and static init would race the parallel replay)
     VkResult made = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (host_visible && dev.memory_budget && buffer_budget_on()) {
         VmaAllocationCreateInfo within = ai;
         within.flags |= VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
         made = vmaCreateBuffer(vma, &bi, &within, &buffer, &allocation, &info);
     }
-    if (made != VK_SUCCESS && vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
+    if (made != VK_SUCCESS) {
+        made = min_align ? vmaCreateBufferWithAlignment(vma, &bi, &ai, min_align, &buffer, &allocation, &info)
+                         : vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info);
+    }
+    if (made != VK_SUCCESS) return false;
     buffer_count(allocation, true);
     if (mapped) *mapped = info.pMappedData;
     return true;

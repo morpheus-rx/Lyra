@@ -106,13 +106,17 @@ def main():
         raise SystemExit("the fallback's PhysicalStorageBuffer accesses do not say their alignment")
     # (#1477 CS-1: packed4's four-word record vectors say 16, not 4: the emitter's word arithmetic lands every vector access
     # at (records base + 16k) and fallback_buffers_of demands and checks 16 on the base itself, so the declaration's other
-    # half is pinned here too. The word helpers keep their 4: the packed4 tail lines' addresses are not multiples of 16)
-    if "spv::MemoryAccessMask::Aligned, 16U" not in block(mesh, "Id LoadVec(") or \
-            "spv::MemoryAccessMask::Aligned, 16U" not in block(mesh, "void StoreVec("):
+    # half is pinned here too. The word helpers keep their 4: the packed4 tail lines' addresses are not multiples of 16.
+    # Flattened, so reflowing the arguments cannot break the pin)
+    mesh_flat = " ".join(mesh.split())
+    vec_load = " ".join(block(mesh, "Id LoadVec(").split())
+    vec_store = " ".join(block(mesh, "void StoreVec(").split())
+    if "spv::MemoryAccessMask::Aligned, 16U" not in vec_load or "spv::MemoryAccessMask::Aligned, 16U" not in vec_store:
         raise SystemExit("the fallback's packed4 vector accesses do not say their 16-byte alignment")
-    if "spv::MemoryAccessMask::Aligned, 4U" in block(mesh, "Id LoadVec(") or \
-            "spv::MemoryAccessMask::Aligned, 4U" in block(mesh, "void StoreVec("):
+    if "spv::MemoryAccessMask::Aligned, 4U" in vec_load or "spv::MemoryAccessMask::Aligned, 4U" in vec_store:
         raise SystemExit("the fallback's packed4 vector accesses still promise only 4")
+    if "Id LoadVec(" not in mesh_flat:
+        raise SystemExit("the fallback has no vector accessor to promise 16 on")
     epilogue = block(mesh, "void MeshFallbackEpilogue(")
     # (records are taken a primitive's corners at a time from one area, and the draw's vertex count is theirs: a slot's worst
     # case each was ~650 MB for the floor grass's ~13900 slots)
@@ -176,21 +180,28 @@ def main():
     draw = DRAW.read_text(encoding="utf-8")
     if "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d)" not in draw:
         raise SystemExit("vk_draw.cpp has no fallback dispatch")
-    # (#1477 CS-1: the records allocation demands 16 and every path that reuses a records base checks the address; the
-    # declaration in the emitter is only safe with the base pinned, so this half of the promise is pinned next to it.
-    # block() scopes the count to fallback_buffers_of itself: an unrelated shift mask elsewhere counts '& 15)' too)
-    fb = block(draw, "bool fallback_buffers_of(")
+    # (#1477 CS-1: the records allocation demands 16 and EVERY path that reuses a records base checks the address — each
+    # guard pinned on its own, because a count over the function lets one guard's removal hide behind the others (an
+    # unrelated shift-mask log elsewhere in the file counts '& 15)' too, so the whole-file count reads 4, not 3))
+    fb = " ".join(block(draw, "bool fallback_buffers_of(").split())
     if "create_buffer(records, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped, false, 16)" \
-            not in " ".join(fb.split()) or " ".join(fb.split()).count("& 15)") < 3:
-        raise SystemExit("the fallback records' 16-byte device address is not demanded and checked on fresh and reused bases")
-    # (and the request that makes those checks pass is delivered the way VMA 3.3.0 takes it: on a pool. A future edit back to
-    # VmaAllocationCreateInfo::alignment would not compile on any machine, and a pool without the device-address pNext would
-    # give the records no address at all, so the pool's three parts are pinned together)
-    vma = VMA.read_text(encoding="utf-8")
-    vma_flat = " ".join(vma.split())
-    if "minAllocationAlignment = min_align" not in vma_flat or "pMemoryAllocateNext = &addr_flags" not in vma_flat or \
-            "VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT" not in vma_flat:
-        raise SystemExit("the records' alignment request is not delivered through VMA's pool mechanism")
+            not in fb:
+        raise SystemExit("the fallback records allocation does not demand 16")
+    if "!(it->records_address & 15)" not in fb:
+        raise SystemExit("the reused records search does not check the address")
+    if "!(sets.back().records_address & 15)" not in fb:
+        raise SystemExit("sharing the last set's records does not check the address")
+    if "(f.records_address & 15)" not in fb:
+        raise SystemExit("the fresh records allocation does not reject a crooked address")
+    # (and the request itself travels on VMA's own per-buffer API: vmaCreateBufferWithAlignment exists in the pinned 3.3.0
+    # and raises the requirements' alignment before allocating. The first attempt's VmaAllocationCreateInfo::alignment
+    # does not exist at all (no machine compiles it); the pool detour was dropped too (duplicate address-flags pNext,
+    # init race with the parallel replay), so neither may come back quietly)
+    vma = " ".join(VMA.read_text(encoding="utf-8").split())
+    if "vmaCreateBufferWithAlignment(vma, &bi, &ai, min_align, &buffer, &allocation, &info)" not in vma:
+        raise SystemExit("the records' alignment request is not delivered through vmaCreateBufferWithAlignment")
+    if "VmaAllocationCreateInfo" in vma and "ai.alignment" in vma:
+        raise SystemExit("VmaAllocationCreateInfo has no alignment member in VMA 3.3.0; nothing compiles")
     if "vkCmdDispatchIndirect(cmd, mesh_conv_buf, mesh_conv_off);" not in draw:
         raise SystemExit("an indirect mesh draw does not dispatch from its converted arguments")
     if "batch.first_task += (uint32_t)batch.groups[0];" not in draw or \
