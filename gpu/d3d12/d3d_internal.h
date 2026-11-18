@@ -126,6 +126,25 @@ void list_copied();
 /// (d3d_draw.cpp) n bytes of the upload ring, aligned: where the CPU writes them, the ring's buffer and their offset in it; null when
 /// it has no room. Taking may send the open list to the GPU (cmd() opens another)
 uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset);
+/// (d3d_draw.cpp) One level of a run of a texture's layers the GPU's ASTC decoder writes (astc_decode)
+struct AstcLevel {
+    uint32_t level = 0;     // the texture's level
+    uint64_t offset = 0;    // its blocks' first byte from the run's start: in its first layer (a multiple of 16)
+    uint32_t groups[2]{};   // its blocks in groups of 8 x 8: the dispatch's x and y
+    /// the decoder's push block (gpu/vk/vk_texture.cpp AstcPush): the block's texels across and down, the bytes from a layer
+    /// to the next, a row of GOB blocks' bytes, x_shift, the block height (log2 GOBs) and its mask, the Switch 2's tiling
+    uint32_t push[8]{};
+};
+constexpr uint64_t kAstcRunBytes = 32ull << 20;   // (the most blocks astc_decode takes at once: its buffer in VRAM)
+/// (d3d_draw.cpp, replay_mu) Whether ASTC textures are decoded on the GPU: the decoder translated, its pipeline and buffer
+/// made, at the first call. RX_D3D12_ASTC_CPU=1: no, they are decoded on the CPU (docs/d3d12.md section 8.3)
+bool astc_gpu_ready();
+/// (d3d_draw.cpp, replay_mu) `bytes` of ASTC blocks (kAstcRunBytes at most) at `offset` of the upload ring's `buf`: a run of
+/// `layers` layers of a texture's storage as the game laid it out, decoded into those layers of res from `layer0`, each of
+/// `levels` (res is RGBA8, made with unordered access, in UNORDERED_ACCESS). false: no decoder, or no views. Taking views may
+/// send the open list to the GPU
+bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint64_t bytes, uint32_t layer0, uint32_t layers,
+                 const std::vector<AstcLevel>& levels);
 
 // ---- d3d_diag.cpp: the debug layer, DRED, names, the passes' markers and GPU times, the capture tools (docs/d3d12-tools.md).
 //      Each is off unless a switch asks for it, but DRED and names ----
@@ -411,9 +430,9 @@ void event_signal(uint64_t gpu, uint32_t value);
 /// (d3d_jobs.cpp): kWorkWaitProgram and kWorkWaitPipeline are the replay's waits for them, and kWorkLeftPending,
 /// kWorkLeftDispatch and kWorkLeftMesh count the draws, dispatches and mesh draws left out while theirs were made (no time)
 enum Work {
-    kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkCacheRead,
-    kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending, kWorkLeftDispatch, kWorkLeftMesh,
-    kWorkN
+    kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
+    kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
+    kWorkLeftDispatch, kWorkLeftMesh, kWorkN
 };
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);

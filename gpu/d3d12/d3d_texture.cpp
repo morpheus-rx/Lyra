@@ -7,8 +7,9 @@
 //  - Sampled textures: the render target at the texture's address when there is one of its size and format family (what the GPU
 //    drew is the content: gpu/vk/vk_texture.cpp, one image per storage); else a texture of its own, uploaded from guest memory
 //    when first sampled and again when the CPU wrote its storage since (d3d_memory.cpp's page generations). Block linear storage
-//    is unswizzled on the CPU (suyu's UnswizzleTexture: the Switch 2's GOB), ASTC decoded to RGBA8 (suyu's decoder), and
-//    3-component formats widened to 4. A render target the GPU only cleared takes the CPU's writes into it (font caches).
+//    is unswizzled on the CPU (suyu's UnswizzleTexture: the Switch 2's GOB), ASTC decoded to RGBA8 on the GPU (the Vulkan back
+//    end's decoder: upload_astc) or else on the CPU (suyu's decoder), and 3-component formats widened to 4. A render target
+//    the GPU only cleared takes the CPU's writes into it (font caches).
 //  - The op stream's texture copies (gpu/vk/vk_xfer.cpp): a buffer's rows into a texture, a texture into another, on the GPU
 //    between the resources above; what the GPU wrote is a texture's content from then on.
 //  - The CPU's texel copies (ReadTexels, WriteTexels), which read and write the texture's storage in guest memory as the Vulkan
@@ -775,6 +776,7 @@ struct Tex {
     uint32_t vmap_seen = 0;            // (the mappings' generation that was last checked)
     uint64_t gpu_wrote = 0;            // (when the GPU last copied into it, as use_count counts: newer than a target's use, it is current)
     bool uploaded = false;
+    bool astc_gpu = false;     // (made with unordered access: its ASTC blocks are decoded on the GPU, upload_astc)
     uint64_t bytes = 0;        // (its VRAM)
     uint64_t used_frame = 0;   // (the presents counted when a draw, a copy or an upload last took it: textures_frame's age)
 };
@@ -840,6 +842,89 @@ const uint8_t* guest_span(uint64_t gpu, uint64_t n, uint64_t held, std::vector<u
     const uint64_t k = std::min(n, held);
     for (uint64_t at = 0; at < k; at += 0x10000) host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, k - at));
     return scratch.data();
+}
+
+/// The bytes from a layer of a texture's storage to the next as the GPU's ASTC decoder reads them: a layer's, or for one layer
+/// at least its levels' (`chain`)
+uint64_t astc_stride(const nvn_texlayout& L, uint32_t layers, uint64_t chain) {
+    return layers > 1 ? L.layer_size : std::max<uint64_t>(L.layer_size, chain);
+}
+
+/// Whether the GPU's ASTC decoder takes a texture of `levels` levels and `layers` layers (upload_astc): ASTC in block-linear
+/// storage, 2D (a 2D array's layers, a cube's faces), each level at a multiple of 16 bytes, a layer's levels within
+/// kAstcRunBytes and before the next layer
+bool astc_fits(const nvn_texdesc& d, const nvn_texlayout& L, uint32_t levels, uint32_t layers) {
+    switch (d.target) {
+    case NVN_TEXTURE_TARGET_2D: case NVN_TEXTURE_TARGET_2D_ARRAY: case NVN_TEXTURE_TARGET_RECTANGLE:
+    case NVN_TEXTURE_TARGET_CUBEMAP: case NVN_TEXTURE_TARGET_CUBEMAP_ARRAY: break;
+    default: return false;
+    }
+    if (nvn_tex_is_linear(&d)) return false;
+    int bw = 1, bh = 1;
+    const int bpb = host->fmt_bpb(d.format, &bw, &bh);
+    if (bpb != 16 || bw < 4 || bh < 4) return false;
+    uint64_t chain = 0;
+    for (uint32_t level = 0; level < levels; level++) {
+        const LevelGeo g = level_geo(d, bw, bh, bpb, level);
+        if ((g.offset & 15) || g.td != 1) return false;
+        chain = std::max(chain, g.offset + g.swizzled);
+    }
+    const uint64_t stride = astc_stride(L, layers, chain);
+    return chain && chain <= kAstcRunBytes && stride >= chain && stride <= 0xFFFFFFFFull;
+}
+
+/// (tex_refresh) A texture's ASTC blocks decoded on the GPU (docs/d3d12.md section 8.3): its storage copied as the game laid it
+/// out into the upload ring, a run of layers at a time (kAstcRunBytes at most), and each level of the run's layers decoded into
+/// the texture (astc_decode), which is in UNORDERED_ACCESS. false: the ring had no room, or no views were taken
+bool upload_astc(Tex* x) {
+    struct Timed {
+        int64_t t0 = work_clock(), bytes0 = st_upload_bytes.load();
+        ~Timed() {
+            const int64_t ns = work_clock() - t0, bytes = st_upload_bytes.load() - bytes0;
+            work_add(kWorkUpload, ns, bytes);
+            work_add(kWorkAstcGpu, ns, bytes);
+        }
+    } timed;
+    int bw = 1, bh = 1;
+    const int bpb = host->fmt_bpb(x->d.format, &bw, &bh);
+    std::vector<AstcLevel> levels;
+    uint64_t chain = 0;
+    for (uint32_t level = 0; level < x->levels; level++) {
+        const LevelGeo g = level_geo(x->d, bw, bh, bpb, level);
+        chain = std::max(chain, g.offset + g.swizzled);
+        AstcLevel a;
+        a.level = level, a.offset = g.offset;
+        a.groups[0] = (g.tw + 7) / 8, a.groups[1] = (g.th + 7) / 8;
+        levels.push_back(a);
+    }
+    const uint64_t stride = astc_stride(x->L, x->layers, chain);
+    for (size_t i = 0; i < levels.size(); i++) {   // (as gpu/vk/vk_texture.cpp upload_astc_gpu pushes them)
+        const LevelGeo g = level_geo(x->d, bw, bh, bpb, (uint32_t)i);
+        uint32_t* push = levels[i].push;
+        const uint32_t gobs_x = (g.tw * 16 + 63) >> 6;
+        push[0] = (uint32_t)bw, push[1] = (uint32_t)bh;
+        push[2] = (uint32_t)stride;
+        push[4] = 9 + g.tile_h + g.tile_d;
+        push[3] = gobs_x << push[4];
+        push[5] = g.tile_h;
+        push[6] = (1u << g.tile_h) - 1;
+        push[7] = 1;
+    }
+    const uint32_t per_run = (uint32_t)std::clamp<uint64_t>((kAstcRunBytes - chain) / stride + 1, 1, x->layers);
+    std::vector<uint8_t> scratch;
+    for (uint32_t layer0 = 0; layer0 < x->layers; layer0 += per_run) {
+        const uint32_t n = std::min(per_run, x->layers - layer0);
+        const uint64_t from = (uint64_t)layer0 * stride, bytes = (uint64_t)(n - 1) * stride + chain;
+        const uint8_t* src = guest_span(x->gpu + from, bytes, from < x->L.size ? x->L.size - from : 0, scratch);
+        ID3D12Resource* buf = nullptr;
+        uint64_t off = 0;
+        uint8_t* p = ring_upload(bytes, 256, &buf, &off);
+        if (!p) return false;
+        std::memcpy(p, src, bytes);
+        st_upload_bytes += (int64_t)bytes;
+        if (!astc_decode(x->res.get(), buf, off, bytes, layer0, n, levels)) return false;
+    }
+    return true;
 }
 
 /// The texels of a texture's storage in guest memory into res, through the upload ring: its first `levels` levels of each of its
@@ -980,6 +1065,10 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     rd.MipLevels = (UINT16)levels;
     rd.Format = f.res;
     rd.SampleDesc.Count = 1;
+    // (ASTC the GPU decodes: written through a UAV of each level, docs/d3d12.md section 8.3)
+    x->astc_gpu = f.astc && rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && astc_fits(t->d, t->L, levels, layers) &&
+                  astc_gpu_ready();
+    if (x->astc_gpu) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES hp{};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
@@ -1129,8 +1218,13 @@ bool tex_refresh(Tex* x) {
     // (a new one of all-zero storage: the committed resource is zero already. The 12288 x 12288 D16 shadow map's 288 MB, fresh
     // and zero, are more than the upload ring holds)
     if (x->uploaded || !storage_all_zero(x->gpu, x->L.size)) {
-        transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_COPY_DEST);
-        if (!upload_texels(x->res.get(), x->gpu, x->d, x->L, x->f, x->levels, x->layers)) return false;
+        if (x->astc_gpu) {
+            transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (!upload_astc(x)) return false;
+        } else {
+            transition(x->res.get(), x->state, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (!upload_texels(x->res.get(), x->gpu, x->d, x->L, x->f, x->levels, x->layers)) return false;
+        }
     }
     x->uploaded = true;
     x->upload_gen = x->checked_gen = gen;

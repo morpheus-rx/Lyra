@@ -359,7 +359,8 @@ void work_report() {
         work.n[kWorkLeftMesh] || work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
-                                                  "texture uploads",      "ASTC decodes",      "programs read from the cache",
+                                                  "texture uploads",      "ASTC decodes",
+                                                  "ASTC textures for the GPU's decoder", "programs read from the cache",
                                                   "stages through Eden's front end", "SPIR-V emits", "DXIL conversions",
                                                   "waits for translations", "waits for pipelines",
                                                   "draws left out while their program or pipeline was made",

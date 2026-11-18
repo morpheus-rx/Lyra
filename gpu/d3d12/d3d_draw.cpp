@@ -14,6 +14,7 @@
 //    (storage_view). Texel buffers: null views for now.
 //  - A compute pass that does not run here and writes an image larger than what it samples (the movie's upscale network): a
 //    linear upscale in its place (upscale_stub, as the Vulkan back end's).
+//  - ASTC textures: decoded on the GPU by the Vulkan back end's decoder (astc_decode, for d3d_texture.cpp's upload_astc).
 //  - Mesh draws: Eden's compute fallback (mesh_one): the task and mesh stages as compute dispatches that write records, drawn by a
 //    vertex stage made for them.
 //
@@ -29,6 +30,7 @@
 
 #include "../vk/shaders/movie_upscale_comp_spv.h"   // (upscale_stub's shaders, the Vulkan back end's)
 #include "../vk/shaders/taau_upscale_comp_spv.h"
+#include "../vk/host_shaders/astc_decoder_comp_spv.h"   // (astc_decode's, the Vulkan back end's decoder)
 #include "../vk/page_table_census.h"   // (the page table's windows, as the shaders read it)
 
 #include <algorithm>
@@ -3093,6 +3095,144 @@ bool upscale_stub(const State& s) {
     return true;
 }
 }  // namespace
+
+// ---------------------------------------------------------------- ASTC decoded on the GPU
+
+namespace {
+/// The Vulkan back end's ASTC decoder (Eden's, gpu/vk/host_shaders/astc_decoder.comp), translated once (builtin_program): it
+/// reads a level's blocks as the Switch 2 lays them out (block-linear, its GOBs) from a raw UAV (u0), and writes their RGBA8
+/// texels through a 2D array UAV of the level (u1): a block an invocation, 8 x 8 blocks a group, a layer a z
+struct AstcDecoder {
+    Program p;
+    Ref<ID3D12PipelineState> pso;
+    Ref<ID3D12Resource> in;   // (kAstcRunBytes of VRAM: a run's blocks, copied from the upload ring, which takes no UAV)
+    bool tried = false;
+} astc;
+
+/// SPIR-V without its NonWritable decorations: Mesa makes a read-only storage buffer an SRV, and the back end's programs
+/// take every storage buffer as a UAV (rebind). The decoder's blocks are a readonly buffer in its GLSL
+std::vector<uint32_t> without_non_writable(const uint32_t* spirv, size_t words) {
+    enum : uint32_t { OpDecorate = 71, OpMemberDecorate = 72, NonWritable = 24 };
+    if (words < 5) return {};
+    std::vector<uint32_t> w(spirv, spirv + 5);
+    for (size_t i = 5; i < words;) {
+        const uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xFFFF;
+        if (!n || i + n > words) return {};
+        const bool drop = (op == OpDecorate && n >= 3 && spirv[i + 2] == NonWritable) ||
+                          (op == OpMemberDecorate && n >= 4 && spirv[i + 3] == NonWritable);
+        if (!drop) w.insert(w.end(), spirv + i, spirv + i + n);
+        i += n;
+    }
+    return w;
+}
+}  // namespace
+
+// doc: docs/d3d12.md#83-astc-on-the-gpu
+bool astc_gpu_ready() {
+    if (astc.tried) return astc.pso.get() != nullptr;
+    astc.tried = true;
+    if (env_on("RX_D3D12_ASTC_CPU")) {
+        logf("d3d12: RX_D3D12_ASTC_CPU: ASTC textures are decoded on the CPU");
+        return false;
+    }
+    if (!setup()) return false;
+    std::string why;
+    const std::vector<uint32_t> spirv = without_non_writable(ASTC_DECODER_COMP_SPV, sizeof ASTC_DECODER_COMP_SPV / 4);
+    if (!builtin_program(spirv.data(), spirv.size(), astc.p, why)) {
+        logf("d3d12: the GPU's ASTC decoder does not translate (%s): ASTC textures are decoded on the CPU", why.c_str());
+        return false;
+    }
+    const Stage& st = astc.p.stages[0];
+    if (st.count[kCbv] || st.count[kSrv] || st.count[kUav] != 2 || st.count[kSampler]) {
+        logf("d3d12: the GPU's ASTC decoder's registers are not two UAVs (%u, %u, %u, %u): ASTC textures are decoded on the "
+             "CPU", st.count[kCbv], st.count[kSrv], st.count[kUav], st.count[kSampler]);
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = kAstcRunBytes;
+    rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(astc.in.put())),
+                   "CreateCommittedResource (the ASTC decoder's blocks)"))
+        return false;
+    name_object(astc.in.get(), "the ASTC decoder's blocks");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root_compute.get();
+    d.CS = {st.dxil.data(), st.dxil.size()};
+    if (!device_ok(dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(astc.pso.put())),
+                   "CreateComputePipelineState (the ASTC decoder)")) {
+        debug_messages();
+        astc.pso.reset();
+        return false;
+    }
+    logf("d3d12: ASTC textures are decoded on the GPU (the Vulkan back end's decoder; RX_D3D12_ASTC_CPU=1: on the CPU)");
+    return true;
+}
+
+bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint64_t bytes, uint32_t layer0, uint32_t layers,
+                 const std::vector<AstcLevel>& levels) {
+    if (!astc_gpu_ready() || !bytes || bytes > kAstcRunBytes || !layers) return false;
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return false;
+    diag_aside("the ASTC decoder");
+    buffer_use(l, astc.in.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    l->CopyBufferRegion(astc.in.get(), 0, buf, offset, bytes), list_copied();
+    bool ok = true;
+    for (const AstcLevel& a : levels) {
+        if (a.offset >= bytes || (a.offset & 15) || !a.groups[0] || !a.groups[1]) continue;
+        Tables t;
+        t.n[kUav] = 2;
+        t.first = views.alloc(2, 1);
+        if (t.first == kNone) {
+            ok = false;
+            break;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};   // (u0: the level's blocks, from its first layer's)
+        u.Format = DXGI_FORMAT_R32_TYPELESS;
+        u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.FirstElement = a.offset / 4;
+        u.Buffer.NumElements = (UINT)((bytes - a.offset) / 4);
+        u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        dev.dev->CreateUnorderedAccessView(astc.in.get(), nullptr, &u, view_at(t.first));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC o{};   // (u1: the level of the run's layers, its texels as UNORM: an sRGB one's too)
+        o.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        o.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        o.Texture2DArray.MipSlice = a.level;
+        o.Texture2DArray.FirstArraySlice = layer0;
+        o.Texture2DArray.ArraySize = layers;
+        dev.dev->CreateUnorderedAccessView(res, nullptr, &o, view_at(t.first + 1));
+        l = cmd();   // (the views' take may have sent the open list: the copy went with it)
+        if (!l) {
+            ok = false;
+            break;
+        }
+        buffer_use(l, astc.in.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        set_heaps(l);
+        if (compute_root_at != flushes) {
+            l->SetComputeRootSignature(root_compute.get());
+            compute_root_at = flushes;
+        }
+        l->SetPipelineState(astc.pso.get());
+        uint32_t push[kPushWords]{};
+        std::memcpy(push, a.push, sizeof a.push);
+        l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
+        dxil_spirv_compute_runtime_data rt{};
+        rt.group_count_x = a.groups[0], rt.group_count_y = a.groups[1], rt.group_count_z = layers;
+        uint32_t words[kRuntimeWords]{};
+        std::memcpy(words, &rt, sizeof rt);
+        l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
+        set_tables(l, true, astc.p, &t);
+        l->Dispatch(a.groups[0], a.groups[1], layers);
+    }
+    diag_aside_end();
+    return ok;
+}
 
 namespace {
 // (NOP_DISPATCH_INDIRECT) The group counts go to the GPU's dispatch and to the runtime data's counts (spirv_to_dxil's
