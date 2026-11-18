@@ -106,6 +106,7 @@ bool ViewHeap::alloc(D3D12_CPU_DESCRIPTOR_HANDLE* out) {
     }
     *out = cpu_start(heap.get());
     out->ptr += (SIZE_T)i * step;
+    changes++;
     return true;
 }
 void ViewHeap::release(D3D12_CPU_DESCRIPTOR_HANDLE h) {

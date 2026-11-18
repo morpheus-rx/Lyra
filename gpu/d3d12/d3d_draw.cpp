@@ -2943,6 +2943,22 @@ struct DrawTargets {
     DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
 };
 
+// (replay_mu) What bind_targets set on the open list: a draw into the same views as the one before it, with the same viewports,
+// scissors, blend factor and stencil reference, sets none of them again. Set for each draw, they took 5.6 % of the replay
+// threads' time on the CPU in the driver and the runtime standing still in Castle Town's market, though most draws follow one
+// into the same targets with the same state (tests/test_d3d12_bind_targets.py)
+struct BoundTargets {
+    uint64_t list = ~0ull;   // (flushes when set: the list sent, the next one holds none of it)
+    uint64_t views = 0;      // (rtv_heap's and dsv_heap's changes then: a slot given back and taken again holds another view)
+    UINT nrt = 0;
+    bool has_ds = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv[8]{}, dsv{};
+    D3D12_VIEWPORT vp[16]{};
+    D3D12_RECT sc[16]{};
+    float blend[4]{};
+    UINT stencil = 0;
+} bound_targets;
+
 /// false: no target
 bool draw_targets(const Attachment color[8], const Attachment& depth, DrawTargets* out) {
     DrawTargets& g = *out;
@@ -3066,7 +3082,8 @@ bool mesh_list_held(uint64_t list) {
 
 // doc: docs/d3d12.md#82-a-depth-target-a-draw-samples
 /// The targets in their states and bound, and what D3D12 takes from the command list rather than the pipeline: the viewports and
-/// scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor, the stencil reference.
+/// scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor, the stencil reference. Each is
+/// set on the list when it differs from what the list holds (bound_targets).
 /// depth_read: the draw samples its depth target (texture_srv left it in kDepthSampled): bound through its read-only view
 void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g, const Attachment& depth, D3D12_VIEWPORT vp[16],
                   bool depth_read = false) {
@@ -3084,7 +3101,17 @@ void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTarget
     if (g.ds)
         target_level_state(g.ds, g.ds_level, 1, depth_read ? kDepthSampled : D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true,
             target_rendered(g.ds);
-    l->OMSetRenderTargets(g.nrt, g.nrt ? g.rtvh : nullptr, FALSE, g.ds ? &dsv : nullptr);
+    BoundTargets& b = bound_targets;
+    const bool fresh = b.list != flushes;                            // (a list opened since: none of it set on it)
+    const uint64_t views = rtv_heap.changes + dsv_heap.changes;      // (after depth_view_read_only, which may make one)
+    const bool has_ds = g.ds != nullptr;
+    if (fresh || b.views != views || b.nrt != g.nrt || b.has_ds != has_ds || (has_ds && b.dsv.ptr != dsv.ptr) ||
+        std::memcmp(b.rtv, g.rtvh, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) * g.nrt)) {
+        l->OMSetRenderTargets(g.nrt, g.nrt ? g.rtvh : nullptr, FALSE, has_ds ? &dsv : nullptr);
+        b.nrt = g.nrt, b.has_ds = has_ds, b.dsv = has_ds ? dsv : D3D12_CPU_DESCRIPTOR_HANDLE{0};
+        std::copy(g.rtvh, g.rtvh + g.nrt, b.rtv);
+    }
+    b.list = flushes, b.views = views;
     D3D12_RECT sc[16];
     const uint32_t width = g.width, height = g.height;
     const float zn = std::clamp(s.depth_near, 0.0f, 1.0f), zf = std::clamp(s.depth_far, 0.0f, 1.0f);
@@ -3107,10 +3134,23 @@ void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTarget
         vp[i] = {x, y, std::max(w, 1.0f), std::max(h, 1.0f), zn, zf};
         sc[i] = r;
     }
-    l->RSSetViewports(16, vp);
-    l->RSSetScissorRects(16, sc);
-    l->OMSetBlendFactor(s.blend_color);
-    l->OMSetStencilRef(s.stencil_ref[0] & 0xFF);
+    if (fresh || std::memcmp(b.vp, vp, sizeof b.vp)) {
+        l->RSSetViewports(16, vp);
+        std::memcpy(b.vp, vp, sizeof b.vp);
+    }
+    if (fresh || std::memcmp(b.sc, sc, sizeof b.sc)) {
+        l->RSSetScissorRects(16, sc);
+        std::memcpy(b.sc, sc, sizeof b.sc);
+    }
+    if (fresh || std::memcmp(b.blend, s.blend_color, sizeof b.blend)) {
+        l->OMSetBlendFactor(s.blend_color);
+        std::memcpy(b.blend, s.blend_color, sizeof b.blend);
+    }
+    const UINT stencil = s.stencil_ref[0] & 0xFF;
+    if (fresh || b.stencil != stencil) {
+        l->OMSetStencilRef(stencil);
+        b.stencil = stencil;
+    }
 }
 
 /// RX_D3D12_SERIAL=1 (a diagnosis): a UAV barrier on everything after each draw and dispatch, so that each waits for the one

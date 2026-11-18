@@ -195,6 +195,7 @@ struct ViewHeap {
     Ref<ID3D12DescriptorHeap> heap;
     UINT step = 0, count = 0, next = 0;
     std::vector<UINT> free_slots;
+    uint64_t changes = 0;   // (views given out: a slot given back and taken again holds another view; bind_targets)
     bool create(D3D12_DESCRIPTOR_HEAP_TYPE type, UINT n);
     bool alloc(D3D12_CPU_DESCRIPTOR_HANDLE* out);
     void release(D3D12_CPU_DESCRIPTOR_HANDLE h);
