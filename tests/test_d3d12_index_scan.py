@@ -164,9 +164,9 @@ def wiring(src, fails):
         fails.append("draw_one: the indices of a draw whose indices are the game's go through scan_indices")
     if "if (a.indexed && !scanned && !read_indices(s, a, indices, &largest, &least))" not in draw:
         fails.append("draw_one: read_indices for the others")
-    if "scanned ? upload_scanned(scanned, wide ? 4 : 2, index_count, restart, &ibv)" not in draw:
+    if "scanned ? upload_scanned(scanned, wide ? 4 : 2, (uint64_t)a.count, restart, &ibv)" not in draw:
         fails.append("draw_one: scan_indices' indices go to the ring through upload_scanned")
-    if "const uint64_t index_count = scanned ? (uint64_t)a.count : (uint64_t)draw_indices.size();" not in draw or \
+    if "const uint64_t index_count = scanned || in_place ? (uint64_t)a.count : (uint64_t)draw_indices.size();" not in draw or \
             "DrawIndexedInstanced((UINT)index_count," not in draw:
         fails.append("draw_one: the draw's count is the game's for scanned indices")
 

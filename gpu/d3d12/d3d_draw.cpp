@@ -193,6 +193,9 @@ struct BufferUse {
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
 };
 std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
+/// A pool a draw reads its indices and vertices from where they are (geometry_in_place): one read state for both, so that draw
+/// after draw takes no transition
+constexpr D3D12_RESOURCE_STATES kGeometryRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
 
 void buffer_use(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
     BufferUse& u = buffer_uses[r];
@@ -1158,6 +1161,12 @@ uint64_t homes_bytes() {
 void homes_made(uint64_t bytes) { homes.heap.reset(bytes); }
 
 LiveSet live;       // (replay_mu) the open list's live copies
+/// Whether a live copy is over any of [lo, hi): the pool there is not what the GPU wrote
+bool live_over(uint64_t lo, uint64_t hi) {
+    for (const LiveRange& r : live.v)
+        if (r.lo < hi && lo < r.hi) return true;
+    return false;
+}
 bool bounce_here;   // (storage_view may bounce: a dispatch's tables are being taken)
 int64_t live_back_bytes, live_in_bytes;   // (rings_line's window: the bytes copied back, and in)
 // (rings_line's window: the bytes back_diffs compared, its waits for a set of views, the homes it left whole for want of one)
@@ -2594,6 +2603,71 @@ bool upload_vertices(const State& s, uint32_t streams, const DrawArgs& a, int64_
     return true;
 }
 
+/// The pools a draw's geometry is read from in place, each once
+struct GeometryPools {
+    ID3D12Resource* r[17];
+    int n = 0;
+    void add(ID3D12Resource* x) {
+        for (int i = 0; i < n; i++)
+            if (r[i] == x) return;
+        r[n++] = x;
+    }
+    /// (after the draw's take) whether the open list still has each in kGeometryRead: false when the draw's own views took one
+    /// another way (a storage buffer of the same pool, as a UAV)
+    bool still_read() const {
+        for (int i = 0; i < n; i++) {
+            const auto it = buffer_uses.find(r[i]);
+            if (it == buffer_uses.end() || it->second.list != flushes || it->second.state != kGeometryRead) return false;
+        }
+        return true;
+    }
+};
+int64_t st_geo_in_place = 0, st_geo_copied = 0, st_geo_given_up = 0;   // (rings_line's window)
+
+// doc: docs/d3d12.md#41-what-a-draw-copies
+/// A draw's index buffer and vertex streams read where they are, in the pools opened in place (as the Vulkan back end binds
+/// them), when those hold all of them as the copies would have them: the game's 16- or 32-bit indices, aligned, with no index
+/// the copy would change (restart: as upload_scanned), and each stream with its bound size, none under a live copy. The views,
+/// and the pools to put in kGeometryRead (the GPU reads them across PCIe, as it reads the upload ring). false: copied.
+/// RX_D3D12_COPY_GEOMETRY=1: every draw's copied, as before
+bool geometry_in_place(const State& s, const DrawArgs& a, uint32_t streams, uint32_t restart, D3D12_INDEX_BUFFER_VIEW* ibv,
+                       D3D12_VERTEX_BUFFER_VIEW vbv[16], GeometryPools* pools) {
+    static const bool off = [] {
+        const bool v = env_on("RX_D3D12_COPY_GEOMETRY");
+        if (v) logf("d3d12: RX_D3D12_COPY_GEOMETRY: every draw's indices and vertices are copied into the upload ring, as before");
+        return v;
+    }();
+    if (off) return false;
+    pools->n = 0;
+    const auto where = [&](uint64_t addr, uint64_t bytes, D3D12_GPU_VIRTUAL_ADDRESS* va) {
+        uint64_t at = 0, avail = 0;
+        ID3D12Resource* r = inplace_buffer(addr, &at, &avail);
+        if (!r || avail < bytes || live_over(addr, addr + bytes)) return false;
+        *va = r->GetGPUVirtualAddress() + at;
+        pools->add(r);
+        return true;
+    };
+    if (a.indexed) {
+        const uint32_t unit = a.itype == 1 ? 2 : a.itype == 2 ? 4 : 0;
+        if (!unit || !a.ibuf || a.count <= 0 || (a.ibuf & (unit - 1))) return false;
+        if (unit == 4 ? restart != ~0u : restart < 0xFFFFu) return false;   // (the copy would change some: upload_scanned)
+        const uint64_t bytes = (uint64_t)a.count * unit;
+        if (bytes > UINT32_MAX || !where(a.ibuf, bytes, &ibv->BufferLocation)) return false;
+        ibv->SizeInBytes = (UINT)bytes;
+        ibv->Format = unit == 4 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+    }
+    for (int j = 0; j < 16; j++) {
+        vbv[j] = {};
+        if (!(streams >> j & 1)) continue;
+        const NVNbufferRange& b = s.vbuf[j];
+        if (!b.address) continue;   // (none bound: no view, as the copies leave it)
+        if (!b.size || b.size > UINT32_MAX || !where(b.address, b.size, &vbv[j].BufferLocation)) return false;
+        vbv[j].SizeInBytes = (UINT)b.size;
+        vbv[j].StrideInBytes = s.vstream[j].stride;
+    }
+    return true;
+}
+
 /// (RX_D3D12_COPY_CENSUS) A drawn draw's copies of its indices and vertex streams, counted; whether they all lie in pools opened
 /// in place (an index buffer of 16- or 32-bit indices not made here, each stream as far as its bound size reaches); and whether
 /// the open list's views and copies left those pools in no state of theirs (none to change for them)
@@ -2949,6 +3023,11 @@ std::string rings_line() {
     s += b;
     samplers.wait_ns = 0;
     if (copy_census_on()) logf("d3d12: the last window's copies (census):%s", copy_census_line().c_str());
+    if (st_geo_in_place || st_geo_given_up)   // (its own line: the replay's is cut at about a kilobyte)
+        logf("d3d12: the last window's draws: %lld read their indices and vertices in place, %lld copied them (%lld of those "
+             "after their own views took a pool another way)",
+             (long long)st_geo_in_place, (long long)(st_geo_copied), (long long)st_geo_given_up);
+    st_geo_in_place = st_geo_copied = st_geo_given_up = 0;
     return s;
 }
 
@@ -3159,32 +3238,40 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     ID3D12PipelineState* pso = pipe->pso.get();
     if (!pso) return left(st_no_pipeline, "no pipeline");
 
-    // what it takes from the rings: indices, vertices, descriptors
-    std::vector<uint32_t> indices, made;
-    uint32_t largest = 0, least = 0;
-    const uint8_t* scanned = nullptr;   // (scan_indices': the game's indices as its buffer has them)
-    if (a.indexed && !converted) scan_indices(s, a, &scanned, &largest, &least);
-    if (a.indexed && !scanned && !read_indices(s, a, indices, &largest, &least)) return left(st_other, "its indices");
-    if (converted) {
-        if (!a.indexed) {   // (the draw's vertices, from its first: BaseVertexLocation puts it back)
-            indices.resize((size_t)a.count);
-            for (int i = 0; i < a.count; i++) indices[(size_t)i] = (uint32_t)i;
-            largest = (uint32_t)a.count - 1, least = 0;
-        }
-        convert(a.prim, indices, made);
-        if (made.empty()) return left(st_other, "no indices made");
-    }
-    const std::vector<uint32_t>& draw_indices = converted ? made : indices;
-    const uint64_t index_count = scanned ? (uint64_t)a.count : (uint64_t)draw_indices.size();
+    // what it takes from the rings: descriptors, and its indices and vertices unless the pools opened in place hold them as the
+    // copies would have them (geometry_in_place): read where they are then
     const int64_t base = a.indexed ? a.base_vertex : a.first;   // (BaseVertexLocation, and the runtime data's first vertex)
-    const int64_t last_vertex = indexed ? base + (int64_t)largest : (int64_t)a.first + a.count - 1;
-    // (the streams per vertex are copied from the first vertex the draw reads, and the draw's base moves back by as much: the
-    // vertex stage's index is SV_VertexID, which no base moves, plus the runtime data's first vertex, the base still)
-    const int64_t first_vertex =
-        std::clamp<int64_t>(indexed ? base + (int64_t)least : (int64_t)a.first, 0, std::max<int64_t>(last_vertex, 0));
     const uint32_t restart = s.restart && !converted ? s.restart_index : ~0u;
     D3D12_INDEX_BUFFER_VIEW ibv{};
     D3D12_VERTEX_BUFFER_VIEW vbv[16]{};
+    GeometryPools pools;
+    bool in_place = !converted && geometry_in_place(s, a, il.streams, restart, &ibv, vbv, &pools);
+    std::vector<uint32_t> indices, made;
+    const std::vector<uint32_t>& draw_indices = converted ? made : indices;
+    uint32_t largest = 0, least = 0;
+    const uint8_t* scanned = nullptr;   // (scan_indices': the game's indices as its buffer has them)
+    // (copied, the streams per vertex are copied from the first vertex the draw reads, and the draw's base moves back by as
+    // much: the vertex stage's index is SV_VertexID, which no base moves, plus the runtime data's first vertex, the base still.
+    // In place, nothing moves)
+    int64_t first_vertex = 0, last_vertex = 0;
+    const auto read_geometry = [&]() -> const char* {   // (what the copies take; null: ready, else why the draw is left out)
+        if (a.indexed && !converted) scan_indices(s, a, &scanned, &largest, &least);
+        if (a.indexed && !scanned && !read_indices(s, a, indices, &largest, &least)) return "its indices";
+        if (converted) {
+            if (!a.indexed) {   // (the draw's vertices, from its first: BaseVertexLocation puts it back)
+                indices.resize((size_t)a.count);
+                for (int i = 0; i < a.count; i++) indices[(size_t)i] = (uint32_t)i;
+                largest = (uint32_t)a.count - 1, least = 0;
+            }
+            convert(a.prim, indices, made);
+            if (made.empty()) return "no indices made";
+        }
+        last_vertex = indexed ? base + (int64_t)largest : (int64_t)a.first + a.count - 1;
+        first_vertex = std::clamp<int64_t>(indexed ? base + (int64_t)least : (int64_t)a.first, 0, std::max<int64_t>(last_vertex, 0));
+        return nullptr;
+    };
+    if (!in_place)
+        if (const char* why = read_geometry()) return left(st_other, why);
     Tables tables[2];
     live_prepare(s, *p, 0, 0, false);
     bool global = false;
@@ -3193,15 +3280,36 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         if (ID3D12GraphicsCommandList* c = cmd()) c->CopyBufferRegion(stress_buf.get(), 0, upload_buf.get(), 0, 256), list_copied();
     // (whether it samples the level of its depth target it tests against: texture_srv says)
     draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
-    const bool taken = take_all(
-        [&] {
-            if (indexed && !(scanned ? upload_scanned(scanned, wide ? 4 : 2, index_count, restart, &ibv)
-                                     : upload_indices(draw_indices, wide, restart, &ibv)))
-                return false;
-            return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
-        },
-        global ? 2 : 1);
-    if (taken && copy_census_on()) copy_census_draw(s, a, il.streams, converted, first_vertex, last_vertex);
+    bool taken = false;
+    if (in_place) {
+        taken = take_all(
+            [&] {
+                if (ID3D12GraphicsCommandList* l = cmd())
+                    for (int i = 0; i < pools.n; i++) buffer_use(l, pools.r[i], kGeometryRead);
+                return program_tables(s, *p, tables);
+            },
+            global ? 2 : 1);
+        if (taken && !pools.still_read()) {   // (its own views took a pool another way: its geometry copied after all)
+            in_place = false;
+            st_geo_given_up++;
+            if (const char* why = read_geometry()) {
+                draw_depth = nullptr;
+                return left(st_other, why);
+            }
+        }
+    }
+    if (!in_place)
+        taken = take_all(
+            [&] {
+                if (indexed && !(scanned ? upload_scanned(scanned, wide ? 4 : 2, (uint64_t)a.count, restart, &ibv)
+                                         : upload_indices(draw_indices, wide, restart, &ibv)))
+                    return false;
+                return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
+            },
+            global ? 2 : 1);
+    if (taken) (in_place ? st_geo_in_place : st_geo_copied)++;
+    if (taken && !in_place && copy_census_on()) copy_census_draw(s, a, il.streams, converted, first_vertex, last_vertex);
+    const uint64_t index_count = scanned || in_place ? (uint64_t)a.count : (uint64_t)draw_indices.size();
     const bool depth_read = draw_depth && draw_depth_sampled;
     draw_depth = nullptr;
     if (!taken) return left(st_other, "the rings (indices, vertices, views)");
@@ -3276,9 +3384,13 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             snprintf(b, sizeof b, " drawn %ux%u; viewport %g,%g %gx%g; scissor %d,%d %dx%d;", tg.width, tg.height, vp[0].TopLeftX,
                      vp[0].TopLeftY, vp[0].Width, vp[0].Height, s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
             detail += b;
-            snprintf(b, sizeof b, " indices %zu (%u bytes, %s); vertices %lld..%lld, base vertex %lld (D3D's %lld);", (size_t)index_count,
-                     ibv.SizeInBytes, wide ? "32-bit" : "16-bit", (long long)first_vertex, (long long)last_vertex, (long long)base,
-                     (long long)(base - first_vertex));
+            if (in_place)
+                snprintf(b, sizeof b, " indices %zu (%u bytes, %s); geometry in place, base vertex %lld;", (size_t)index_count,
+                         ibv.SizeInBytes, wide ? "32-bit" : "16-bit", (long long)base);
+            else
+                snprintf(b, sizeof b, " indices %zu (%u bytes, %s); vertices %lld..%lld, base vertex %lld (D3D's %lld);",
+                         (size_t)index_count, ibv.SizeInBytes, wide ? "32-bit" : "16-bit", (long long)first_vertex,
+                         (long long)last_vertex, (long long)base, (long long)(base - first_vertex));
             detail += b;
             for (int j = 0; j < 16; j++)
                 if (il.streams >> j & 1) {
