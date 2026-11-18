@@ -16,6 +16,8 @@ pools:
   - a storage buffer's pool: the pool that holds it, opened once; another pool; the first again; after the maps change (a
     pool grown at the same start) the new pool's opening, not the kept one; a newer opening of the same pool once it is
     made; none past the pools, above the virtual base, or once the device is lost;
+  - views in turn in five pools, each looked up once since they were opened, answer with their own pool and take no lock:
+    a thread keeps its last eight pools (at the commit before, its last one, and 1,000 such views took 2,000 locks);
   - RX_D3D12_LOCKED_LOOKUPS=1: the same answers, each lookup under the locks.
 And open_pool moves the opened pools' generation as it adds one (read here).
 
@@ -89,6 +91,14 @@ struct {
     std::atomic<bool> lost{false};
 } dev;
 int bad = 0;
+std::atomic<long> pool_locks{0};   // (the pools' and the opened pools' locks taken, shared or not)
+struct CountedMutex {
+    std::shared_mutex m;
+    void lock() { pool_locks++; m.lock(); }
+    void unlock() { m.unlock(); }
+    void lock_shared() { pool_locks++; m.lock_shared(); }
+    void unlock_shared() { m.unlock_shared(); }
+};
 #define CHECK(c, ...) do { if (!(c)) { bad++; if (bad < 20) { printf("FAIL: "); printf(__VA_ARGS__); printf("\n"); } } } while (0)
 
 // ---- gpu/d3d12/d3d_bank.cpp, cut
@@ -276,6 +286,7 @@ void pools_in_place() {
     CHECK(a && off == 0x10 && avail == 0x10000 - 0x10 && opens == 1, "a view in the first pool: not its opening");
     ID3D12Resource* a2 = inplace_buffer(0x10020, &off, &avail);
     CHECK(a2 == a && off == 0x20 && opens == 1, "a second view in the first pool: not the same opening");
+    CHECK(!inplace_buffer(0x20000, &off, &avail), "a view at the first pool's end is given a pool");
     ID3D12Resource* b = inplace_buffer(0x30000, &off, &avail);
     CHECK(b && b != a && off == 0 && avail == 0x20000 && opens == 2, "a view in the second pool: not its opening");
     CHECK(inplace_buffer(0x10010, &off, &avail) == a && off == 0x10, "the first pool again: not its opening");
@@ -299,6 +310,35 @@ void pools_in_place() {
     CHECK(!inplace_buffer(0x30010, &off, &avail), "a view in place once the device is lost");
     dev.lost = false;
 }
+
+void pools_in_turn() {   // (a draw's views go from pool to pool; pools at 4 KB starts, opened from the 64 KB below)
+    uint64_t off = 0, avail = 0;
+    uint64_t start[5];
+    for (int k = 0; k < 5; k++) start[k] = 0x100000ull * (k + 1) + 0x1000ull * k;
+    {
+        std::lock_guard<std::mutex> lk(host->mu);
+        host->table.clear();
+        for (int k = 0; k < 5; k++) host->table.push_back({start[k], 0x10000});
+    }
+    host->gen++;
+    ID3D12Resource* want[5];
+    for (int k = 0; k < 5; k++) want[k] = inplace_buffer(start[k] + 0x10, &off, &avail);   // (each opened)
+    for (int k = 0; k < 5; k++) inplace_buffer(start[k] + 0x10, &off, &avail);   // (each looked up since)
+    const long locks0 = pool_locks.load();
+    int wrong = 0;
+    for (int i = 0; i < 1000; i++) {
+        const int k = i %% 5;
+        const uint64_t at = start[k] + 0x20, lo = start[k] & ~0xFFFFull, hi = (start[k] + 0x10000 + 0xFFFF) & ~0xFFFFull;
+        if (!want[k] || inplace_buffer(at, &off, &avail) != want[k] || off != at - lo || avail != hi - at) wrong++;
+    }
+    CHECK(!wrong, "%%d views in turn in five pools answered with another pool or place", wrong);
+    if (!locked_mode)
+        CHECK(pool_locks.load() == locks0, "1,000 views in turn in five pools, each looked up since they were opened: %%ld locks "
+              "taken", pool_locks.load() - locks0);
+    else
+        CHECK(pool_locks.load() - locks0 >= 2000, "RX_D3D12_LOCKED_LOOKUPS=1: 1,000 views in turn took %%ld locks, not 2 each",
+              pool_locks.load() - locks0);
+}
 }  // namespace d3d
 
 int main(int argc, char** argv) {
@@ -306,6 +346,7 @@ int main(int argc, char** argv) {
     d3d::registrations();
     d3d::threads();
     d3d::pools_in_place();
+    d3d::pools_in_turn();
     if (d3d::bad) return 1;
     printf("PASS%%s: lookups answer with what ids and pools resolve to now\n", d3d::locked_mode ? " (locked)" : "");
     return 0;
@@ -319,6 +360,12 @@ def run(command):
     if out:
         print(out)
     return r.returncode
+
+
+def counted(cut):
+    """A cut that starts with a lock's declaration, the lock made one that counts what takes it"""
+    assert cut.startswith("std::shared_mutex ")
+    return "CountedMutex " + cut[len("std::shared_mutex "):]
 
 
 def source_checks(bank, memory):
@@ -359,11 +406,11 @@ def main():
         "texture_of": block(bank, "bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view) {"),
         "sampler_of": block(bank, "bool sampler_of(int id, nvn_samp_par* p) {"),
         "pool": block(memory, "struct Pool {"),
-        "pools": between(memory, "std::shared_mutex pools_mu;", "\n\n"),
+        "pools": counted(between(memory, "std::shared_mutex pools_mu;", "\n\n")),
         "pools_refresh": block(memory, "void pools_refresh() {"),
         "pool_of": block(memory, "const Pool* pool_of(uint64_t gpu) {"),
         "opened": block(memory, "struct Opened {"),
-        "opened_vars": between(memory, "std::shared_mutex opened_mu;", "Ref<ID3D12Device13> dev13;"),
+        "opened_vars": counted(between(memory, "std::shared_mutex opened_mu;", "Ref<ID3D12Device13> dev13;")),
         "inplace_buffer": block(memory, "ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) {"),
     }
     failed = source_checks(bank, memory)
