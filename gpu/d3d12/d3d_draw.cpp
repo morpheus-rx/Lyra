@@ -795,17 +795,70 @@ struct Tables {
 /// its uniform buffers. false: the ring has no room (va 0: nothing bound there, a null view)
 void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap);   // (RX_D3D12_WATCH_WRITES, below)
 
-bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS* va, uint32_t* size) {
-    *va = 0, *size = 0;
-    if (index == 0 || index == 2) {
-        uint8_t* p = upload_take(kBankBytes, 256, va);
-        if (!p) return false;
-        uint8_t bank[kBankBytes];   // (made in cached memory, then copied: the ring is write-combined)
-        driver_bank_fill(s, (int)index, st.nvn_stage, bank, kBankBytes);
-        std::memcpy(p, bank, kBankBytes);
-        *size = kBankBytes;
+// doc: docs/d3d12.md#41-what-a-draw-copies
+/// How many bytes of constant buffer `index` the stage reads: the IR's count, and a global fallback's descriptor words, which
+/// are read past it (gpu/vk/vk_draw.cpp uniform_range). 0: no count (the whole buffer)
+uint32_t cbuf_used(const Stage& st, uint32_t index) {
+    const Shader::Info& info = st.info;
+    uint32_t used = index < info.constant_buffer_used_sizes.size() ? info.constant_buffer_used_sizes[index] : 0;
+    if (info.uses_global_memory)
+        for (const auto& d : info.storage_buffers_descriptors)
+            if (d.cbuf_index == index) used = std::max<uint32_t>(used, d.cbuf_offset + d.count * 16u);
+    return used;
+}
+
+/// (replay_mu) The last of each driver bank and stage the open list holds: its place in the upload ring and its bytes. A bank
+/// of the same bindings takes that place again: a graphics stage's c2 is made from its textures, samplers and images and its
+/// c0 from its storage buffers, so they stand while those do (State tex_gen, ssbo_gen); compute's, task's and mesh's while
+/// nothing was bound anew (bind_gen, and compute's grid). One made again that comes out the same takes it too. The ring's
+/// room goes back with the list that took it, so nothing is kept past a list (flushes)
+struct BankCache {
+    const State* s = nullptr;
+    uint64_t gen = 0, list = ~0ull;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
+    uint32_t n = 0, grid[3]{};   // (n: the bytes made for gen, all of them checked)
+    uint8_t bytes[kBankBytes];
+};
+BankCache bank_cache[2][kNvnStages];
+int64_t st_banks_made = 0, st_banks_kept = 0, st_banks_same = 0;   // (rings_line's window)
+
+/// A driver bank (c0 / c2) of the stage: as much as the stage reads of it, made from the bound state, or the open list's copy
+/// (BankCache). RX_D3D12_WHOLE_CBUFS=1: all 0xA00 bytes; RX_D3D12_NO_BANK_CACHE=1: made and copied for each draw
+bool driver_bank(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS* va, uint32_t* size) {
+    static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), no_cache = env_on("RX_D3D12_NO_BANK_CACHE");
+    const int stage = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
+    const uint32_t n = whole ? kBankBytes : std::clamp<uint32_t>((cbuf_used(st, index) + 15) & ~15u, 16, kBankBytes);
+    BankCache& c = bank_cache[index == 2][stage];
+    const uint64_t gen = stage > 4 ? s.bind_gen : index == 2 ? s.tex_gen[stage] : s.ssbo_gen[stage];
+    const bool here = !no_cache && c.s == &s && c.list == flushes && c.n >= n &&
+                      (stage != 5 || !std::memcmp(c.grid, s.grid, sizeof c.grid));
+    if (here && gen && c.gen == gen) {
+        st_banks_kept++;
+        *va = c.va, *size = n;
         return true;
     }
+    uint8_t bank[kBankBytes];   // (made in cached memory, then copied: the ring is write-combined)
+    driver_bank_fill(s, (int)index, st.nvn_stage, bank, n);
+    if (here && !std::memcmp(c.bytes, bank, n)) {   // (the same: kept for gen as far as checked)
+        st_banks_kept++, st_banks_same++;
+        c.gen = gen, c.n = n;
+        *va = c.va, *size = n;
+        return true;
+    }
+    uint8_t* p = upload_take((n + 255) & ~255u, 256, va);
+    if (!p) return false;
+    std::memcpy(p, bank, n);
+    *size = n;
+    st_banks_made++;
+    c.s = &s, c.gen = gen, c.list = flushes, c.va = *va, c.n = n;
+    std::memcpy(c.grid, s.grid, sizeof c.grid);
+    std::memcpy(c.bytes, bank, n);
+    return true;
+}
+
+bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS* va, uint32_t* size) {
+    *va = 0, *size = 0;
+    if (index == 0 || index == 2) return driver_bank(s, st, index, va, size);
     if (index == 1) {
         if (st.c1.empty()) return true;
         const uint64_t n = std::min<uint64_t>(st.c1.size(), 65536);
@@ -818,7 +871,10 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
     if (index >= 3 && index < 3 + 16 && st.nvn_stage >= 0 && st.nvn_stage < kNvnStages) {
         const nvn_p_bind_buf& u = s.ubo[st.nvn_stage][index - 3];
         if (!u.addr) return true;
-        const uint64_t n = u.size ? std::min<uint64_t>(u.size, 65536) : 65536;
+        static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS");   // (as far as the stage reads: cbuf_used)
+        const uint64_t bound = u.size ? std::min<uint64_t>(u.size, 65536) : 65536;
+        const uint32_t used = whole ? 0 : cbuf_used(st, index);
+        const uint64_t n = used ? std::min<uint64_t>(std::max<uint32_t>(used, 16), bound) : bound;
         uint8_t* p = upload_take((n + 255) & ~255ull, 256, va);
         if (!p) return false;
         ub_read(u.addr, p, n);
@@ -1723,7 +1779,8 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         if (t->first == kNone) return false;
     }
     const uint64_t srv0 = t->first + t->n[kCbv], uav0 = srv0 + t->n[kSrv];
-    std::vector<uint8_t> written(views_n, 0);
+    thread_local std::vector<uint8_t> written;   // (kept: a draw's tables allocate nothing)
+    written.assign(views_n, 0);
     const auto mark = [&](uint64_t slot) {
         if (slot - t->first < views_n) written[slot - t->first] = 1;
     };
@@ -1748,7 +1805,8 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         }
     }
     // textures and their samplers (a combined sampler's register is its texture's)
-    std::vector<D3D12_SAMPLER_DESC> samps(t->n[kSampler], default_sampler());
+    thread_local std::vector<D3D12_SAMPLER_DESC> samps;
+    samps.assign(t->n[kSampler], default_sampler());
     for (size_t i = 0; i < info.texture_descriptors.size() && i < st.tex_reg.size(); i++) {
         const uint16_t reg = st.tex_reg[i];
         if (reg == Stage::kNoReg) continue;
@@ -2515,6 +2573,10 @@ std::string rings_line() {
              (long long)st_splits_bare);
     s += b;
     st_splits = st_splits_bare = 0;
+    snprintf(b, sizeof b, " driver banks %lld made, %lld kept (%lld made again the same),", (long long)st_banks_made,
+             (long long)(st_banks_kept), (long long)st_banks_same);
+    s += b;
+    st_banks_made = st_banks_kept = st_banks_same = 0;
     snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
     s += b;
     snprintf(b, sizeof b, "; samplers made %llu, border colours %zu (%zu of samplers that sample the border)",

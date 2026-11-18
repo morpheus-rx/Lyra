@@ -201,6 +201,8 @@ void clear_tex(const nvn_p_clear_tex& c) {   // (not gated by the render conditi
     if (ID3D12GraphicsCommandList* l = cmd()) l->ClearRenderTargetView(a.view, rgba, 1, &rect);
 }
 
+uint64_t bind_clock = 0;   // (replay_mu) bind_gen's values: one clock for every queue's state (d3d_draw.cpp driver_bank)
+
 // The op stream's bindings and fixed-function state into s (gpu/vk/vk_replay.cpp, the same ops; what is not state, nothing)
 void bind(State& s, const nvn_op_hdr* h) {
     switch (h->op) {
@@ -222,7 +224,7 @@ void bind(State& s, const nvn_op_hdr* h) {
     case NOP_BIND_PROGRAM: {
         const auto b = payload_or_zero<nvn_p_bind_program>(h);
         const bool same = b.prog && s.has_prog ? std::memcmp(&s.prog, b.prog, sizeof s.prog) == 0 : !b.prog && !s.has_prog;
-        if (!same) s.bind_gen++;
+        if (!same) s.bind_gen = ++bind_clock;
         if (b.prog) s.prog = *b.prog;
         s.has_prog = b.prog != nullptr && b.prog->nstage > 0;
         break;
@@ -268,7 +270,10 @@ void bind(State& s, const nvn_op_hdr* h) {
             const int index = b.first + i;
             if (b.stage < 0 || b.stage >= kNvnStages || index < 0 || index >= 16) continue;
             nvn_p_bind_buf& u = (b.ssbo ? s.ssbo : s.ubo)[b.stage][index];
-            if (u.addr != b.r[i].address || u.size != b.r[i].size) s.bind_gen++;
+            if (u.addr != b.r[i].address || u.size != b.r[i].size) {
+                s.bind_gen = ++bind_clock;
+                if (b.ssbo) s.ssbo_gen[b.stage] = s.bind_gen;
+            }
             u.stage = b.stage, u.index = index, u.addr = b.r[i].address, u.size = b.r[i].size;
         }
         break;
@@ -277,7 +282,10 @@ void bind(State& s, const nvn_op_hdr* h) {
         const auto b = payload_or_zero<nvn_p_bind_buf>(h);
         if (b.stage < 0 || b.stage >= kNvnStages || b.index < 0 || b.index >= 16) break;
         nvn_p_bind_buf& u = (h->op == NOP_BIND_UBO ? s.ubo : s.ssbo)[b.stage][b.index];
-        if (u.addr != b.addr || u.size != b.size) s.bind_gen++;
+        if (u.addr != b.addr || u.size != b.size) {
+            s.bind_gen = ++bind_clock;
+            if (h->op == NOP_BIND_SSBO) s.ssbo_gen[b.stage] = s.bind_gen;
+        }
         u = b;
         break;
     }
@@ -287,7 +295,7 @@ void bind(State& s, const nvn_op_hdr* h) {
         uint64_t* to = h->op == NOP_BIND_TEX ? s.tex[b.stage] : h->op == NOP_BIND_SAMP ? s.samp[b.stage] : s.img[b.stage];
         const int lim = h->op == NOP_BIND_IMG ? 32 : 128;
         const int n = std::max(0, std::min({b.n, 32, lim - b.first}));
-        if (std::memcmp(to + b.first, b.h, (size_t)n * 8) != 0) s.bind_gen++;
+        if (std::memcmp(to + b.first, b.h, (size_t)n * 8) != 0) s.bind_gen = ++bind_clock, s.tex_gen[b.stage] = s.bind_gen;
         std::memcpy(to + b.first, b.h, (size_t)n * 8);
         break;
     }
@@ -314,7 +322,10 @@ void bind(State& s, const nvn_op_hdr* h) {
     }
     case NOP_DEPTH_CLAMP: s.depth_clamp = payload_or_zero<nvn_p_flag>(h).value != 0; break;
     case NOP_RASTER_DISCARD: s.raster_discard = payload_or_zero<nvn_p_flag>(h).value != 0; break;
-    case NOP_SET_TEX_POOL: case NOP_SET_SAMP_POOL: s.bind_gen++; break;
+    case NOP_SET_TEX_POOL: case NOP_SET_SAMP_POOL:   // (as the Vulkan back end's: every stage's c2 made again)
+        s.bind_gen = ++bind_clock;
+        for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = s.bind_gen;
+        break;
     case NOP_PUSH_CONST: {   // (compute push constants: d3d_bank.cpp serves them from c0)
         const auto u = payload_or_zero<nvn_p_push_const>(h);
         const size_t avail = h->size - sizeof(nvn_op_hdr);
@@ -322,7 +333,7 @@ void bind(State& s, const nvn_op_hdr* h) {
             const uint8_t* src = reinterpret_cast<const uint8_t*>(h + 1) + sizeof u;
             std::memcpy(s.cs_push + u.offset, src, u.size);
             s.cs_push_n = std::max<uint32_t>(s.cs_push_n, u.offset + u.size);
-            s.bind_gen++;
+            s.bind_gen = ++bind_clock;
         }
         break;
     }

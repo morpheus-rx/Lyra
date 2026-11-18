@@ -305,7 +305,10 @@ struct State {
     int nvattr = 0;
     nvn_vs_st vstream[16]{};
     NVNbufferRange vbuf[16]{};
-    uint64_t bind_gen = 0;   // bumped when a binding the descriptors read changes
+    uint64_t bind_gen = 0;   // bumped when a binding the descriptors read changes: a value no other queue's state takes
+    // what bind_gen was when a stage's textures, samplers or images (tex_gen) or its storage buffers (ssbo_gen) last changed:
+    // a graphics stage's c2 and c0 are made from those (d3d_draw.cpp driver_bank; gpu/vk/vk_state.h's)
+    uint64_t tex_gen[kNvnStages]{}, ssbo_gen[kNvnStages]{};
     float viewport[16][4]{};
     float depth_near = 0.0f, depth_far = 1.0f;
     int32_t scissor[4]{0, 0, 0, 0};
