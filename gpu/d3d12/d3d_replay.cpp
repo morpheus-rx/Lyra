@@ -355,20 +355,23 @@ void work_report() {
     if (now - work.start < 5'000'000'000) return;
     const std::string rings = rings_line();   // (the window's, whether the line is logged or not)
     if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.n[kWorkCacheRead] ||
-        work.n[kWorkWaitProgram] || work.n[kWorkWaitPipeline] || work.n[kWorkLeftPending] || work.replay >= 1'000'000'000) {
+        work.n[kWorkWaitProgram] || work.n[kWorkWaitPipeline] || work.n[kWorkLeftPending] || work.n[kWorkLeftDispatch] ||
+        work.n[kWorkLeftMesh] || work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
                                                   "texture uploads",      "ASTC decodes",      "programs read from the cache",
                                                   "stages through Eden's front end", "SPIR-V emits", "DXIL conversions",
                                                   "waits for translations", "waits for pipelines",
-                                                  "draws left out while their program or pipeline was made"};
+                                                  "draws left out while their program or pipeline was made",
+                                                  "dispatches left out while their pipeline was made",
+                                                  "mesh draws left out while their pipelines were made"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
                          (double)work.longest_run / 1e6);
         for (int k = 0; k < kWorkN && n < (int)sizeof line - 400; k++) {
             if (!work.n[k]) continue;
-            if (k == kWorkLeftPending) {   // (a count: no time)
+            if (work_is_count(k)) {   // (a count: no time)
                 n += snprintf(line + n, sizeof line - n, "; %lld %s", (long long)work.n[k], names[k]);
                 continue;
             }

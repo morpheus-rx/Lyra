@@ -38,8 +38,8 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   time it ran on the game's submitting threads, its longest run, where it went (programs translated, pipelines made,
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads and the ASTC decodes in them,
   programs read from the program cache) and the ops replayed. Translations and pipelines are the workers' time, their
-  parts beside them (Eden's front end, SPIR-V, DXIL); what the replay waited for them, and the draws left out meanwhile,
-  are its own ([d3d12.md](d3d12.md) §3.6). 3 s of replay in 5 is a frame the CPU holds up. At the
+  parts beside them (Eden's front end, SPIR-V, DXIL); what the replay waited for them, and the draws, dispatches and
+  mesh draws left out meanwhile, are its own ([d3d12.md](d3d12.md) §3.6). 3 s of replay in 5 is a frame the CPU holds up. At the
   start the log says what the program cache holds (`the program cache: ... programs kept`), or why it is off.
 - **The rings** (at the end of that line): what the upload, view, storage and bounce rings handed out in those 5 s, what
   the bounce copied into VRAM and back to the pools (`copied in`, `back`), the homes it keeps (`homes`: how many, and
@@ -82,7 +82,8 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 global memory would save, and is not safe). `RX_D3D12_NO_PROGRAM_CACHE=1` translates every program at its first draw of
 each run, as before the program cache ([d3d12.md](d3d12.md) §3.5). `RX_D3D12_WORKERS=0` makes each translation and
 pipeline where a draw first needs it, as before the workers, and `RX_D3D12_PIPE_SKIP=0` keeps the workers but has every
-draw wait for its own (§3.6 there).
+draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatch wait for its pipeline, and
+`RX_D3D12_FALLBACK_DEPTH_HOLD=0` lets a list's depth-only mesh draw run while its colour draw is left out.
 `RX_D3D12_HOLD_MS` and `RX_D3D12_HOLD_GPU_MS` tune the waits for the game's signals ([d3d12.md](d3d12.md) §6),
 `RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there).
 

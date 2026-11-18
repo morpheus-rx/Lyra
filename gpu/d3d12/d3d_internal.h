@@ -378,13 +378,14 @@ void event_signal(uint64_t gpu, uint32_t value);
 /// a second of replay, one line says how the replay's time split (a stall in the game is one of these lines). kWorkFront,
 /// kWorkEmit and kWorkDxil are the parts of kWorkTranslate's time, a stage each: Eden's front end (which reads the bound state
 /// and guest memory), its SPIR-V, and Mesa's DXIL. Translations' back halves and pipelines are made on the workers
-/// (d3d_jobs.cpp): kWorkWaitProgram and kWorkWaitPipeline are the replay's waits for them, and kWorkLeftPending counts the draws
-/// left out while theirs were made (no time)
+/// (d3d_jobs.cpp): kWorkWaitProgram and kWorkWaitPipeline are the replay's waits for them, and kWorkLeftPending,
+/// kWorkLeftDispatch and kWorkLeftMesh count the draws, dispatches and mesh draws left out while theirs were made (no time)
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc, kWorkCacheRead,
-    kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
+    kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending, kWorkLeftDispatch, kWorkLeftMesh,
     kWorkN
 };
+inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU
 /// to free some and the sends of the open list to free some; the sampler heap's resets
@@ -401,10 +402,12 @@ int64_t work_clock();   // (steady) nanoseconds
 /// started it (the Vulkan back end's jobs_wait). RX_D3D12_WORKERS=0: none, each job made where it is pushed
 struct Job;
 using JobRef = std::shared_ptr<Job>;
-JobRef job_push(std::function<void()> run);   // queued, oldest first (run at once with no workers)
-bool job_done(const JobRef& j);               // it has run: what it made can be read (null: a job of none, done)
-void job_wait(const JobRef& j);               // done when it returns: run here if no worker has started it
-int job_workers();                            // the workers started (-1: none yet, the first push starts them)
+/// Queued, oldest first; urgent: ahead of the others (a dispatch's pipeline). Run at once with no workers
+JobRef job_push(std::function<void()> run, bool urgent = false);
+bool job_done(const JobRef& j);           // it has run: what it made can be read (null: a job of none, done)
+void job_wait(const JobRef& j);           // done when it returns: run here if no worker has started it
+bool job_wait_for(const JobRef& j, int ms);   // whether it is done within ms; never run here (jobs_wait_for)
+int job_workers();                        // the workers started (-1: none yet, the first push starts them)
 
 // ---- d3d_present.cpp: the swapchain, the window, shots ----
 bool present_start(void* hwnd);

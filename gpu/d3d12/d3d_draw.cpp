@@ -240,9 +240,10 @@ bool left(std::atomic<int64_t>& counter, const char* why) {
     left_why = why;
     return false;
 }
-/// Left out while its program's back half or its pipeline is made on the workers (may_leave_out): counted in work_report's line
-bool left_pending(const char* why) {
-    work_add(kWorkLeftPending, 0);
+/// Left out while its program's back half or its pipeline is made on the workers: counted in work_report's line by kind (a draw,
+/// may_leave_out; a dispatch, dispatch_pipe_ready; a mesh draw, mesh_pipes_ready)
+bool left_pending(const char* why, Work kind = kWorkLeftPending) {
+    work_add(kind, 0);
     return left(st_pending, why);
 }
 
@@ -1702,9 +1703,11 @@ std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;   // 
 
 // doc: docs/d3d12.md#36-workers
 /// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log),
-/// of a made program; made on a worker
-Pipe* stage_pipeline(const Stage& st, uint64_t key) {
+/// of a made program; made on a worker (urgent: ahead of the jobs queued, a dispatch's). fresh: whether this call started it
+Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {
+    if (fresh) *fresh = false;
     if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
+    if (fresh) *fresh = true;
     auto made = std::make_unique<Pipe>();
     Pipe* pe = made.get();
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
@@ -1732,12 +1735,13 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key) {
                 debug_messages();
             }
         }
-    });
+    }, urgent);
     compute_pipelines.emplace(&st, std::move(made));
     return pe;
 }
 
-Pipe* compute_pipeline(const Program& p) { return stage_pipeline(p.stages[0], p.key); }
+/// A dispatch's: ahead of the jobs queued (a dispatch is a pass over the scene, the Vulkan back end's first lane)
+Pipe* compute_pipeline(const Program& p, bool* fresh) { return stage_pipeline(p.stages[0], p.key, true, fresh); }
 
 bool pipe_made(const Pipe& pe) { return job_done(pe.job); }
 
@@ -1747,6 +1751,21 @@ void pipe_wait(const Pipe& pe) {
     const int64_t t0 = work_clock();
     job_wait(pe.job);
     work_add(kWorkWaitPipeline, work_clock() - t0);
+}
+
+// doc: docs/d3d12.md#36-workers
+/// Whether a compute pipeline a dispatch or a mesh draw's task or mesh stage runs with is made, as the Vulkan back end's
+/// dispatch and fallback_pipelines_ready have it: the one that started it (fresh) waits up to 50 ms for it, which covers a
+/// quick one (the driver's cache), without making it here; it and later ones are left out while it is made. wait: waited for
+/// instead, made here if no worker has started it
+bool compute_pipe_ready(const Pipe& pe, bool fresh, bool wait) {
+    if (pipe_made(pe)) return true;
+    if (wait) return pipe_wait(pe), true;
+    if (!fresh) return false;
+    const int64_t t0 = work_clock();
+    const bool made = job_wait_for(pe.job, 50);
+    work_add(kWorkWaitPipeline, work_clock() - t0);
+    return made;
 }
 
 
@@ -1977,6 +1996,65 @@ bool may_leave_out(const DrawTargets& g, const Program& p) {
     for (const Stage& st : p.stages)
         if (stage_writes_memory(st)) return false;
     return targets_persistent(g);
+}
+
+// doc: docs/d3d12.md#36-workers
+/// Whether a mesh draw's pipelines are made (pipe: the draw's own; cpipe: its task and mesh stages', fresh: those this draw
+/// started). The task and mesh stages' as a dispatch's (compute_pipe_ready, as the Vulkan back end's fallback_pipelines_ready:
+/// the draw is left out while they are made), the draw's own as a draw's (may_leave_out, else waited for). RX_D3D12_PIPE_SKIP=0:
+/// every one waited for
+bool mesh_pipes_ready(const DrawTargets& g, const Program& p, const Pipe& pipe, Pipe* const cpipe[2], const bool fresh[2]) {
+    static const bool wait_all = env_int("RX_D3D12_PIPE_SKIP", 1) == 0;
+    bool made = true;
+    for (size_t k = 0; k < p.mesh_cs.size() && k < 2; k++)
+        if (!compute_pipe_ready(*cpipe[k], fresh[k], wait_all)) made = false;
+    if (!made) return false;
+    if (pipe_made(pipe)) return true;
+    if (may_leave_out(g, p)) return false;
+    pipe_wait(pipe);
+    return true;
+}
+
+/// A mesh draw's part in its culled list, for the hold below (the Vulkan back end's fallback_role_of): Colour when it writes a
+/// colour target, DepthOnly when it writes depth alone. None: not indirect (list 0), a stage that writes memory, or
+/// RX_D3D12_FALLBACK_DEPTH_HOLD=0
+enum class MeshRole { None, DepthOnly, Colour };
+MeshRole mesh_role(const Program& p, const Fixed& fx, const DrawTargets& g, uint64_t list) {
+    static const bool on = env_int("RX_D3D12_FALLBACK_DEPTH_HOLD", 1) != 0;
+    if (!on || !list) return MeshRole::None;
+    for (const Stage& st : p.stages)
+        if (stage_writes_memory(st)) return MeshRole::None;
+    for (UINT i = 0; i < g.nrt && i < 8; i++)
+        if (g.ct[i] && fx.blend.RenderTarget[fx.blend.IndependentBlendEnable ? i : 0].RenderTargetWriteMask) return MeshRole::Colour;
+    return g.ds && fx.depth.DepthEnable && fx.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL ? MeshRole::DepthOnly
+                                                                                                 : MeshRole::None;
+}
+
+// (replay_mu) a culled list (its indirect arguments' address) -> the present at which its colour draw was last left out while its
+// pipelines were made
+std::unordered_map<uint64_t, int64_t> mesh_lists_held;
+
+/// The list's colour draw left out (held) or drawn (!held) now. Its depth-only draw is then held too (mesh_list_held): depth with
+/// no colour let the sky show through the grass (the Vulkan back end's fallback_list_hold)
+void mesh_list_hold(uint64_t list, bool held) {
+    if (!held) {
+        if (!mesh_lists_held.empty()) mesh_lists_held.erase(list);
+        return;
+    }
+    int64_t now = 0;
+    frame_info(&now, nullptr, nullptr, nullptr);
+    mesh_lists_held[list] = now;
+}
+
+/// Whether the list's colour draw was left out in the last 120 presents (a list no colour draw takes any more is let go)
+bool mesh_list_held(uint64_t list) {
+    const auto it = mesh_lists_held.find(list);
+    if (it == mesh_lists_held.end()) return false;
+    int64_t now = 0;
+    frame_info(&now, nullptr, nullptr, nullptr);
+    if (now - it->second <= 120) return true;
+    mesh_lists_held.erase(it);
+    return false;
 }
 
 /// The targets in their states and bound, and what D3D12 takes from the command list rather than the pipeline: the viewports and
@@ -2621,10 +2699,16 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     if (!setup()) return left(st_other, "the draws' setup failed");
     const uint8_t no_types[8]{};
     const Program* p = program_for(s, true, no_types);
-    if (p) program_wait(*p), dispatch_key = p->key, log_global_memory(*p);   // (a dispatch writes memory: it waits)
+    // (its program waited for, as the Vulkan back end's: a dispatch left out is work never done again. Its pipeline, made by
+    // the driver's compiler (2 s on one here), only briefly: the dispatch is left out while it is made, as the Vulkan back
+    // end's is (a pass over the scene, it shows a frame later). RX_D3D12_COMPUTE_WAIT=1: waited for too)
+    if (p) program_wait(*p), dispatch_key = p->key, log_global_memory(*p);
     const bool translated = p && !p->failed && p->compute && !p->stages.empty();
-    Pipe* pipe = translated ? compute_pipeline(*p) : nullptr;
-    if (pipe) pipe_wait(*pipe);
+    bool fresh = false;
+    Pipe* pipe = translated ? compute_pipeline(*p, &fresh) : nullptr;
+    static const bool compute_wait = env_on("RX_D3D12_COMPUTE_WAIT");
+    if (pipe && !compute_pipe_ready(*pipe, fresh, compute_wait))
+        return left_pending("its pipeline is being made", kWorkLeftDispatch);
     ID3D12PipelineState* pso = pipe ? pipe->pso.get() : nullptr;
     if (!pso) {
         log_dispatch(s, translated ? "no pipeline" : "not translated");
@@ -2867,12 +2951,20 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     Fixed fx;
     fixed_state(s, drawn_as, -1, tg.rtv, tg.dsv, tg.samples, &fx);
     const InputLayout no_inputs{};
-    // (the three made at once on the workers, then waited for: a mesh draw is not left out, its stages write the records)
+    // (the three started at once on the workers; the draw left out while they are made, mesh_pipes_ready, and a depth-only draw
+    // while its list's colour draw is)
+    const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);
+    if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))
+        return left_pending("its list's colour draw is left out", kWorkLeftMesh);
     Pipe* pipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
     Pipe* cpipe[2]{};
-    for (size_t k = 0; k < p->mesh_cs.size(); k++) cpipe[k] = stage_pipeline(p->mesh_cs[k], p->key);
-    pipe_wait(*pipe);
-    for (size_t k = 0; k < p->mesh_cs.size(); k++) pipe_wait(*cpipe[k]);
+    bool fresh[2]{};
+    for (size_t k = 0; k < p->mesh_cs.size(); k++) cpipe[k] = stage_pipeline(p->mesh_cs[k], p->key, false, &fresh[k]);
+    if (!mesh_pipes_ready(tg, *p, *pipe, cpipe, fresh)) {
+        if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);
+        return left_pending("its pipelines are being made", kWorkLeftMesh);
+    }
+    if (role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
     ID3D12PipelineState* pso = pipe->pso.get();
     if (!pso) return left(st_no_pipeline, "no pipeline");
     ID3D12PipelineState* cs[2]{};

@@ -3,12 +3,14 @@
 // area these held the game's thread for 80 to 120 s, one at a time: Mesa's DXIL was 93% of a translation's time and needs
 // nothing of the game's state, and a pipeline only its program's DXIL.
 //
-// A job runs once: on a worker, oldest first, or on the thread that waits for it while no worker has started it (taken out
-// of the queue, as the Vulkan back end's jobs_wait does, gpu/vk/vk_draw.cpp), so a wait never waits behind the jobs queued
-// before it. One a worker has started is waited for.
+// A job runs once: on a worker, oldest first (an urgent one ahead of the rest), or on the thread that waits for it while no
+// worker has started it (taken out of the queue, as the Vulkan back end's jobs_wait does, gpu/vk/vk_jobs.cpp), so a wait never
+// waits behind the jobs queued before it. One a worker has started is waited for. job_wait_for waits a while and never runs one
+// here (the Vulkan back end's jobs_wait_for): what a dispatch that may be left out does.
 #include "d3d_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <thread>
@@ -63,7 +65,7 @@ int workers_wanted() {
 
 }  // namespace
 
-JobRef job_push(std::function<void()> run) {
+JobRef job_push(std::function<void()> run, bool urgent) {
     auto j = std::make_shared<Job>();
     j->run = std::move(run);
     {
@@ -74,7 +76,8 @@ JobRef job_push(std::function<void()> run) {
             logf("d3d12: %d workers make programs' DXIL and pipelines while the replay goes on (RX_D3D12_WORKERS)", workers);
         }
         if (workers > 0) {
-            queue.push_back(j);
+            if (urgent) queue.push_front(j);   // (the next free worker's, ahead of the jobs queued before it)
+            else queue.push_back(j);
             queued_cv.notify_one();
             return j;
         }
@@ -100,6 +103,12 @@ void job_wait(const JobRef& j) {
         return;
     }
     done_cv.wait(lk, [&] { return j->state.load(std::memory_order_relaxed) == 2; });
+}
+
+bool job_wait_for(const JobRef& j, int ms) {
+    if (job_done(j)) return true;
+    std::unique_lock<std::mutex> lk(jobs_mu);
+    return done_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return j->state.load(std::memory_order_relaxed) == 2; });
 }
 
 int job_workers() {
