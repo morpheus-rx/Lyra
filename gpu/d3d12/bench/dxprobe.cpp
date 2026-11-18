@@ -12,6 +12,9 @@
 //       decommitted and committed again, zeroed): what the GPU reads there once the CPU writes the pages again, and what the
 //       CPU reads once the GPU writes them
 //   dxprobe runtime: the OS runtime's file version
+//   dxprobe views [--adapter Arc] [--n 200000] [--repeat 5]
+//       what making a view costs the CPU (constant buffer, texture, null, raw buffer), into a shader-visible heap and a CPU
+//       one, against copying a made one (CopyDescriptorsSimple): ns a view
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -503,7 +506,7 @@ static int cmd_meshlanes(int argc, char** argv) {
     if (FAILED(g.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), l6.put_void()))) return printf("no list 6\n"), 2;
     for (int round = 0; round < 3; round++) {
         Com<ID3D12PipelineState> a, b;
-        HRESULT ha, hb;
+        HRESULT ha = 0, hb = 0;
         if (!mesh_pso(g, root.p, &as, ms, a, &ha) || !mesh_pso(g, root.p, nullptr, ms2, b, &hb)) {
             printf("pipelines: 0x%08lx 0x%08lx\n", (unsigned long)ha, (unsigned long)hb);
             return 4;
@@ -537,6 +540,107 @@ static int cmd_meshlanes(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------- views
+// What a view costs the CPU to make, against copying one made before from a heap the shaders do not see
+// (CopyDescriptorsSimple): constant buffer views at addresses that move as the upload ring's do, a texture's SRV, a null SRV,
+// a raw buffer's UAV at moving offsets, each written into a shader-visible heap (as the replay's tables are) and into a CPU
+// one. The best of --repeat rounds of --n each, in ns a view
+static int cmd_views(int argc, char** argv) {
+    Gpu g;
+    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"))) return 3;
+    const int n = std::max(1000, atoi(arg_of(argc, argv, "--n", "200000").c_str()));
+    const int repeat = std::max(1, atoi(arg_of(argc, argv, "--repeat", "5").c_str()));
+    constexpr UINT kVisible = 65536, kCpu = 4096;
+    constexpr UINT64 kRing = 64ull << 20;
+    Com<ID3D12DescriptorHeap> visible, cpu;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kVisible, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    if (FAILED(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), visible.put_void()))) return 2;
+    hd.NumDescriptors = kCpu, hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+    if (FAILED(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), cpu.put_void()))) return 2;
+    const UINT step = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE vis0, cpu0;
+#if defined(_MSC_VER)
+    vis0 = visible->GetCPUDescriptorHandleForHeapStart(), cpu0 = cpu->GetCPUDescriptorHandleForHeapStart();
+#else
+    visible->GetCPUDescriptorHandleForHeapStart(&vis0), cpu->GetCPUDescriptorHandleForHeapStart(&cpu0);
+#endif
+    Com<ID3D12Resource> ring, store, tex;
+    if (!buffer(g, D3D12_HEAP_TYPE_UPLOAD, kRing, D3D12_RESOURCE_STATE_GENERIC_READ, ring) ||
+        !buffer(g, D3D12_HEAP_TYPE_DEFAULT, kRing, D3D12_RESOURCE_STATE_COMMON, store, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+        return 2;
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 9, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                           D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              __uuidof(ID3D12Resource), tex.put_void())))
+        return 2;
+    const D3D12_GPU_VIRTUAL_ADDRESS va0 = ring->GetGPUVirtualAddress();
+    printf("descriptor size %u bytes; %d views a round, best of %d\n", step, n, repeat);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Texture2D.MipLevels = 9;
+    D3D12_SHADER_RESOURCE_VIEW_DESC none = srv;
+    none.Texture2D.MipLevels = 1;
+    for (UINT i = 0; i < kCpu; i++)   // (the copies' sources: SRVs of the texture's levels, CBVs, by turns)
+        if (i % 2) {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC c{va0 + (UINT64)i * 4096, 256u * (1 + i % 16)};
+            g.dev->CreateConstantBufferView(&c, {cpu0.ptr + (SIZE_T)i * step});
+        } else {
+            D3D12_SHADER_RESOURCE_VIEW_DESC d = srv;
+            d.Texture2D.MostDetailedMip = i % 9, d.Texture2D.MipLevels = 9 - i % 9;
+            g.dev->CreateShaderResourceView(tex.p, &d, {cpu0.ptr + (SIZE_T)i * step});
+        }
+    const auto time = [&](const char* what, auto&& one) {
+        double best = 1e30;
+        for (int r = 0; r < repeat; r++) {
+            const double t0 = now_ms();
+            for (int i = 0; i < n; i++) one(i);
+            best = std::min(best, (now_ms() - t0) * 1e6 / n);
+        }
+        printf("  %-58s %7.1f ns\n", what, best);
+    };
+    for (const bool shown : {true, false}) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE base = shown ? vis0 : cpu0;
+        const UINT slots = shown ? kVisible : kCpu;
+        const auto at = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{base.ptr + (SIZE_T)((UINT)i % slots) * step}; };
+        printf("into the %s heap:\n", shown ? "shader-visible" : "CPU");
+        time("CreateConstantBufferView (moving address, 256-4096 bytes)", [&](int i) {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC c{va0 + ((UINT64)i * 768 & (kRing - 1) & ~255ull), 256u * (1 + i % 16)};
+            g.dev->CreateConstantBufferView(&c, at(i));
+        });
+        time("CreateShaderResourceView (a texture's levels)", [&](int i) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC d = srv;
+            d.Texture2D.MostDetailedMip = i % 3;
+            d.Texture2D.MipLevels = 9 - i % 3;
+            g.dev->CreateShaderResourceView(tex.p, &d, at(i));
+        });
+        time("CreateShaderResourceView (null)", [&](int i) { g.dev->CreateShaderResourceView(nullptr, &none, at(i)); });
+        time("CreateUnorderedAccessView (raw buffer, moving offset)", [&](int i) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.FirstElement = (UINT64)(i * 64) % (kRing / 8);
+            u.Buffer.NumElements = 4096;
+            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            g.dev->CreateUnorderedAccessView(store.p, nullptr, &u, at(i));
+        });
+        if (shown) {
+            time("CopyDescriptorsSimple, 1 from the CPU heap", [&](int i) {
+                g.dev->CopyDescriptorsSimple(1, at(i), {cpu0.ptr + (SIZE_T)((UINT)(i * 7) % kCpu) * step},
+                                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            });
+            time("CopyDescriptorsSimple, 8 from the CPU heap (a view's share)", [&](int i) {
+                if (i % 8 == 0)
+                    g.dev->CopyDescriptorsSimple(8, at(i), {cpu0.ptr + (SIZE_T)((UINT)(i * 7) % (kCpu - 8)) * step},
+                                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            });
+        }
+    }
+    return 0;
+}
+
 static int cmd_runtime() {
     wchar_t path[MAX_PATH];
     GetSystemDirectoryW(path, MAX_PATH);
@@ -562,6 +666,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "freed")) return cmd_freed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "runtime")) return cmd_runtime();
     if (argc >= 2 && !strcmp(argv[1], "meshlanes")) return cmd_meshlanes(argc, argv);
-    printf("usage: dxprobe heap [--mb N] | freed | bypass <compute.dxil> | runtime\n");
+    if (argc >= 2 && !strcmp(argv[1], "views")) return cmd_views(argc, argv);
+    printf("usage: dxprobe heap [--mb N] | freed | bypass <compute.dxil> | runtime | meshlanes | views [--n N]\n");
     return 1;
 }
