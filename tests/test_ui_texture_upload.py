@@ -28,6 +28,7 @@ def main():
     source = (a.source / "gpu/vk/vk_imgui.cpp").read_text(encoding="utf-8")
     draw = (a.source / "third_party/imgui/imgui_draw.cpp").read_text(encoding="utf-8")
     state = source[source.index("struct Tex {"):source.index("void reap(bool all)")]
+    state = "bool menu_test_hud() { return false; }\n" + state
     actual = "\n".join(block(source, marker) for marker in ["void pixels(", "void update_texture(", "void reap(bool all)"])
     internal = (a.source / "gpu/vk/vk_internal.h").read_text(encoding="utf-8")
     replay = (a.source / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")

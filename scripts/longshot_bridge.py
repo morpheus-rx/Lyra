@@ -970,7 +970,7 @@ def copy_repo_save(name, data=None, user=None, repo=None):
 @session_call
 def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=None, user=None, cwd=None, data=None,
                   save=None, slot=None, profile="default", headless=False, sock=None, env=None, ready="bridge",
-                  timeout=600, wrapper=None, repo_save=None, repo=None):
+                  timeout=600, wrapper=None, repo_save=None, repo=None, agent=None, test_label=None):
     """Start a durable supervisor, optionally through an admission wrapper (argv, never a shell command)"""
     game = os.path.abspath(game_dir)
     executable = game_exe(game, exe)
@@ -986,6 +986,14 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
         raise Failed("unknown profile or ready level", 2)
     if not math.isfinite(timeout) or timeout <= 0:
         raise Failed("launch timeout must be positive seconds", 2)
+    if agent is not None or test_label is not None:
+        if not agent or not agent.strip() or not test_label or not test_label.strip():
+            raise Failed("--agent and --test-label are required together", 2)
+        if not re.fullmatch(r"[ -~]{1,32}", agent) or not re.fullmatch(r"[ -~]{1,80}", test_label):
+            raise Failed("use a public ASCII agent identifier (32 characters) and test label (80 characters)", 2)
+        if not (repo_save or (save and slot)):
+            raise Failed("an agent test needs --repo-save or one slot selected with --save and --slot", 2)
+        profile, ready = "test", "play"
     if profile == "test" and (user or data):
         raise Failed("test profile owns its user folder; use --save or --repo-save for a copy, not --user or --data", 2)
     if cwd and not image:
@@ -1044,7 +1052,10 @@ def start_session(game_dir, *, run=None, root=None, exe=None, image=None, romfs=
     if profile == "test":
         empty = folder / "empty-env.txt"
         empty.touch()
-        changes.update(HOS_HEADLESS="1", HOS_AUDIO="0", HOS_ENV_FILE=str(empty))
+        changes.update(HOS_HEADLESS="1" if agent is None or headless else "0",
+                       HOS_AUDIO="0", HOS_ENV_FILE=str(empty))
+    if agent is not None:
+        changes.update(HOS_TEST_AUTOLOAD="1", RX_VK_TEST_AGENT=agent, RX_VK_TEST_LABEL=test_label)
     command = [executable]
     if image:
         command.append(os.path.abspath(image))

@@ -47,6 +47,7 @@
 #include "vk_fps.h"
 #include "perf_report.h"
 #include "vk_menu.h"
+#include "vk_imgui.h"
 #include "vk_jobs.h"
 #include "vk_shader.h"
 #include "vk_state.h"
@@ -68,6 +69,7 @@
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
+extern std::mutex present_image_mu;
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out)
 int64_t presents_now;   // (the presents so far, for SlowWatch)
 /// (longshot) The last present confirmed *shown* by VK_KHR_present_wait, in microseconds from vkQueuePresentKHR to the
@@ -4972,6 +4974,51 @@ void frame_log_present() {
     if (++frames % 60 == 0) std::fflush(fl);
 }
 
+// Screenshots use the same UI pipeline as the window. Draw into an attachment of its format, then convert back to PNG RGBA.
+// The caller serializes window UI through submission, so font uploads precede other draws on the graphics queue.
+bool annotate_test_shot(VkCommandBuffer cmd, VkImage picture) {
+    struct Attachment { VkImage image; VmaAllocation alloc; VkImageView view; };
+    static std::map<VkFormat, Attachment> attachments;
+    const VkFormat format = ui::record_format();
+    if (format == VK_FORMAT_UNDEFINED) return false;
+    auto at = attachments.find(format);
+    if (at == attachments.end()) {
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = format;
+        ci.extent = {kShotW, kShotH, 1};
+        ci.mipLevels = ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        Attachment attachment{};
+        if (!create_image(ci, attachment.image, attachment.alloc)) return false;
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = attachment.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev.device, &vi, nullptr, &attachment.view) != VK_SUCCESS) {
+            destroy_image(attachment.image, attachment.alloc);
+            return false;
+        }
+        at = attachments.emplace(format, attachment).first;
+    }
+    const auto& a = at->second;
+    VkImageBlit region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.srcOffsets[1] = region.dstOffsets[1] = {(int)kShotW, (int)kShotH, 1};
+    image_barrier(cmd, a.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, a.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region, VK_FILTER_NEAREST);
+    if (!menu_record_image(cmd, a.image, a.view, kShotW, kShotH, true)) return false;
+    image_barrier(cmd, a.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdBlitImage(cmd, a.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   1, &region, VK_FILTER_NEAREST);
+    image_barrier(cmd, picture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    return true;
+}
+
 // ---- (longshot) the control bridge's shots (host/control.c, docs/dev/reference/control-bridge.md): a PNG of the first present after a given one,
 // asked for from another thread. Read back as RX_VK_SHOTS' are (at a later present, once the GPU reached it, and written on a
 // thread of its own), with an image and a buffer of their own: the two kinds never share a readback. Never waited for: a
@@ -4981,21 +5028,25 @@ struct ShotAsk {
     int64_t after = -1;
     void (*done)(void* ctx, int64_t present, int ok) = nullptr;
     void* ctx = nullptr;
+    bool test_hud = false;
 };
 std::mutex shot_ask_mu;
 std::deque<ShotAsk> shot_asks;   // (shot_ask_mu)
-struct { bool on; uint64_t value; int64_t present; ShotAsk ask; } shot_asked{};   // (replay_mu: the one being read back)
+struct { bool on, annotated, failed; uint64_t value; int64_t present; ShotAsk ask; } shot_asked{};   // (replay_mu: the one being read back)
 VkImage ask_image = VK_NULL_HANDLE;
 VmaAllocation ask_image_alloc = nullptr, ask_buf_alloc = nullptr;
 VkBuffer ask_buf = VK_NULL_HANDLE;
 void* ask_map = nullptr;
 
-int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx) {
+int queue_shot(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx, bool test_hud) {
     if (!path || !*path || !done) return 0;
     std::lock_guard lk(shot_ask_mu);
     if (shot_asks.size() >= 16) return 0;
-    shot_asks.push_back({path, after, done, ctx});
+    shot_asks.push_back({path, after, done, ctx, test_hud});
     return 1;
+}
+int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx) {
+    return queue_shot(path, after, done, ctx, menu_test_hud());
 }
 bool shot_ask_init() {
     if (ask_image) return true;
@@ -5012,7 +5063,7 @@ bool shot_ask_init() {
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (!create_image(ci, image, image_alloc)) return false;
-    if (!create_buffer((uint64_t)kShotW * kShotH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, buf_alloc, &map)) {
+    if (!create_buffer((uint64_t)kShotW * kShotH * 4 * (menu_test_hud() ? 2 : 1), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, buf_alloc, &map)) {
         destroy_image(image, image_alloc);
         return false;
     }
@@ -5020,12 +5071,15 @@ bool shot_ask_init() {
     return true;
 }
 /// (do_present, replay_mu) the copy of this present for the first shot asked for before it, unless one is being read back
-void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], uint64_t value) {
+void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], uint64_t value,
+                     std::unique_lock<std::mutex>& ui_lock) {
     if (shot_asked.on || !src) return;
     ShotAsk a;
     {
         std::lock_guard lk(shot_ask_mu);
         if (shot_asks.empty() || shot_asks.front().after >= presents) return;
+        // The display may be waiting on the replay. Leave the request queued if the UI is busy.
+        if (shot_asks.front().test_hud && !dev.offscreen && !ui_lock.owns_lock() && !ui_lock.try_lock()) return;
         a = std::move(shot_asks.front());
         shot_asks.pop_front();
     }
@@ -5036,28 +5090,48 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
     image_barrier(cmd, ask_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     blit_crop(cmd, src, sw, sh, crop, ask_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kShotW, kShotH);
     image_barrier(cmd, ask_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
+    VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
     vkCmdCopyImageToBuffer(cmd, ask_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ask_buf, 1, &c);
-    capture_host_read_barrier(cmd, ask_buf, (VkDeviceSize)kShotW * kShotH * 4);
-    shot_asked.on = true, shot_asked.value = value, shot_asked.present = presents, shot_asked.ask = std::move(a);
+    const bool annotated = a.test_hud && annotate_test_shot(cmd, ask_image);
+    if (annotated) {
+        c.bufferOffset = (VkDeviceSize)kShotW * kShotH * 4;
+        vkCmdCopyImageToBuffer(cmd, ask_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ask_buf, 1, &c);
+    }
+    capture_host_read_barrier(cmd, ask_buf, (VkDeviceSize)kShotW * kShotH * 4 * (annotated ? 2 : 1));
+    shot_asked = {true, annotated, a.test_hud && !annotated, value, presents, std::move(a)};
 }
+
+static bool write_shot(const std::string& path, const uint8_t* pixels) {
+    const std::string part = path + ".part";
+    bool ok = write_png(part.c_str(), pixels, kShotW, kShotH);
+    if (ok) {
+        std::remove(path.c_str());
+        ok = std::rename(part.c_str(), path.c_str()) == 0;
+    }
+    if (!ok) std::remove(part.c_str());
+    return ok;
+}
+
 /// (do_present, replay_mu) the shot being read back, once the GPU is past it: never waited for
 void shot_ask_take() {
     if (!shot_asked.on || completed() < shot_asked.value) return;
-    invalidate_mapped(ask_buf_alloc, (uint64_t)kShotW * kShotH * 4);   // (non-coherent host memory: what the GPU wrote)
-    auto px = std::make_shared<std::vector<uint8_t>>((const uint8_t*)ask_map, (const uint8_t*)ask_map + (size_t)kShotW * kShotH * 4);
+    if (shot_asked.failed) {
+        shot_asked.on = false;
+        shot_asked.ask.done(shot_asked.ask.ctx, shot_asked.present, 0);
+        return;
+    }
+    const size_t bytes = (size_t)kShotW * kShotH * 4;
+    const size_t length = bytes * (shot_asked.annotated ? 2 : 1);
+    invalidate_mapped(ask_buf_alloc, length);   // (non-coherent host memory: what the GPU wrote)
+    auto px = std::make_shared<std::vector<uint8_t>>((const uint8_t*)ask_map, (const uint8_t*)ask_map + length);
     ShotAsk a = std::move(shot_asked.ask);
     const int64_t at = shot_asked.present;
     shot_asked.on = false;
-    std::thread([px, a, at] {
-        // (through a file of its own and a rename: whoever is told the path never reads half a picture)
-        const std::string part = a.path + ".part";
-        bool ok = write_png(part.c_str(), px->data(), kShotW, kShotH);
-        if (ok) {
-            std::remove(a.path.c_str());
-            ok = std::rename(part.c_str(), a.path.c_str()) == 0;
-        }
-        if (!ok) std::remove(part.c_str());
+    std::thread([px, a, at, bytes] {
+        // Keep the untouched pixels from this exact frame for automated image comparisons.
+        const bool annotated = px->size() > bytes;
+        const bool ok = (!annotated || write_shot(a.path + ".scene.png", px->data())) &&
+                        write_shot(a.path, px->data() + (annotated ? bytes : 0));
         logf("vk: present %lld %s %s (the control bridge)", (long long)at, ok ? "written to" : "could not be written to",
              a.path.c_str());
         a.done(a.ctx, at, ok ? 1 : 0);
@@ -5114,6 +5188,9 @@ void do_present(const nvn_tex* t, const int crop[4]) {
     VkImage made_src = VK_NULL_HANDLE;
     int made_index = 0;
     VkImage headless_fx = VK_NULL_HANDLE;   // CRT output at the capture pixel grid, reused by both screenshot routes
+    std::unique_lock<std::mutex> ui_lock(present_image_mu, std::defer_lock);
+    // Periodic screenshots must capture the exact requested present. Take the UI lock before the replay lock.
+    if (shots && !dev.offscreen && menu_test_hud()) ui_lock.lock();
     {
         std::lock_guard lk(replay_mu);
         bench_frame(presents);
@@ -5204,6 +5281,8 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         }
         ts_anchor_ns = host->ticks() * 32;
         dump_present(presents);
+        static const bool shot_menu = env_on("RX_VK_SHOT_MENU");
+        if (dev.offscreen && menu_test_hud() && !shot_menu) menu_fps_tick();
         if (src && (dev.offscreen || shots) && offscreen_init()) {
             if (dev.offscreen) {
                 image_barrier(r.cmd, off_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5232,7 +5311,6 @@ void do_present(const nvn_tex* t, const int crop[4]) {
             }
             // (RX_VK_SHOT_MENU=1, a debug aid: without a window the Insert menu is neither ticked nor drawn; this ticks it
             // at each present and draws it into the shots, for pictures of it from a headless run)
-            static const bool shot_menu = env_on("RX_VK_SHOT_MENU");
             if (shot_menu && dev.offscreen) menu_tick();
             // (RX_VK_SHOT_MADE=1: the frame interpolation made before it too, written beside it as vk_N_made.png)
             static const bool shot_made = env_on("RX_VK_SHOT_MADE");
@@ -5243,6 +5321,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
                 image_barrier(r.cmd, made_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 blit_crop(r.cmd, made_src, mw, mh, nullptr, made_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kShotW, kShotH);
                 image_barrier(r.cmd, made_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                if (menu_test_hud()) annotate_test_shot(r.cmd, made_image);
                 const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
                 vkCmdCopyImageToBuffer(r.cmd, made_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, made_buf, 1, &c);
                 capture_host_read_barrier(r.cmd, made_buf, (VkDeviceSize)kShotW * kShotH * 4);
@@ -5265,16 +5344,18 @@ void do_present(const nvn_tex* t, const int crop[4]) {
                 else blit_crop(r.cmd, src, sw, sh, crop, shot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kShotW, kShotH);
                 if (shot_menu && dev.offscreen) menu_record_image(r.cmd, shot_image, shot_view, kShotW, kShotH);   // (headless: the menu over the shot)
                 image_barrier(r.cmd, shot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                if (menu_test_hud() && !(shot_menu && dev.offscreen)) annotate_test_shot(r.cmd, shot_image);
                 const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
                 vkCmdCopyImageToBuffer(r.cmd, shot_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot_bufs[presents & 1], 1, &c);
                 capture_host_read_barrier(r.cmd, shot_bufs[presents & 1], (VkDeviceSize)kShotW * kShotH * 4);
             }
         }
         shot_ask_record(r.cmd, headless_fx ? headless_fx : src, headless_fx ? kShotW : sw, headless_fx ? kShotH : sh,
-                        headless_fx ? nullptr : crop, value);   // the bridge captures the same CRT output, without Longshot overlays
+                        headless_fx ? nullptr : crop, value, ui_lock);
         memory_end_submission(r.cmd, r.part);
         full_barrier(r.cmd);
         submit_recording(r);   // (nothing is stopped at a present: drain)
+        if (ui_lock.owns_lock()) ui_lock.unlock();
         if (pushed.load() < value) pushed = value;
         done_max = std::max(done_max, value), signaled = std::max(signaled, value);
         shot_ask_take();   // (an earlier present's, when the GPU is past it)
@@ -5513,7 +5594,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
 
 } // namespace
 
-int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) { return shot_ask(path, -1, done, ctx); }
+int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) { return queue_shot(path, -1, done, ctx, false); }
 
 // (longshot) RX_VK_FRAMELOG=<file>: every frame shown, the game's and the made ones, as they go to the screen, 320x180, while
 // <file>.go exists (scripts/flash.py framelog finds the flashes). Taken at the last step and written on a thread of its own, so

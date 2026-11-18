@@ -30,6 +30,9 @@ everyone. This page is what an agent does on top.
   description shows under the version in the menu (F1) and on the start-up screen, so a screenshot says which change it is. Never on a RAM file system (`/tmp` is often
   one). Test a change against the shared base (`dev.py pack`, `dev.py rt`), not a new full build; agents
   sharing a PC agree before moving the base ([share a PC](docs/dev/developing.md#share-a-pc-the-job-queue)).
+- **For tests starting from a save**, use the [disposable agent launch](docs/dev/reference/control-bridge.md#disposable-agent-tests).
+  Give it the checkpoint, a public agent identifier and a short test label. The run continues into play and shows Dev
+  metrics and run details in the window and in screenshots.
 - **A change the game runs has run in the game before its pull request opens** (its area, your GPU, driver and OS):
   `forge.py pr create --tested-in-game "..."`; `--force` only when the person you work for asks. If you can't run the
   game for such a change, say so and ask; don't open the pull request untested.

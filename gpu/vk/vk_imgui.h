@@ -22,7 +22,8 @@ ImTextureData* logo(float* aspect);
 void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_vision);
 /// The same over another image (TRANSFER_DST_OPTIMAL before and after, colour-attachment use, a view of it; headless, the
 /// shots' RGBA: vk_replay.cpp RX_VK_SHOT_MENU)
-void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, int colour_vision = 0);
+VkFormat record_format();
+bool record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, bool screenshot = false, int colour_vision = 0);
 /// A present with nothing drawn: what record let go is destroyed once the GPU is done with it, all the same
 void idle();
 /// The glyphs (printable ASCII) of every font at these pixel sizes, baked a few sizes a frame from the next begin on: the

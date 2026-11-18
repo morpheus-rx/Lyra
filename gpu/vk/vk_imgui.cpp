@@ -230,10 +230,11 @@ std::vector<Dead> dead;
 // slots, a set's copies on the GPU behind the game's next frame), let the staging buffers and the old atlas go while copies
 // could still read them (the font atlas grown at the start-up screen or new glyphs with the menu open): a lost device)
 constexpr int64_t kFramesLater = kPresentSlotsMax + 1;
+int test_draw_slots() { return menu_test_hud() ? 4 : 1; }   // (window, periodic screenshot, generated frame and bridge screenshot)
 void reap(bool all) {
     for (size_t i = 0; i < dead.size();) {
         Dead& d = dead[i];
-        if (!all && (presents - d.at < kFramesLater || (dev.offscreen && (!d.value || vk_timeline_completed() < d.value)))) {
+        if (!all && (presents - d.at < kFramesLater * test_draw_slots() || (dev.offscreen && (!d.value || vk_timeline_completed() < d.value)))) {
             i++;
             continue;
         }
@@ -434,7 +435,7 @@ bool init() {
     ii.Queue = dev.queue;   // (for the backend's own uploads, never used here: update_texture)
     ii.DescriptorPoolSize = 16;   // (the backend's own pool: the textures' descriptor sets)
     ii.MinImageCount = 2;
-    ii.ImageCount = kPresentSlotsMax + 1;   // (its vertex buffers in turn: one more than present_image's frame slots)
+    ii.ImageCount = (kPresentSlotsMax + 1) * test_draw_slots();   // (vertex buffers for every overlay drawing in flight)
     ii.UseDynamicRendering = true;
     ii.PipelineInfoMain.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     ii.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
@@ -520,7 +521,9 @@ void idle() {
     reap(false);   // (staging buffers and old textures let go while nothing shows too)
 }
 
-void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, int mode) {
+VkFormat record_format() { return target_format(); }
+
+bool record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, bool screenshot, int mode) {
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     presents++;
@@ -548,8 +551,8 @@ void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w,
         }
     }
     if (srgb_target) linearize(dd);
-    else if (dev.hdr) hdr10(dd);   // (the overlays at the paper white, not at the display's peak with the wrong primaries)
-    if (!image || !view) return;
+    else if (dev.hdr && !screenshot) hdr10(dd);   // (the overlays at the paper white, not at the display's peak with the wrong primaries)
+    if (!image || !view) return false;
     bool textures_ok = true;   // (a texture that could not be made has no descriptor: draws that sample it must not be recorded)
     if (dd->Textures)
         for (ImTextureData* tex : *dd->Textures) {
@@ -561,7 +564,7 @@ void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w,
     if (!textures_ok) {   // (this frame's overlays left out; the texture is asked for again next frame)
         static bool told = false;
         if (!told) told = true, logf("vk: ui: a texture could not be made (out of memory?): the overlays wait for it");
-        return;
+        return false;
     }
     layout(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
            VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -582,11 +585,12 @@ void record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w,
     layout(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
            VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    return true;
 }
 
 void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int mode) {
     const bool has = index < dev.swap_views.size() && dev.swap_views[index];
-    record_to(cmd, has ? dev.swap_images[index] : VK_NULL_HANDLE, has ? dev.swap_views[index] : VK_NULL_HANDLE, w, h, mode);
+    record_to(cmd, has ? dev.swap_images[index] : VK_NULL_HANDLE, has ? dev.swap_views[index] : VK_NULL_HANDLE, w, h, false, mode);
 }
 
 } // namespace mkwvk::ui

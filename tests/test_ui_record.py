@@ -64,7 +64,8 @@ void vkCmdBeginRendering(VkCommandBuffer, const VkRenderingInfo* ri) {
     calls += "[";
 }
 void vkCmdEndRendering(VkCommandBuffer) { calls += "]"; }
-''' + block(src, "void layout(VkCommandBuffer cmd,") + "\n" + block(src, "void record_to(VkCommandBuffer cmd,") + "\n" + block(src, "void record(VkCommandBuffer cmd,") + r'''
+bool record_to(VkCommandBuffer, VkImage, VkImageView, uint32_t, uint32_t, bool screenshot = false);
+''' + block(src, "void layout(VkCommandBuffer cmd,") + "\n" + block(src, "bool record_to(VkCommandBuffer cmd,") + "\n" + block(src, "void record(VkCommandBuffer cmd,") + r'''
 int main() {
     VkCommandBuffer cmd = (VkCommandBuffer)0x10;
     dev.swap_images = {(VkImage)0x100, (VkImage)0x101, (VkImage)0x102};
@@ -100,6 +101,9 @@ int main() {
     calls.clear(), barriers.clear(), srgb_target = false, dev.hdr = true, draw_data.Textures = &textures;
     record(cmd, 0, 640, 360);
     CHECK(calls == "RrHB[D]B");
+    calls.clear(), barriers.clear(), draw_data.Textures = &textures;
+    CHECK(record_to(cmd, dev.swap_images[0], dev.swap_views[0], 640, 360, true));
+    CHECK(calls == "RrB[D]B");   // (the PNG's SDR pixels use ordinary overlay colours)
     dev.hdr = false;
     // (an image with no view, or past the views: nothing recorded on it)
     calls.clear(), barriers.clear(), srgb_target = false, draw_data.Textures = &textures;

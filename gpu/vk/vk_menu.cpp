@@ -3127,20 +3127,67 @@ float fps_scale(const ui::Ctx& c) {
 /// faint dashed line at the cap's frame time, red ticks over frames past twice it; the Breakdown, where the time goes
 /// stacked in the graph's columns, its legend with the values, the GPU's time and the stutters' causes (their columns get a
 /// red tick too). Dev adds the renderer's own numbers, and at the foot the version, the CPU, GPU and driver.
+static std::string test_hud_text(const char* value, size_t limit) {
+    std::string text;
+    if (!value) return text;
+    for (; *value && text.size() < limit; ++value) {
+        const unsigned char c = *value;
+        text += c >= 32 && c < 127 ? (char)c : ' ';
+    }
+    const auto end = text.find_last_not_of(' ');
+    if (end == std::string::npos) return {};
+    return text.substr(text.find_first_not_of(' '), end - text.find_first_not_of(' ') + 1);
+}
+
+static const std::string& test_agent() {
+    static const std::string agent = test_hud_text(getenv("RX_VK_TEST_AGENT"), 32);
+    return agent;
+}
+
+static int effective_fps_level() {
+    return test_agent().empty() ? fps_stats::level_of(opts.show_fps) : fps_stats::kDev;
+}
+
+static void draw_test_hud(ui::Ctx& c) {
+    static const std::string title = [] {
+        const auto label = test_hud_text(getenv("RX_VK_TEST_LABEL"), 80);
+        return std::string("Longshot ") + LONGSHOT_VERSION + "  |  " + test_agent() + "  |  " +
+               (label.empty() ? "Gameplay test" : label);
+    }();
+    static const std::string hardware = hardware_cpu_name(bug_report::cpu_name()) + "  |  " +
+                                        hardware_gpu_name(device_name_text());
+    const float pad = 6 * c.s, cx = c.w * 0.5f;
+    const float max_width = c.w - 2 * (c.safe + pad);
+    if (max_width <= 0) return;
+    const auto size = [&](const std::string& text, float px) {
+        const float width = ui::size_of(c.f.strong, px, text.c_str()).x;
+        return width > max_width ? px * max_width / width : px;
+    };
+    const float title_px = size(title, 15 * c.s), hardware_px = size(hardware, 13 * c.s);
+    const float width = pad + 0.5f * std::max(ui::size_of(c.f.strong, title_px, title.c_str()).x,
+                                              ui::size_of(c.f.strong, hardware_px, hardware.c_str()).x);
+    c.d->AddRectFilled(ImVec2(cx - width, c.safe), ImVec2(cx + width, c.safe + 3 * pad + title_px + hardware_px),
+                       ui::rgba(0, 0, 0, 205), 3 * c.s);
+    ui::text_centre(c, c.f.strong, title_px, ImVec2(cx, c.safe + pad), ui::kInkBright, title.c_str());
+    ui::text_centre(c, c.f.strong, hardware_px, ImVec2(cx, c.safe + 2 * pad + title_px), ui::kInkBright, hardware.c_str());
+}
+
 void draw_fps(ui::Ctx& c, bool under_banner) {
     namespace fs = fps_stats;
-    int level = fs::level_of(opts.show_fps);
-    const float s = fps_scale(c), big = 28 * s, small = 13 * s, label = 12 * s;
+    const bool test = !test_agent().empty();
+    int level = effective_fps_level();
+    const float s = test ? std::min(fps_scale(c), c.h / 720.0f) : fps_scale(c);
+    const float big = 28 * s, small = 13 * s, label = 12 * s;
     const ImU32 green = ui::rgba(72, 255, 110), ink = ui::kInkBright, dim = ui::kSoft, soft = ui::kInk;
     const Tab num(c.f.strong, big), tab(c.f.strong, small), lab(c.f.strong, label);
     const float nw = num.width(fps_text), lw = ui::size_of(c.f.strong, small, "FPS").x;
     const float sw = fps_sub[0] ? tab.width(fps_sub) : 0;
-    const float gw = (fs::level_of(opts.show_fps) >= fs::kBreakdown ? 280 : 208) * s;   // (the column's width from the graph on; wider with the lanes)
+    const float gw = (level >= fs::kBreakdown ? 280 : 208) * s;   // (the column's width from the graph on; wider with the lanes)
     // (while the menu is open: the top right under the banner, the number and the frame time only, unless the window is so much
     // wider than 16:9 that the column fits beside the menu's, in its own corner)
     const bool beside = menu_ox >= (level >= fs::kGraph ? gw : nw + lw) + 2 * c.safe + 8 * s;
-    int corner = std::clamp(opts.fps_corner, 0, 3);
-    if (under_banner && !tune_mode && !beside) corner = 0, level = std::min(level, (int)fs::kFrameTime);
+    int corner = test ? 3 : std::clamp(opts.fps_corner, 0, 3);
+    if (!test && under_banner && !tune_mode && !beside) corner = 0, level = std::min(level, (int)fs::kFrameTime);
     const bool left = corner & 1, bottom = corner >= 2;
     // (the column's height, to anchor it at the bottom)
     const float row = 17 * s, gh = 50 * s, lh = 16 * s;
@@ -3159,10 +3206,10 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     if (level >= fs::kDev) {
         const float room = gw * 0.5f - 8 * s;
         int pending = -1;
-        for (int i = 0; i < fs::kDevLines; i++) dev_shown += opts.fps_dev_show[i] != 0;
-        if (opts.fps_dev_show[fs::kVram]) dev_layout[dev_rows++] = {fs::kVram, -1};
+        for (int i = 0; i < fs::kDevLines; i++) dev_shown += test || opts.fps_dev_show[i] != 0;
+        if (test || opts.fps_dev_show[fs::kVram]) dev_layout[dev_rows++] = {fs::kVram, -1};
         for (int g : fs::kDevGrid) {
-            if (!opts.fps_dev_show[g]) continue;
+            if (!test && !opts.fps_dev_show[g]) continue;
             const float need = lab.width(fs::dev_short(g)) + tab.width(fps_dev_text[g]) + 8 * s;
             dev_wide[g] = need > room || (dev_wide[g] && need > room * 0.85f);
             if (dev_wide[g]) dev_layout[dev_rows++] = {g, -1};
@@ -3174,7 +3221,7 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     if (level >= fs::kDev && dev_shown) h += 6 * s + dev_rows * lh;
     // (the footer, under everything: the version, the CPU, the GPU and its driver, what the counter ran on: at Dev, or at every
     // level with Version and hardware at every level; the CPU and GPU lines row turns the last three off)
-    const bool footer = level >= fs::kDev || opts.fps_version_always;
+    const bool footer = !test && (level >= fs::kDev || opts.fps_version_always);
     const bool hw_lines = footer && opts.fps_dev_show[fs::kDevLines];
     const int foot = (footer ? 1 : 0) + (hw_lines ? 3 : 0);
     if (foot) h += 6 * s + foot * lh;
@@ -3767,7 +3814,7 @@ void menu_init() {
     if (opts.preset > 0 && !has_memory_budget) opts.budget = opts.preset;   // (a file from before memory_budget: its preset's)
     if (opts.preset == kAutoPreset && !has_memory_budget) opts.budget = 0;   // (Auto: its tier's, menu_auto_for_gpu)
     menu_debug_rows(opts.descriptor_reuse, opts.sampler_cache);   // (the Debug rows that apply in play: what was loaded)
-    fps_level_now.store(fps_stats::level_of(opts.show_fps), std::memory_order_relaxed);
+    fps_level_now.store(effective_fps_level(), std::memory_order_relaxed);
     output_field_show();   // (longshot: Custom output size, the size of the player's own, as the file has it)
     // (the environment over the saved rows, for this run only: env_override, save)
     if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 2), 8));
@@ -3973,7 +4020,7 @@ void fullscreen_tick() {
 /// out over the graph's 4 s
 void fps_texts(int64_t now) {
     namespace fs = fps_stats;
-    const int level = fs::level_of(opts.show_fps);
+    const int level = effective_fps_level();
     if (level < fs::kFrameTime) return;
     const fs::Summary half = fps_summary(now, fs::kSecond / 2, fs::kLowWindow);
     fs::frame_time_text(fps_ms_text, sizeof fps_ms_text, half.avg_ms);
@@ -4988,8 +5035,15 @@ void menu_tick() {
             PostMessageA(app_window(), WM_APP + 8, (WPARAM)now_open, (LPARAM)(now_open && esc_opens));
         }
     }
-    fps_level_now.store(fps_stats::level_of(opts.show_fps), std::memory_order_relaxed);   // (what vk_fps.cpp measures)
-    if (opts.show_fps) {
+    menu_fps_tick();
+}
+
+bool menu_test_hud() { return !test_agent().empty(); }
+
+void menu_fps_tick() {
+    const int level = effective_fps_level();
+    fps_level_now.store(level, std::memory_order_relaxed);   // (what vk_fps.cpp measures)
+    if (level != fps_stats::kOff) {
         static int64_t next = 0, last_game = 0, last_shown = 0;
         const int64_t now = prof_now();
         double shown = 0, game = 0;
@@ -5018,7 +5072,7 @@ void menu_rumble_tick() {
 }
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_vision) {
     const bool start = startup_on.load(std::memory_order_acquire);
-    const bool fps = opts.show_fps && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)
+    const bool fps = effective_fps_level() != fps_stats::kOff && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)
     const bool open = open_now.load(std::memory_order_relaxed);
     if (!start && !fps && !open) {   // (nothing shows: no ImGui frame, no render pass)
         // (but a new window size or Menu size since the last bake: one frame with nothing drawn that bakes the menu's glyphs
@@ -5045,20 +5099,22 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, in
     if (start) draw_startup(c);   // (under the menu)
     if (open) draw_menu(c);
     if (fps) draw_fps(c, open);
+    if (fps && menu_test_hud()) draw_test_hud(c);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
     ui::record(cmd, index, w, h, colour_vision);
 }
 
-void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h) {
-    const bool open = open_now.load(std::memory_order_relaxed);
-    const bool fps = opts.show_fps && !startup_on.load(std::memory_order_acquire);
-    if (!open && !fps) return;
-    if (!ui::begin(w, h)) return;
+bool menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, bool test_only) {
+    const bool open = !test_only && open_now.load(std::memory_order_relaxed);
+    const bool fps = effective_fps_level() != fps_stats::kOff && !startup_on.load(std::memory_order_acquire);
+    if (!open && !fps) return false;
+    if (!ui::begin(w, h)) return false;
     ui::Ctx c = ui_ctx(w, h);
     if (open) draw_menu(c);
     if (fps) draw_fps(c, open);
+    if (fps && menu_test_hud()) draw_test_hud(c);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
-    ui::record_to(cmd, image, view, w, h);
+    return ui::record_to(cmd, image, view, w, h, true);
 }
 
 } // namespace mkwvk

@@ -197,9 +197,11 @@ void menu_note_present_sizes(uint32_t picture_w, uint32_t picture_h, uint32_t wi
 /// counter, drawn with Dear ImGui (vk_imgui.h, vk_ui.h). Nothing recorded while none of them shows
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_vision);
 void menu_rumble_tick();   // (once a present: the Rumble strength row's own rumble)
-/// (headless shots, RX_VK_SHOT_MENU) The menu and the counter over another image: TRANSFER_DST_OPTIMAL before and after,
-/// R8G8B8A8_UNORM with colour-attachment use, view a view of it
-void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h);
+bool menu_test_hud();
+void menu_fps_tick();   // (headless: update the counter without polling interactive menus)
+/// (test shots and RX_VK_SHOT_MENU) The menu and the counter over another image: TRANSFER_DST_OPTIMAL before and after,
+/// The UI target format with colour-attachment use, view a view of it
+bool menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, bool test_only = false);
 /// (longshot) The start-up screen while the shaders are prepared (vk_main.cpp, vk_progress.h), drawn by menu_record under the
 /// counter and the menu. Null takes it away.
 struct StartupView;

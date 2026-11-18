@@ -372,7 +372,8 @@ def launch(a):
     session = start_session(a.game_dir, run=a.run, root=a.root, exe=a.exe, image=a.image, romfs=a.romfs, user=a.user,
                             cwd=a.cwd, data=a.data, save=a.save, slot=a.slot, profile=a.profile, headless=a.headless,
                             sock=a.sock, env=changes, ready=a.ready, timeout=a.timeout,
-                            wrapper=json.loads(a.wrapper) if a.wrapper else None, repo_save=a.repo_save, repo=a.repo)
+                            wrapper=json.loads(a.wrapper) if a.wrapper else None, repo_save=a.repo_save, repo=a.repo,
+                            agent=a.agent, test_label=a.test_label)
     info = session.info()
     print(json.dumps(info) if a.json else info["socket"])
     return 0
@@ -417,6 +418,8 @@ def main(argv=None):
     q.add_argument("--run", default=argparse.SUPPRESS, help="a new or empty run folder")
     q.add_argument("--root", help="parent for unique run folders (default runs/control in the development folder)")
     q.add_argument("--profile", choices=["default", "test"], default="default")
+    q.add_argument("--agent", help="public agent identifier for a disposable test; opens a window unless --headless")
+    q.add_argument("--test-label", help="short test description, e.g. PR #123 - Kokiri lighting; goes with --agent")
     q.add_argument("--ready", choices=["bridge", "present", "play"], default="bridge")
     q.add_argument("--cwd", help="working/cache folder; needs --image")
     q.add_argument("--wrapper", help="JSON argv prefix around the lifetime supervisor, for admission")

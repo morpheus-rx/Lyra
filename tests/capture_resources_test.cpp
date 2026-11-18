@@ -65,6 +65,12 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice, VkImageView view, const 
 }
 /* ACTUAL_FUNCTION */
 int commands = 0;
+bool test_hud = false;
+bool menu_test_hud() { return test_hud; }
+void annotate_test_shot(VkCommandBuffer, VkImage image) {
+    require(image == made_image, "test HUD recorded into the wrong image");
+    ++commands;
+}
 VkImage made_src{};
 void image_barrier(VkCommandBuffer, VkImage image, VkImageLayout, VkImageLayout) {
     require(image && live.count(reinterpret_cast<uintptr_t>(image)), "barrier on unmade image");
@@ -150,5 +156,10 @@ int main() {
         destroy_image(made_image, made_image_alloc); destroy_buffer(made_buf, made_buf_alloc);
         made_image = {}; made_buf = {}; made_image_alloc = {}; made_buf_alloc = {}; made_map = {};
     }
+    test_hud = true; commands = 0;
+    made_src = reinterpret_cast<VkImage>(uintptr_t(0xffff));
+    record_made();
+    require(made_src && made_map && commands == 6, "test HUD was not drawn before made-frame readback");
+    destroy_image(made_image, made_image_alloc); destroy_buffer(made_buf, made_buf_alloc);
     std::puts("production made-shot recorder suppresses failed captures and recovers");
 }

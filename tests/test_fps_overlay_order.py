@@ -21,7 +21,8 @@ def main():
     p.add_argument("--cxx", default="g++")
     p.add_argument("--source", type=Path, default=ROOT / "gpu/vk/vk_menu.cpp")
     a = p.parse_args()
-    fn = block(a.source.read_text(encoding="utf-8"), "void menu_record(")
+    src = a.source.read_text(encoding="utf-8")
+    fn = "\n".join([block(src, "void menu_record("), block(src, "bool menu_record_image(")])
     colour_mode = 2 if "int colour_vision" in fn else 0
     fixture = f"#define EXPECTED_COLOUR_MODE {colour_mode}\n" + r'''#include <algorithm>
 #include <atomic>
@@ -31,16 +32,26 @@ def main():
 #include <string>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using VkCommandBuffer = int;
+using VkImage = int;
+using VkImageView = int;
 struct { bool show_fps = false; } opts;
 std::atomic<bool> open_now{false}, startup_on{false};
 std::string calls;
-bool can_draw = true;
+bool can_draw = true, test_hud = false;
+namespace fps_stats { constexpr int kOff = 0; }
+int effective_fps_level() { return opts.show_fps || test_hud; }
+bool menu_test_hud() { return test_hud; }
 float ease_step = 0;
 int64_t prof_now() { return 1000; }
 namespace ui {
 struct Ctx {};
 bool begin(uint32_t, uint32_t) { calls += "b"; return can_draw; }
 void idle() { calls += "i"; }
+bool record_to(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h, bool screenshot) {
+    CHECK(cmd == 1 && image == 3 && view == 4 && w == 640 && h == 360 && screenshot);
+    calls += "r";
+    return true;
+}
 void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_mode = 0) {
     CHECK(cmd == 1 && index == 2 && w == 640 && h == 360);
     CHECK(colour_mode == EXPECTED_COLOUR_MODE);
@@ -58,6 +69,7 @@ bool prebake_needed(uint32_t, uint32_t) { return resized; }
 void draw_startup(ui::Ctx&) { calls += "s"; }
 void draw_menu(ui::Ctx&) { calls += "m"; }
 void draw_fps(ui::Ctx&, bool under_banner) { calls += under_banner ? "F" : "f"; }
+void draw_test_hud(ui::Ctx&) { calls += "t"; }
 ''' + fn + r'''
 int main() {
     for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) for (bool can : {true, false}) {
@@ -83,6 +95,17 @@ int main() {
         want += "dr";   // (the recorder boundary right before the recording)
         CHECK(calls == want);
     }
+    can_draw = true, startup_on = false, open_now = false, opts.show_fps = false, test_hud = true;
+    calls.clear();
+    menu_record(1, 2, 640, 360);
+    CHECK(calls == "bpftdr");
+    open_now = true;
+    calls.clear();
+    CHECK(menu_record_image(1, 3, 4, 640, 360, true));
+    CHECK(calls == "bftdr");   // (same HUD over offscreen captures; the Insert menu stays out)
+    calls.clear();
+    CHECK(menu_record_image(1, 3, 4, 640, 360, false));
+    CHECK(calls == "bmFtdr");
     std::printf("PASS: one ImGui frame and recording for whatever shows, in order, nothing while nothing shows\n");
 }
 '''

@@ -11,6 +11,7 @@
    soon as the player is running (host/hos_main.c: the lifted player's movement) or after 120 s. */
 #include "oot_autoload.h"
 #include "../gpu/vk/vk_api.h"   /* (HOS_OPT_SKIP_TITLE) */
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
@@ -178,11 +179,16 @@ void hos_oot_autoload_reset(void) {
 }
 
 void hos_oot_autoload_input(void) {
+    static int test_autoload = -1;
+    if (test_autoload < 0) {
+        const char *test = getenv("HOS_TEST_AUTOLOAD");
+        test_autoload = test && !strcmp(test, "1");
+    }
     const int64_t now = hos_now_ns() / 1000000;
     if (!started) {
         started = 1;
         start_ms = now, next_ms = now + kFirstMs;
-        if (!rx_option(HOS_OPT_SKIP_TITLE, 0)) return;
+        if (!test_autoload && !rx_option(HOS_OPT_SKIP_TITLE, 0)) return;
         if (!hos_oot_newest_save(hos_user_dir, save_path, sizeof save_path)) {
             hos_log("skip title: no saved game yet: the title screen stays");
             return;
@@ -191,7 +197,7 @@ void hos_oot_autoload_input(void) {
         hos_log("skip title: %s is the most recent save: pressing A from %.0f s", save_path, kFirstMs / 1000.0);
     }
     if (!active) return;
-    if (!rx_option(HOS_OPT_SKIP_TITLE, 0)) {
+    if (!test_autoload && !rx_option(HOS_OPT_SKIP_TITLE, 0)) {
         hos_log("skip title: the row was turned off while waiting");
         active = 0;
         return;

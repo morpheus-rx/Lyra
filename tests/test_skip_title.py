@@ -32,6 +32,7 @@ AUTOLOAD = ROOT / "host" / "oot_autoload.c"
 HARNESS = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "oot_autoload.h"
 #include "vk_api.h"
@@ -68,6 +69,23 @@ int main(int argc, char **argv) {
     CHECK(hos_oot_newest_save(argv[1], path, sizeof path) > 0);
     CHECK(strstr(path, "slot_02") != NULL);
     CHECK(hos_oot_newest_save(argv[2], path, sizeof path) == 0);
+
+    if (getenv("HOS_TEST_AUTOLOAD")) {
+        /* Test override is process-local and still requires a save. */
+        hos_user_dir = argv[2];
+        at(0), hos_oot_autoload_input();
+        at(30000), hos_oot_autoload_input();
+        CHECK(taps == 0);
+        hos_user_dir = argv[1];
+        hos_oot_autoload_reset();
+        at(0), hos_oot_autoload_input();
+        at(20000), hos_oot_autoload_input();
+        CHECK(taps == 1);
+        player = 1;
+        at(22000), hos_oot_autoload_input();
+        CHECK(taps == 1);
+        return failures ? 1 : 0;
+    }
 
     /* off: no press, now or later */
     hos_user_dir = argv[1], option = 0, menu = player = 0;
@@ -171,11 +189,17 @@ def main():
                                 str(src), str(AUTOLOAD), "-o", str(exe)], **extra)
         if build.returncode:
             raise SystemExit("the host did not compile: see the compiler's output above")
-        run = subprocess.run([str(exe), str(root / "user"), str(empty / "user")], capture_output=True, text=True, **extra)
-        print(run.stdout, end="")
-        print(run.stderr, end="")
-        if run.returncode:
-            raise SystemExit("the Skip title screen host check failed")
+        env = os.environ.copy()
+        env.pop("HOS_TEST_AUTOLOAD", None)
+        for override in (False, True):
+            if override:
+                env["HOS_TEST_AUTOLOAD"] = "1"
+            run = subprocess.run([str(exe), str(root / "user"), str(empty / "user")],
+                                 capture_output=True, text=True, env=env, **extra)
+            print(run.stdout, end="")
+            print(run.stderr, end="")
+            if run.returncode:
+                raise SystemExit("the Skip title screen host check failed")
     print("PASS: Skip title screen is the menu's own option, and the host presses only when it should")
 
 

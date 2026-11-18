@@ -838,6 +838,35 @@ class Sessions(unittest.TestCase):
         failed(lambda: self.m.start_session(str(self.root), exe=sys.executable, env={"BAD_VALUE": None}))
 
 
+    def test_agent_launch_uses_one_disposable_slot_and_defaults_to_a_window(self):
+        from unittest import mock
+        source = self.root / "agent-save"
+        for number in (0, 1):
+            slot = source / ("slot_%02d" % number)
+            slot.mkdir(parents=True)
+            (slot / "progress.sav").write_bytes(bytes([number]))
+            (slot / "caption.sav").write_bytes(bytes([number]))
+        (source / "account.sav").write_bytes(b"test account")
+        for headless in (False, True):
+            folder = self.root / ("agent-headless" if headless else "agent-window")
+            # Stop at supervisor startup to inspect its real manifest without launching a game.
+            with mock.patch.object(self.m.subprocess, "Popen", side_effect=OSError("fake supervisor")):
+                with self.assertRaisesRegex(self.m.Failed, "fake supervisor"):
+                    self.m.start_session(str(self.root), exe=sys.executable, run=str(folder), save=str(source),
+                                         slot="01", agent="Codex", test_label="PR #123", headless=headless)
+            info = self.m.Session(folder).info()
+            self.assertEqual(info["profile"], "test")
+            self.assertEqual(info["ready"], "play")
+            self.assertEqual(info["environment"]["HOS_HEADLESS"], str(int(headless)))
+            self.assertEqual(info["environment"]["HOS_TEST_AUTOLOAD"], "1")
+            self.assertEqual(info["environment"]["RX_VK_TEST_AGENT"], "Codex")
+            self.assertEqual(info["environment"]["RX_VK_TEST_LABEL"], "PR #123")
+            copies = list(Path(info["user"]).glob("save/*/slot_*/progress.sav"))
+            self.assertEqual([copy.read_bytes() for copy in copies], [b"\x01"])
+        with self.assertRaisesRegex(self.m.Failed, "one slot"):
+            self.m.start_session(str(self.root), exe=sys.executable, save=str(source),
+                                 agent="Codex", test_label="PR #123")
+
     def test_save_alias_is_not_a_link(self):
         from unittest import mock
         source = self.root / "source-alias"

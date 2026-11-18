@@ -222,8 +222,9 @@ A timeout replies `timeout` with the `state` at that time.
 ### shot
 
 A PNG of the first present after the request (or after frame `after`), at the size `RX_VK_SHOTS` writes (1280x720, or
-`RX_VK_SHOT_W` x `RX_VK_SHOT_H`). It shows the game's picture without the Insert menu or FPS counter. The file is
-written under another name and renamed, so the reply's path is complete.
+`RX_VK_SHOT_W` x `RX_VK_SHOT_H`). A regular shot shows the game's picture. A [disposable agent test](#disposable-agent-tests)
+includes the test banner and Dev FPS counter in the shot and writes the same present's clean pixels to
+`<path>.scene.png`. The file is written under another name and renamed, so the reply's path is complete.
 
 - No `path`: `shots/shot_<n>_f<frame>.png` in the socket's folder (made 0700).
 - A relative `path` is taken from the socket's folder; on Windows from `%TEMP%\longshot-control-<pipe name>\`.
@@ -416,6 +417,25 @@ top-level launcher; a folder with no `bin/` at all (a source build) runs its top
 On Linux the socket lives in a short private folder (`hctl-*` under `$XDG_RUNTIME_DIR`, else the temporary folder, or
 `/tmp` when that path is over 48 bytes); on Windows the pipe is named
 `longshot-control-<random>`.
+
+### Disposable agent tests
+
+Choose a checkpoint, a public agent identifier, and a short label such as the PR number and scenario. The launch
+copies the checkpoint into its own user folder, continues into gameplay, and waits for play before returning.
+Build the runtime with `scripts/dev.py` and hold a shared queue slot for the supervisor's lifetime.
+
+```sh
+python -I scripts/longshot_ctl.py launch <runtime> --repo-save kokiri-start --agent Codex \
+  --test-label "PR #123 - forest lighting" \
+  --wrapper '["python","-I","scripts/dev.py","queue","run","agent-test","--mode","shared","--"]'
+```
+
+Use `--save <profile-folder> --slot <number>` for a local checkpoint. The launch opens a window by default.
+Add `--headless` for an offscreen run. Stop it with `longshot_ctl.py --run <run-folder> stop`.
+
+The top-center banner shows the Longshot version, public agent identifier, test label, CPU and GPU. Dev FPS
+and performance metrics stay at bottom left for the run. Both overlays appear in the window, periodic captures,
+and control-bridge screenshots. Use the bridge's `.scene.png` companion for image comparison.
 
 ### Runs
 
