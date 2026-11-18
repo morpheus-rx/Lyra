@@ -323,16 +323,21 @@ void WriteFallbackLines(EmitContext& ctx, Id base, Id taken) {
 /// the draw's count is the records taken, and every one of them was written). The threads take the records in turn; the
 /// lines go out in groups of four a record at a time, 16 bytes a store, and any remainder keeps Soa's line columns. Group
 /// g's words of record r are at H + g * 4 * fit + r * 4 (a whole number of 16-byte units, H the header's 8); tail line
-/// 4 * groups + t of record r at H + (4 * groups + t) * fit + r. fit = the area's words / V, so the area holds a few more
-/// records than Soa's (its records hold no validity word). (Why the groups: the hot programs' records are 21 to 26 lines,
-/// their lines of a record read and written one word each; four at a time is the widest access the layout can offer
-/// without an index buffer, which #906 measured as worth nothing.)
 MeshFallbackLayout LaidOutLayout(const RuntimeInfo& rt, const MeshInfo& mesh) {
     if (rt.mesh_fallback_layout != static_cast<u32>(MeshFallbackLayout::Packed4))
         return static_cast<MeshFallbackLayout>(rt.mesh_fallback_layout);
     return mesh.primitive_lines.empty() ? MeshFallbackLayout::Packed4 : MeshFallbackLayout::Soa;
 }
 
+/// The Packed4 layout's records (#1477 BC-1a): record k of the workgroup's, base + k, is corner k % corners of primitive
+/// k / corners, its index byte at 4 + k, exactly as the Soa one, but a record is its vertex lines alone (no validity word:
+/// the draw's count is the records taken, and every one of them was written). The threads take the records in turn; the
+/// lines go out in groups of four a record at a time, 16 bytes a store, and any remainder keeps Soa's line columns. Group
+/// g's words of record r are at H + g * 4 * fit + r * 4 (a whole number of 16-byte units, H the header's 8); tail line
+/// 4 * groups + t of record r at H + (4 * groups + t) * fit + r. fit = the area's words / V, so the area holds a few more
+/// records than Soa's (its records hold no validity word); the allocator above holds base + taken within it. (Why the
+/// groups: the hot programs' records are 21 to 26 lines, their lines read and written one word each; four at a time is
+/// the widest access the layout can offer without an index buffer, which #906 measured as worth nothing.)
 void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
     const MeshInfo& mesh{ctx.mesh_info};
     const u32 vertex_lines{static_cast<u32>(mesh.vertex_lines.size())};
@@ -363,7 +368,7 @@ void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
                                                       LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 3)))))};
                 StoreVec(ctx, BufferVecAt(ctx, records,
                                           ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + g * 4 * fit),
-                                                     ctx.OpIMul(ctx.U32[1], record, ctx.Const(4)))),
+                                                     ctx.OpIMul(ctx.U32[1], record, ctx.Const(4U)))),
                          values);
             }
             // (the remainder's lines: Soa's columns, one word a store)
@@ -377,7 +382,7 @@ void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
                                                   record)),
                           value);
             }
-        });
+        }
     });
 }
 
@@ -709,7 +714,7 @@ void EmitMeshFallbackVertexBody(EmitContext& ctx) {
         const auto read4 = [&](u32 g) {
             return LoadVec(ctx, BufferVecAt(ctx, records,
                                             ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + g * 4 * fit),
-                                                       ctx.OpIMul(ctx.U32[1], vertex, ctx.Const(4)))));
+                                                       ctx.OpIMul(ctx.U32[1], vertex, ctx.Const(4U)))));
         };
         const auto read1 = [&](u32 line_col) {
             return LoadWord(ctx, BufferWordAt(ctx, records,
@@ -723,13 +728,13 @@ void EmitMeshFallbackVertexBody(EmitContext& ctx) {
                 raw <= static_cast<u32>(IR::Attribute::PositionW)) {
                 position[raw - static_cast<u32>(IR::Attribute::PositionX)] = ctx.OpBitcast(ctx.F32[1], word_value);
             } else {
-                StoreFallbackOutput(ctx, mesh.vertex_lines[line], ctx.OpBitcast(ctx.F32[1], word_value));
+                StoreFallbackOutput(ctx, IR::Attribute{mesh.vertex_lines[line]}, ctx.OpBitcast(ctx.F32[1], word_value));
             }
         };
         for (u32 g = 0; g < groups; ++g) {
             const Id four{read4(g)};
             for (u32 c = 0; c < 4; ++c) {
-                take(4 * g + c, ctx.OpCompositeExtract(ctx.U32[1], four, ctx.Const(c)));
+                take(4 * g + c, ctx.OpCompositeExtract(ctx.U32[1], four, c));
             }
         }
         for (u32 t = 0; t < vertex_lines % 4; ++t) {

@@ -459,6 +459,7 @@ public:
     bool mesh_fallback{};
     bool wants_mesh_fallback{};
     Id mesh_fallback_word_ptr{};   ///< PhysicalStorageBuffer pointer to a block of one u32
+    Id mesh_fallback_vec4_ptr{};   ///< (BC-1a) the same for a block of four u32
     u32 mesh_fallback_payload_member_index{};
     u32 mesh_fallback_records_member_index{};
     u32 mesh_fallback_indirect_input_member_index{};

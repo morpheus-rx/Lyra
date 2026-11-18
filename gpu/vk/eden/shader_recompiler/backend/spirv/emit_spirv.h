@@ -132,10 +132,6 @@ enum class MeshFallbackLayout : u32 { Aos = 0, Soa = 1, Packed4 = 2 };
 [[nodiscard]] constexpr u32 MeshFallbackFit(u32 record_words) {
     return MESH_FALLBACK_RECORD_WORDS / (record_words ? record_words : 1);
 }
-/// (longshot #1477 BC-1a) a program whose records are only their vertex lines (no per-primitive lines): what Packed4 asks
-[[nodiscard]] constexpr bool Packed4Eligible(const MeshInfo& mesh) {
-    return mesh.primitive_lines.empty();
-}
 /// The records a Packed4 area holds: V words a record, no validity word (which is why it is a few more than Soa's)
 [[nodiscard]] constexpr u32 MeshFallbackFitPacked4(u32 vertex_lines) {
     return vertex_lines ? MESH_FALLBACK_RECORD_WORDS / vertex_lines : MESH_FALLBACK_RECORD_WORDS;
