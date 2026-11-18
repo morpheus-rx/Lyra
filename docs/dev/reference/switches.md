@@ -314,6 +314,7 @@ The memory budget and its `vk: budget:` lines are in [architecture](architecture
 
 | Switch | What it does |
 |---|---|
+| `HOS_MOVIE_PACE=0` | Leave pacing at the Game frame rate cap during movies instead of raising a 60 FPS cap to 240 for movie pictures (issue #73); explicit 30 and 45 FPS caps use the selected rate during movies |
 | `RX_VK_MOVIE_UPSCALE=linear` | The movies' neural upscale always replaced by a linear one (by default only where the networks can't run or measure too slow). `RX_VK_NETWORK_KEEP=all` wins over it |
 | `HOS_VIDEO_NO_CATCHUP=1` | Never skip pictures that are behind the movie's sound (by default they are, decoding ahead at most a picture's time in a frame, and not while the decoder is slower than the movie) |
 | `HOS_VIDEO_ACQUIRE_TRIES=1` | Wait for a picture by 50 sleeps of 2 ms (about 250 ms, as sleeps overrun) instead of about 100 ms by the clock. Either way there is no wait after a stop or flush with nothing submitted since |

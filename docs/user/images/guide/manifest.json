@@ -960,7 +960,7 @@
       },
       "reviewed_source": {
         "repository": "https://git.magicbean.dev/MagicBeanDev/Longshot",
-        "revision": "sha256:35be7b3d6231478cbd16d9ac33cb046d6ca6339f1da3f12221ecf427f2421a37",
+        "revision": "sha256:7d3e38dc304e0356996b04f024463e6c08e8b26c808c5321c829988d363a1d52",
         "files": {
           "assets/longshot.png": "9186c5ea9c3c5d4b22725d3dbffd4eb81a8965f66cebbcfa1c492423b9defb2b",
           "gpu/render/nvn_api.h": "f40e44b4b63aa20892399547167d367a652c1ed0793ca4a0f9299a8988289b82",
@@ -971,7 +971,7 @@
           "gpu/vk/device_policy.h": "146ee44c8501ce4d1ced070b5d9aeb9b414caa48f7079badb1861fe92b5f2e10",
           "gpu/vk/display_modes.h": "beea7b04494ed72b564eb462be979029c4aa81cc661154ec88c28b7050149c3f",
           "gpu/vk/fallback_size_policy.h": "c64e49b0786cd9b4964e803f628e2296c70b7249887dfd0aeb8ffa00dee78ed4",
-          "gpu/vk/fps_stats.h": "306cfb01489d4e793dbc1174b59d65fa79b699caeab16c29e092f9b037787da9",
+          "gpu/vk/fps_stats.h": "a7cb440f0b94701b4dc389289318c03e6fe117b94d828bbae6980b26b209bfdd",
           "gpu/vk/fsr3_math.h": "6ab06be58fa0706a9c1fbdbf5fd693d3c510b8076f92f7df3403c879ff07392e",
           "gpu/vk/gpu_choice.h": "4f3b7f78846e0c8ceb5ca8eb3f27537764197f9a48b26956938b4bf0527aacc6",
           "gpu/vk/gpu_clock.h": "33f8ddc7cf07892bd26ca45c1efe7f69826bf49e9a1c6adf4ede46274b9c8a08",
@@ -993,9 +993,9 @@
           "gpu/vk/menu/display.cpp": "1479ad524b475abf47992d51a8a508ae8690b63cdc4fb9720aa9178af94f68bd",
           "gpu/vk/menu/display.h": "ef1c8c1583e1e98ee5edf3374b5538093b71dad017a259b36957ad2d7b2bc707",
           "gpu/vk/menu/fps_counter.cpp": "7dbf640936e3d8c8c4937684eaf592cf3a01d47c6e2233d0783b4ce15a686b8a",
-          "gpu/vk/menu/framegen.cpp": "0a7220d07cff1a1a99176ec0be7fdef7530023603010c153013073e6f57656e1",
+          "gpu/vk/menu/framegen.cpp": "f63d5a0363b324da7d0ff60ed575d5c940e062ecb6c77008707bd665ae03bcf4",
           "gpu/vk/menu/framegen.h": "72fccd44fd2de138d93741b7513d409e8c41f4ce585873e4d2053329a8ec4604",
-          "gpu/vk/menu/gameplay.cpp": "a4a5b971b4198498ec3578faf7a4f93d2b09f5adb2e10c251e2cfdc6fe96d8df",
+          "gpu/vk/menu/gameplay.cpp": "005aae3dd8c250f3c675bfcc98a1396640204d07c2d91f1127efd1a632955f27",
           "gpu/vk/menu/gpu.cpp": "9b9256c4d7dd8324972abc95b76cae8c48d84b9bba11b35bf52300f1f96ceee8",
           "gpu/vk/menu/hdr.cpp": "0d87e27a8142d46e236cd81236e7e2b51288da76506f43007e106347d2118071",
           "gpu/vk/menu/input_recording.cpp": "c52f18c8cec396ae9d58b91f352da06394deefa8b40d2cb3cd4f1d059ba7bd73",
@@ -1024,7 +1024,7 @@
           "gpu/vk/menu/volume.cpp": "5cdc1cb943f6381b72f2f1cbabc6d6331a84fd29388b1d7a5ddbcc56cb19ec17",
           "gpu/vk/menu/walk.cpp": "365a57a8462a0586011db2374f38709441f6bbecbb479c96d1914250d199729d",
           "gpu/vk/menu/widescreen.cpp": "a4eb4808a3545d66a295131e67093ed5891e201a111e59d4a1665a7a3f7d547d",
-          "gpu/vk/menu_i18n.h": "22df0765a2151d95dec4c3d3836446e71ec3ef5c2502c5afdfa423ce74b7c7c6",
+          "gpu/vk/menu_i18n.h": "0591d61a4272f32ef238ba912d927b5f6d3b58be22d64e983ce066ae3b555e7b",
           "gpu/vk/menu_model.cpp": "c61f4e3e051c0313a0862abcffd799cd02b96d67cc5a2278739458db4bbe9e8e",
           "gpu/vk/menu_model.h": "5d57010c1f1c65cd9a96e435e420356551c192b2159186ac48303e66f811387c",
           "gpu/vk/menu_module.h": "c914e8d530daf5557577145b4c8aea7931b06846ff37a4f2ce1f2526a83c8df8",
@@ -1044,7 +1044,7 @@
           "gpu/vk/upscale_route.h": "256f81c68c1b0e8e4d414e8696d055cc6cc85f59fd1eeb161a9751127ee0905c",
           "gpu/vk/upscaler_rows.h": "b0e26cdc3934d204393751a0f330971771c0b9db51d0c53c2a24d5dbcbe69be5",
           "gpu/vk/vk_antilag.h": "e43538dde4493328eef266c1580a983e2187645c613d00a108fa92ed1376b5be",
-          "gpu/vk/vk_api.h": "0ab031b5052b3fe75491b20fa4583e0caf77d67f21c93e92dd1abe72aeafe6c7",
+          "gpu/vk/vk_api.h": "69be6c978f9fc56ab07d4e0ac980049358843b39b6df3eae7787f567dcc8d726",
           "gpu/vk/vk_bug_report.h": "026d6e09fe64aebb03fb8cc8c2872e60ad170ae7c20b121deb340dcbc4e1f523",
           "gpu/vk/vk_dlss.h": "d11f21a7a52b1510fea9ef885f1b38283f2d2221e5b9d0ac1af91f068548757c",
           "gpu/vk/vk_draw.h": "eee2886a9783bf86e968f35447c9dd131e3606b0fee123abb8c5c7f42cd6ee61",
@@ -1056,8 +1056,8 @@
           "gpu/vk/vk_imgui.h": "89246a2eb2ceab0320634a8cab24b4a7608389666192bcad740477d9b0b6c106",
           "gpu/vk/vk_internal.h": "ba57edcd744a57e047048ee1c9a313be3ccc8dd3cfefa79db87419c52903ede7",
           "gpu/vk/vk_loader.h": "00639b30657abed6ca089d9c15dd45321f2ab7fd33974e1b009f86957ccdd7f6",
-          "gpu/vk/vk_menu.cpp": "93ee9da797b6631b9f517f3867328321e86877f075eeda438b44bbb3b155796b",
-          "gpu/vk/vk_menu.h": "8c2212badcd3f500f14bf3cc9bc9702eeaf5ccc1f60918022e109129a20aebc3",
+          "gpu/vk/vk_menu.cpp": "e2457c07e7a7c9fe015609f368ef92da15ec367bde7bdada3739bb15de336703",
+          "gpu/vk/vk_menu.h": "d24005798ffba863a303fd7e5cb7b082bee4493a41ba7f159479a47d22d38d98",
           "gpu/vk/vk_menu_hit.h": "576cd9b302d58f404cbf5ae2399ff9f4d9e195861f8694a8a62f4d69d966e13d",
           "gpu/vk/vk_menu_i18n.cpp": "fa5bfc1b6c8a1563605892d64e63e8d42e42eb447016d0671567f68b4e523ad3",
           "gpu/vk/vk_menu_i18n.h": "282f9c3ab0f4ce253a822a6e866650a3acd0dece2d2512226bedf44e65ef92eb",
@@ -1117,7 +1117,7 @@
         "contains_save_data": false,
         "contains_private_paths": false,
         "font_source": "Bundled Libertinus Sans Regular/Bold and Serif Semibold; third_party/fonts/libertinus/OFL.txt.",
-        "notes": "Retained after reviewing the 10 UI-source inputs that changed since the previous review: the C/C++ static-assert macro in rx_nvn.h; the ASTC BC small-run policy in device_policy.h; the Rescan ReShade presets help in reshade.cpp; Sprint's comment and the Controls-tab source in sprint.cpp; translations for the Output resolution preview, Sprint Toggle and default Toggle in menu_i18n.h; comment-only host-source updates in vk_api.h; the import-stats declaration in vk_internal.h; the Simulated turf page, options_version 7 and Sprint default in vk_menu.cpp; Sprint's comment and default in vk_menu.h; and the texture timing declarations in vk_texture.h. The pictured Graphics rows, labels, defaults, help, order and navigation are unchanged: the new Simulated turf row and the Post-processing section are below this first unscrolled view, the Sprint and reset rows are on the Controls tab, and the top tab strip and Quality preset help are unchanged. The PNG, dimensions, hash, capture date, version, captured_source and fixture_files are unchanged. No fresh rendering, pixel comparison, game run, live GPU check or new capture is claimed. See docs/user/images/guide/source-review-35be7b3d.md."
+        "notes": "Retained after reviewing the 10 UI-source inputs that changed since the previous review: the C/C++ static-assert macro in rx_nvn.h; the ASTC BC small-run policy in device_policy.h; the Rescan ReShade presets help in reshade.cpp; Sprint's comment and the Controls-tab source in sprint.cpp; translations for the Output resolution preview, Sprint Toggle and default Toggle in menu_i18n.h; comment-only host-source updates in vk_api.h; the import-stats declaration in vk_internal.h; the Simulated turf page, options_version 7 and Sprint default in vk_menu.cpp; Sprint's comment and default in vk_menu.h; and the texture timing declarations in vk_texture.h. The pictured Graphics rows, labels, defaults, help, order and navigation are unchanged: the new Simulated turf row and the Post-processing section are below this first unscrolled view, the Sprint and reset rows are on the Controls tab, and the top tab strip and Quality preset help are unchanged. The PNG, dimensions, hash, capture date, version, captured_source and fixture_files are unchanged. No fresh rendering, pixel comparison, game run, live GPU check or new capture is claimed. See docs/user/images/guide/source-review-35be7b3d.md. An earlier review for #1548 compared the original image and clean Graphics fixture captures from 430eef4f and 0f529ccd: the 1280x667 region below the version header matched pixel for pixel between the new captures. The guide illustration showed the Quality preset selection, the 60 FPS default, and keyboard navigation; the fixture also showed the NFC tab. The reviewed input list came from compiler dependencies for that fixture. The merged 45 FPS change adds a cap choice and updates its help and translations; the pictured default remains 60 FPS and the selected Quality preset help is unchanged. FPS statistics and API changes are internal, and Game speed help is on the Gameplay tab. No new capture or pixel comparison is claimed."
       }
     },
     {
