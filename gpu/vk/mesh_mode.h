@@ -103,7 +103,8 @@ inline Choice fb_layout(const char* env) {
     if (!env || !*env) return {1, "the default"};
     if (same_word(env, "aos")) return {0, "RX_VK_MESH_FB_LAYOUT"};
     if (same_word(env, "soa")) return {1, "RX_VK_MESH_FB_LAYOUT"};
-    return {1, "the default (RX_VK_MESH_FB_LAYOUT is none of aos and soa)"};
+    if (same_word(env, "packed4")) return {2, "RX_VK_MESH_FB_LAYOUT"};
+    return {1, "the default (RX_VK_MESH_FB_LAYOUT is none of aos, soa and packed4)"};
 }
 
 }  // namespace mesh_rule
