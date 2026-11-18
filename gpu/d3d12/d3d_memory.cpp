@@ -451,28 +451,47 @@ void pools_open_all() {
     static uint32_t done = 0;
     static bool once = false;
     static int told = 0;
+    // (by start, the pools the last look left opened or outside the page table: while a pool's range is the same it stays so, as
+    // opened pools are never closed and one opened again at their start is larger, and a look passes over it. The game maps
+    // and unmaps memory several times a frame, and the look after each change went over every pool, a shared lock and two
+    // lookups each: 4-7.5 % of the replay threads' time on the CPU walking in Castle Town's market)
+    static std::vector<Pool> all, settled, next;
     if (off || dev.lost) return;
     const uint32_t g = host->maps_generation();
     if (once && g == done) return;
     once = true, done = g;
     pools_refresh();
-    std::vector<Pool> all;
     {
         std::shared_lock lk(pools_mu);
         all = pools;
     }
     int made = 0, refused = 0;
     uint64_t bytes = 0;
+    next.clear();
+    auto s = settled.cbegin();
     for (const Pool& p : all) {
-        if (p.lo >= kVirtualBase || mkwvk::page_table_outside(p.lo, p.hi) == p.hi - p.lo) continue;
+        while (s != settled.cend() && s->lo < p.lo) ++s;
+        const bool same = s != settled.cend() && s->lo == p.lo && s->hi == p.hi;
+        if (same || p.lo >= kVirtualBase || mkwvk::page_table_outside(p.lo, p.hi) == p.hi - p.lo) {
+            next.push_back(p);
+            continue;
+        }
+        bool in = false;
         {
             std::shared_lock lk(opened_mu);
-            if (const auto it = opened.find(p.lo); it != opened.end() && it->second->hi >= p.hi) continue;
+            if (const auto it = opened.find(p.lo); it != opened.end() && it->second->hi >= p.hi) in = true;
         }
-        if (const auto it = open_refused.find(p.lo); it != open_refused.end() && it->second == p.hi) continue;
-        if (open_pool(p.lo, p.hi)) made++, bytes += p.hi - p.lo;
-        else refused++;
+        if (!in) {
+            if (const auto it = open_refused.find(p.lo); it != open_refused.end() && it->second == p.hi) continue;
+            if (!open_pool(p.lo, p.hi)) {
+                refused++;
+                continue;
+            }
+            made++, bytes += p.hi - p.lo;
+        }
+        next.push_back(p);
     }
+    settled.swap(next);
     if ((made || refused) && told++ < 16)
         logf("d3d12: page table: %d pools opened in place for it (%.1f MB), %d refused; %lld views of them in all", made,
              (double)bytes / 1048576.0, refused, (long long)page_views_used());
