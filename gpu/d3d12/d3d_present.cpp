@@ -238,7 +238,7 @@ std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r,
     from.pResource = src->res.get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     const D3D12_BOX box{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
-    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box), list_copied();
     const DXGI_FORMAT format = src->format;
     const uint32_t w = r.w, h = r.h;
     return [rb, taking, w, h, pitch, format, number] {
@@ -311,7 +311,7 @@ void present(const nvn_tex* t, const int crop[4]) {
                     from.pResource = src->res.get();
                     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     const D3D12_BOX box{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
-                    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
+                    c->CopyTextureRegion(&to, 0, 0, 0, &from, &box), list_copied();
                     barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
                 } else {
                     barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);

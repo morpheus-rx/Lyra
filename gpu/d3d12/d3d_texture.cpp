@@ -920,7 +920,7 @@ bool upload_texels(ID3D12Resource* res, uint64_t gpu, const nvn_texdesc& d, cons
             src.pResource = buf;
             src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             src.PlacedFootprint = fp;
-            if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);   // (after the ring's take)
+            if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr), list_copied();   // (after the ring's take)
             st_upload_bytes += (int64_t)bytes;
         }
     }
@@ -1487,7 +1487,7 @@ void copy_b2t(const nvn_p_copy_bt& p, int64_t stride) {
         from.PlacedFootprint.Offset = off;
         from.PlacedFootprint.Footprint = {h.rd.Format, h.f.astc ? s.w : wb * (uint32_t)s.bw, h.f.astc ? s.h : hb * (uint32_t)s.bh, 1,
                                           (UINT)pitch};
-        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, s.x, s.y, s.vol ? s.z + k : 0, &from, nullptr);
+        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyTextureRegion(&dst, s.x, s.y, s.vol ? s.z + k : 0, &from, nullptr), list_copied();
     }
     h.written();
     st_copies++;
@@ -1522,7 +1522,7 @@ void copy_t2t(const nvn_p_copy_tt& p) {
             return skipped(7, "a resolve of part of a texture or into another size or format", p.dst);
         hs.state(D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
         hd.state(D3D12_RESOURCE_STATE_RESOLVE_DEST);
-        for (uint32_t k = 0; k < n; k++) c->ResolveSubresource(hd.res, hd.sub(d, k), hs.res, hs.sub(s, k), hd.f.view);
+        for (uint32_t k = 0; k < n; k++) c->ResolveSubresource(hd.res, hd.sub(d, k), hs.res, hs.sub(s, k), hd.f.view), list_copied();
     } else if (same_size && ss == ds && hs.rd.Format == hd.rd.Format && (ss == 1 || (!s.x && !s.y && s.w == s.lw && s.h == s.lh))) {
         hs.state(D3D12_RESOURCE_STATE_COPY_SOURCE);
         hd.state(D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1532,7 +1532,7 @@ void copy_t2t(const nvn_p_copy_tt& p) {
             from.pResource = hs.res, from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, from.SubresourceIndex = hs.sub(s, k);
             const uint32_t sz = s.vol ? s.z : 0;
             const D3D12_BOX box{s.x, s.y, sz, s.x + s.w, s.y + s.h, sz + s.d};
-            c->CopyTextureRegion(&to, d.x, d.y, d.vol ? d.z : 0, &from, ss > 1 ? nullptr : &box);
+            c->CopyTextureRegion(&to, d.x, d.y, d.vol ? d.z : 0, &from, ss > 1 ? nullptr : &box), list_copied();
         }
     } else {   // (scaled, converting, or between formats of other families: a blit, M3)
         return skipped(7, "a scaled or converting texture-to-texture copy (not made yet)", p.dst);

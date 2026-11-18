@@ -120,6 +120,9 @@ void draws_list_closing(ID3D12GraphicsCommandList* l);
 void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
 void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
+/// (d3d_draw.cpp, replay_mu) a copy or a resolve was recorded on the open list: the next draw begins a list of its own
+/// (copy_split, docs/d3d12.md section 6)
+void list_copied();
 /// (d3d_draw.cpp) n bytes of the upload ring, aligned: where the CPU writes them, the ring's buffer and their offset in it; null when
 /// it has no room. Taking may send the open list to the GPU (cmd() opens another)
 uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset);

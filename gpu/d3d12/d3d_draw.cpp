@@ -169,6 +169,8 @@ D3D12_CPU_DESCRIPTOR_HANDLE null_rtv{};
 bool ready = false, given_up = false;
 uint64_t flushes = 0;          // (sends of the open list: the heaps and root signatures are set again on the next one)
 uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
+uint64_t copied_at = ~0ull;    // (the flushes count of the list a copy was recorded on since its last draw: copy_split)
+int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent before a draw for a copy, of draws with no global memory)
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
@@ -1133,7 +1135,7 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
             if (!r.dirty) continue;
             ID3D12Resource* pool = static_cast<ID3D12Resource*>(r.pool);
             buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_DEST);
-            l->CopyBufferRegion(pool, r.pool_off, copy_buf(r), r.at, r.hi - r.lo);
+            l->CopyBufferRegion(pool, r.pool_off, copy_buf(r), r.at, r.hi - r.lo), list_copied();
             live_back_bytes += (int64_t)(r.hi - r.lo);
         }
         for (const LiveRange& r : out)
@@ -1293,7 +1295,7 @@ LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {
         buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
         buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_COPY_DEST);
         for (const auto& [a, b] : runs) {
-            l->CopyBufferRegion(home_buf.get(), h.at + (a - h.lo), pool, h.pool_off + (a - h.lo), b - a);
+            l->CopyBufferRegion(home_buf.get(), h.at + (a - h.lo), pool, h.pool_off + (a - h.lo), b - a), list_copied();
             live_in_bytes += (int64_t)(b - a);
         }
         buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1641,7 +1643,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                     diag_aside("the bounce: copies into VRAM");
                     buffer_use(l, in, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     buffer_use(l, to, D3D12_RESOURCE_STATE_COPY_DEST);
-                    l->CopyBufferRegion(to, slot, in, offset, words * 4);
+                    l->CopyBufferRegion(to, slot, in, offset, words * 4), list_copied();
                     buffer_use(l, to, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     diag_aside_end();
                     live_in_bytes += (int64_t)words * 4;
@@ -1853,14 +1855,38 @@ bool program_tables(const State& s, const Program& p, Tables* t) {
     return true;
 }
 
+// doc: docs/d3d12.md#6-sync
+/// Whether a draw begins a command list of its own: the open list holds a copy or a resolve since its last draw. On the B580 a
+/// draw recorded after a copy in the same list faulted now and then (DRED: a page fault in that draw, at an address no resource
+/// holds); in a list of its own it did not. RX_D3D12_NO_COPY_SPLIT=1: recorded on the copy's list
+bool copy_split_due() {
+    static const bool on = [] {
+        const bool off = env_on("RX_D3D12_NO_COPY_SPLIT");
+        if (off) logf("d3d12: RX_D3D12_NO_COPY_SPLIT: a draw after a copy is recorded on the copy's command list");
+        return !off;
+    }();
+    return on && copied_at == flushes;
+}
+
+/// (take_all, before a draw's take) the open list sent when the draw is due to begin one of its own
+void copy_split(bool global) {
+    if (!copy_split_due()) return;
+    st_splits++;
+    if (!global) st_splits_bare++;
+    cmd_flush();
+}
+
 /// What a draw or a dispatch takes from the rings, taken again when the open list went to the GPU on the way (a ring or the
-/// sampler heap was full): what it took before is freed with that list's work, and may be written over before its own runs
+/// sampler heap was full): what it took before is freed with that list's work, and may be written over before its own runs. A
+/// draw's (draw: 1, 2 with global memory) is taken on a list of its own when the open one holds a copy (copy_split), its take's
+/// copies too (a texture's upload, a live copy's way back): those go with the list, and the take is made again on the next
 template <class F>
-bool take_all(F&& take) {
-    for (int attempt = 0; attempt < 2; attempt++) {
+bool take_all(F&& take, int draw = 0) {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (draw) copy_split(draw == 2);
         const uint64_t f0 = flushes, r0 = samplers.resets;
         if (!take()) return false;
-        if (flushes == f0 && samplers.resets == r0) return true;
+        if (flushes == f0 && samplers.resets == r0 && !(draw && copy_split_due())) return true;
     }
     return false;
 }
@@ -2483,6 +2509,10 @@ std::string rings_line() {
         snprintf(b, sizeof b, " homes %llu %.1f MB,", (unsigned long long)homes.m.size(), (double)bytes / 1048576.0);
         s += b;
     }
+    snprintf(b, sizeof b, " lists sent before a draw for a copy %lld (%lld of draws with no global memory),", (long long)st_splits,
+             (long long)st_splits_bare);
+    s += b;
+    st_splits = st_splits_bare = 0;
     snprintf(b, sizeof b, " sampler heap %llu resets %.0f ms", (unsigned long long)samplers.resets, (double)samplers.wait_ns / 1e6);
     s += b;
     snprintf(b, sizeof b, "; samplers made %llu, border colours %zu (%zu of samplers that sample the border)",
@@ -2609,6 +2639,8 @@ void homes_stream_write(uint64_t dst, uint64_t n, const char* what) {
     }
 }
 
+void list_copied() { copied_at = flushes; }
+
 void rings_flushed(uint64_t value) {
     flushes++;
     drawn_at_send = st_drawn.load(std::memory_order_relaxed);
@@ -2724,13 +2756,15 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     bool global = false;
     for (const Stage& st : p->stages) global |= st.info.uses_global_memory;
     if (stress_buf && global)   // (RX_D3D12_COPY_STRESS: where live_prepare's copies back go)
-        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyBufferRegion(stress_buf.get(), 0, upload_buf.get(), 0, 256);
+        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyBufferRegion(stress_buf.get(), 0, upload_buf.get(), 0, 256), list_copied();
     // (whether it samples the level of its depth target it tests against: texture_srv says)
     draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
-    const bool taken = take_all([&] {
-        if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
-        return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
-    });
+    const bool taken = take_all(
+        [&] {
+            if (indexed && !upload_indices(draw_indices, wide, restart, &ibv)) return false;
+            return upload_vertices(s, il.streams, a, first_vertex, last_vertex, vbv) && program_tables(s, *p, tables);
+        },
+        global ? 2 : 1);
     const bool depth_read = draw_depth && draw_depth_sampled;
     draw_depth = nullptr;
     if (!taken) return left(st_other, "the rings (indices, vertices, views)");
@@ -3183,7 +3217,7 @@ uint64_t dispatch_args_from(ID3D12GraphicsCommandList* l, ID3D12Resource* src, u
     buffer_use(l, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
     buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
     l->CopyBufferRegion(indirect_args.get(), slot, src, off, 12);
-    l->CopyBufferRegion(indirect_args.get(), slot + 12, src, off, 12);
+    l->CopyBufferRegion(indirect_args.get(), slot + 12, src, off, 12), list_copied();
     buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     buffer_use(l, src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     return slot;
@@ -3527,7 +3561,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     ID3D12Resource* const payloads = fb.payload.get();
     // 1. the header from its template (the transition orders it after the last mesh draw's reads)
     buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_DEST);
-    l->CopyBufferRegion(records, 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);
+    l->CopyBufferRegion(records, 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4), list_copied();
     buffer_use(l, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     buffer_use(l, payloads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (compute_root_at != flushes) {
@@ -3545,7 +3579,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
         for (const uint64_t at : {slot, slot + 12}) {
             l->CopyBufferRegion(indirect_args.get(), at, args, arg_off, 4);
-            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8);
+            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8), list_copied();
         }
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         buffer_use(l, args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3587,7 +3621,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     const uint64_t draw_slot = indirect_slot();
     buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_SOURCE);
     buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
-    l->CopyBufferRegion(indirect_args.get(), draw_slot, records, MESH_FALLBACK_DRAW_WORD * 4, 16);
+    l->CopyBufferRegion(indirect_args.get(), draw_slot, records, MESH_FALLBACK_DRAW_WORD * 4, 16), list_copied();
     buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     buffer_use(l, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (graphics_root_at != flushes) {
