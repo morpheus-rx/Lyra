@@ -30,7 +30,7 @@ MENU_MODULE(gameplay) {
     menu::tab("gameplay")
         .row({.key = "game_speed",
               .label = "Game speed",
-              .help = "How the game keeps time when it runs below 60 fps. 30 FPS always uses real-time game speed, even when Game speed is Per frame.",
+              .help = "How the game keeps time when it runs below 60 fps. 30 and 45 FPS use real-time game speed, even when Game speed is Per frame.",
               .value = &opts.realtime,
               .lo = 0, .hi = 1,
               .text = [](int v) { return std::string(tx_speed(v)); },

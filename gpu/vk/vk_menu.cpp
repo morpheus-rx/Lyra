@@ -1258,6 +1258,14 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
         v = step_output_choice(*r.value, dir);
         if (v == *r.value || (keep && request_native_preview(picture_for(v)))) return;
     }
+    if (r.value == &opts.fps_cap && dir) {
+        // Keep saved cap values while cycling in increasing FPS order.
+        static constexpr int order[] = {-1, -2, 0, 1, 2, 3, 4, 5, 6};
+        constexpr int count = sizeof order / sizeof order[0];
+        const auto current = std::find(order, order + count, *r.value);
+        const int index = current == order + count ? 2 : (int)(current - order);
+        v = order[(index + dir + count) % count];
+    }
     // (longshot) Frame generation by where DLSS FG cannot run: FSR 3.1 FG (0; a 2 is the same) and Built-in FG (1)
     if (r.value == &opts.framegen_by && !framegen_by_dlss_offered()) v = (v % 2 + 2) % 2;
     if (stops_at_ends(r)) v = std::min(std::max(v, r.lo), r.hi);   // (a scale: it stops at its ends)
@@ -4796,8 +4804,9 @@ int menu_setting_set(const char* key, int value, MkwVkSetting* out) {
         }
         save();
     } else if (want != *r.value) {
-        // (Frame generation: the value as asked, dir 0, not an arrow's step from the value shown (set_row: DLSS FG's top))
-        set_row(r, want, r.value == &opts.framegen ? 0 : want > *r.value ? 1 : -1);
+        // Absolute cap and frame generation values keep the saved ID when set through the bridge.
+        const bool absolute = r.value == &opts.framegen || r.value == &opts.fps_cap;
+        set_row(r, want, absolute ? 0 : want > *r.value ? 1 : -1);
     }
     menu_refresh = true;
     bridge_fill(i, out);

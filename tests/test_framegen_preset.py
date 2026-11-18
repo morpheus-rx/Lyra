@@ -105,7 +105,7 @@ int dlss_fg_most() { return fg_most; }
 /* FRAMEGEN_STEP */
 const char* tx_preset(int) { return ""; }
 const char* hn_preset(int, int) { return ""; }
-const char* tx_fps_cap(int) { return ""; }
+/* FPS_CAP_LABEL */
 const char* tx_upscaler(int) { return ""; }
 const char* hn_upscaler(int, int) { return ""; }
 const char* tx_resolution(int) { return ""; }
@@ -124,6 +124,17 @@ int main() {
     Row fps_cap = /* FPS_CAP_ROW */;
     CHECK(std::strcmp(fps_cap.name, "Game frame rate cap") == 0);
     CHECK(std::strstr(fps_cap.help, "Generated frames are additional") != nullptr);
+    CHECK(std::strcmp(fps_cap.text(-2), "45") == 0);
+    set_row(fps_cap, -1, -1);
+    CHECK(opts.fps_cap == -2);
+    set_row(fps_cap, -3, -1);
+    CHECK(opts.fps_cap == -1);
+    set_row(fps_cap, 0, 1);
+    CHECK(opts.fps_cap == -2);
+    set_row(fps_cap, -1, 1);
+    CHECK(opts.fps_cap == 0);
+    set_row(fps_cap, -2, 0);
+    CHECK(opts.fps_cap == -2);
     CHECK(opts.framegen == 0);
     for (int previous = 0; previous <= 8; ++previous) {
         for (int preset = 0; preset <= 5; ++preset) {
@@ -208,6 +219,7 @@ def fixture(source):
         "/* STOPS */": definition(menu, "bool stops_at_ends"),
         "/* INI_KEY */": definition(menu, "const char* ini_key"),
         "/* FPS_CAP_ROW */": block(menu, fps_cap.start()),
+        "/* FPS_CAP_LABEL */": definition(menu, "const char* tx_fps_cap"),
         "/* PRESET */": definition(menu, "void apply_preset"),
         "/* SET_ROW */": definition(menu, "void set_row"),
         "/* CAPPED */": block(framegen, framegen.index("int framegen_capped(")),

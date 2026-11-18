@@ -197,6 +197,7 @@ int framegen_step(int now, int dir) {
 }
 #endif
 const char* tx_fps_cap(int v) {
+    if (v == -2) return "45";
     if (v == -1) return "30";
     static const char* const t[] = {"60 (the console's)", "90", "120", "144", "165", "240", "Uncapped"};
     return t[v < 0 ? 0 : v > 6 ? 6 : v];
@@ -231,9 +232,9 @@ MENU_MODULE(framegen) {
               .help = "Limits frames rendered by the game. Generated frames are additional. Changes at once. "
                       "Past 60 is experimental: the game keeps real time, but some cutscenes and bosses can misbehave (Gohma, the intro's "
                       "narration). 60 is the safe choice. Uncapped: as fast as the PC can, still at real time; with V-Sync on, the display's "
-                      "refresh rate is the limit. 30 FPS always uses real-time game speed, even when Game speed is Per frame.",
+                      "refresh rate is the limit. 30 and 45 FPS use real-time game speed, even when Game speed is Per frame.",
               .value = &opts.fps_cap,
-              .lo = -1, .hi = 6,
+              .lo = -2, .hi = 6,
               .preset_exempt = true,
               .text = [](int v) { return std::string(tx_fps_cap(v)); }})
         .row({.key = "nvidia_reflex",

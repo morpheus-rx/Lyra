@@ -85,8 +85,8 @@ volatile int hos_fixed_resolution, hos_dynres_runs, hos_scene_rgba16f;
 volatile uint32_t hos_fixed_scale_bits;
 volatile float hos_text_scale, hos_camera_scale;
 @OPTS@
-static int live_cap = -2;   /* (the Game frame rate cap row changed in play: HOS_OPT_FPS_CAP's answer, -1 the renderer not up) */
-int rx_option(int id, int otherwise) { return id == 0 && getenv("T_PER_FRAME") ? 0 : id == HOS_OPT_FPS_CAP && live_cap >= -1 ? live_cap : otherwise; }
+static int live_cap = -3;   /* -3: the renderer has not answered yet */
+int rx_option(int id, int otherwise) { return id == 0 && getenv("T_PER_FRAME") ? 0 : id == HOS_OPT_FPS_CAP && live_cap >= -2 ? live_cap : otherwise; }
 volatile uint64_t hos_step_probe, hos_res_module;
 volatile uint32_t hos_frame_seconds_bits;
 /* (the host clock the extracted cap code reads for the movie pacing; movie_seen_at itself comes with the
@@ -135,6 +135,17 @@ int main(int argc, char **argv) {
         CHECK(near(lifted_step(60.0f, (float)*rate), 2.0));
         live_cap = 0;
         if (!getenv("HOS_FPS_MAX")) CHECK(frames(10, 1.0 / 60) == 0.0f && *limit == 60);
+    } else if (!strcmp(mode, "cap 45 per frame")) {
+        CHECK(fps_max() == 45 && *limit == 45);
+        CHECK(hos_vi_native_interval(NULL, 2) == 2 && present_interval == 1);
+        CHECK(near(frames(600, 1.0 / 45), 1.0 / 45));
+        CHECK(near(lifted_step(60.0f, (float)*rate), 60.0 / 45));
+        if (!getenv("HOS_FPS_MAX")) {
+            live_cap = -1;
+            CHECK(near(frames(10, 1.0 / 30), 1.0 / 30) && *limit == 30);
+            live_cap = 0;
+            CHECK(frames(10, 1.0 / 60) == 0.0f && *limit == 60);
+        }
     } else if (!strcmp(mode, "cap 120")) {
         CHECK(near(frames(72000, 1.0 / 120), 1.0 / 120) && *rate == 60 && *limit == 120);   /* (the rate stays the engine's) */
         CHECK(near(lifted_step(60.0f, (float)*rate), 0.5) && near(lifted_step(30.0f, (float)*rate), 0.25));   /* (half a 60th a frame) */
@@ -154,6 +165,8 @@ int main(int argc, char **argv) {
         CHECK(near(frames(10, 1.0 / 165), 1.0 / 165) && *limit == 165 && *rate == 60);
         live_cap = 3;   /* (144: the limiter comes down with it) */
         CHECK(near(frames(10, 1.0 / 144), 1.0 / 144) && *limit == 144);
+        live_cap = -2;
+        CHECK(near(frames(10, 1.0 / 45), 1.0 / 45) && *limit == 45);
         live_cap = 6;   /* (Uncapped) */
         CHECK(near(frames(10, 1.0 / 500), 1.0 / 500) && *limit == 1000);
         live_cap = 0;
@@ -262,7 +275,7 @@ def main():
     check('"60 (the console\'s)", "90", "120", "144", "165", "240", "Uncapped"}' in menu, "tx_fps_cap does not end with Uncapped")
     row = menu[menu.index('{TAB_GRAPHICS, "Game frame rate cap"'):]
     row = row[:row.index("},") + 2]
-    check("&opts.fps_cap, -1, 6, 1, tx_fps_cap," in row, "the Game frame rate cap row does not reach Uncapped")
+    check("&opts.fps_cap, -2, 6, 1, tx_fps_cap," in row, "the Game frame rate cap row does not cover 45 FPS to Uncapped")
     check("V-Sync" in row and "real time" in row, "the row's help does not say Uncapped keeps real time and V-Sync limits it")
 
     vi = (ROOT / "host" / "nn_vi.c").read_text(encoding="utf-8")
@@ -282,6 +295,7 @@ def main():
         for mode, cap, step, index in (("cap 30 per frame", None, None, "-1"), ("cap 30", "30", None, None), ("cap 30", None, None, "-1"), ("cap 120", "120", None, None), ("cap 60", None, None, None), ("step off", "120", "0", None),
                                        ("no hook", "120", None, None), ("uncapped", None, None, "6"), ("uncapped", "1000", None, None),
                                        ("unknown index", None, None, "7"), ("cap 120", None, None, "2"), ("clock log", "60", None, None),
+                                       ("cap 45 per frame", None, None, "-2"), ("cap 45 per frame", "45", None, "2"),
                                        ("live", None, None, "2"), ("live step off", None, "0", "2"),
                                        ("movie pace", None, None, None), ("movie cap30", None, None, None), ("movie cap30 per frame", None, None, None), ("movie pace off", None, None, None)):
             env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_") and k != "T_CAP_INDEX"}

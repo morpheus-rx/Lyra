@@ -46,7 +46,7 @@ SW(HOS_FMA_FAST, kill, bool, "on, in a build without FMA3 (x86-64-v2, for a CPU 
 SW(HOS_FPS_CLOTH, kill, bool, "on: below 60 fps the cloth (Link's cap) steps by the frame's own time", "=0 (or off, false, no): the cloth steps 1/60 s a frame, as before.")
 SW(HOS_FPS_CLOTH_60, attempt, bool, "off: above a 60 cap the cloth is solved every frame, each solve a 60th", "=1 solves the Havok cloth at most 60 times a second above a 60 cap (the game clock's whole 60ths), keeping its last pose between.")
 SW(HOS_FPS_LOG, diag, bool, "off", "Logs the game's frame limiter, VRR flags, nominal rate and game clock speed every 300 presents.")
-SW(HOS_FPS_MAX, player, int, "the Game frame rate cap row (frame_rate_cap in the options file)", "Sets the game's frame rate cap for a run (30 or 61-1000), over the menu's Game frame rate cap row.")
+SW(HOS_FPS_MAX, player, int, "the Game frame rate cap row (frame_rate_cap in the options file)", "Sets the game's frame rate cap for a run (30, 45 or 61-1000), over the menu's Game frame rate cap row.")
 SW(HOS_FPS_MOVIE, kill, bool, "on: movie players' updates are timed by the frames' own time", "=0 turns off the timed movie update count at frame rates other than 60.")
 SW(HOS_FPS_STEP, kill, bool, "on: above/below a 60 cap the game steps by the frames' own time", "=0: every frame steps 1/60 s and the rate goes up to the cap, as before.")
 SW(HOS_FPS_TAKEOFF, kill, bool, "on: above a 60 cap a backflip's takeoff lifts Link's body as far as a 60 fps step would (the rest on the update after it)", "=0 (or off, false, no): the takeoff lifts it by one shorter step of the takeoff speed, as before (lower hops; a backflip down a slope can take off twice).")

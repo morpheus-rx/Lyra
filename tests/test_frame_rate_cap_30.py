@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
                        check=True)
         for cap, env, expected in [(-1,"unset",30), (0,"30",30), (6,"30",30), (-1,"60",60),
                                     (-1,"120",120), (-1,"1000",1000), (-1,"0",60), (-1,"invalid",60),
-                                    (7,"unset",60), (-2,"unset",60)]:
+                                    (7,"unset",60), (-3,"unset",60)]:
             for movie in ("unset", "0"):
                 subprocess.run([str(exe), str(cap), env, str(expected), movie], check=True)
     replay = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
