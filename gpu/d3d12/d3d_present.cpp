@@ -348,6 +348,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             last = d;
         }
         draws_frame_end();
+        textures_frame(number);
         diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
         if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
             int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;
@@ -356,6 +357,17 @@ void present(const nvn_tex* t, const int crop[4]) {
                  "not made; copies: %lld made, %lld left out", (long long)number, (long long)draws_recorded(),
                  (long long)draws_skipped(), (long long)made, (long long)uploads, (long long)mb, (long long)not_sampled,
                  (long long)copies, (long long)copies_left);
+        }
+        if (number % 150 == 0) {   // (the video memory the process holds, against what the OS budgets it: over it, the OS pages)
+            Ref<IDXGIAdapter3> a3;
+            DXGI_QUERY_VIDEO_MEMORY_INFO local{}, system{};
+            if (dev.adapter && SUCCEEDED(dev.adapter->QueryInterface(IID_PPV_ARGS(a3.put()))) &&
+                SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+                SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &system)))
+                logf("d3d12: video memory at present %lld: %llu MB of a budget of %llu MB in VRAM, %llu MB of %llu MB in system memory; %s",
+                     (long long)number, (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
+                     (unsigned long long)(system.CurrentUsage >> 20), (unsigned long long)(system.Budget >> 20),
+                     textures_line().c_str());
         }
         shown_w = (int)(picture ? r.w : sw_w), shown_h = (int)(picture ? r.h : sw_h);
         retire_add(value, gpu, std::move(after));

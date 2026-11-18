@@ -115,6 +115,7 @@ void memory_collect_written() {
     if (n > 0) {
         const uint32_t g = ++gen_now;
         for (int64_t i = 0; i < n; i++) stamp_page(pages[i], g);
+        homes_collected(g - 1);   // (RX_D3D12_HOME_TRACE=size:<hex>)
     }
     if (pages) host->free_pages(pages);
     static double ms;
@@ -445,6 +446,16 @@ void pools_open_all() {
     if ((made || refused) && told++ < 16)
         logf("d3d12: page table: %d pools opened in place for it (%.1f MB), %d refused; %lld views of them in all", made,
              (double)bytes / 1048576.0, refused, (long long)page_views_used());
+}
+
+void pool_spans(std::vector<VaSpan>& out) {
+    std::shared_lock lk(opened_mu);
+    char b[96];
+    for (const auto& o : opened_all)
+        if (o->buf) {
+            snprintf(b, sizeof b, "pool %#llx-%#llx opened in place", (unsigned long long)o->lo, (unsigned long long)o->hi);
+            out.push_back({o->buf->GetGPUVirtualAddress(), o->buf->GetGPUVirtualAddress() + (o->hi - o->lo), b});
+        }
 }
 
 bool inplace_covers(uint64_t lo, uint64_t hi) {

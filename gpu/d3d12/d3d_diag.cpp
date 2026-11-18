@@ -23,6 +23,7 @@
 namespace d3d {
 
 int markers;
+uint64_t marks_key;
 bool pass_tracking;
 
 int debug_level() {   // RX_D3D12_DEBUG: 1 the debug layer, 2 with GPU-based validation (Windows' Graphics Tools)
@@ -31,6 +32,25 @@ int debug_level() {   // RX_D3D12_DEBUG: 1 the debug layer, 2 with GPU-based val
 }
 
 namespace {
+
+// (markers 2) each list's marks, in order, for its last few recordings (a list is recorded again while the GPU still runs what it
+// recorded before). A removed device's report names the draw or dispatch that did not finish from them: the recording whose marks
+// DRED's node holds as many SetMarker operations as, and the mark the operation followed (the B580's driver keeps no breadcrumb
+// contexts, and no page fault's address)
+std::mutex marks_mu;
+std::unordered_map<const void*, std::deque<std::vector<std::string>>> marks_of;   // (marks_mu) by the list, the newest last
+// (marks_mu) each list's name: under the debug layer, DRED's node holds the layer's own list, named "<ours> (debug layer
+// indirect)", and not the one marked
+std::unordered_map<const void*, std::string> list_names;
+
+/// The marks kept of the list DRED's node names (marks_mu held): by its pointer, else by its name
+const std::deque<std::vector<std::string>>* marks_for(const void* list, const std::string& name) {
+    if (const auto it = marks_of.find(list); it != marks_of.end()) return &it->second;
+    for (const auto& [l, ours] : list_names)
+        if (name == ours || name.rfind(ours + " (", 0) == 0)
+            if (const auto it = marks_of.find(l); it != marks_of.end()) return &it->second;
+    return nullptr;
+}
 
 /// The newest folder under %ProgramFiles%\<sub>: PIX's are named for their versions (2610.28), so the greatest name is the newest
 std::wstring newest_in_program_files(const wchar_t* sub) {
@@ -225,13 +245,20 @@ void info_queue_setup() {
     D3D12_MESSAGE_SEVERITY deny[] = {D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE};
     // (989: CheckFeatureSupport is superseded by CheckFeatureSupport1, which takes an Agility SDK version: this back end runs on
     // the OS's runtime, so the capabilities it reports are the ones it has. 820, 821: a clear to another value than the target's
-    // optimized clear value, which the game does at most clears: a hint about speed, over 1000 in the first two minutes)
+    // optimized clear value, which the game does at most clears: a hint about speed, over 1000 in the first two minutes. The
+    // warnings below say what they do is well defined, and took the most of the first 1000 messages logged in a run of the
+    // route, leaving none for what came before a removed device: 679, a pixel shader writing a target the pipeline has none
+    // for (the writes are dropped); 245, an input element read as another type than its format (the format decides); 1361, a
+    // comparison function on a sampler whose filter does not compare (it is not used); 1477, a depth format on a pipeline
+    // that neither tests nor writes depth. 1361 and 1477 are newer than llvm-mingw's header, so by their numbers)
     D3D12_MESSAGE_ID ids[] = {D3D12_MESSAGE_ID_DEPRECATED_API, D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
-                              D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE};
+                              D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+                              D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_RENDERTARGETVIEW_NOT_SET,
+                              D3D12_MESSAGE_ID_CREATEINPUTLAYOUT_TYPE_MISMATCH, (D3D12_MESSAGE_ID)1361, (D3D12_MESSAGE_ID)1477};
     D3D12_INFO_QUEUE_FILTER filter{};
     filter.DenyList.NumSeverities = 2;
     filter.DenyList.pSeverityList = deny;
-    filter.DenyList.NumIDs = 3;
+    filter.DenyList.NumIDs = (UINT)(sizeof ids / sizeof ids[0]);
     filter.DenyList.pIDList = ids;
     dev.info->PushStorageFilter(&filter);
     // (the callback logs a message when it is made, so that it lands beside the draw log's line of the draw that made it; without
@@ -273,13 +300,19 @@ void dred_settings() {
     // around them, the passes when RX_D3D12_MARKERS is on; the page faults: the allocations at and near the address)
     Ref<ID3D12DeviceRemovedExtendedDataSettings1> s1;
     Ref<ID3D12DeviceRemovedExtendedDataSettings> s;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(s1.put())))) {
+    const HRESULT h1 = D3D12GetDebugInterface(IID_PPV_ARGS(s1.put()));
+    if (SUCCEEDED(h1)) {
         s1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         s1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         s1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-    } else if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(s.put())))) {
+        logf("d3d12: DRED: breadcrumbs, their contexts and page faults forced on");
+    } else if (const HRESULT h = D3D12GetDebugInterface(IID_PPV_ARGS(s.put())); SUCCEEDED(h)) {
         s->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         s->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        logf("d3d12: DRED: breadcrumbs and page faults forced on; no contexts (settings 1: %#lx)", (unsigned long)h1);
+    } else {
+        logf("d3d12: DRED: no settings (%#lx, %#lx): a removed device says what the runtime keeps by itself", (unsigned long)h1,
+             (unsigned long)h);
     }
 }
 
@@ -328,6 +361,34 @@ void log_allocations(const char* what, const D3D12_DRED_ALLOCATION_NODE1* node) 
     if (node) logf("d3d12: device lost:   %s: more", what);
 }
 
+/// (a page fault's address) the back end's buffers at it, else the nearest on each side: DRED names the allocations at an
+/// address, none past a buffer's end, and on the B580's driver none at all there (the pools opened in place among them)
+void spans_around(uint64_t va) {
+    std::vector<VaSpan> s;
+    draw_spans(s);
+    pool_spans(s);
+    const VaSpan *below = nullptr, *above = nullptr;
+    int at = 0;
+    for (const VaSpan& x : s) {
+        if (x.lo <= va && va < x.hi) {
+            if (at++ < 4)
+                logf("d3d12: device lost:   in %s (GPU %#llx-%#llx) at +%#llx", x.what.c_str(), (unsigned long long)x.lo,
+                     (unsigned long long)x.hi, (unsigned long long)(va - x.lo));
+        } else if (x.hi <= va) {
+            if (!below || x.hi > below->hi) below = &x;
+        } else if (!above || x.lo < above->lo) {
+            above = &x;
+        }
+    }
+    if (!at && below)
+        logf("d3d12: device lost:   %#llx past the end of %s (GPU %#llx-%#llx)", (unsigned long long)(va - below->hi),
+             below->what.c_str(), (unsigned long long)below->lo, (unsigned long long)below->hi);
+    if (!at && above)
+        logf("d3d12: device lost:   %#llx before the start of %s (GPU %#llx-%#llx)", (unsigned long long)(above->lo - va),
+             above->what.c_str(), (unsigned long long)above->lo, (unsigned long long)above->hi);
+    logf("d3d12: device lost:   (of the back end's %zu buffers it knows: its rings and the pools opened in place)", s.size());
+}
+
 }  // namespace
 
 void dred_report() {
@@ -359,26 +420,68 @@ void dred_report() {
             if (c.BreadcrumbIndex <= done && (!context || c.BreadcrumbIndex >= context_at)) context = c.pContextString, context_at = c.BreadcrumbIndex;
         }
         if (context) logf("d3d12: device lost:   in \"%s\" (operation %u)", narrow(context).c_str(), context_at);
+        else logf("d3d12: device lost:   no context at or before it (%u kept in this list)", node->BreadcrumbContextsCount);
         std::string ops;
-        const UINT from = done > 4 ? done - 4 : 0, to = std::min(node->BreadcrumbCount, done + 4);
+        // (a list the GPU had started: 12 operations before it, and what was left of it to its end when that is near, the
+        // bounce's copies back to the pools among them; else 24)
+        const UINT left = node->BreadcrumbCount - std::min(done, node->BreadcrumbCount);
+        const UINT from = done > 12 ? done - 12 : 0;
+        const UINT to = !done ? std::min(node->BreadcrumbCount, 4u) : left <= 48 ? node->BreadcrumbCount : done + 24;
         for (UINT i = from; node->pCommandHistory && i < to; i++) {
             ops += i == done ? " [" : " ";
             ops += op_name(node->pCommandHistory[i]);
             ops += i == done ? "]" : "";
         }
-        logf("d3d12: device lost:   operations %u..%u:%s (the bracketed one did not finish)", from, to ? to - 1 : 0, ops.c_str());
+        log_long("d3d12: device lost:   operations " + std::to_string(from) + ".." + std::to_string(to ? to - 1 : 0) + ":" + ops +
+                 " (the bracketed one did not finish)");
+        if (markers >= 2 && node->pCommandHistory) {   // (the mark it followed: the SetMarkers before it, counted)
+            UINT seen = 0, all = 0;
+            for (UINT i = 0; i < node->BreadcrumbCount; i++)
+                if (node->pCommandHistory[i] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER) all++, seen += i < done;
+            std::lock_guard<std::mutex> g(marks_mu);
+            const auto* kept = marks_for(node->pCommandList, name_of(node->pCommandListDebugNameA, node->pCommandListDebugNameW));
+            const std::vector<std::string>* marks = nullptr;
+            std::string sizes;
+            if (kept)
+                for (auto r = kept->rbegin(); r != kept->rend(); ++r) {
+                    sizes += " " + std::to_string(r->size());
+                    if (!marks && r->size() == all) marks = &*r;
+                }
+            if (!marks) {
+                logf("d3d12: device lost:   no recording of its %u marks kept (the newest first:%s)", all, sizes.c_str());
+            } else if (!seen) {
+                logf("d3d12: device lost:   before its first mark (of %u)", all);
+            } else {   // (and the one before it; with RX_D3D12_MARKERS=3 each holds what its draw binds: long lines, in pieces)
+                if (seen >= 2) log_long("d3d12: device lost:   mark " + std::to_string(seen - 1) + ": " + (*marks)[seen - 2]);
+                log_long("d3d12: device lost:   after mark " + std::to_string(seen) + " of " + std::to_string(all) + ": " +
+                         (*marks)[seen - 1]);
+                // (and the marks after it, their first words: the GPU runs the draws after one together with it, and one of them
+                // may be the one that faulted)
+                for (UINT j = seen; j < all && j < seen + 12; j++) {
+                    const std::string& m = (*marks)[j];
+                    logf("d3d12: device lost:   then mark %u: %s", j + 1, m.substr(0, std::min<size_t>(m.find(';'), 160)).c_str());
+                }
+            }
+        }
     }
     if (head && !unfinished) logf("d3d12: device lost: every command list DRED kept had finished");
     D3D12_DRED_PAGE_FAULT_OUTPUT2 f2{};
     D3D12_DRED_PAGE_FAULT_OUTPUT1 f1{};
-    if (d2 && SUCCEEDED(d2->GetPageFaultAllocationOutput2(&f2)) && f2.PageFaultVA) {
-        logf("d3d12: device lost: a page fault at GPU address %#llx", (unsigned long long)f2.PageFaultVA);
+    const HRESULT h2 = d2 ? d2->GetPageFaultAllocationOutput2(&f2) : E_NOINTERFACE;
+    const HRESULT h1 = d1 ? d1->GetPageFaultAllocationOutput1(&f1) : E_NOINTERFACE;
+    if (SUCCEEDED(h2) && f2.PageFaultVA) {
+        logf("d3d12: device lost: a page fault at GPU address %#llx (flags %#x)", (unsigned long long)f2.PageFaultVA,
+             (unsigned)f2.PageFaultFlags);
         log_allocations("there", f2.pHeadExistingAllocationNode);
         log_allocations("freed there lately", f2.pHeadRecentFreedAllocationNode);
-    } else if (d1 && SUCCEEDED(d1->GetPageFaultAllocationOutput1(&f1)) && f1.PageFaultVA) {
+        spans_around(f2.PageFaultVA);
+    } else if (SUCCEEDED(h1) && f1.PageFaultVA) {
         logf("d3d12: device lost: a page fault at GPU address %#llx", (unsigned long long)f1.PageFaultVA);
         log_allocations("there", f1.pHeadExistingAllocationNode);
         log_allocations("freed there lately", f1.pHeadRecentFreedAllocationNode);
+        spans_around(f1.PageFaultVA);
+    } else {
+        logf("d3d12: device lost: DRED gives no page fault's address (%#lx, %#lx)", (unsigned long)h2, (unsigned long)h1);
     }
 }
 
@@ -654,10 +757,19 @@ void diag_device_made() {
     // (markers: RX_D3D12_MARKERS, else on at 1 when a capture tool is in the process: PIX's capturer, loaded here or by PIX's
     // launch, or RenderDoc)
     const bool tool = pix_dll || rdoc || GetModuleHandleW(L"WinPixGpuCapturer.dll") || GetModuleHandleW(L"renderdoc.dll");
-    markers = std::clamp(env_int("RX_D3D12_MARKERS", tool ? 1 : 0), 0, 2);
+    markers = std::clamp(env_int("RX_D3D12_MARKERS", tool ? 1 : 0), 0, 3);
+    // (3:<program key, hex>: what that program's draws bind, theirs alone. Every draw's text slowed the route's replay from ~30
+    // to ~15 fps, and the crash it was for did not come)
+    const char* key = getenv("RX_D3D12_MARKERS") ? strchr(getenv("RX_D3D12_MARKERS"), ':') : nullptr;
+    if (markers >= 3 && key) marks_key = strtoull(key + 1, nullptr, 16);
     timers_make();
     pass_tracking = markers > 0 || times_every > 0;
-    if (markers) logf("d3d12: the passes are marked as PIX events%s", markers >= 2 ? ", each draw and dispatch too" : "");
+    if (markers)
+        logf("d3d12: the passes are marked as PIX events%s%s", markers >= 3   ? ", each draw and dispatch too, and what each draw binds kept "
+                                                                                "for a removed device's report"
+                                                               : markers >= 2 ? ", each draw and dispatch too"
+                                                                              : "",
+             marks_key ? " (the draws of one program alone)" : "");
 }
 
 void diag_draws(const Attachment color[8], const Attachment& depth) {
@@ -704,15 +816,34 @@ void diag_aside_end() {
     now.kind = Pass::none, now.key = 0;
 }
 
-void diag_mark(const char* text) {
+void diag_mark(const char* text, const std::string* detail) {
     if (markers < 2) return;
     if (ID3D12GraphicsCommandList* l = cmd_open()) {
         const std::wstring w = widen(text);
         l->SetMarker(0, w.c_str(), (UINT)((w.size() + 1) * sizeof(wchar_t)));
+        // (the report's: the mark, its pass, and the detail)
+        std::string kept = text;
+        if (!now.text.empty()) kept += " (in pass \"" + now.text + "\")";
+        if (detail && !detail->empty()) kept += ";" + *detail;
+        std::lock_guard<std::mutex> g(marks_mu);
+        auto& recordings = marks_of[l];
+        if (recordings.empty()) recordings.emplace_back();
+        recordings.back().push_back(std::move(kept));
     }
 }
 
+void diag_list_named(ID3D12GraphicsCommandList* l, const char* name) {
+    std::lock_guard<std::mutex> g(marks_mu);
+    list_names[l] = name;
+}
+
 void diag_list_opened(ID3D12GraphicsCommandList* l) {
+    if (markers >= 2) {
+        std::lock_guard<std::mutex> g(marks_mu);
+        auto& recordings = marks_of[l];
+        recordings.emplace_back();
+        while (recordings.size() > 16) recordings.pop_front();
+    }
     if (!pass_tracking) return;
     open_list = ListTimes{};
     open_list.frame = frame_now;

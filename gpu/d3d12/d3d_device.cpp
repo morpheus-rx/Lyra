@@ -151,6 +151,7 @@ ID3D12GraphicsCommandList* cmd() {
         n->list->Close();
         name_object(n->alloc.get(), "replay list %zu's allocator", slots.size());
         name_object(n->list.get(), "replay list %zu", slots.size());
+        diag_list_named(n->list.get(), ("replay list " + std::to_string(slots.size())).c_str());
         s = n.get();
         slots.push_back(std::move(n));
     }

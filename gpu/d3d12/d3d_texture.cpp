@@ -21,6 +21,7 @@
 #include "common/common_types.h"
 #include "video_core/textures/astc.h"
 #include "video_core/textures/decoders.h"
+#include "../vk/texture_budget.h"
 
 #include <algorithm>
 #include <atomic>
@@ -698,6 +699,48 @@ Attachment target_view(Target* t, const nvn_view* v) {
     return a;
 }
 
+D3D12_CPU_DESCRIPTOR_HANDLE depth_view_read_only(const Attachment& a) {
+    Target* t = a.t;
+    if (!t || !t->depth || !t->res || !a.view.ptr) return {};
+    for (const auto& [w, h] : t->read_only)
+        if (w == a.view.ptr) return h;
+    // (the view it twins: the target's own, its whole first level; else one of target_view's, its key the view's shape)
+    const bool volume = t->d.target == NVN_TEXTURE_TARGET_3D;
+    DXGI_FORMAT f = t->format;
+    uint32_t level = 0, first = 0, count = volume ? std::max(1u, target_slices(t->d)) : target_slices(t->d);
+    if (a.view.ptr != t->view.ptr) {
+        const auto it = std::find_if(t->views.begin(), t->views.end(), [&](const auto& v) { return v.second.ptr == a.view.ptr; });
+        if (it == t->views.end()) return {};
+        f = (DXGI_FORMAT)(it->first & 0xFFFF), first = (uint32_t)(it->first >> 16 & 0xFFFF);
+        count = (uint32_t)(it->first >> 32 & 0xFFFF), level = (uint32_t)(it->first >> 48 & 0xFFFF);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE h{};
+    if (!dsv_heap.alloc(&h)) {
+        static int logged;
+        if (logged++ < 4) logf("d3d12: no room for a read-only depth view: the depth target is bound as it is");
+        return {};
+    }
+    const bool array = array_target(t->d.target), ms = std::max(t->d.samples, 1) > 1;
+    D3D12_DEPTH_STENCIL_VIEW_DESC dv{};
+    dv.Format = f;
+    dv.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | (t->stencil ? D3D12_DSV_FLAG_READ_ONLY_STENCIL : D3D12_DSV_FLAG_NONE);
+    if (ms && array)
+        dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY, dv.Texture2DMSArray.FirstArraySlice = first,
+        dv.Texture2DMSArray.ArraySize = count;
+    else if (ms) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+    else if (array)
+        dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.MipSlice = level,
+        dv.Texture2DArray.FirstArraySlice = first, dv.Texture2DArray.ArraySize = count;
+    else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D, dv.Texture2D.MipSlice = level;
+    dev.dev->CreateDepthStencilView(t->res.get(), &dv, h);
+    t->read_only.emplace_back(a.view.ptr, h);
+    return h;
+}
+
+Target* draw_depth = nullptr;
+uint32_t draw_depth_level = 0;
+bool draw_depth_sampled = false;
+
 // ---------------------------------------------------------------- sampled textures
 
 namespace {
@@ -732,8 +775,17 @@ struct Tex {
     uint32_t vmap_seen = 0;            // (the mappings' generation that was last checked)
     uint64_t gpu_wrote = 0;            // (when the GPU last copied into it, as use_count counts: newer than a target's use, it is current)
     bool uploaded = false;
+    uint64_t bytes = 0;        // (its VRAM)
+    uint64_t used_frame = 0;   // (the presents counted when a draw, a copy or an upload last took it: textures_frame's age)
 };
 std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
+uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
+uint64_t tex_now = 0;     // (replay_mu) the presents counted: a texture's age
+std::unordered_set<uint64_t> tex_gone;   // (replay_mu) the keys' hashes of textures the budget let go: those made again are counted
+int64_t st_evicted = 0, st_evicted_bytes = 0, st_remade = 0;
+
+/// A texture a draw, a copy or an upload takes, in the frame that ends at the next present
+void tex_used(Tex* x) { x->used_frame = tex_now; }
 std::atomic<int64_t> st_textures{0}, st_uploads{0}, st_upload_bytes{0}, st_refused{0};   // (api_stats reads them)
 int unaligned_blocks = -1;   // (D3D12_OPTIONS8: a block-compressed texture's size other than whole blocks)
 
@@ -942,6 +994,17 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     }
     name_object(x->res.get(), "texture %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, w, h, rd.DepthOrArraySize,
                 (unsigned)t->d.format);
+    {
+#if defined(_MSC_VER) || !defined(_WIN32)
+        const D3D12_RESOURCE_ALLOCATION_INFO ai = dev.dev->GetResourceAllocationInfo(0, 1, &rd);
+#else
+        D3D12_RESOURCE_ALLOCATION_INFO ai{};   // (MinGW's headers return the struct through a pointer, as desc_of's GetDesc)
+        dev.dev->GetResourceAllocationInfo(&ai, 0, 1, &rd);
+#endif
+        x->bytes = ai.SizeInBytes == ~0ull ? 0 : ai.SizeInBytes;
+    }
+    tex_bytes += x->bytes;
+    if (tex_gone.count(KeyHash{}(key_of(t, f.res)))) st_remade++;
     x->levels = levels;
     x->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : layers;
     st_textures++;
@@ -1129,7 +1192,10 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         target_refresh(rt, t, tf);
         uint32_t level0, nlevels;   // (only the levels it samples: another may be drawn into meanwhile, the next of a chain)
         view_levels(rt->levels, v, &level0, &nlevels);
-        target_level_state(rt, level0, nlevels, kSampled);
+        // (the level the draw tests depth against: bound read-only for it, bind_targets, in DEPTH_READ as well)
+        const bool own_depth = rt == draw_depth && level0 <= draw_depth_level && draw_depth_level < level0 + nlevels;
+        if (own_depth) draw_depth_sampled = true;
+        target_level_state(rt, level0, nlevels, own_depth ? kDepthSampled : kSampled);
         if (make_srv(rt->res.get(), vf.view, map, v, dim, at)) return true;
         refused("a render target there", t, dim);
         return false;
@@ -1150,7 +1216,9 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
     }
     auto& slot = sampled[key];
     Tex* x = slot ? slot.get() : tex_make(t, tf, slot);
-    if (!x || !x->res || !tex_refresh(x)) return false;
+    if (!x || !x->res) return false;
+    tex_used(x);
+    if (!tex_refresh(x)) return false;
     transition(x->res.get(), x->state, kSampled);
     if (make_srv(x->res.get(), vf.view, map, v, dim, at)) return true;
     refused("its shape", t, dim);
@@ -1350,6 +1418,7 @@ bool held_for(const nvn_tex* t, bool all, Held& h) {
         auto& slot = sampled[key_of(t, h.f.res)];
         Tex* x = slot ? slot.get() : tex_make(t, h.f, slot);
         if (!x || !x->res) return false;
+        tex_used(x);
         if (all && !x->uploaded) {
             x->uploaded = true;
             x->upload_gen = x->checked_gen = memory_generation();
@@ -1480,6 +1549,85 @@ void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int6
     if (refused_n) *refused_n = st_refused;
     if (copies) *copies = st_copies;
     if (copies_skipped) *copies_skipped = st_copies_skipped;
+}
+
+// doc: docs/d3d12.md#81-texture-budget
+/// (replay_mu, after each present) The sampled textures held to a budget of VRAM, as the Vulkan back end holds its texture cache
+/// (gpu/vk/texture_budget.h, the same rule by the card): past it, or past 90% of what the driver allows the process, those unused
+/// longest go, 4 s unused at least (1 s past 95%), and only once the GPU ran the frame that last took them. Only textures of the
+/// game's memory go: one the GPU copied into is kept (its texels are nowhere else), and a texture taken again is uploaded again.
+/// Unbounded, Zora's River took 17 GB of a 12 GB card's VRAM (10.8 GB allowed): the driver paged, ~12 fps, and the device was
+/// lost in a draw. RX_D3D12_TEXTURE_BUDGET_MB=<n>: that budget (0: none)
+void textures_frame(int64_t present) {
+    tex_now = (uint64_t)std::max<int64_t>(present, 0);
+    // (the timeline's value at each of the last 64 presents: what a texture last taken in the frame before one needs the GPU past)
+    static uint64_t signaled_at[64];
+    static uint64_t recorded = 0;
+    for (uint64_t p = std::max<uint64_t>(recorded + 1, tex_now > 63 ? tex_now - 63 : 0); p <= tex_now; p++)
+        signaled_at[p % 64] = dev.signaled;
+    recorded = tex_now;
+    static Ref<IDXGIAdapter3> a3;
+    static uint64_t budget = 0;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        uint64_t vram = 0, allowed = 0, ram = 0;
+        DXGI_ADAPTER_DESC1 ad{};
+        if (dev.adapter && SUCCEEDED(dev.adapter->GetDesc1(&ad))) vram = ad.DedicatedVideoMemory;
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        if (dev.adapter && SUCCEEDED(dev.adapter->QueryInterface(IID_PPV_ARGS(a3.put()))) &&
+            SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
+            allowed = local.Budget;
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof ms;
+        if (GlobalMemoryStatusEx(&ms)) ram = ms.ullTotalPhys;
+        const char* e = getenv("RX_D3D12_TEXTURE_BUDGET_MB");
+        budget = e && *e ? (uint64_t)std::max(0, atoi(e)) << 20 : mkwvk::texture_rule::dedicated_bytes(allowed, vram, ram);
+        if (budget)
+            logf("d3d12: textures: a budget of %llu MB of VRAM (the card's %llu MB, %llu MB allowed): past it, those unused longest go",
+                 (unsigned long long)(budget >> 20), (unsigned long long)(vram >> 20), (unsigned long long)(allowed >> 20));
+        else
+            logf("d3d12: textures: no budget (RX_D3D12_TEXTURE_BUDGET_MB=0): none goes");
+    }
+    if (!budget || tex_now % 10) return;
+    uint64_t over = tex_bytes > budget ? tex_bytes - budget / 16 * 15 : 0;
+    bool pressed = false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    if (a3 && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) && local.Budget &&
+        local.CurrentUsage > local.Budget / 10 * 9) {
+        pressed = local.CurrentUsage > local.Budget / 20 * 19;
+        over = std::max(over, local.CurrentUsage - local.Budget / 100 * 85);
+    }
+    if (!over) return;
+    const uint64_t done = dev.fence->GetCompletedValue(), min_age = pressed ? 30 : 120;
+    static std::vector<std::pair<uint64_t, const Key*>> old;
+    old.clear();
+    for (const auto& [k, x] : sampled)
+        if (x && x->res && !x->gpu_wrote && x->used_frame + min_age <= tex_now && done >= signaled_at[(x->used_frame + 1) % 64])
+            old.push_back({x->used_frame, &k});
+    std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::vector<Key> gone;
+    uint64_t freed = 0;
+    for (const auto& [frame, k] : old) {
+        if (freed >= over) break;
+        freed += sampled.find(*k)->second->bytes;
+        gone.push_back(*k);
+    }
+    for (const Key& k : gone) {
+        const auto it = sampled.find(k);
+        tex_bytes -= std::min(tex_bytes, it->second->bytes);
+        if (tex_gone.size() > 200000) tex_gone.clear();
+        tex_gone.insert(KeyHash{}(k));
+        sampled.erase(it);
+    }
+    st_evicted += (int64_t)gone.size(), st_evicted_bytes += (int64_t)freed;
+}
+
+std::string textures_line() {
+    char b[200];
+    snprintf(b, sizeof b, "textures: %zu held, %llu MB; %lld let go (%lld MB), %lld of them made again", sampled.size(),
+             (unsigned long long)(tex_bytes >> 20), (long long)st_evicted, (long long)(st_evicted_bytes >> 20), (long long)st_remade);
+    return b;
 }
 
 // ---------------------------------------------------------------- the CPU's texel copies

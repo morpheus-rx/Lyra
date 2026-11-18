@@ -414,6 +414,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
             if (draw_log_on())
                 logf("d3d12: buffer copy %#llx -> %#llx, %#llx bytes", (unsigned long long)c->src, (unsigned long long)c->dst,
                      (unsigned long long)c->size);
+            homes_stream_write(c->dst, c->size, "a buffer copy (on the CPU, once the GPU passed the work before it)");
             p.retire->ops.push_back({Deferred::copy, 0, c->dst, c->size, nullptr, c->src});
         }
         break;
@@ -423,6 +424,7 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
             if (draw_log_on())
                 logf("d3d12: uniform update %#llx, %#llx bytes", (unsigned long long)u->dst, (unsigned long long)u->size);
             if (const uint64_t n = std::min<uint64_t>(u->size, room)) {
+                homes_stream_write(u->dst, n, "a uniform update");
                 p.retire->ops.push_back({Deferred::write, 0, u->dst, n, reinterpret_cast<const uint8_t*>(u + 1), 0});
                 ub_update(p.value, u->dst, n, u + 1);   // (the draws after it read it, before the GPU's timeline wrote it)
             }
@@ -432,6 +434,8 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         if (const auto* c = payload<nvn_p_clear_buf>(h); c && c->size) {
             if (draw_log_on())
                 logf("d3d12: buffer clear %#llx, %#llx bytes to %#x", (unsigned long long)c->dst, (unsigned long long)c->size, c->value);
+            homes_stream_write(c->dst, c->size, c->size <= 256 ? "a buffer clear (on the CPU, now and once the GPU passed the work before it)"
+                                                               : "a buffer clear (on the CPU, once the GPU passed the work before it)");
             if (c->size <= 256) fill_memory(c->dst, c->size, c->value);   // (as the Vulkan back end: small ones in stream order too)
             p.retire->ops.push_back({Deferred::fill, c->value, c->dst, c->size, nullptr, 0});
         }
@@ -610,6 +614,7 @@ bool replay(Queue& q, Pending& p, bool force) {
                 const auto* w = payload<nvn_p_wait_event>(h);
                 if (w && !wait_holds(*w)) {
                     if (!force) {
+                        if (!q.parked) homes_note("a queue stops at a wait for an event");   // (RX_D3D12_HOME_TRACE=size:<hex>)
                         p.off = off;
                         return false;
                     }
@@ -621,6 +626,11 @@ bool replay(Queue& q, Pending& p, bool force) {
                                                       : "stopped too long");
                 }
                 force = false;
+                // The queue stopped here goes on: what the CPU wrote while it was stopped (the data the event's signal says
+                // is written) is collected before the work after the wait is recorded, as a submit's is: the bounce's homes
+                // and the textures take what was written since (tests/test_d3d12_resume_collects.py)
+                if (q.parked) homes_note("a stopped queue goes on");
+                if (q.parked) memory_collect_written();
             } else {
                 op(q, p, h);
                 send_if_long();

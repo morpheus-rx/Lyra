@@ -130,12 +130,21 @@ int debug_level();                      // RX_D3D12_DEBUG: 0 off, 1 the debug la
 void diag_before_device();              // (device_create) the capture tools, the debug layer and DRED's settings, before the device
 void diag_device_made();                // (device_create) the info queue, the markers' and timers' switches, the queue's names
 void dred_report();                     // (device_ok) a removed device: what DRED kept of the GPU's last work
+/// (dred_report: a page fault's address) a buffer of the back end's by its GPU addresses [lo, hi), and what it is
+struct VaSpan {
+    uint64_t lo, hi;
+    std::string what;
+};
+void draw_spans(std::vector<VaSpan>& out);   // (d3d_draw.cpp) its rings and buffers
+void pool_spans(std::vector<VaSpan>& out);   // (d3d_memory.cpp) the pools opened in place, the replaced ones too
 void debug_messages();                  // (RX_D3D12_DEBUG without the info queue's callback) the stored messages into the log
 void name_object(ID3D12Object* o, const char* fmt, ...) __attribute__((format(printf, 2, 3)));   // its debug name, UTF-8
 /// The replay's passes (gpu/vk's render passes, as near as D3D12 has them): draws to one set of targets, then dispatches, copies,
 /// the present's copy. Each is a PIX event when markers are on, and timed with RX_D3D12_GPU_TIMES
 enum class Pass : uint8_t { none, draws, dispatches, copies, present };
-extern int markers;                     // RX_D3D12_MARKERS: 0 none, 1 the passes, 2 each draw and dispatch as well
+extern int markers;                     // RX_D3D12_MARKERS: 0 none, 1 the passes, 2 each draw and dispatch as well, 3 with what
+                                        // each draw binds (the draw log's text, kept for a removed device's report)
+extern uint64_t marks_key;              // RX_D3D12_MARKERS=3:<program key>: what that program's draws alone bind (0: every draw's)
 extern bool pass_tracking;              // markers or GPU times are on: the replay says where its passes begin
 struct Attachment;
 void diag_draws(const Attachment color[8], const Attachment& depth);   // (replay_mu) draws or clears to these targets follow
@@ -146,8 +155,10 @@ void diag_dispatch(const char* what, uint64_t key);
 /// until diag_aside_end begins the interrupted pass again
 void diag_aside(const char* what);
 void diag_aside_end();
-void diag_mark(const char* text);       // (replay_mu, markers 2) a marker on the open list
+/// (replay_mu, markers 2) a marker on the open list; detail: more of it for the report alone (markers 3), not in the marker
+void diag_mark(const char* text, const std::string* detail = nullptr);
 void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list
+void diag_list_named(ID3D12GraphicsCommandList* l, const char* name);   // (cmd) a list made, and its name (its marks' key in a report)
 void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`
 /// (replay_mu, after each present) the frame ended: the GPU times read and reported, the draw log's frame's captures begun or ended
 void diag_present(int64_t number, int64_t logged);
@@ -182,6 +193,7 @@ struct Target {
     uint32_t upload_gen = 0;              // (the memory generation the CPU's writes were last taken at)
     int64_t first_present = -1;           // (the presents counted when a draw or the game's clear first wrote it; -1: none yet)
     std::vector<std::pair<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE>> views;   // (target_view's others, by format and layers)
+    std::vector<std::pair<SIZE_T, D3D12_CPU_DESCRIPTOR_HANDLE>> read_only;  // (a depth target's read-only DSVs, by the view each twins)
 };
 DXGI_FORMAT dxgi_format(int nvn_format, bool* depth, bool* stencil);
 Target* target_for(const nvn_tex* t);   // the render target for a texture, made (cleared to 0) on first use; null: none
@@ -198,6 +210,17 @@ struct Attachment {
 /// The view of a render target for an NVN view of it: another format of its family (an sRGB view of a UNORM target encodes what
 /// is drawn), some of its layers, or another level; its own, the whole first level, for none. Each other view is made once
 Attachment target_view(Target* t, const nvn_view* v);
+/// The read-only twin of a depth attachment's view (made once; null: none), for a draw that samples its depth target: D3D12
+/// samples a depth target and tests against it at once only through a read-only view, the target in DEPTH_READ and a shader
+/// resource state (kDepthSampled), not bound writable in DEPTH_WRITE as it is sampled (docs/d3d12.md section 8.2)
+D3D12_CPU_DESCRIPTOR_HANDLE depth_view_read_only(const Attachment& a);
+constexpr D3D12_RESOURCE_STATES kDepthSampled = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+/// (replay_mu) the depth target of the draw whose tables are being taken and the level it tests against (null: none, or not
+/// bound read-only), and whether texture_srv bound that level as well (and left it in kDepthSampled)
+extern Target* draw_depth;
+extern uint32_t draw_depth_level;
+extern bool draw_depth_sampled;
 void target_state(Target* t, D3D12_RESOURCE_STATES to);   // transition barriers on the open list: all its levels
 /// The same for `count` of its levels from `first` (all their layers): the others keep theirs
 void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to);
@@ -228,6 +251,9 @@ struct ImageUse {
 bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_CPU_DESCRIPTOR_HANDLE at);
 void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int64_t* refused, int64_t* copies,
                    int64_t* copies_skipped);
+/// (replay_mu, after each present, its list sent) the sampled textures held to their budget of VRAM: those unused longest go
+void textures_frame(int64_t present);
+std::string textures_line();   // (replay_mu) the sampled textures held, their VRAM, those let go and made again
 // The op stream's texture copies (gpu/vk/vk_xfer.cpp), on the GPU, between the render targets and textures of their own that hold
 // the textures' texels; what the GPU wrote is a texture's content from then on (its storage's later CPU writes upload over it)
 /// (replay_mu) A buffer's rows into a texture's level, layers and region (stride: the game's copy stride; 0, the region's rows)
@@ -338,6 +364,7 @@ void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data);
 /// (replay_mu) The pages the CPU wrote since the last collection (the host's soft write watch) stamped with a new generation: each
 /// submit, before its replay
 void memory_collect_written();
+void homes_collected(uint32_t before);   // (d3d_draw.cpp, RX_D3D12_HOME_TRACE=size:<hex>) its writes in the homes traced
 uint32_t memory_generation();   // (replay_mu) the newest collection's generation
 /// (replay_mu) Whether the CPU wrote a page of [guest, guest + size) in a collection after generation gen
 bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen);

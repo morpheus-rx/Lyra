@@ -7,6 +7,10 @@
 //   dxprobe bypass <compute.dxil> [--adapter Arc]
 //       one compute shader (RWByteAddressBuffer u0, 64 threads) made into pipelines with its container hash as it is,
 //       zeroed, and set to the bypass values; a pipeline that is made runs once and its stores are checked
+//   dxprobe freed [--adapter Arc]
+//       pages of a heap opened in place given up as the host gives up a freed region's (DiscardVirtualMemory, MEM_RESET,
+//       decommitted and committed again, zeroed): what the GPU reads there once the CPU writes the pages again, and what the
+//       CPU reads once the GPU writes them
 //   dxprobe runtime: the OS runtime's file version
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -283,6 +287,86 @@ static int cmd_heap(int argc, char** argv) {
     return 0;
 }
 
+// ---------------------------------------------------------------- freed
+// (host/hos_mem.c discard_pages: a region the game gives back. The heap locks the pages it was opened over: given up under it,
+// a page may come back to the CPU as a new one while the GPU keeps the old)
+static int cmd_freed(int argc, char** argv) {
+    Gpu g;
+    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"))) return 3;
+    Com<ID3D12Device13> d13;
+    if (FAILED(g.dev->QueryInterface(__uuidof(ID3D12Device13), d13.put_void()))) {
+        printf("no ID3D12Device13: OpenExistingHeapFromAddress1 is not in this runtime\n");
+        return 4;
+    }
+    typedef DWORD(WINAPI * DiscardFn)(PVOID, SIZE_T);
+    const DiscardFn discard = (DiscardFn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "DiscardVirtualMemory");
+    const UINT64 bytes = 1 << 20, words = bytes / 4;
+    uint8_t* base = (uint8_t*)VirtualAlloc(nullptr, 64ull << 20, MEM_RESERVE, PAGE_NOACCESS);
+    Com<ID3D12Resource> upload, readback;
+    if (!base || !buffer(g, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ, upload) ||
+        !buffer(g, D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST, readback)) {
+        printf("no reserve, upload or readback buffer\n");
+        return 2;
+    }
+    const char* const ways[] = {"kept (nothing done)", "DiscardVirtualMemory", "MEM_RESET", "decommitted, committed again",
+                                "zeroed in place"};
+    constexpr uint32_t kA = 0xA0000000u, kB = 0xB0000000u, kC = 0xC0000000u;
+    for (int way = 0; way < 5; way++) {
+        uint8_t* at = base + (UINT64)way * (4ull << 20);
+        if (!VirtualAlloc(at, bytes, MEM_COMMIT, PAGE_READWRITE)) return 2;
+        uint32_t* w = (uint32_t*)at;
+        for (uint64_t i = 0; i < words; i++) w[i] = word_at(i, kA);
+        Com<ID3D12Heap> heap;
+        Com<ID3D12Resource> host;
+        HRESULT why = 0;
+        if (FAILED(d13->OpenExistingHeapFromAddress1(at, (SIZE_T)bytes, __uuidof(ID3D12Heap), heap.put_void())) ||
+            !placed(g, heap.p, bytes, host, &why)) {
+            printf("%s: the heap did not open\n", ways[way]);
+            continue;
+        }
+        // (the GPU reads it once before the free: its pages mapped and in use)
+        auto* l = begin(g);
+        l->CopyBufferRegion(readback.p, 0, host.p, 0, bytes);
+        if (!run(g)) return 6;
+        // the free
+        bool done = true;
+        if (way == 1) done = discard && discard(at, (SIZE_T)bytes) == ERROR_SUCCESS;
+        if (way == 2) done = VirtualAlloc(at, (SIZE_T)bytes, MEM_RESET, PAGE_READWRITE) != nullptr;
+        if (way == 3)
+            done = VirtualFree(at, (SIZE_T)bytes, MEM_DECOMMIT) && VirtualAlloc(at, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE);
+        if (way == 4) memset(at, 0, bytes);
+        uint64_t zero_after = 0;
+        for (uint64_t i = 0; i < words; i++) zero_after += w[i] == 0;
+        // the CPU writes the pages again; the GPU reads them
+        for (uint64_t i = 0; i < words; i++) w[i] = word_at(i, kB);
+        l = begin(g);
+        l->CopyBufferRegion(readback.p, 0, host.p, 0, bytes);
+        if (!run(g)) return 6;
+        uint32_t* r = nullptr;
+        D3D12_RANGE all{0, (SIZE_T)bytes};
+        readback->Map(0, &all, (void**)&r);
+        uint64_t got_b = 0, got_a = 0, got_0 = 0;
+        for (uint64_t i = 0; i < words; i++)
+            got_b += r[i] == word_at(i, kB), got_a += r[i] == word_at(i, kA), got_0 += r[i] == 0;
+        readback->Unmap(0, nullptr);
+        // the GPU writes them; the CPU reads them
+        uint32_t* u = nullptr;
+        upload->Map(0, nullptr, (void**)&u);
+        for (uint64_t i = 0; i < words; i++) u[i] = word_at(i, kC);
+        upload->Unmap(0, &all);
+        l = begin(g);
+        l->CopyBufferRegion(host.p, 0, upload.p, 0, bytes);
+        if (!run(g)) return 6;
+        uint64_t cpu_c = 0, cpu_b = 0;
+        for (uint64_t i = 0; i < words; i++) cpu_c += w[i] == word_at(i, kC), cpu_b += w[i] == word_at(i, kB);
+        printf("%-30s %s; the CPU read %3.0f%% zero after it. The GPU read the CPU's new words in %3.0f%% (the old in %3.0f%%, "
+               "zero in %3.0f%%); the CPU read the GPU's in %3.0f%% (its own in %3.0f%%)\n",
+               ways[way], done ? "done" : "FAILED", 100.0 * zero_after / words, 100.0 * got_b / words, 100.0 * got_a / words,
+               100.0 * got_0 / words, 100.0 * cpu_c / words, 100.0 * cpu_b / words);
+    }
+    return 0;
+}
+
 // ---------------------------------------------------------------- bypass
 static bool read_file(const char* p, std::vector<uint8_t>& out) {
     FILE* f = fopen(p, "rb");
@@ -377,7 +461,8 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && !strcmp(argv[1], "heap")) return cmd_heap(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "bypass")) return cmd_bypass(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "freed")) return cmd_freed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "runtime")) return cmd_runtime();
-    printf("usage: dxprobe heap [--mb N] | bypass <compute.dxil> | runtime\n");
+    printf("usage: dxprobe heap [--mb N] | freed | bypass <compute.dxil> | runtime\n");
     return 1;
 }
