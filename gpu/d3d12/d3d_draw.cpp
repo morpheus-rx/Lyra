@@ -599,8 +599,9 @@ struct SamplerTables {
 /// (rings_line) The samplers made and their border colours: each distinct one, and those of samplers that sample the border (an
 /// address mode of BORDER), as the game gives them
 struct BorderSeen {
-    uint64_t made = 0;
+    uint64_t made = 0, tables = 0;   // (samplers made, in that many tables)
     std::unordered_set<uint64_t> all, sampled;
+    std::unordered_set<uint64_t> distinct;   // (each sampler made, by its contents)
 } borders;
 
 bool samples_border(const D3D12_SAMPLER_DESC& d) {
@@ -657,8 +658,9 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
     }
     const uint64_t h = hash_bytes(d, sizeof *d * n, n);
     if (const auto it = samplers.at.find(h); it != samplers.at.end()) return it->second;
-    borders.made += n;
+    borders.made += n, borders.tables++;
     for (uint32_t k = 0; k < n; k++) {
+        if (borders.distinct.size() < 1000000) borders.distinct.insert(hash_bytes(&d[k], sizeof d[k]));
         const uint64_t c = hash_bytes(game[k].BorderColor, sizeof game[k].BorderColor);
         if (borders.all.size() < 1000000) borders.all.insert(c);
         if (samples_border(game[k]) && borders.sampled.size() < 1000000) borders.sampled.insert(c);
@@ -3167,8 +3169,9 @@ std::string rings_line() {
                  (long long)st_mesh_fallback.exchange(0));
         s += b;
     }
-    snprintf(b, sizeof b, "; samplers made %llu, border colours %zu (%zu of samplers that sample the border)",
-             (unsigned long long)borders.made, borders.all.size(), borders.sampled.size());
+    snprintf(b, sizeof b, "; samplers made %llu in %llu tables (%zu distinct), border colours %zu (%zu of samplers that sample the "
+             "border)", (unsigned long long)borders.made, (unsigned long long)borders.tables, borders.distinct.size(),
+             borders.all.size(), borders.sampled.size());
     s += b;
     samplers.wait_ns = 0;
     if (copy_census_on()) logf("d3d12: the last window's copies (census):%s", copy_census_line().c_str());

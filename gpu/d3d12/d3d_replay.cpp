@@ -399,7 +399,7 @@ void work_report() {
                  (long long)o[kOpDraw], (long long)o[kOpIndexed], (long long)o[kOpIndirect], (long long)o[kOpMesh],
                  (long long)o[kOpDispatch], (long long)o[kOpDispatchIndirect], (long long)o[kOpMaskedClear],
                  (long long)o[kOpLeftOut]);
-        logf("%s%s", line, rings.c_str());
+        log_long(line + rings);   // (in pieces: the host cuts a line at 1 KB, and in a town the rings' part was cut off)
     }
     work = WorkWindow{};
     work.start = now;
