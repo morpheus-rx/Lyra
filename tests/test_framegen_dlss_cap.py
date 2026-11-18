@@ -130,7 +130,8 @@ def check_sources(framegen, main_cpp, dlss, menu, replay):
     assert "top = framegen_capped(8, most)" in step and "framegen_capped(now, most) + dir" in step and \
         ".step_fn = MENU_HOOK(framegen_step)" in menu, "Frame generation's arrows step from the value shown, up to DLSS FG's top"
     bridge = block(menu, "int menu_setting_set(", where="gpu/vk/vk_menu.cpp")
-    assert "r.value == &opts.framegen ? 0 :" in bridge, "menu_setting_set: Frame generation's value as asked, not an arrow's step"
+    assert "const bool absolute = r.value == &opts.framegen || r.value == &opts.fps_cap;" in bridge and \
+        "set_row(r, want, absolute ? 0 :" in bridge, "menu_setting_set: Frame generation's value as asked, not an arrow's step"
 
 
 def main():
