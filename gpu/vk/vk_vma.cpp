@@ -611,10 +611,37 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO;
     ai.priority = memory_tiers().rest;
-    ai.alignment = min_align;   // (0: VMA's choice; #1477 CS-1: the fallback records demand 16, see vk_draw.cpp)
     if (host_visible) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     // (a buffer with VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT gets VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT from VMA:
     // vma_init sets VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT)
+    if (min_align) {
+        // (#1477 CS-1: an address that must be a multiple of min_align — the fallback records, whose packed4 vectors promise
+        // Aligned 16 from the base up). VMA takes the request on a pool, not on one allocation (VmaAllocationCreateInfo has
+        // no alignment member; VmaPoolCreateInfo::minAllocationAlignment is the documented answer, and a pool's blocks need
+        // the device-address flag passed down, which plain allocations get from vma_init's flag). One pool for the one
+        // alignment ever asked for; no pool, the plain path, and vk_draw.cpp's address check rejects what comes back crooked
+        static VmaPool aligned_pool = VK_NULL_HANDLE;
+        static VkMemoryAllocateFlagsInfo addr_flags{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};   // (lives as long as the pool: pMemoryAllocateNext is kept)
+        if (!aligned_pool) {
+            addr_flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            VmaAllocationCreateInfo find{};
+            find.usage = VMA_MEMORY_USAGE_AUTO;
+            uint32_t type = 0;
+            if (vmaFindMemoryTypeIndexForBufferInfo(vma, &bi, &find, &type) == VK_SUCCESS) {
+                VmaPoolCreateInfo pi{};
+                pi.memoryTypeIndex = type;
+                pi.minAllocationAlignment = min_align;   // (a power of two; VMA's own alignment for every block's allocations)
+                pi.pMemoryAllocateNext = &addr_flags;
+                if (vmaCreatePool(vma, &pi, &aligned_pool) != VK_SUCCESS) aligned_pool = VK_NULL_HANDLE;
+            }
+            logf("vk: buffers aligned to %llu come from blocks of their own%s", (unsigned long long)min_align,
+                 aligned_pool ? "" : ": no pool, the address check alone");
+        }
+        if (aligned_pool) {
+            ai.pool = aligned_pool;
+            ai.usage = VMA_MEMORY_USAGE_UNKNOWN;   // (the pool's memory type decides; blocks carry the pool's priority)
+        }
+    }
     if (dedicated) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
     VmaAllocationInfo info{};
     // (longshot, #1879) a host-visible buffer first where its heap's budget has room: asked to stay within the budgets, VMA takes

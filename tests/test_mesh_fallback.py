@@ -104,6 +104,15 @@ def main():
     if "spv::MemoryAccessMask::Aligned, 4U" not in block(mesh, "Id LoadWord(") or \
             "spv::MemoryAccessMask::Aligned, 4U" not in block(mesh, "void StoreWord("):
         raise SystemExit("the fallback's PhysicalStorageBuffer accesses do not say their alignment")
+    # (#1477 CS-1: packed4's four-word record vectors say 16, not 4: the emitter's word arithmetic lands every vector access
+    # at (records base + 16k) and fallback_buffers_of demands and checks 16 on the base itself, so the declaration's other
+    # half is pinned here too. The word helpers keep their 4: the packed4 tail lines' addresses are not multiples of 16)
+    if "spv::MemoryAccessMask::Aligned, 16U" not in block(mesh, "Id LoadVec(") or \
+            "spv::MemoryAccessMask::Aligned, 16U" not in block(mesh, "void StoreVec("):
+        raise SystemExit("the fallback's packed4 vector accesses do not say their 16-byte alignment")
+    if "spv::MemoryAccessMask::Aligned, 4U" in block(mesh, "Id LoadVec(") or \
+            "spv::MemoryAccessMask::Aligned, 4U" in block(mesh, "void StoreVec("):
+        raise SystemExit("the fallback's packed4 vector accesses still promise only 4")
     epilogue = block(mesh, "void MeshFallbackEpilogue(")
     # (records are taken a primitive's corners at a time from one area, and the draw's vertex count is theirs: a slot's worst
     # case each was ~650 MB for the floor grass's ~13900 slots)
@@ -167,6 +176,12 @@ def main():
     draw = DRAW.read_text(encoding="utf-8")
     if "bool fallback_record(VkCommandBuffer cmd, Program& p, const DrawArgs& d)" not in draw:
         raise SystemExit("vk_draw.cpp has no fallback dispatch")
+    # (#1477 CS-1: the records allocation demands 16 and every path that reuses a records base checks the address; the
+    # declaration in the emitter is only safe with the base pinned, so this half of the promise is pinned next to it)
+    draw_flat = " ".join(draw.split())
+    if "create_buffer(records, usage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, false, f.records, f.records_mem, &mapped, false, 16)" \
+            not in draw_flat or draw_flat.count("& 15)") < 3:
+        raise SystemExit("the fallback records' 16-byte device address is not demanded and checked on fresh and reused bases")
     if "vkCmdDispatchIndirect(cmd, mesh_conv_buf, mesh_conv_off);" not in draw:
         raise SystemExit("an indirect mesh draw does not dispatch from its converted arguments")
     if "batch.first_task += (uint32_t)batch.groups[0];" not in draw or \
