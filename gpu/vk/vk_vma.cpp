@@ -631,6 +631,9 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
                 VmaPoolCreateInfo pi{};
                 pi.memoryTypeIndex = type;
                 pi.minAllocationAlignment = min_align;   // (a power of two; VMA's own alignment for every block's allocations)
+                pi.priority = memory_tiers().rest;       // (a block's priority is stuck at creation: vkSetAllocationPriority reaches
+                                                        // allocations, not pool blocks, and the tiers' rest is where these arenas live —
+                                                        // same as the images' pools, which name their tier on the pool too)
                 pi.pMemoryAllocateNext = &addr_flags;
                 if (vmaCreatePool(vma, &pi, &aligned_pool) != VK_SUCCESS) aligned_pool = VK_NULL_HANDLE;
             }
