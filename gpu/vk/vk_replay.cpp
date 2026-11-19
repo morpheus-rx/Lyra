@@ -5106,10 +5106,9 @@ void shot_ask_free(ShotRes& r) {
     if (r.image) destroy_image(r.image, r.image_alloc);
     r = ShotRes{};
 }
-bool shot_ask_init(ShotRes& r, uint32_t w, uint32_t h) {
-    if (r.image && r.w == w && r.h == h) return true;
-    shot_ask_free(r);   // (a shot of another size: shot_ask_record comes here only while none is out)
-    ShotRes n;
+/// (any thread) a readback's image and buffer made, at w x h
+bool shot_ask_make(ShotRes& n, uint32_t w, uint32_t h) {
+    n = ShotRes{};
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -5120,11 +5119,59 @@ bool shot_ask_init(ShotRes& r, uint32_t w, uint32_t h) {
     if (!create_image(ci, n.image, n.image_alloc)) return false;
     if (!create_buffer((uint64_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, n.buf, n.buf_alloc, &n.map)) {
         destroy_image(n.image, n.image_alloc);
+        n = ShotRes{};
         return false;
     }
     n.w = w, n.h = h;
+    return true;
+}
+/// (do_present, replay_mu) the control bridge's: made here, as its asker waits for a file and its size is its own
+bool shot_ask_init(ShotRes& r, uint32_t w, uint32_t h) {
+    if (r.image && r.w == w && r.h == h) return true;
+    shot_ask_free(r);   // (a shot of another size: shot_ask_record comes here only while none is out)
+    ShotRes n;
+    if (!shot_ask_make(n, w, h)) return false;
     r = n;
     return true;
+}
+// The player's screenshot's image and buffer are made on a thread of their own: made in do_present, under replay_mu, the first
+// press of a session cost one frame of 120-200 ms at 1440p (a 15 MB host buffer and an image, each with a block of memory of
+// its own). The ask stays in its queue until they are ready, a few presses, and the present that finds them takes the picture.
+// (0: not building, 1: building, 2: made, 3: failed)
+struct NatPrep {
+    std::atomic<int> state{0};
+    ShotRes res;   // (the thread's, read once state is 2)
+    uint32_t w = 0, h = 0;   // (replay_mu, set before the thread starts)
+} nat_prep;
+/// (do_present, replay_mu) the player's readback at w x h in nat_res: true when it is, false when it is being made (the ask waits)
+/// or could not be (`failed`)
+bool nat_prepare(uint32_t w, uint32_t h, bool& failed) {
+    failed = false;
+    if (nat_res.image && nat_res.w == w && nat_res.h == h) return true;
+    const int s = nat_prep.state.load(std::memory_order_acquire);
+    if (s == 1) return false;
+    if (s == 2 || s == 3) {
+        ShotRes got = nat_prep.res;
+        const bool right = nat_prep.w == w && nat_prep.h == h;
+        nat_prep.res = ShotRes{};
+        nat_prep.state.store(0, std::memory_order_release);
+        if (s == 3) { failed = true; return false; }
+        if (right) {
+            shot_ask_free(nat_res);   // (a picture of another size: rare)
+            nat_res = got;
+            return true;
+        }
+        shot_ask_free(got);   // (the picture changed its size meanwhile)
+    }
+    nat_prep.w = w, nat_prep.h = h;
+    nat_prep.state.store(1, std::memory_order_release);
+    std::thread([w, h] {
+        ShotRes n;
+        const bool ok = shot_ask_make(n, w, h);
+        nat_prep.res = n;
+        nat_prep.state.store(ok ? 2 : 3, std::memory_order_release);
+    }).detach();
+    return false;
 }
 /// (do_present, replay_mu) the player's screenshot's image and buffer, let go once 30 s have passed without one and its picture
 /// is written: 66 MB at 4K is not kept for good
@@ -5147,8 +5194,22 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
     const uint32_t dw = a.native ? own.w : kShotW, dh = a.native ? own.h : kShotH;
     ShotRes& r = a.native ? nat_res : ask_res;
     // (the last screenshot is still being written from this buffer: its asker takes one at a time, so this is not a press)
-    if ((a.native && nat_writing.load(std::memory_order_acquire)) ||
-        !(a.native ? shot_size_ok(dw, dh) : shot_dimensions_ready()) || !shot_ask_init(r, dw, dh)) {   // (RX_VK_SHOT_W/H out of bounds: no shots of the other kind)
+    bool ready = !(a.native && nat_writing.load(std::memory_order_acquire)) &&
+                 (a.native ? shot_size_ok(dw, dh) : shot_dimensions_ready());   // (RX_VK_SHOT_W/H out of bounds: no shots of the other kind)
+    if (ready && a.native) {
+        bool failed = false;
+        if (!nat_prepare(dw, dh, failed)) {
+            if (!failed) {   // (being made: the ask goes back to the front of its queue for the next present)
+                std::lock_guard lk(shot_ask_mu);
+                shot_asks.push_front(std::move(a));
+                return;
+            }
+            ready = false;
+        }
+    } else if (ready) {
+        ready = shot_ask_init(r, dw, dh);
+    }
+    if (!ready) {
         a.done(a.ctx, presents, 0);
         return;
     }
