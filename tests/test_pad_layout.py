@@ -66,6 +66,7 @@ static void ReleaseSRWLockShared(SRWLOCK *p) { (void)p; }
 #define VK_CONTROL 0x11
 #define VK_MENU 0x12
 #define VK_CAPITAL 0x14
+#define VK_F12 0x7B
 #define VK_SPACE 0x20
 #define VK_LEFT 0x25
 #define VK_UP 0x26

@@ -587,6 +587,9 @@ static void pads_poll(void) {
             /* The paddle buttons follow MISC1 in SDL, and the triggers in HOS_PAD_*. */
             for (int k = BTN_RPADDLE1; k <= BTN_LPADDLE2; k++)
                 if (hos_sdl_pad_button(gc, k)) sig |= 1ULL << (HOS_PAD_RPADDLE1 + k - BTN_RPADDLE1);
+            /* (longshot) the Capture button of a Switch controller, the Share button of an Xbox Series or a PS5 pad: SDL's MISC1,
+               the Screenshot control's (gpu/vk/vk_menu.cpp screenshot_tick) */
+            if (hos_sdl_pad_button(gc, BTN_MISC1)) sig |= 1ULL << HOS_PAD_MISC1;
             b |= sig;
             /* (longshot) a DualShock 4's or DualSense's touchpad click: it opens the Insert menu as F1 does (vk_menu.cpp).
                SDL numbers it 20, past the buttons above; an SDL without it answers 0 */

@@ -4318,15 +4318,13 @@ VkImage made_image = VK_NULL_HANDLE;
 VmaAllocation made_image_alloc = nullptr;
 VmaAllocation shot_image_alloc = nullptr;
 
-bool shot_dimensions_ready() {
-    static int state = 0;
-    if (state) return state > 0;
-    state = -1;
+/// Whether a w x h picture can be read back and written as a PNG here: within the device's image size and write_png's one IDAT
+bool shot_size_ok(uint32_t w, uint32_t h) {
     const uint32_t limit = dev.props.limits.maxImageDimension2D;
-    const uint64_t pixels = (uint64_t)kShotW * kShotH, row = (uint64_t)kShotW * 3 + 1;
+    const uint64_t pixels = (uint64_t)w * h, row = (uint64_t)w * 3 + 1;
     bool valid = false;
-    if (kShotW && kShotH && kShotW <= limit && kShotH <= limit && pixels <= SIZE_MAX / 4) {
-        const uint64_t raw = row * kShotH;
+    if (w && h && w <= limit && h <= limit && pixels <= SIZE_MAX / 4) {
+        const uint64_t raw = row * h;
         // write_png emits one IDAT: zlib header, stored blocks (5 bytes per65535), and Adler32.
         // PNG chunks are limited to2^31-1 bytes. This is an encoder limit, not a memory budget.
         constexpr uint64_t max_chunk = 0x7fffffffu;
@@ -4335,6 +4333,14 @@ bool shot_dimensions_ready() {
             valid = encoded <= max_chunk && encoded <= SIZE_MAX - 4;
         }
     }
+    return valid;
+}
+bool shot_dimensions_ready() {
+    static int state = 0;
+    if (state) return state > 0;
+    state = -1;
+    const uint32_t limit = dev.props.limits.maxImageDimension2D;
+    const bool valid = shot_size_ok(kShotW, kShotH);
     if (!valid) {
         logf("vk: screenshots disabled: RX_VK_SHOT_W/H must be positive decimal dimensions within the device limit "
              "(%u) and the PNG/readback size limits (got %ux%u)", limit, kShotW, kShotH);
@@ -5067,14 +5073,24 @@ struct ShotAsk {
     int64_t after = -1;
     void (*done)(void* ctx, int64_t present, int ok) = nullptr;
     void* ctx = nullptr;
+    bool native = false;   // (the player's screenshot, shot_ask_native: the picture at its own size, not RX_VK_SHOT_W x RX_VK_SHOT_H)
 };
 std::mutex shot_ask_mu;
 std::deque<ShotAsk> shot_asks;   // (shot_ask_mu)
 struct { bool on; uint64_t value; int64_t present; ShotAsk ask; } shot_asked{};   // (replay_mu: the one being read back)
-VkImage ask_image = VK_NULL_HANDLE;
-VmaAllocation ask_image_alloc = nullptr, ask_buf_alloc = nullptr;
-VkBuffer ask_buf = VK_NULL_HANDLE;
-void* ask_map = nullptr;
+// The readback's image and buffer of one kind of shot. The control bridge's (and the bug report's) keep theirs, at RX_VK_SHOT_W x
+// RX_VK_SHOT_H; the player's screenshot has its own, at the picture's size, which the writer thread reads from where the GPU wrote
+// them (no copy of 15 MB, 33 MB at 4K, on this thread), and which are let go after 30 s without one (shot_ask_idle)
+struct ShotRes {
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation image_alloc = nullptr, buf_alloc = nullptr;
+    VkBuffer buf = VK_NULL_HANDLE;
+    void* map = nullptr;
+    uint32_t w = 0, h = 0;
+};
+ShotRes ask_res, nat_res;
+std::atomic<bool> nat_writing{false};   // (the writer thread is reading nat_res's buffer: not reused, not let go)
+std::chrono::steady_clock::time_point nat_used;   // (replay_mu: the last native shot's recording or read back)
 
 int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx) {
     if (!path || !*path || !done) return 0;
@@ -5083,27 +5099,38 @@ int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int),
     shot_asks.push_back({path, after, done, ctx});
     return 1;
 }
-bool shot_ask_init() {
-    if (ask_image) return true;
-    if (!shot_dimensions_ready()) return false;   // (RX_VK_SHOT_W/H out of bounds: no shots of either kind)
-    VkImage image = VK_NULL_HANDLE;
-    VmaAllocation image_alloc = nullptr, buf_alloc = nullptr;
-    VkBuffer buf = VK_NULL_HANDLE;
-    void* map = nullptr;
+/// (replay_mu) a readback's image and buffer let go: only while no shot is being read back (the GPU is past the last one) and
+/// nothing reads the buffer
+void shot_ask_free(ShotRes& r) {
+    if (r.buf) destroy_buffer(r.buf, r.buf_alloc);
+    if (r.image) destroy_image(r.image, r.image_alloc);
+    r = ShotRes{};
+}
+bool shot_ask_init(ShotRes& r, uint32_t w, uint32_t h) {
+    if (r.image && r.w == w && r.h == h) return true;
+    shot_ask_free(r);   // (a shot of another size: shot_ask_record comes here only while none is out)
+    ShotRes n;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
     ci.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ci.extent = {kShotW, kShotH, 1};
+    ci.extent = {w, h, 1};
     ci.mipLevels = ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    if (!create_image(ci, image, image_alloc)) return false;
-    if (!create_buffer((uint64_t)kShotW * kShotH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, buf_alloc, &map)) {
-        destroy_image(image, image_alloc);
+    if (!create_image(ci, n.image, n.image_alloc)) return false;
+    if (!create_buffer((uint64_t)w * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, n.buf, n.buf_alloc, &n.map)) {
+        destroy_image(n.image, n.image_alloc);
         return false;
     }
-    ask_image = image, ask_image_alloc = image_alloc, ask_buf = buf, ask_buf_alloc = buf_alloc, ask_map = map;
+    n.w = w, n.h = h;
+    r = n;
     return true;
+}
+/// (do_present, replay_mu) the player's screenshot's image and buffer, let go once 30 s have passed without one and its picture
+/// is written: 66 MB at 4K is not kept for good
+void shot_ask_idle() {
+    if (!nat_res.image || shot_asked.on || nat_writing.load(std::memory_order_acquire)) return;
+    if (std::chrono::steady_clock::now() - nat_used > std::chrono::seconds(30)) shot_ask_free(nat_res);
 }
 /// (do_present, replay_mu) the copy of this present for the first shot asked for before it, unless one is being read back
 void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], uint64_t value) {
@@ -5115,37 +5142,58 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
         a = std::move(shot_asks.front());
         shot_asks.pop_front();
     }
-    if (!shot_ask_init()) {
+    // (the player's screenshot: the crop's own size, the game's picture as it is; the others RX_VK_SHOT_W x RX_VK_SHOT_H)
+    const PresentSourceRect own = present_source_rect(sw, sh, crop);
+    const uint32_t dw = a.native ? own.w : kShotW, dh = a.native ? own.h : kShotH;
+    ShotRes& r = a.native ? nat_res : ask_res;
+    // (the last screenshot is still being written from this buffer: its asker takes one at a time, so this is not a press)
+    if ((a.native && nat_writing.load(std::memory_order_acquire)) ||
+        !(a.native ? shot_size_ok(dw, dh) : shot_dimensions_ready()) || !shot_ask_init(r, dw, dh)) {   // (RX_VK_SHOT_W/H out of bounds: no shots of the other kind)
         a.done(a.ctx, presents, 0);
         return;
     }
-    image_barrier(cmd, ask_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    blit_crop(cmd, src, sw, sh, crop, ask_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, kShotW, kShotH);
-    image_barrier(cmd, ask_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
-    vkCmdCopyImageToBuffer(cmd, ask_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ask_buf, 1, &c);
-    capture_host_read_barrier(cmd, ask_buf, (VkDeviceSize)kShotW * kShotH * 4);
+    if (a.native) nat_used = std::chrono::steady_clock::now();
+    image_barrier(cmd, r.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    blit_crop(cmd, src, sw, sh, crop, r.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dw, dh);
+    image_barrier(cmd, r.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {dw, dh, 1}};
+    vkCmdCopyImageToBuffer(cmd, r.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.buf, 1, &c);
+    capture_host_read_barrier(cmd, r.buf, (VkDeviceSize)dw * dh * 4);
     shot_asked.on = true, shot_asked.value = value, shot_asked.present = presents, shot_asked.ask = std::move(a);
 }
 /// (do_present, replay_mu) the shot being read back, once the GPU is past it: never waited for
 void shot_ask_take() {
+    shot_ask_idle();
     if (!shot_asked.on || completed() < shot_asked.value) return;
-    invalidate_mapped(ask_buf_alloc, (uint64_t)kShotW * kShotH * 4);   // (non-coherent host memory: what the GPU wrote)
-    auto px = std::make_shared<std::vector<uint8_t>>((const uint8_t*)ask_map, (const uint8_t*)ask_map + (size_t)kShotW * kShotH * 4);
     ShotAsk a = std::move(shot_asked.ask);
+    ShotRes& r = a.native ? nat_res : ask_res;
+    const uint32_t w = r.w, h = r.h;
+    invalidate_mapped(r.buf_alloc, (uint64_t)w * h * 4);   // (non-coherent host memory: what the GPU wrote)
     const int64_t at = shot_asked.present;
     shot_asked.on = false;
-    std::thread([px, a, at] {
+    // (the bridge's: a copy, as the next may overwrite the buffer while this is written. The player's: the writer reads the
+    // buffer itself and nothing writes it before it is done, nat_writing)
+    std::shared_ptr<std::vector<uint8_t>> px;
+    const uint8_t* pixels = (const uint8_t*)r.map;
+    if (a.native) {
+        nat_writing.store(true, std::memory_order_release);
+        nat_used = std::chrono::steady_clock::now();
+    } else {
+        px = std::make_shared<std::vector<uint8_t>>(pixels, pixels + (size_t)w * h * 4);
+        pixels = px->data();
+    }
+    std::thread([px, a, at, w, h, pixels] {
         // (through a file of its own and a rename: whoever is told the path never reads half a picture)
         const std::string part = a.path + ".part";
-        bool ok = write_png(part.c_str(), px->data(), kShotW, kShotH);
+        bool ok = write_png(part.c_str(), pixels, w, h);
         if (ok) {
             std::remove(a.path.c_str());
             ok = std::rename(part.c_str(), a.path.c_str()) == 0;
         }
         if (!ok) std::remove(part.c_str());
-        logf("vk: present %lld %s %s (the control bridge)", (long long)at, ok ? "written to" : "could not be written to",
-             a.path.c_str());
+        logf("vk: present %lld %s %s (%s)", (long long)at, ok ? "written to" : "could not be written to",
+             a.path.c_str(), a.native ? "a screenshot" : "the control bridge");
+        if (a.native) nat_writing.store(false, std::memory_order_release);   // (the buffer is free again, and the next picture may come)
         a.done(a.ctx, at, ok ? 1 : 0);
     }).detach();
 }
@@ -5924,6 +5972,13 @@ void take_output_trial_image(const nvn_tex* t, const VkImageCreateInfo& shape, V
 }
 
 int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) { return shot_ask(path, -1, done, ctx); }
+int shot_ask_native(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
+    if (!path || !*path || !done) return 0;
+    std::lock_guard lk(shot_ask_mu);
+    if (shot_asks.size() >= 16) return 0;
+    shot_asks.push_back({path, -1, done, ctx, true});
+    return 1;
+}
 
 // (longshot) RX_VK_FRAMELOG=<file>: every frame shown, the game's and the made ones, as they go to the screen, 320x180, while
 // <file>.go exists (scripts/flash.py framelog finds the flashes). Taken at the last step and written on a thread of its own, so

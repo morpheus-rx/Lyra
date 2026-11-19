@@ -377,6 +377,18 @@ instrument's notes) are unset until you bind them to inputs of your own.
 Point at an entry and left-click to choose it (A), right-click to go back (B); the wheel turns the pause menu's pages,
 scrolls lists and zooms the map, and dragging pans the map.
 
+**Screenshots:** the **Screenshot** control on the Controls page takes a picture of the game: <kbd>F12</kbd>, or the Capture
+button of a Nintendo Switch controller (the Share button of an Xbox Series controller; on a DualSense it is the microphone
+button, which has no use in the game). Both can be changed there like any other control, with a second key and a second
+button. The picture is a PNG in the `screenshots` folder of the game folder, named by the date and time
+(`Longshot_2026-11-18_21-04-05.png`): the game's own picture at the size the game draws it, with the HUD and without the
+Insert menu, the FPS counter or the notice that says where it went. It is written on a thread of its own and does not hold
+the game up. The PNGs are not compressed (a 1080p picture is about 6 MB, a 4K one 25 MB). A button or key that is
+Screenshot's is no other control's, so it does not reach the game too; choosing one that another control has asks first, and
+confirming takes it from that control.
+When Steam starts the game, Steam takes <kbd>F12</kbd> and the Capture button for its own screenshots, so Screenshot starts
+with neither: bind them on the Controls page if you would rather have Longshot's, and turn Steam's off.
+
 **Rumble:** a Switch Pro Controller plays the game's HD rumble as the console does (on Linux it needs Steam's
 udev rules, the `steam-devices` package on most distributions). A third-party pad in Switch mode that turns it into
 weak rumble or none gets the plain motor rumble with `HOS_HD_RUMBLE=0` in `longshot_env.txt`.

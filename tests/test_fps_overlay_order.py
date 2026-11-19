@@ -34,7 +34,7 @@ using VkCommandBuffer = int;
 struct { bool show_fps = false; } opts;
 std::atomic<bool> open_now{false}, startup_on{false};
 std::string calls;
-bool can_draw = true;
+bool can_draw = true, toast_on = false;
 float ease_step = 0;
 int64_t prof_now() { return 1000; }
 namespace ui {
@@ -58,6 +58,8 @@ bool prebake_needed(uint32_t, uint32_t) { return resized; }
 void draw_startup(ui::Ctx&) { calls += "s"; }
 void draw_menu(ui::Ctx&) { calls += "m"; }
 void draw_fps(ui::Ctx&, bool under_banner) { calls += under_banner ? "F" : "f"; }
+bool shot_toast_visible(int64_t) { return toast_on; }   // (the screenshot's toast, #712)
+void draw_shot_toast(ui::Ctx&) { calls += "t"; }
 ''' + fn + r'''
 int main() {
     for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) for (bool can : {true, false}) {
@@ -83,6 +85,20 @@ int main() {
         want += "dr";   // (the recorder boundary right before the recording)
         CHECK(calls == want);
     }
+    // the screenshot's toast alone is a frame of its own (nothing else shows), and over everything else when something does
+    toast_on = true, can_draw = true, resized = false;
+    for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) {
+        opts.show_fps = fps, open_now = menu, startup_on = startup;
+        calls.clear();
+        menu_record(1, 2, 640, 360);
+        std::string want = "bp";
+        if (startup) want += "s";
+        if (menu) want += "m";
+        if (fps && !startup) want += menu ? "F" : "f";
+        want += "tdr";   // (the toast after them all: it is never under the FPS counter or the menu)
+        CHECK(calls == want);
+    }
+    toast_on = false;
     std::printf("PASS: one ImGui frame and recording for whatever shows, in order, nothing while nothing shows\n");
 }
 '''

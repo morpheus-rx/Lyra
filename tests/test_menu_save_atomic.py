@@ -64,7 +64,7 @@ FIXTURE = r'''#include <cerrno>
 #include <sys/stat.h>
 #include <unistd.h>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
-enum { HOS_SW_N = 16, HOS_KEY_OC_NOTE_L = 24, HOS_KEY_OC_NOTE_X = 28, HOS_KEY_TOGGLE_HUD = 30, HOS_KEY_SPRINT = 31, HOS_KEY_N = 32 };
+enum { HOS_SW_N = 16, HOS_KEY_OC_NOTE_L = 24, HOS_KEY_OC_NOTE_X = 28, HOS_KEY_TOGGLE_HUD = 30, HOS_KEY_SPRINT = 31, HOS_KEY_SCREENSHOT = 32, HOS_KEY_N = 33 };
 enum { HOS_BIND_PAD, HOS_BIND_KEY, HOS_BIND_SPRINT_AUTO };
 struct Out { unsigned w, h; };
 struct Options { int preset = 1, fps_cap = 0, vram_budget = 1, output_res = 0, ultrawide = 1, game_lang = 0, budget = 1,
@@ -114,7 +114,7 @@ bool gpu_card_missing = false;
 struct { int steps = 0; bool went_down = false; } auto_tuning;
 const char* const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", "r", "zl", "zr", "plus", "minus", "left",
     "up", "right", "down", "move_up", "move_down", "move_left", "move_right", "cam_up", "cam_down", "cam_left", "cam_right",
-    "note_l", "note_r", "note_a", "note_y", "note_x", "walk", "toggle_hud", "sprint"};
+    "note_l", "note_r", "note_a", "note_y", "note_x", "walk", "toggle_hud", "sprint", "screenshot"};
 struct Host { int (*binding)(int set, int button, int slot); };
 int sprint_auto = 0;
 int binding(int set, int button, int slot) {

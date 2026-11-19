@@ -611,6 +611,9 @@ std::string device_report_text();
 /// (longshot, the Insert menu's Bug report: its picture) A PNG of the next present, as the control bridge's shots are taken
 /// (vk_replay.cpp shot_ask: an image and a buffer of their own, copied from the game's frame, read back once the GPU is past it)
 int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx);
+/// (the player's screenshot, vk_menu.cpp screenshot_tick) the same, at the picture's own size (the game's output, cropped as it is
+/// shown), not RX_VK_SHOT_W x RX_VK_SHOT_H; its image and buffer are let go once it is read back
+int shot_ask_native(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx);
 
 bool create_swapchain(uint32_t width, uint32_t height);
 bool present_thread_drain();   // (vk_replay.cpp: the presenter thread's present made, RX_VK_PRESENT_THREAD. true: the presenter is idle, nothing mid-flight; false: gave up after 5 s — the close must not destroy under a present still running)

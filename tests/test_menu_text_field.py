@@ -179,6 +179,7 @@ void tap(int button, int count = 1) {
 // The host's raw pad callback and the menu's edge/repeat path, not a latched game-button word.
 uint32_t pad_raw_now = 0;
 @@PAD_RAW@@
+void screenshot_tick(bool, uint32_t) {}   // (the Screenshot control's trigger, gpu/vk/vk_menu.cpp: tests/test_screenshot_button.py)
 void routed_tick() {
     const bool mine = true;
     bool pad_last = false, held[5] = {};

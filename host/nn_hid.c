@@ -556,15 +556,21 @@ static const char *const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs"
                                                   "minus", "left", "up", "right", "down", "move_up", "move_down",
                                                   "move_left", "move_right", "cam_up", "cam_down", "cam_left",
                                                   "cam_right", "note_l", "note_r", "note_a", "note_y", "note_x", "walk", "toggle_hud",
-                                                  "sprint"};
+                                                  "sprint", "screenshot"};
 static const signed char pad_default[HOS_SW_N] = {
     HOS_PAD_EAST, HOS_PAD_SOUTH, HOS_PAD_NORTH, HOS_PAD_WEST, HOS_PAD_LSTICK, HOS_PAD_RSTICK, HOS_PAD_LSHOULDER,
     HOS_PAD_RSHOULDER, HOS_PAD_LTRIGGER, HOS_PAD_RTRIGGER, HOS_PAD_START, HOS_PAD_BACK, HOS_PAD_LEFT, HOS_PAD_UP,
     HOS_PAD_RIGHT, HOS_PAD_DOWN};
 static int is_note_row(int i) { return i >= HOS_KEY_OC_NOTE_L && i <= HOS_KEY_OC_NOTE_X; }
-static int has_pad(int i) { return i < HOS_SW_N || is_note_row(i) || i == HOS_KEY_TOGGLE_HUD || i == HOS_KEY_SPRINT; }
-/* (the Switch's buttons and Sprint trade gamepad inputs by hos_bind's slot rules; the note rows and the HUD's keep theirs) */
-static int pad_swaps(int i) { return i < HOS_SW_N || i == HOS_KEY_SPRINT; }
+static int has_pad(int i) { return i < HOS_SW_N || is_note_row(i) || i == HOS_KEY_TOGGLE_HUD || i == HOS_KEY_SPRINT ||
+                                   i == HOS_KEY_SCREENSHOT; }
+/* (the Switch's buttons, Sprint and Screenshot trade gamepad inputs by hos_bind's slot rules, so a button that takes a screenshot
+   never reaches the game too; the note rows and the HUD's keep theirs) */
+static int pad_swaps(int i) { return i < HOS_SW_N || i == HOS_KEY_SPRINT || i == HOS_KEY_SCREENSHOT; }
+/* (longshot) Steam takes F12 and the controllers' Capture button for its own screenshots when it runs the game (Steam Input
+   and the overlay: SteamGameId is set for a game it starts, and a non-Steam shortcut's): Screenshot starts with no key and no
+   button then, so one press makes one picture. They can be set in the Controls page */
+static int under_steam(void) { return getenv("SteamGameId") != NULL || getenv("SteamAppId") != NULL; }
 #ifndef VK_XBUTTON1
 #define VK_XBUTTON1 0x05
 #define VK_XBUTTON2 0x06
@@ -578,8 +584,8 @@ static int is_mouse_vk(int vk) { return vk == VK_LBUTTON || vk == VK_RBUTTON || 
 static const unsigned char key_default[HOS_KEY_N][2] = {
     {'E'}, {VK_SHIFT}, {VK_SPACE}, {VK_LBUTTON}, {VK_CONTROL}, {'C'}, {'Q'}, {'R'}, {'Z', VK_RBUTTON}, {'X', 'F'},
     {VK_TAB, VK_RETURN}, {'M'}, {'1'}, {'2'}, {'3'}, {'4'}, {'W'}, {'S'}, {'A'}, {'D'}, {VK_UP, 'I'}, {VK_DOWN, 'K'},
-    {VK_LEFT, 'J'}, {VK_RIGHT, 'L'}, {0}, {0}, {0}, {0}, {0}, {VK_CAPITAL}};   /* (the five note rows start unset: oc_pad_word; the HUD's
-                                                                                  and Sprint too) */
+    {VK_LEFT, 'J'}, {VK_RIGHT, 'L'}, {0}, {0}, {0}, {0}, {0}, {VK_CAPITAL}, {0}, {0}, {VK_F12}};   /* (the five note rows start unset: oc_pad_word;
+                                                                                  the HUD's and Sprint too; Screenshot: F12, none under Steam) */
 static volatile LONG toggle_reset, sprint_reset_pending, hud_bind_generation;
 static HoldToggle toggles;
 void hos_input_clear_toggles(void) { InterlockedExchange(&toggle_reset, 1); }
@@ -610,12 +616,12 @@ static void binds_default(void) {
     hos_input_clear_toggles();
     AcquireSRWLockExclusive(&pad_bind_lock);
     for (int i = 0; i < HOS_KEY_N; i++) {
-        pad_bind[i][0] = i < HOS_SW_N ? pad_default[i] : -1;   /* (the note rows and Sprint: -1, unset) */
+        pad_bind[i][0] = i < HOS_SW_N ? pad_default[i] : i == HOS_KEY_SCREENSHOT && !under_steam() ? HOS_PAD_MISC1 : -1;   /* (the note rows and Sprint: -1, unset) */
         pad_bind[i][1] = -1;
     }
     ReleaseSRWLockExclusive(&pad_bind_lock);
     for (int i = 0; i < HOS_KEY_N; i++)
-        for (int k = 0; k < 2; k++) InterlockedExchange(&key_bind[i][k], key_default[i][k]);
+        for (int k = 0; k < 2; k++) InterlockedExchange(&key_bind[i][k], i == HOS_KEY_SCREENSHOT && under_steam() ? 0 : key_default[i][k]);
     __atomic_add_fetch(&hud_bind_generation, 1, __ATOMIC_RELEASE);
 }
 
@@ -637,7 +643,7 @@ static void binds_load(void) {
     int changed = 0;
     if (f) {
         char line[80];
-        int version = 0, had_keys = 0, walk_named = 0;   /* (options_version: 3 since the mouse's buttons are bindings) */
+        int version = 0, had_keys = 0, walk_named = 0, shot_named = 0;   /* (options_version: 3 since the mouse's buttons are bindings) */
         while (fgets(line, sizeof line, f)) {
             char *eq = strchr(line, '=');
             if (!eq) continue;
@@ -656,6 +662,7 @@ static void binds_load(void) {
                 changed++;
                 const char *comma = strchr(eq + 1, ',');
                 walk_named |= keys && i == HOS_KEY_WALK;
+                shot_named |= keys && i == HOS_KEY_SCREENSHOT;
                 if (pad) {
                     pad_bind[i][0] = pad_code(eq + 1);
                     pad_bind[i][1] = comma ? pad_code(comma + 1) : -1;
@@ -688,6 +695,18 @@ static void binds_load(void) {
                 key_bind[HOS_KEY_WALK][0] = 0;
                 hos_log("hid: no Walk key: longshot_options.ini gives its default key (%d) to another control",
                         key_default[HOS_KEY_WALK][0]);
+            }
+        }
+        /* A file from before Screenshot: its default key (F12) stays off when the file gives it to another control, which
+           kept it alone before */
+        if (!shot_named) {
+            int taken = 0;
+            for (int i = 0; i < HOS_KEY_N; i++)
+                for (int k = 0; k < 2; k++) taken |= i != HOS_KEY_SCREENSHOT && key_bind[i][k] == key_default[HOS_KEY_SCREENSHOT][0];
+            if (taken) {
+                key_bind[HOS_KEY_SCREENSHOT][0] = 0;
+                hos_log("hid: no Screenshot key: longshot_options.ini gives its default key (%d) to another control",
+                        key_default[HOS_KEY_SCREENSHOT][0]);
             }
         }
     }
@@ -752,14 +771,16 @@ static void bind_one(int set, int button, int slot, int code) {
     if (set == HOS_BIND_PAD) {
         if (!has_pad(button) || code < -1 || code >= HOS_PAD_N) return;
         AcquireSRWLockExclusive(&pad_bind_lock);
-        if (pad_swaps(button)) {   /* (among the Switch's buttons and Sprint: the slot rules; the note rows keep theirs) */
+        if (pad_swaps(button)) {   /* (among the Switch's buttons, Sprint and Screenshot: the slot rules; the note rows keep theirs) */
             const int old = pad_bind[button][slot];
             if (code >= 0 && code != old) {
                 /* (the input taken from where it is: it gets the replaced input; with none (an empty Input 2), its own
                    other input moves into its Input 1; a button it is the only gamepad input of keeps it, and nothing changes) */
+                /* (Screenshot may be left without one: it starts with Capture, which a button of the game's can take) */
                 for (int i = 0; i < HOS_KEY_N; i++)
                     for (int k = 0; k < 2; k++)
-                        if (pad_swaps(i) && pad_bind[i][k] == code && old < 0 && pad_bind[i][1 - k] < 0) {
+                        if (pad_swaps(i) && pad_bind[i][k] == code && old < 0 && pad_bind[i][1 - k] < 0 &&
+                            i != HOS_KEY_SCREENSHOT) {
                             ReleaseSRWLockExclusive(&pad_bind_lock);
                             return;
                         }
@@ -776,7 +797,7 @@ static void bind_one(int set, int button, int slot, int code) {
         ReleaseSRWLockExclusive(&pad_bind_lock);
     } else {
         if (code < 0 || code > 255) return;
-        if (is_note_row(button) && is_mouse_vk(code)) return;   /* (a note is a key or a pad button, never a mouse click) */
+        if ((is_note_row(button) || button == HOS_KEY_SCREENSHOT) && is_mouse_vk(code)) return;   /* (a note, or a screenshot, is a key or a pad button, never a mouse click) */
         if (!is_note_row(button) && button != HOS_KEY_TOGGLE_HUD)
             for (int i = 0; i < HOS_KEY_N; i++)
                 if (!is_note_row(i) && i != HOS_KEY_TOGGLE_HUD)
@@ -819,7 +840,7 @@ int hos_rebind_control(int set, int button, int slot, int code, uint64_t approve
     if (button < 0 || button >= HOS_KEY_N || slot < 0 || slot > 1) return 0;
     if (set == HOS_BIND_PAD) {
         if (!has_pad(button) || code < 0 || code >= HOS_PAD_N) return 0;
-    } else if (set != HOS_BIND_KEY || code <= 0 || code > 255 || (is_note_row(button) && is_mouse_vk(code))) return 0;
+    } else if (set != HOS_BIND_KEY || code <= 0 || code > 255 || ((is_note_row(button) || button == HOS_KEY_SCREENSHOT) && is_mouse_vk(code))) return 0;
 
     binds_load();
     AcquireSRWLockExclusive(&input_bind_lock);
@@ -867,8 +888,9 @@ int hos_rebind_control(int set, int button, int slot, int code, uint64_t approve
 /* Call with the input and pad binding locks held. */
 static void binding_defaults(int button, int flags, int *pad, int *key_first, int *key_second) {
     const int sprint = HOS_KEY_SPRINT, enabled = (int)sprint_on;
-    int primary = button < HOS_SW_N ? pad_default[button] : -1;
+    int primary = button < HOS_SW_N ? pad_default[button] : button == HOS_KEY_SCREENSHOT && !under_steam() ? HOS_PAD_MISC1 : -1;
     int first = key_default[button][0], second = key_default[button][1];
+    if (button == HOS_KEY_SCREENSHOT && under_steam()) first = 0;   /* (Steam takes F12 and Capture for its own pictures) */
     if (enabled && button == sprint) primary = HOS_PAD_LSTICK, first = VK_SHIFT;
     if (enabled && button == HOS_SW_B &&
         ((flags & HOS_SPRINT_AUTO_B) || key_bind[sprint][0] == VK_SHIFT || key_bind[sprint][1] == VK_SHIFT))

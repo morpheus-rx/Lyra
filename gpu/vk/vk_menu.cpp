@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iterator>
 #include <deque>
 #include <array>
@@ -44,6 +45,7 @@
 #include "vk_progress.h"   // (StartupView, version_text: the start-up screen)
 #include "vk_imgui.h"   // (the renderer's side of the overlay: begin, fonts, logo, record)
 #include "vk_ui.h"
+#include "screenshot_file.h"   // (the Screenshot control: the file it writes, the toast)
 #include "vk_menu_keys.h"   // (which gamepad buttons confirm and go back: those A and B are bound to)         // (how it looks: Dear ImGui, vk_imgui.h)
 #include "vk_dlss.h"
 #include "vk_framegen.h"   // (Frame generation by: who makes the frames now, framegen_maker)
@@ -1005,7 +1007,7 @@ const char* const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", 
                                            "left", "up", "right", "down", "move_up", "move_down", "move_left",
                                            "move_right", "cam_up", "cam_down", "cam_left", "cam_right",
                                            "note_l", "note_r", "note_a", "note_y", "note_x", "walk", "toggle_hud",
-                                           "sprint"};
+                                           "sprint", "screenshot"};
 bool toggle_on(int button);   // (the Controls page's Toggle column: below, with the page)
 void save() {
     // (one writer at a time: the present's thread, the game's (menu_option_set) and the control bridge's, menu_setting_set)
@@ -1095,9 +1097,9 @@ void save() {
         if (!can_bind()) fputs(kept.c_str(), f);
         else if (const int sprint_auto = host->binding(HOS_BIND_SPRINT_AUTO, 0, 0))
             fprintf(f, "sprint_auto_bind=%d\n", sprint_auto);
-        for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the stick's and camera's rows, HOS_KEY_MOVE_*/CAM_*, have no pad_ line; the ocarina note rows, the HUD's and Sprint do)
+        for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the stick's and camera's rows, HOS_KEY_MOVE_*/CAM_*, have no pad_ line; the ocarina note rows, the HUD's, Sprint and Screenshot do)
             if (i < HOS_SW_N || (i >= HOS_KEY_OC_NOTE_L && i <= HOS_KEY_OC_NOTE_X) || i == HOS_KEY_TOGGLE_HUD ||
-                i == HOS_KEY_SPRINT) {
+                i == HOS_KEY_SPRINT || i == HOS_KEY_SCREENSHOT) {
                 const int alternate = host->binding(HOS_BIND_PAD, i, 1);
                 fprintf(f, "pad_%s=%d", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
                 if (alternate >= 0) fprintf(f, ",%d", alternate);
@@ -1543,7 +1545,7 @@ const Control controls[] = {{HOS_SW_A, "A"}, {HOS_SW_B, "B"}, {HOS_SW_X, "X"}, {
                             {HOS_KEY_OC_NOTE_L, "Ocarina note (L)"},
                             {HOS_KEY_OC_NOTE_R, "Ocarina note (R)"}, {HOS_KEY_OC_NOTE_A, "Ocarina note (A)"},
                             {HOS_KEY_OC_NOTE_Y, "Ocarina note (Y)"}, {HOS_KEY_OC_NOTE_X, "Ocarina note (X)"},
-                            {HOS_KEY_TOGGLE_HUD, "Toggle HUD"}};
+                            {HOS_KEY_TOGGLE_HUD, "Toggle HUD"}, {HOS_KEY_SCREENSHOT, "Screenshot"}};
 constexpr int kControls = sizeof controls / sizeof controls[0];   // (then "Reset to defaults")
 // (the stick's and camera's directions and Walk: keys only; the ocarina's note rows and Sprint take a gamepad input too,
 // host/nn_hid.c)
@@ -1571,6 +1573,11 @@ void toggle_set(int button, bool on) {
 const char* pad_name(int p) {
     if (p < 0 || p >= HOS_PAD_N) return "None";
     static const char* paddles[] = {"R4", "L4", "R5", "L5"};
+    if (p == HOS_PAD_MISC1) {   // (SDL's MISC1: a Switch controller's Capture, an Xbox Series pad's Share, a DualSense's mic Mute)
+        static const char* misc[HOS_PROMPT_KEYBOARD + 1] = {"Capture / Share", "Capture", "Share", "Extra button", "Mute", "Extra button"};
+        const int f = opts.prompts ? opts.prompts - 1 : host && host->prompt_face ? host->prompt_face() : -1;
+        return misc[f >= 0 && f < HOS_PROMPT_KEYBOARD ? f + 1 : 0];
+    }
     if (p >= HOS_PAD_RPADDLE1) return paddles[p - HOS_PAD_RPADDLE1];
     static const char* t[HOS_PROMPT_KEYBOARD + 1][HOS_PAD_RPADDLE1] = {   // (by place, then HOS_PROMPT_*; the keyboard's: by place)
         {"Bottom button", "Right button", "Left button", "Top button", "Select / Back", "Home", "Start", "L3", "R3",
@@ -2845,6 +2852,7 @@ void draw_controls(ui::Ctx& c) {
                             host->binding(HOS_BIND_PAD, HOS_KEY_TOGGLE_HUD, 0) != HOS_PAD_LSTICK &&
                             host->binding(HOS_BIND_PAD, HOS_KEY_TOGGLE_HUD, 1) != HOS_PAD_LSTICK;
     const char* title = page_row ? page_row->name : sel_i < kControls ? controls[sel_i].name : "Reset to defaults";
+    const bool screenshot_row = sel_i >= 0 && sel_i < kControls && controls[sel_i].button == HOS_KEY_SCREENSHOT;
     const char* help = listening ? (listening == 1 ? "Press the gamepad button to use. Esc cancels." : "Press the key to use. Esc cancels.")
                        : page_row ? page_row->help
                        : sel_i < kControls && selected_col == kCtlReset
@@ -2852,6 +2860,10 @@ void draw_controls(ui::Ctx& c) {
                                   ? "Another control uses one of these defaults. Clear that binding first."
                                   : "Restore this control's default gamepad and keyboard bindings and its default Toggle (on for "
                                     "Sprint, off for the others).")
+                       : screenshot_row ? "Takes a picture of the game, with its HUD and without this menu, into the screenshots folder of the "
+                                          "game folder. Either gamepad input or an assigned key does it, and no other control. Enter binds the "
+                                          "selected input and Delete clears it. Steam takes F12 and the Capture button for its own pictures: "
+                                          "bind others here to take Longshot's instead."
                        : sel_i < kControls && controls[sel_i].button == HOS_KEY_SPRINT && selected_col == kCtlToggle
                            ? "Toggle for Sprint: On, a press of its key or button starts Sprint and the next ends it; Off, Link "
                              "sprints only while you hold it. A toggled sprint ends when Link stops, attacks, targets with ZL, uses "
@@ -2872,6 +2884,8 @@ void draw_controls(ui::Ctx& c) {
                              "selected input and Delete clears it. Confirming a conflict removes the previous binding. "
                              "The game's button icons follow after a restart.";
     const char* hint = page_row ? (page_row->hint ? page_row->hint(*page_row->value, -1) : nullptr)
+                                : screenshot_row ? "Gamepad: the D-pad moves, A binds, B goes back. A gamepad input that is Screenshot's "
+                                                   "is no other control's: choosing one another control has asks first, and confirming takes it from that control."
                                 : "Gamepad: the D-pad moves, A binds, B goes back. Ocarina note keys are only notes while "
                                   "the ocarina waits for one; away from it they do their other jobs.";
     float bottom = std::min(c.h - c.safe, bar_top) - 10 * s;   // (the rows end above the prompts)
@@ -4962,6 +4976,74 @@ void outputs_follow_screen() {
          dm::ratio_name({sw, sh}).c_str(), added);
 }
 
+// ---- (longshot, #712) the Screenshot control: a PNG of the game's picture, in <game folder>/screenshots/ ----
+// The picture is the game's own frame at its own size with its HUD, never the Insert menu or the toast below (vk_replay.cpp
+// shot_ask_native: copied into an image and a buffer of their own at the present after the press, read back once the GPU is
+// past it, and written on a thread of its own: nothing waits). A toast tells where it went, or that it did not
+struct ShotToast {
+    std::mutex mu;
+    char text[48] = "";    // (the file's name, or what went wrong)
+    bool ok = false;
+    int64_t until = 0;     // (prof_now() it goes away)
+} shot_toast;
+std::atomic<bool> shot_in_flight{false};
+bool shot_toast_visible(int64_t now) {
+    std::lock_guard lk(shot_toast.mu);
+    return shot_toast.until > now;
+}
+/// (the renderer's thread, or the writer's) the screenshot's outcome, shown for a few seconds
+void shot_toast_set(const char* text, bool ok) {
+    {
+        std::lock_guard lk(shot_toast.mu);
+        snprintf(shot_toast.text, sizeof shot_toast.text, "%s", text);
+        shot_toast.ok = ok;
+        shot_toast.until = prof_now() + screenshot::kToastNs;
+    }
+    shot_in_flight.store(false, std::memory_order_release);
+}
+void screenshot_tick(bool mine, uint32_t pad_press) {
+    if (!host || host->version < 35 || !host->binding) return;
+    bool asked = false;
+    static bool key_held[2], primed;
+    static int key_was[2];
+    for (int k = 0; k < 2; k++) {
+        // (both keys read each tick even when nothing can be taken: an old press never makes a picture later)
+        const int vk = host->binding(HOS_BIND_KEY, HOS_KEY_SCREENSHOT, k);
+        const bool down = vk > 0 && mine && (GetAsyncKeyState(vk) & 0x8000) != 0;
+        bool queued = (vk > 0 && host->take_key_press) ? (host->take_key_press(vk) != 0 && mine) : (down && !key_held[k]);
+        // (the press that chose the key, on the Controls page, is not a picture: a key just bound counts from its next press)
+        if (primed && vk != key_was[k]) queued = false, key_held[k] = down;
+        key_was[k] = vk;
+        key_held[k] = down;
+        asked |= queued;
+    }
+    primed = true;
+    asked |= screenshot::pad_asked(pad_press, host->binding(HOS_BIND_PAD, HOS_KEY_SCREENSHOT, 0),
+                                   host->binding(HOS_BIND_PAD, HOS_KEY_SCREENSHOT, 1));
+    if (!asked || !screenshot::may_take(listening != 0, editing != nullptr, !startup_on.load(std::memory_order_acquire),
+                                        shot_in_flight.load(std::memory_order_acquire)))
+        return;
+    const std::time_t now = std::time(nullptr);
+    const std::tm* t = std::localtime(&now);   // (this thread's only use of it)
+    if (!t) return;
+    const std::string dir = game_sub_path(screenshot::kFolder, "");
+    const std::string name = screenshot::free_name(t->tm_year + 1900, t->tm_mon + 1, t->tm_mday, t->tm_hour, t->tm_min, t->tm_sec,
+                                                   [&dir](const std::string& n) { return GetFileAttributesA((dir + n).c_str()) != INVALID_FILE_ATTRIBUTES; });
+    if (name.empty()) {
+        shot_toast_set("Screenshot not saved: too many in one second", false);
+        return;
+    }
+    static char shown[sizeof shot_toast.text];   // (the toast names the file; the writer's thread is told only the pointer)
+    snprintf(shown, sizeof shown, "%s", name.c_str());
+    shot_in_flight.store(true, std::memory_order_release);
+    const std::string path = dir + name;
+    logf("menu: screenshot asked for: %s", path.c_str());
+    const int taken = shot_ask_native(path.c_str(), [](void* ctx, int64_t, int ok) {
+        if (ok) shot_toast_set((const char*)ctx, true);
+        else shot_toast_set("Screenshot not saved (see the log)", false);
+    }, shown);
+    if (!taken) shot_toast_set("Screenshot not saved (busy)", false);
+}
 void menu_tick() {
     std::lock_guard lk(menu_mu);   // (the control bridge's settings: menu_setting_set)
     share_finish();   // (Save my pipeline list's worker, done)
@@ -5023,6 +5105,7 @@ void menu_tick() {
     const bool chord_now = (raw & chord) == chord && (pad_held & chord) != chord;
     pad_held = raw;
     if (pad_press) pad_last = true;   // (a controller: its buttons in the prompts)
+    screenshot_tick(mine, pad_press);
 #ifndef VK_RSHIFT
 #define VK_RSHIFT 0xA1
 #endif
@@ -5677,11 +5760,38 @@ void menu_rumble_tick() {
     if (was >= 0 && opts.rumble != was && menu_is_open() && host && host->version >= 32 && host->rumble_test) host->rumble_test();
     was = opts.rumble;
 }
+/// (longshot, #712) The screenshot's toast, at the top and in the middle: "Screenshot saved" and the file's name, or what went wrong.
+/// Drawn after the shot is read back, so it is never in a picture
+void draw_shot_toast(ui::Ctx& c) {
+    char text[sizeof shot_toast.text];
+    bool ok;
+    int64_t until;
+    {
+        std::lock_guard lk(shot_toast.mu);
+        snprintf(text, sizeof text, "%s", shot_toast.text);
+        ok = shot_toast.ok, until = shot_toast.until;
+    }
+    const float a = screenshot::toast_alpha(prof_now(), until);
+    if (a <= 0) return;
+    const float s = c.s;
+    auto fade = [a](ImU32 col) { return (col & 0x00FFFFFFu) | ((ImU32)((float)(col >> 24) * a) << 24); };
+    const char* head = ok ? "Screenshot saved" : text;   // (what went wrong is its own sentence)
+    const char* file = ok ? text : "";
+    const float w1 = ui::size_of(c.f.strong, 18 * s, head).x, w2 = *file ? ui::size_of(c.f.body, 15 * s, file).x : 0;
+    const float pw = std::min(c.w - 2 * c.safe, std::max(w1, w2) + 36 * s), ph = *file ? 58 * s : 40 * s;
+    const float x = (c.w - pw) * 0.5f, y = c.safe + 10 * s;
+    c.d->AddRectFilled(ImVec2(x, y), ImVec2(x + pw, y + ph), fade(ui::kBox), 6 * s);
+    c.d->AddRect(ImVec2(x, y), ImVec2(x + pw, y + ph), fade(ok ? ui::kBoxEdge : ui::kGold), 6 * s, 0, std::max(1.0f, s));
+    ui::text_mid_centre(c, c.f.strong, 18 * s, c.w * 0.5f, y + (*file ? 19 : 20) * s, fade(ui::kInkBright), head);
+    if (*file) ui::text_mid_centre(c, c.f.body, 15 * s, c.w * 0.5f, y + 41 * s, fade(ui::kSoft), file);
+}
+
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_vision) {
     const bool start = startup_on.load(std::memory_order_acquire);
     const bool fps = opts.show_fps && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)
     const bool open = open_now.load(std::memory_order_relaxed);
-    if (!start && !fps && !open) {   // (nothing shows: no ImGui frame, no render pass)
+    const bool toast = shot_toast_visible(prof_now());
+    if (!start && !fps && !open && !toast) {   // (nothing shows: no ImGui frame, no render pass)
         // (but a new window size or Menu size since the last bake: one frame with nothing drawn that bakes the menu's glyphs
         // and measures its page for the new size, so the next open has no hitch whatever was resized while nothing showed)
         if (prebake_needed(w, h) && ui::begin(w, h)) {
@@ -5706,6 +5816,7 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, in
     if (start) draw_startup(c);   // (under the menu)
     if (open) draw_menu(c);
     if (fps) draw_fps(c, open);
+    if (toast) draw_shot_toast(c);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
     ui::record(cmd, index, w, h, colour_vision);
 }

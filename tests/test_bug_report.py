@@ -220,7 +220,7 @@ def wiring():
     check("return shot_ask(path, -1, done, ctx);" in nxt[:nxt.index("\n")], "shot_ask_next does not ask for the next present")
     record = replay[replay.index("void shot_ask_record("):]
     record = record[:record.index("\n}\n")]
-    check("blit_crop(cmd, src, sw, sh, crop, ask_image," in record and "menu" not in record and "ReportShot" not in replay,
+    check("blit_crop(cmd, src, sw, sh, crop, r.image," in record and "menu" not in record and "ReportShot" not in replay,
           "the picture is not copied from the game's frame into shot_ask's own image, or the menu is drawn into it")
     host = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
     refresh = host[host.index("static void oot_inventory_refresh("):]
