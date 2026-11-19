@@ -487,6 +487,21 @@ class ScreenshotButtonTests(unittest.TestCase):
         self.assertIn("**Screenshots:**", controls)
         self.assertIn("`screenshots` folder", controls)
 
+    def test_first_picture_is_not_made_on_the_render_thread(self):
+        """The first press of a session made its image and 15 MB buffer inside do_present, under replay_mu: one frame of
+        120-200 ms at 1440p (wait_render_ms, three runs of three, and the first version's build too). They are made on a thread
+        of their own now, the ask waits in its queue for them, and the present that finds them ready takes the picture."""
+        replay = SOURCE("gpu/vk/vk_replay.cpp")
+        record = block(replay, "void shot_ask_record(")
+        # (the control bridge's kind keeps its way: its asker waits for a file, and RX_VK_SHOT_W x RX_VK_SHOT_H is its own size)
+        self.assertRegex(record, r"else if \(ready\) \{\s*ready = shot_ask_init\(")
+        self.assertIn("nat_prepare(", record)
+        prepare = block(replay, "bool nat_prepare(")
+        self.assertIn("std::thread(", prepare)
+        self.assertNotIn("create_", prepare[: prepare.index("std::thread(")])
+        self.assertIn("shot_ask_make(", prepare[prepare.index("std::thread("):])
+        self.assertNotIn("create_", record)
+
 
 if __name__ == "__main__":
     raise SystemExit(unittest.main(verbosity=1))
