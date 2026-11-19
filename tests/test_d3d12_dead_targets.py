@@ -195,6 +195,7 @@ size_t n_targets;
 uint64_t use_count;
 uint64_t target_bytes = 0;
 uint64_t targets_now = 0;
+uint64_t found_gen = 1;   // (what texture_srv found goes when a target or a texture does: tests/test_d3d12_texture_found.py)
 std::unordered_set<const Target*> dump_set;
 const char* dump_folder = nullptr;   // (RX_D3D12_DUMP_TARGETS)
 const char* dump_dir() { return dump_folder; }

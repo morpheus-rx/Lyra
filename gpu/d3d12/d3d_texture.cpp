@@ -371,6 +371,7 @@ size_t n_targets;
 uint64_t use_count;
 uint64_t target_bytes = 0;   // (replay_mu) the targets' VRAM
 uint64_t targets_now = 0;    // (replay_mu) the presents counted (textures_frame): a target's age
+uint64_t found_gen = 1;      // (replay_mu) a render target made or let go, or a texture let go: what texture_srv found goes (TexFound)
 
 bool same(const nvn_texdesc& a, const nvn_texdesc& b) {
     return a.target == b.target && a.format == b.format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
@@ -629,6 +630,7 @@ Target* target_for(const nvn_tex* t) {
     n_targets++, target_bytes += x->bytes;
     auto& at = targets[t->gpu];
     at.push_back(std::move(x));
+    found_gen++;
     return at.back().get();
 }
 
@@ -777,11 +779,19 @@ struct Key {
     DXGI_FORMAT fam;
     bool operator==(const Key& o) const { return !std::memcmp(this, &o, sizeof *this); }
 };
+/// (8 bytes at a time, each mixed in with MurmurHash3's two multiplies, as d3d_draw.cpp's hash_bytes, and its finish: the low
+/// bits pick TexFound's slot. A byte at a time, with a multiply after each, it was a third of sampled's lookups' time)
 struct KeyHash {
     size_t operator()(const Key& k) const {
-        const uint8_t* b = reinterpret_cast<const uint8_t*>(&k);
+        static_assert(sizeof(Key) == 40, "a key of five words, no padding");
+        uint64_t w[5];
+        std::memcpy(w, &k, sizeof w);
         uint64_t h = 0xcbf29ce484222325ull;
-        for (size_t i = 0; i < sizeof k; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+        for (uint64_t x : w) {
+            x *= 0x87c37b91114253d5ull, x = x << 31 | x >> 33, x *= 0x4cf5ad432745937full;
+            h ^= x, h = (h << 27 | h >> 37) * 5 + 0x52dce729;
+        }
+        h ^= h >> 33, h *= 0xff51afd7ed558ccdull, h ^= h >> 33;
         return (size_t)h;
     }
 };
@@ -805,6 +815,19 @@ struct Tex {
     SrvCache srvs;             // (its SRVs made so far)
 };
 std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
+// (replay_mu) What texture_srv found a texture as, by its key: with no render target at its address, its texture in sampled;
+// with one render target there, of its shape, that target. Draws take the same textures over and over, and finding them
+// again, sampled's lookup and target_sampled's, took 4.9 % of the replay threads' time on the CPU standing still in Castle
+// Town's market, most of it waiting for memory: a lookup in either follows three pointers or more, one here reads a slot.
+// Kept while found_gen stands (tests/test_d3d12_texture_found.py)
+struct TexFound {
+    Key key;
+    Tex* tex;       // (no render target at its address: its texture in sampled)
+    Target* rt;     // (one render target at its address, of its shape and family: that one)
+    uint64_t gen;   // (found_gen when found: another, none)
+};
+constexpr size_t kTexFound = 16384;   // (by the key's hash: the ~3000 textures the market holds share about one slot in six)
+TexFound tex_found[kTexFound];
 uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
 uint64_t tex_now = 0;     // (replay_mu) the presents counted: a texture's age
 std::unordered_set<uint64_t> tex_gone;   // (replay_mu) the keys' hashes of textures the budget let go: those made again are counted
@@ -1363,7 +1386,16 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
     SampleFormat vf = v && v->set_format ? sample_format(v->format) : tf;
     if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;
     const UINT map = mapping(t->d, v, vf);
-    if (Target* rt = target_sampled(t, tf.res)) {
+    const Key key = key_of(t, tf.res);
+    TexFound& found = tex_found[KeyHash{}(key) & (kTexFound - 1)];
+    const bool known = found.gen == found_gen && found.key == key;
+    Target* rt = known ? found.rt : target_sampled(t, tf.res);
+    if (known && rt) rt->used_present = targets_now;   // (target_sampled's mark of a use)
+    if (rt) {
+        if (!known) {   // (the only target at its address: no other is newer)
+            const auto it = targets.find(t->gpu);
+            if (it != targets.end() && it->second.size() == 1) found = {key, nullptr, rt, found_gen};
+        }
         target_refresh(rt, t, tf);
         uint32_t level0, nlevels;   // (only the levels it samples: another may be drawn into meanwhile, the next of a chain)
         view_levels(rt->levels, v, &level0, &nlevels);
@@ -1375,22 +1407,27 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         refused("a render target there", t, dim);
         return false;
     }
-    const Key key = key_of(t, tf.res);
-    if (const auto it = targets.find(t->gpu); it != targets.end() && !it->second.empty()) {
-        // (render targets of other shapes hold its storage: it reads as zero, as the Vulkan back end's, until the CPU writes it
-        // or the GPU copies into it after them: the movie's luma, in the virtual pool the title menu draws its labels in)
-        const Target* newest = nullptr;
-        for (const auto& y : it->second)
-            if (!newest || y->used > newest->used) newest = y.get();
-        const auto had = sampled.find(key);
-        const bool copied_since = had != sampled.end() && had->second && had->second->gpu_wrote > newest->used;
-        if (!copied_since && !storage_written_since(t->gpu, t->L.size, newest->upload_gen)) {
-            refused("render targets of another shape or format there", t, dim);
-            return false;
+    Tex* x = known ? found.tex : nullptr;
+    if (!x) {
+        bool alone = true;   // (no render target at its address)
+        if (const auto it = targets.find(t->gpu); it != targets.end() && !it->second.empty()) {
+            // (render targets of other shapes hold its storage: it reads as zero, as the Vulkan back end's, until the CPU writes
+            // it or the GPU copies into it after them: the movie's luma, in the virtual pool the title menu draws its labels in)
+            alone = false;
+            const Target* newest = nullptr;
+            for (const auto& y : it->second)
+                if (!newest || y->used > newest->used) newest = y.get();
+            const auto had = sampled.find(key);
+            const bool copied_since = had != sampled.end() && had->second && had->second->gpu_wrote > newest->used;
+            if (!copied_since && !storage_written_since(t->gpu, t->L.size, newest->upload_gen)) {
+                refused("render targets of another shape or format there", t, dim);
+                return false;
+            }
         }
+        auto& slot = sampled[key];
+        x = slot ? slot.get() : tex_make(t, tf, slot);
+        if (x && alone) found = {key, x, nullptr, found_gen};
     }
-    auto& slot = sampled[key];
-    Tex* x = slot ? slot.get() : tex_make(t, tf, slot);
     if (!x || !x->res) return false;
     tex_used(x);
     if (!tex_refresh(x)) return false;
@@ -1743,6 +1780,7 @@ void target_free(Target* y) {
     target_bytes -= std::min(target_bytes, y->bytes);
     n_targets--;
     st_dead++, st_dead_bytes += (int64_t)y->bytes;
+    found_gen++;
     const auto it = targets.find(y->gpu);
     if (it == targets.end()) return;
     auto& at = it->second;
@@ -1858,6 +1896,7 @@ void textures_frame(int64_t present) {
         if (tex_gone.size() > 200000) tex_gone.clear();
         tex_gone.insert(KeyHash{}(k));
         sampled.erase(it);
+        found_gen++;
     }
     st_evicted += (int64_t)gone.size(), st_evicted_bytes += (int64_t)freed;
 }
