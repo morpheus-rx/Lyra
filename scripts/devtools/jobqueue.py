@@ -575,7 +575,8 @@ def gpu_heat(samples):
 
 def _watch_heat(noise, stop):
     """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise. Read in this process:
-    nothing is started while the run measures"""
+    nothing is started while the run measures. The first reading is GPU_HEAT_EVERY seconds in: a shorter run has none,
+    and its history line no GPU fields"""
     read = nvml_reader()
     while read and not stop.wait(GPU_HEAT_EVERY):
         noise.heat.append(read())
