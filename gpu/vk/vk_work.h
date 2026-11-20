@@ -21,6 +21,12 @@ extern thread_local uint64_t work_epoch;   // (vk_texture.cpp)
 extern thread_local bool other_work_since_barrier;
 inline void note_work() { work_epoch++; }
 inline void note_other_work() { work_epoch++, other_work_since_barrier = true; }
+// (longshot, RX_VK_BIND_CHANGED) Every vkCmdPushConstants this thread records, of anyone's and into any command buffer, counted: a
+// draw leaves its block out only when the last one recorded on its thread was that block (vk_draw.cpp push_constants). Each thread's
+// own: a plain add. A library that records pushes of its own (NVIDIA NGX, AMD FidelityFX) is not counted: the dispatches and the
+// stand-ins that call one forget the block (vk_draw.cpp push_forget)
+inline thread_local uint64_t push_epoch = 0;
+inline void note_push() { push_epoch++; }
 /// (vk_gprof.cpp, RX_VK_PASS_TIMING=3: diag) A command recorded outside every named span of the GPU profile is timed as a
 /// span of its own, "glue: <command>", from its recording to the end of the statement: what the profile's spans leave out
 /// (the time between them) by what was recorded there. Nothing when the level is lower: one load of a static
@@ -85,7 +91,7 @@ inline void call_count(int k) {
 } // namespace mkwvk
 #define vkCmdBindPipeline(...) (::mkwvk::call_count(::mkwvk::CK_BindPipeline), ::mkwvk::rec::rx_vkCmdBindPipeline(__VA_ARGS__))
 #define vkCmdPushDescriptorSetKHR(...) (::mkwvk::call_count(::mkwvk::CK_PushDescriptorSetKHR), ::mkwvk::rec::rx_vkCmdPushDescriptorSetKHR(__VA_ARGS__))
-#define vkCmdPushConstants(...) (::mkwvk::call_count(::mkwvk::CK_PushConstants), ::mkwvk::rec::rx_vkCmdPushConstants(__VA_ARGS__))
+#define vkCmdPushConstants(...) (::mkwvk::note_push(), ::mkwvk::call_count(::mkwvk::CK_PushConstants), ::mkwvk::rec::rx_vkCmdPushConstants(__VA_ARGS__))
 #define vkCmdBindDescriptorSets(...) (::mkwvk::call_count(::mkwvk::CK_BindDescriptorSets), ::mkwvk::rec::rx_vkCmdBindDescriptorSets(__VA_ARGS__))
 #define vkCmdBindVertexBuffers2(...) (::mkwvk::call_count(::mkwvk::CK_BindVertexBuffers2), ::mkwvk::rec::rx_vkCmdBindVertexBuffers2(__VA_ARGS__))
 #define vkCmdBindIndexBuffer(...) (::mkwvk::call_count(::mkwvk::CK_BindIndexBuffer), ::mkwvk::rec::rx_vkCmdBindIndexBuffer(__VA_ARGS__))

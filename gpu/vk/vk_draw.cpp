@@ -4733,8 +4733,21 @@ std::atomic<bool> st_left_workers{false};
 void prepare_left_workers_note() { st_left_workers.store(true); }
 bool prepare_left_workers() { return st_left_workers.load(); }
 void draw_skip_report(double frames) { skip_report_impl(frames), fine_report(frames); }
+/// (longshot, RX_VK_BIND_CHANGED) The block of push constants last sent by push_constants on this thread (push_standing, below)
+struct PushSent {
+    bool on = false;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    uint64_t epoch = 0;              // (vk_work.h push_epoch after it: any vkCmdPushConstants this thread records since moves it)
+    VkShaderStageFlags stages = 0;   // (its range's stages: a layout of other stages is not compatible for push constants)
+    uint8_t data[kPushSize]{};       // (initialised: the thread-local stays constant-initialised, no guard at each access)
+};
+thread_local PushSent push_sent;
+void push_forget() { push_sent.on = false; }
 void descriptors_disturbed() {
     pushed()[0].cmd = pushed()[1].cmd = VK_NULL_HANDLE;
+    // (longshot, RX_VK_BIND_CHANGED) and the push constants: what disturbs the descriptors (an upscaler's or a library's own
+    // pipelines, recorded past vk_work.h's count) may have pushed its own
+    push_forget();
 }
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n) {
     return cur && cur->mapped == base && n && at + n >= at && at + n <= cur->used;
@@ -4895,6 +4908,39 @@ const char* checkpoint_kind(char c) {
 thread_local uint64_t fallback_payload_address = 0, fallback_records_address = 0;   // (the draw's fallback buffers)
 thread_local uint64_t fallback_indirect_input = 0;
 
+// ---- (longshot) RX_VK_BIND_CHANGED (default on; =0: every draw as before) ----
+// A draw sends the command buffer only what changed since the last send there: the block of push constants, when the last one
+// this thread recorded was the same block for the same stages into the same command buffer (push_standing), and the 8 bytes of a
+// direct mesh draw's first that the block already holds. What is kept of the command buffer goes where the command buffer's own
+// may be something else: at each recording's begin (binds_begin_recording, beside bound().reset() there), at a masked clear and
+// after a temporal upscaler's stand-in (the same lines), at any vkCmdPushConstants this thread records (vk_work.h push_epoch) and
+// at each dispatch's end (PushForget). A skip needs everything the call would pass to be equal
+bool bind_changed_on() {
+    static const bool on = [] {
+        const bool v = env_on_or("RX_VK_BIND_CHANGED", 1);
+        logf(v ? "vk: RX_VK_BIND_CHANGED: a draw sends the push constants that changed (=0: as before)"
+               : "vk: RX_VK_BIND_CHANGED=0: every draw sends its push constants as before");
+        return v;
+    }();
+    return on;
+}
+/// (a dispatch: its stand-ins call libraries that record push constants past vk_work.h; whatever it did, forgotten at its end)
+struct PushForget {
+    ~PushForget() { push_forget(); }
+};
+/// Whether the block a draw would push is the one the command buffer has: the last push this thread recorded (epoch) was this
+/// block, into this command buffer, for these stages. Every program's layout has one range, its stages' from 0 to kPushSize
+/// (ensure_layout), so the same stages are the same range, and a push for other stages or of another layout moves the epoch
+bool push_standing(bool on, uint64_t sent_cmd, uint64_t cmd, uint64_t sent_epoch, uint64_t epoch, uint32_t sent_stages,
+                   uint32_t stages, const uint8_t* sent, const uint8_t* data, size_t n) {
+    return on && sent_cmd == cmd && sent_epoch == epoch && sent_stages == stages && std::memcmp(sent, data, n) == 0;
+}
+/// (longshot, RX_VK_BIND_CHANGED) A recording begins (draw_begin_recording), on its thread: what the draws remember of the
+/// command buffer goes. The block of push constants last sent (a new command buffer has none)
+void binds_begin_recording() {
+    push_forget();
+}
+
 void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at, uint32_t fallback_first = 0) {
     checkpoint(cmd, p, at ? 'd' : 'c');
     {   // (frame overlap, vk_replay.cpp: each draw and dispatch counted here, where every one comes by whatever it pushes.
@@ -4906,7 +4952,6 @@ void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at, ui
         frame_overlap_op(follows);
     }
     if (!p.uses_push) return;   // (most programs read none: a push a draw was ~5% of the replay's commands)
-    FINE_N(FC_PUSHC, 1);
     uint8_t data[kPushSize]{};
     const float one = 1.0f;
     std::memcpy(data + Shader::Backend::SPIRV::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, &one, 4);
@@ -4933,7 +4978,19 @@ void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at, ui
         const float ra[4] = {(float)at->width, (float)at->height, 0.0f, 0.0f};
         std::memcpy(data + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, ra, sizeof ra);
     }
+    // (longshot, RX_VK_BIND_CHANGED) left out when it is the block the command buffer has (push_standing): the draws of a pass
+    // push the same page table, first and render area one after another. =0: pushed at every draw, as before
+    const bool keep = bind_changed_on();
+    if (keep && push_standing(push_sent.on, (uint64_t)(uintptr_t)push_sent.cmd, (uint64_t)(uintptr_t)cmd, push_sent.epoch, push_epoch,
+                              push_sent.stages, p.push_stages, push_sent.data, data, kPushSize))
+        return;
+    FINE_N(FC_PUSHC, 1);
     vkCmdPushConstants(cmd, p.layout, p.push_stages, 0, kPushSize, data);
+    push_sent.on = keep;
+    if (keep) {
+        push_sent.cmd = cmd, push_sent.epoch = push_epoch, push_sent.stages = p.push_stages;
+        std::memcpy(push_sent.data, data, kPushSize);
+    }
 }
 
 } // namespace
@@ -5937,6 +5994,7 @@ void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float
     st_masked_clears++;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl);
     bound().reset_keeping_index();   // (the clear binds no index buffer: the draws' one stays bound)
+    push_forget();   // (longshot, RX_VK_BIND_CHANGED: and the push constants: the clear pushes its own colour below)
     descriptors_disturbed();   // (the next draw pushes all its descriptors, not only those that changed)
     const VkViewport v{0, 0, (float)lw, (float)lh, 0.0f, 1.0f};
     vkCmdSetViewport(cmd, 0, 1, &v);
@@ -6061,6 +6119,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     pass() = Pass{};
     work_since_barrier = false;
     bound().reset();
+    binds_begin_recording();   // (longshot, RX_VK_BIND_CHANGED: what else the draws keep of a command buffer)
     descriptors_disturbed();
     static thread_local uint64_t hits_value = ~0ull;   // (resolved targets last a submission, through its parts: no CPU write is
     if (value != hits_value) {            // collected between them; resolved handles last while their slot and
@@ -8943,7 +9002,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                     mesh_args_words[at * 4 + 3] = (uint32_t)d.first_task;
                 }
                 const uint64_t firsts = mesh_args_address + (uint64_t)at * 16 + 12;
-                vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
+                // (longshot, RX_VK_BIND_CHANGED) entry 0's is in the block push_constants sent for this draw, or left standing
+                // as it had sent it: those 8 bytes are not pushed a second time. =0: pushed, as before
+                if (at || !p.uses_push || p.fallback_task || !bind_changed_on())
+                    vkCmdPushConstants(cmd, p.layout, p.push_stages, Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET, 8, &firsts);
             }
             occ.issue();
             vkCmdDrawMeshTasksEXT(cmd, (uint32_t)std::max(d.groups[0], 0), (uint32_t)std::max(d.groups[1], 1),
@@ -9611,6 +9673,7 @@ bool temporal_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p)
     const bool done = temporal_upscale(cmd, p.key, gameplay_network(p.key), in, in_view, out, out_view, level);
     // (its actor motion may have drawn with a pipeline, viewport and descriptors of its own: the next draw sets all of its again)
     bound().reset();
+    push_forget();   // (longshot, RX_VK_BIND_CHANGED: and its push constants)
     return done;
 }
 /// (longshot) The picture a gameplay upscale writes (its output, found as temporal_stand_in finds it), for frame generation's
@@ -9666,6 +9729,7 @@ static bool temporal_rejected_network(VkCommandBuffer cmd, uint64_t key, Texture
     const bool done = fsr3 || ((temporal_wanted() || temporal_off() || temporal_fg_inputs()) &&
                                temporal_upscale(cmd, key, false, src, in_view, dst, out_view, 0));
     bound().reset();
+    push_forget();   // (longshot, RX_VK_BIND_CHANGED: and its push constants)
     if (!done) return false;
     full_barrier(cmd);
     texture_written(dst);
@@ -11551,6 +11615,9 @@ void compute_optimize(Program& q) {
 
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     PROF(PROF_DISPATCH);
+    // (longshot, RX_VK_BIND_CHANGED) the push constants a draw sent are not counted on after a dispatch: its stand-ins call
+    // libraries that push their own (NVIDIA NGX, AMD FidelityFX), which vk_work.h's count does not see
+    PushForget push_forgotten;
     mesh_batch_drop();   // (RX_VK_MESH_CONV=2: it may write the counts of the draws after it)
     DispatchClock dclock;
     s.grid[0] = indirect ? 1 : x, s.grid[1] = indirect ? 1 : y, s.grid[2] = indirect ? 1 : z;
