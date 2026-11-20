@@ -435,7 +435,8 @@ Add `--headless` for an offscreen run. Stop it with `longshot_ctl.py --run <run-
 
 The top-center banner shows the Longshot version, public agent identifier, test label, CPU and GPU. Dev FPS
 and performance metrics stay at bottom left for the run. Both overlays appear in the window, periodic captures,
-and control-bridge screenshots. Use the bridge's `.scene.png` companion for image comparison.
+and control-bridge screenshots. A periodic test capture can move to the next available frame while the display is busy.
+Use the bridge's `.scene.png` companion for image comparison.
 
 ### Runs
 

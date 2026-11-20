@@ -5165,6 +5165,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
     HT_SCOPE("do_present");
 #endif
     static PendingShot pending;
+    static bool deferred_test_shot;
     // (longshot) NVIDIA Reflex (vk_reflex.cpp): this frame's simulation ended, its submission starts; on the way out (after the
     // present) the driver's sleep until the next frame should begin. AMD Anti-Lag 2 (vk_antilag.cpp) waits there as well: the
     // next frame's input stage
@@ -5189,8 +5190,6 @@ void do_present(const nvn_tex* t, const int crop[4]) {
     int made_index = 0;
     VkImage headless_fx = VK_NULL_HANDLE;   // CRT output at the capture pixel grid, reused by both screenshot routes
     std::unique_lock<std::mutex> ui_lock(present_image_mu, std::defer_lock);
-    // Periodic screenshots must capture the exact requested present. Take the UI lock before the replay lock.
-    if (shots && !dev.offscreen && menu_test_hud()) ui_lock.lock();
     {
         std::lock_guard lk(replay_mu);
         bench_frame(presents);
@@ -5308,6 +5307,12 @@ void do_present(const nvn_tex* t, const int crop[4]) {
             if (shots && shot_go && !shot) {
                 struct stat sb;
                 shot = stat(shot_go, &sb) == 0;
+            }
+            // Inline frame generation can wait for the display thread to free a set. Try the UI lock only after it
+            // returns, and let the next eligible present capture if the display still has the lock.
+            if ((shot || deferred_test_shot) && !dev.offscreen && menu_test_hud()) {
+                shot = ui_lock.try_lock();
+                deferred_test_shot = !shot;
             }
             // (RX_VK_SHOT_MENU=1, a debug aid: without a window the Insert menu is neither ticked nor drawn; this ticks it
             // at each present and draws it into the shots, for pictures of it from a headless run)
