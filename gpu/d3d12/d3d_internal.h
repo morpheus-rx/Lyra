@@ -134,8 +134,9 @@ struct AstcLevel {
     uint64_t offset = 0;    // its blocks' first byte from the run's start: in its first layer (a multiple of 16)
     uint32_t groups[2]{};   // its blocks in groups of 8 x 8: the dispatch's x and y
     /// the decoder's push block (gpu/vk/vk_texture.cpp AstcPush): the block's texels across and down, the bytes from a layer
-    /// to the next, a row of GOB blocks' bytes, x_shift, the block height (log2 GOBs) and its mask, the Switch 2's tiling
-    uint32_t push[8]{};
+    /// to the next, a row of GOB blocks' bytes, x_shift, the block height (log2 GOBs) and its mask, the Switch 2's tiling,
+    /// and the level's blocks across and down (the decoder leaves the blocks past them alone)
+    uint32_t push[10]{};
 };
 constexpr uint64_t kAstcRunBytes = 32ull << 20;   // (the most blocks astc_decode takes at once: its buffer in VRAM)
 /// (d3d_draw.cpp, replay_mu) Whether ASTC textures are decoded on the GPU: the decoder translated, its pipeline and buffer
