@@ -25,8 +25,9 @@ What it does:
     dynamic resolution, unless --dynamic), and refused when the runs differ in what ran (the menu's settings, the
     switches set, the renderer, the window) in anything but the compared thing (a compared switch's own menu row, as
     gpu/vk/switches.def names its options-file key, counts as the compared thing; --allow KEY names another);
-  - a switch whose reader takes HOS_AB (host/hos_ab.c: a hos_ab_value("NAME", ...) call in host/ or gpu/) and whose
-    values are whole numbers is flipped within each run instead (scripts/perf.py ab's reader), unless --separate;
+  - a switch whose reader takes HOS_AB (host/hos_ab.c: a hos_ab_value("NAME", ...) call in host/ or gpu/, or a
+    renderer's host->ab_value("NAME", ...), MkwVkHost.ab_value) and whose values are whole numbers is flipped within
+    each run instead (scripts/perf.py ab's reader), unless --separate;
   - --threads is temporarily unavailable until CPU samples can be matched safely to the measured frames;
   - writes plan.json, results.json and measurements.md (Verdict, Setup, the table, the Spread line, the log lines) to
     the development folder's runs/ab/<time>-<what>/, and prints where the job's time went (each run's phases are in
@@ -80,7 +81,7 @@ COLD = {"pipe_waits": 0, "pipelines_ms": 1.0, "translate_ms": 1.0}
 QUIET_S, WARM_MAX_S = 5, 120
 AB_PERIOD_S = 3
 NAME = re.compile(r"[A-Z][A-Z0-9_]*")
-WIRED = re.compile(r'hos_ab_value\("([A-Z0-9_]+)"')
+WIRED = re.compile(r'ab_value\("([A-Z0-9_]+)"')   # (the host's hos_ab_value, a renderer's host->ab_value)
 INT = re.compile(r"-?\d+")
 AB_LINE = re.compile(r"\bab: ")   # (host/hos_ab.c's lines)
 SLOW_MS = 50.0   # (a frame this long or longer is a hitch a player sees)
@@ -122,7 +123,8 @@ def differing(a, b):
 
 def wired_switches(root=common.ROOT):
     """The switches HOS_AB can flip within a run: those whose reader calls hos_ab_value("NAME", ...) (host/hos_ab.c), in
-    host/, gpu/ or the game's code (game/)"""
+    host/, gpu/ or the game's code (game/), or a renderer's host->ab_value("NAME", ...) (MkwVkHost.ab_value, interface
+    36)"""
     names = set()
     for top in ("host", "game", "gpu"):
         for d, _, files in os.walk(os.path.join(root, top)):
