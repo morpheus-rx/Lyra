@@ -39,11 +39,14 @@ def sources():
     # (the unwinder is called in one place, the step, and nowhere else in the file)
     need(src.count("RtlVirtualUnwind(") == 1 and "RtlVirtualUnwind(" in step, "RtlVirtualUnwind called outside unwind_step")
     need(src.count("RtlLookupFunctionEntry(") == 1, "RtlLookupFunctionEntry called outside unwind_step")
-    # (the stack pointer is checked before anything is read, the frame register before the unwind, the result after)
+    # (the stack pointer is checked before anything is read; an epilogue is unwound here and every read of any other
+    # frame is checked before RtlVirtualUnwind makes it; the result is checked after)
     first = step.index("if (!on_stack(s, ctx->Rsp)) return 0;")
     need(first < step.index("RtlLookupFunctionEntry("), "the stack pointer is not checked before the unwind data is read")
-    need(step.index("if (frame_reg && !on_stack(s, (&ctx->Rax)[frame_reg])) return 0;") < step.index("RtlVirtualUnwind("),
-         "the frame register is not checked before the unwind")
+    for call, what in (
+            ("unwind_epilogue(ctx, s, image, f, info[3] & 15)", "an epilogue is not unwound before RtlVirtualUnwind takes it"),
+            ("if (!frame_on_stack(ctx, s, image, rf)) return 0;", "the frame's reads are not checked before the unwind")):
+        need(call in step and step.index(call) < step.index("RtlVirtualUnwind("), what)
     need("return on_stack(s, ctx->Rsp) || !ctx->Rip;" in step, "the unwound stack pointer is not checked")
     need("if (rf->UnwindData & 1)" in step, "a chained RUNTIME_FUNCTION entry is read as unwind info")
     stack = block(src, "static StackRange thread_stack(HANDLE th)")
