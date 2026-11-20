@@ -116,6 +116,12 @@ a sampler that samples no border (no address mode of `BORDER`) with a zero borde
 one that does the nearest of transparent black, opaque black and opaque white. Off by default, the game's colours; the
 log names the mode, or says a value is not one.
 
+Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
+the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
+switches `RX_D3D12_WHOLE_CBUFS` and `RX_D3D12_SEND_EVERY` take part: each is read once a command list
+(`list_switches`), so what a list keeps for its later draws is made under one value. `python -I scripts/dev.py ab
+--runtime <game folder> --set RX_D3D12=1 --env RX_D3D12_WHOLE_CBUFS=1` measures both values in each of its runs.
+
 ## 3. The debug layer and GPU-based validation
 
 - **Install:** Windows' optional feature *Graphics Tools* (Settings, System, Optional features), or from an elevated

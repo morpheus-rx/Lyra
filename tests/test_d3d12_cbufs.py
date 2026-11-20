@@ -14,6 +14,8 @@ open list took, as long as the view (the size given, rounded up to 256). Then:
   - not kept: past a list sent; across another queue's state; for a state never bound (generation 0); for a compute grid
     that changed; for a longer read than the kept bank was checked for, after it was kept for a shorter one;
   - RX_D3D12_WHOLE_CBUFS=1: each copied whole; RX_D3D12_NO_BANK_CACHE=1: each bank made and copied for each draw.
+    RX_D3D12_WHOLE_CBUFS as HOS_AB flips it (list_switches, cut here too: the host's ab_value answering 1 and 0 by turns):
+    the random run below, its lists taking turns at each value, each list asking once.
 The open list's copies of a uniform buffer's range (cbuf_copy_slot, RX_D3D12_CBUF_DEDUP; cut from struct CbufCopy on): a
 draw that binds a range a draw of the same list copied is given that copy; it is copied again once the list was sent, a CPU
 write collected over it, a write of the op stream over it (cbuf_stream_write), a write the retirer made over it once the GPU
@@ -59,8 +61,11 @@ HARNESS = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
+
+#include "vk_api.h"
 
 namespace Shader {
 struct StorageBufferDescriptor {
@@ -124,10 +129,22 @@ void send_list() {
     flushes++;
 }
 
-std::string mode;   // (the run's switches: "whole", "nocache")
+std::string mode;   // (the run's switches: "whole", "nocache"; "flip": the host's A/B flips RX_D3D12_WHOLE_CBUFS)
 bool env_on(const char* name) {
     return (!strcmp(name, "RX_D3D12_WHOLE_CBUFS") && mode == "whole") || (!strcmp(name, "RX_D3D12_NO_BANK_CACHE") && mode == "nocache");
 }
+// The host (gpu/vk/vk_api.h): of version 0, no A/B, but in "flip", where its ab_value (HOS_AB, interface 36) answers
+// RX_D3D12_WHOLE_CBUFS with 1 and 0 by turns: a value a list as list_switches asks, each list asked once
+MkwVkHost host_table{};
+const MkwVkHost* host = &host_table;
+std::set<uint64_t> flip_lists;   // (the lists asked: flushes)
+int flip_twice = 0, flip_answer = 0;
+int flip_ab_value(const char* name, int normal) {
+    if (strcmp(name, "RX_D3D12_WHOLE_CBUFS")) return normal;
+    flip_twice += !flip_lists.insert(flushes).second;
+    return flip_answer ^= 1;
+}
+%(list_switches)s
 
 // ---- the banks as made from the state (gpu/d3d12/d3d_bank.cpp's contract: c2 from the stage's textures, c0 from its storage
 //      buffers; compute's, task's and mesh's c0 from their other bindings and compute's from its grid too)
@@ -442,10 +459,18 @@ void dedup_cases() {
     if (dedup == 1) EXPECT(second > 3000, "5000 ranges: %%d given the second time", second);
 }
 
+/// The open list's RX_D3D12_WHOLE_CBUFS: the mode's; in "flip", what list_switches read for the list, tallied by value
+int flip_draws[2] = {0, 0};
+bool whole_now() {
+    if (mode != "flip") return mode == "whole";
+    const bool w = list_switches().whole_cbufs;
+    flip_draws[w]++;
+    return w;
+}
+
 /// A random run of draws, collected CPU writes, stream writes, mappings and sends: the bytes at each draw's place are what guest
 /// memory holds now
 void dedup_random() {
-    const bool whole = mode == "whole";
     State a;
     Stage st[2];
     st[0].nvn_stage = 0, st[1].nvn_stage = 1;
@@ -474,7 +499,7 @@ void dedup_random() {
             const uint32_t index = 3 + (uint32_t)rnd(3);
             s.info.constant_buffer_used_sizes[index] = g.used;
             bind_ubo(a, s.nvn_stage, (int)index - 3, g.addr, g.size);
-            const uint64_t used = whole ? 0 : g.used;
+            const uint64_t used = whole_now() ? 0 : g.used;
             const uint32_t want = (uint32_t)(used ? std::min<uint64_t>(std::max<uint64_t>(used, 16), g.size) : g.size);
             bool read = false;
             cb(a, s, index, want, &read, "a draw of the random run");
@@ -636,6 +661,15 @@ void run() {
     dedup_cases();
     dedup_random();
 }
+
+/// "flip": the random run, its lists taking turns at each value of RX_D3D12_WHOLE_CBUFS (HOS_AB); each list asked once
+void flip_run() {
+    host_table.version = 36, host_table.ab_value = flip_ab_value;
+    dedup_random();
+    EXPECT(flip_twice == 0 && flip_lists.size() > 50 && flip_draws[0] > 500 && flip_draws[1] > 500,
+           "RX_D3D12_WHOLE_CBUFS asked again within %%d lists of %%zu; %%d draws as far as read, %%d whole", flip_twice,
+           flip_lists.size(), flip_draws[0], flip_draws[1]);
+}
 }  // namespace d3d
 
 int main(int argc, char** argv) {
@@ -645,7 +679,8 @@ int main(int argc, char** argv) {
         printf("FAIL: RX_D3D12_CBUF_DEDUP unset: the open list's uniform copies are not given (mode %%d, not 1)\n", d3d::cbuf_dedup_mode());
         return 1;
     }
-    d3d::run();
+    if (d3d::mode == "flip") d3d::flip_run();
+    else d3d::run();
     if (d3d::bad) return 1;
     printf("PASS [%%s, RX_D3D12_CBUF_DEDUP=%%d]: constant buffers as far as read, banks and uniform copies kept for the open list\n",
            d3d::mode.c_str(), d3d::cbuf_dedup_mode());
@@ -723,6 +758,7 @@ def main():
     code = HARNESS % {
         "bank_bytes": between(internal, "constexpr uint32_t kBankBytes", ";"),
         "cbuf_used": block(draw, "uint32_t cbuf_used("),
+        "list_switches": block(draw, "struct ListSwitches {") + ";\n" + block(draw, "const ListSwitches& list_switches() {"),
         "bank_cache": block(draw, "struct BankCache {"),
         "driver_bank": block(draw, "bool driver_bank("),
         "cbuf_dedup": between(draw, "struct CbufCopy {", "bool constant_buffer(const State& s, const Stage& st, uint32_t index,"),
@@ -735,10 +771,12 @@ def main():
         (folder / "cbufs_test.cpp").write_text(code, encoding="utf-8")
         exe = folder / "d3d12_cbufs_test.exe"
         if run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                "-Wno-unused-variable", str(folder / "cbufs_test.cpp"), "-o", str(exe)] + static):
+                "-Wno-unused-variable", "-Wno-missing-field-initializers", "-I", str(ROOT / "gpu" / "vk"), str(folder / "cbufs_test.cpp"),
+                "-o", str(exe)] + static):
             print("FAIL: constant_buffer and driver_bank do not build")
             return 1
-        for mode, dedup in (("", None), ("whole", None), ("nocache", None), ("", "0"), ("", "2"), ("whole", "2")):
+        for mode, dedup in (("", None), ("whole", None), ("nocache", None), ("", "0"), ("", "2"), ("whole", "2"), ("flip", None),
+                            ("flip", "2")):
             env = {k: v for k, v in os.environ.items() if k != "RX_D3D12_CBUF_DEDUP"}
             if dedup is not None:
                 env["RX_D3D12_CBUF_DEDUP"] = dedup

@@ -922,6 +922,28 @@ void copy_census_add(int kind, uint64_t addr, uint64_t bytes) {
     if (!c.frame_seen.insert(key).second) c.frame_n[kind]++, c.frame_bytes[kind] += (int64_t)bytes;
 }
 
+/// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
+/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS and RX_D3D12_SEND_EVERY. A list's draws all see one value, so what it
+/// keeps for its later draws (BankCache, CbufCopy: nothing past the list) is made under one. The environment's values with no
+/// A/B, in its warm-up and on side 0, and from a host older than version 36
+struct ListSwitches {
+    uint64_t list = ~0ull;
+    bool whole_cbufs = false;
+    int send_every = 128;
+};
+const ListSwitches& list_switches() {
+    static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS");
+    static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    static ListSwitches w;
+    if (w.list != flushes) {
+        const bool ab = host->version >= 36 && host->ab_value;
+        w.list = flushes;
+        w.whole_cbufs = ab ? host->ab_value("RX_D3D12_WHOLE_CBUFS", whole) != 0 : whole;
+        w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
+    }
+    return w;
+}
+
 /// (replay_mu) The last of each driver bank and stage the open list holds: its place in the upload ring and its bytes. A bank
 /// of the same bindings takes that place again: a graphics stage's c2 is made from its textures, samplers and images and its
 /// c0 from its storage buffers, so they stand while those do (State tex_gen, ssbo_gen); compute's, task's and mesh's while
@@ -938,9 +960,11 @@ BankCache bank_cache[2][kNvnStages];
 int64_t st_banks_made = 0, st_banks_kept = 0, st_banks_same = 0;   // (rings_line's window)
 
 /// A driver bank (c0 / c2) of the stage: as much as the stage reads of it, made from the bound state, or the open list's copy
-/// (BankCache). RX_D3D12_WHOLE_CBUFS=1: all 0xA00 bytes; RX_D3D12_NO_BANK_CACHE=1: made and copied for each draw
+/// (BankCache). RX_D3D12_WHOLE_CBUFS=1: all 0xA00 bytes (list_switches); RX_D3D12_NO_BANK_CACHE=1: made and copied for each
+/// draw
 bool driver_bank(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS* va, uint32_t* size) {
-    static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), no_cache = env_on("RX_D3D12_NO_BANK_CACHE");
+    static const bool no_cache = env_on("RX_D3D12_NO_BANK_CACHE");
+    const bool whole = list_switches().whole_cbufs;
     const int stage = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
     const uint32_t n = whole ? kBankBytes : std::clamp<uint32_t>((cbuf_used(st, index) + 15) & ~15u, 16, kBankBytes);
     BankCache& c = bank_cache[index == 2][stage];
@@ -1095,7 +1119,7 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
     if (index >= 3 && index < 3 + 16 && st.nvn_stage >= 0 && st.nvn_stage < kNvnStages) {
         const nvn_p_bind_buf& u = s.ubo[st.nvn_stage][index - 3];
         if (!u.addr) return true;
-        static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS");   // (as far as the stage reads: cbuf_used)
+        const bool whole = list_switches().whole_cbufs;   // (RX_D3D12_WHOLE_CBUFS; else as far as the stage reads: cbuf_used)
         const uint64_t bound = u.size ? std::min<uint64_t>(u.size, 65536) : 65536;
         const uint32_t used = whole ? 0 : cbuf_used(st, index);
         const uint64_t n = used ? std::min<uint64_t>(std::max<uint32_t>(used, 16), bound) : bound;
@@ -3376,7 +3400,7 @@ int64_t drawn_at_send;   // (replay_mu) st_drawn when the open list was last sen
 }  // namespace
 
 void send_if_long() {
-    static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    const int64_t every = list_switches().send_every;   // (RX_D3D12_SEND_EVERY)
     if (every && st_drawn.load(std::memory_order_relaxed) - drawn_at_send >= every && cmd_open()) cmd_flush();
 }
 

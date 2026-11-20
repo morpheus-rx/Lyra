@@ -347,6 +347,11 @@ WIRED = {
     "HOS_OOT_BARRIER_WAIT": "game/oot_barrier.c",
     # (read at each nn::os::YieldThread; nothing is kept between two yields)
     "HOS_OS_YIELD": "host/hos_thread.c",
+    # (the Direct3D 12 back end's, through MkwVkHost.ab_value: read once a command list (list_switches), so what a list keeps
+    # for its later draws is made under one value, and nothing is kept past the list: tests/test_d3d12_ab_switches.py, and
+    # tests/test_d3d12_cbufs.py's copies flipped between lists)
+    "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
+    "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",
     # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the
     # ring's y and z words are 1 for every value (filled once, slots at 48 bytes): tests/test_mesh_conv.py flips it between
     # recordings)
@@ -406,7 +411,8 @@ def wiring_checks():
     for path in sorted((ROOT / "host").rglob("*.c")) + sorted((ROOT / "game").rglob("*.c")):
         for m in re.finditer(r'hos_ab_value\("([A-Z0-9_]+)"', path.read_text(encoding="utf-8")):
             found.setdefault(m.group(1), []).append(path.relative_to(ROOT).as_posix())
-    for path in sorted((ROOT / "gpu/vk").glob("*.cpp")):   # ((longshot) the renderer's readers: through the host's table)
+    # ((longshot) the renderers' readers, Vulkan's and Direct3D 12's: through the host's table)
+    for path in sorted((ROOT / "gpu/vk").glob("*.cpp")) + sorted((ROOT / "gpu/d3d12").glob("*.cpp")):
         text = path.read_text(encoding="utf-8")
         for m in re.finditer(r'\bab_value\("([A-Z0-9_]+)"', text):
             found.setdefault(m.group(1), []).append(path.relative_to(ROOT).as_posix())
