@@ -226,6 +226,7 @@ A PNG of the first present after the request (or after frame `after`), at the si
 includes the test banner and Dev FPS counter in the shot and writes the same present's clean pixels to
 a reserved companion path returned as `scene_path` (a short numbered name in the same directory). The files
 are complete when the reply arrives. An agent shot can defer to a later present while the presenter holds the UI lock.
+Names beginning `longshot-scene-` are reserved for companions and cannot be used as primary shot paths.
 
 - No `path`: `shots/shot_<n>_f<frame>.png` in the socket's folder (made 0700).
 - A relative `path` is taken from the socket's folder; on Windows from `%TEMP%\longshot-control-<pipe name>\`.

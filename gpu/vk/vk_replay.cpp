@@ -30,6 +30,10 @@
 #include <unordered_set>
 #ifndef _WIN32
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include "vk_temporal.h"
@@ -4518,7 +4522,7 @@ void gpu_hang_watch_start() {
     }).detach();
 }
 
-bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h, bool* collision) {
+bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h, bool* collision, std::string* companion) {
     if (collision) *collision = false;
     auto failed = [path](const char* phase, unsigned error = 0) {
         static std::atomic<unsigned> reported{0};
@@ -4600,16 +4604,58 @@ bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h, bo
         }
         if (ok) {
             phase = "publish";
+            for (unsigned i = 0; i < (companion ? 10000u : 1u); i++) {
+                std::string candidate = companion ? std::string(path) + "-" + std::to_string(i) + ".png" : path;
+                if (collision) *collision = false;
 #ifdef _WIN32
-            ok = MoveFileExA(temporary.c_str(), path, collision ? 0 : MOVEFILE_REPLACE_EXISTING) != 0;
-            if (!ok) error = GetLastError();
-            if (!ok && collision && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)) *collision = true;
+                ok = MoveFileExA(temporary.c_str(), candidate.c_str(), collision ? 0 : MOVEFILE_REPLACE_EXISTING) != 0;
+                if (!ok) error = GetLastError();
+                if (!ok && collision && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)) *collision = true;
 #else
-            ok = collision ? link(temporary.c_str(), path) == 0 : rename(temporary.c_str(), path) == 0;
-            if (!ok) error = errno;
-            if (!ok && collision && error == EEXIST) *collision = true;
-            if (ok && collision && remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
+                if (!collision) ok = rename(temporary.c_str(), candidate.c_str()) == 0;
+                else {
+#if defined(__linux__) && defined(SYS_renameat2)
+                    ok = syscall(SYS_renameat2, AT_FDCWD, temporary.c_str(), AT_FDCWD, candidate.c_str(), 1 /* RENAME_NOREPLACE */) == 0;
+                    if (!ok && (errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP))
 #endif
+                    {
+                        ok = link(temporary.c_str(), candidate.c_str()) == 0;
+                        if (ok && remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
+                        else if (!ok && (errno == EOPNOTSUPP || errno == ENOSYS || errno == EPERM)) {
+                            // Some filesystems have neither no-replace rename nor hard links.
+                            // Claim the name exclusively, then copy the already encoded PNG.
+                            FILE* in = fopen(temporary.c_str(), "rb");
+                            if (in) {
+                                FILE* out = fopen(candidate.c_str(), "wbx");
+                                if (out) {
+                                    char buf[16384];
+                                    size_t n;
+                                    ok = true;
+                                    while ((n = fread(buf, 1, sizeof buf, in)) != 0) {
+                                        if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+                                    }
+                                    if (ferror(in)) ok = false;
+                                    int copy_error = ok ? 0 : (errno ? errno : EIO);
+                                    if (fclose(out) != 0 && ok) ok = false, copy_error = errno ? errno : EIO;
+                                    if (!ok) {
+                                        if (remove(candidate.c_str()) != 0) failed("companion cleanup", errno);
+                                        errno = copy_error;
+                                    }
+                                }
+                                int copy_error = errno;
+                                fclose(in);
+                                errno = copy_error;
+                                if (ok && remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
+                            }
+                        }
+                    }
+                }
+                if (!ok) error = errno;
+                if (!ok && collision && error == EEXIST) *collision = true;
+#endif
+                if (ok && companion) *companion = candidate;
+                if (ok || !companion || !*collision) break;
+            }
         }
         if (!ok) {
             if (remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
@@ -4622,7 +4668,7 @@ bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h, bo
 }
 
 bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
-    return write_png(path, rgba, w, h, nullptr);
+    return write_png(path, rgba, w, h, nullptr, nullptr);
 }
 
 // (do_present: the game's picture is already HDR10, Native HDR taken. Read by present_image, and by vk_dlss.cpp, whose
@@ -5113,6 +5159,24 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
 }
 
 static bool write_shot(const std::string& path, const uint8_t* pixels) {
+    // Companion names are reserved even for later explicit primary requests.
+    std::string checked = path;
+#ifdef _WIN32
+    // An existing companion may also be named through its 8.3 alias.
+    char long_path[32768];
+    const auto n = GetLongPathNameA(path.c_str(), long_path, sizeof long_path);
+    if (n && n < sizeof long_path) checked = long_path;
+    const size_t slash = checked.find_last_of("/\\");
+    const size_t start = slash == std::string::npos ? (checked.size() > 1 && checked[1] == ':' ? 2 : 0) : slash + 1;
+#else
+    const size_t slash = checked.find_last_of('/');
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+#endif
+    const std::string name = checked.substr(start);
+    const char* prefix = "longshot-scene-";
+    size_t i = 0;
+    while (prefix[i] && i < name.size() && (name[i] == prefix[i] || name[i] == prefix[i] - 'a' + 'A')) i++;
+    if (!prefix[i]) return false;
     const std::string part = path + ".part";
     bool ok = write_png(part.c_str(), pixels, kShotW, kShotH);
     if (ok) {
@@ -5153,17 +5217,8 @@ void shot_ask_take() {
             const size_t slash = a.path.find_last_of('/');
 #endif
             const std::string dir = slash == std::string::npos ? "" : a.path.substr(0, slash + 1);
-            for (unsigned i = 0; i < 10000; i++) {
-                scene = dir + "longshot-scene-" + std::to_string(i) + ".png";
-#ifdef _WIN32
-                if (_stricmp(scene.c_str(), a.path.c_str()) == 0) continue;
-#else
-                if (scene == a.path) continue;
-#endif
-                bool collision = false;
-                scene_written = write_png(scene.c_str(), px->data(), kShotW, kShotH, &collision);
-                if (scene_written || !collision) break;
-            }
+            bool collision = false;
+            scene_written = write_png((dir + "longshot-scene").c_str(), px->data(), kShotW, kShotH, &collision, &scene);
         }
         const bool ok = scene_written &&
                         write_shot(a.path, px->data() + (annotated ? bytes : 0));

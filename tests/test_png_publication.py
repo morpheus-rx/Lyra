@@ -53,12 +53,17 @@ def main():
     source = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
     code = (ROOT / "tests/png_publication_test.cpp").read_text(encoding="utf-8")
     actual = block(source, "uint32_t crc32(") + "\n" + block(source, "bool write_png(")
+    shot = block(source, "static bool write_shot(").replace("std::remove", "remove").replace("std::rename", "rename")
+    take = block(source, "void shot_ask_take(")
+    body = block(take, "std::thread([px, a, at, bytes]")
+    body = body[body.index("{")+1:-1].replace("std::remove", "remove")
+    shot += "\nvoid finish_shot(std::shared_ptr<std::vector<uint8_t>> px, ShotAsk a, int64_t at, size_t bytes) {" + body + "}"
     start = source.index("std::thread([px, path, at_present] {")
     body = block(source[start:], "std::thread(")
     body = body[body.index("{")+1:-1]
     announce = "void announce(std::shared_ptr<std::vector<uint8_t>> px,std::string path,long long at_present){" + body + "}"
-    code = code.replace("/* PNG */", actual).replace("/* ANNOUNCE */", announce)
-    cases = ["healthy", "invalid", "bounded-report", "open-failure", "close-failure", "publish-failure", "cleanup-failure", "collisions", "collision-limit", "parallel", "same-target", "no-replace", "announce-success", "announce-failure"] + ["write-" + str(i) for i in range(1, 13)]
+    code = code.replace("/* PNG */", actual).replace("/* SHOT */", shot).replace("/* ANNOUNCE */", announce)
+    cases = ["healthy", "invalid", "bounded-report", "open-failure", "close-failure", "publish-failure", "cleanup-failure", "collisions", "collision-limit", "parallel", "same-target", "no-replace", "fallback", "companion", "announce-success", "announce-failure"] + ["write-" + str(i) for i in range(1, 13)]
     with tempfile.TemporaryDirectory(prefix="png-publication-") as temp:
         cpp, exe = Path(temp)/"fixture.cpp", Path(temp)/"fixture.exe"
         cpp.write_text(code, encoding="utf-8")

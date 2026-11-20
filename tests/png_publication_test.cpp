@@ -18,11 +18,15 @@
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#endif
 #endif
 static void need(bool ok,const char* why){if(!ok){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(1);}}
 std::mutex mu;
 std::map<std::string,std::vector<uint8_t>> files;
-struct Stream{std::string path;};
+struct Stream{std::string path; size_t offset=0;};
 std::map<FILE*,std::unique_ptr<Stream>> live;
 std::vector<std::string> messages;
 std::string mode;
@@ -32,10 +36,20 @@ void logf(const char* format,...){char text[2048];va_list args;va_start(args,for
 FILE* png_open(const char* name,const char* access){
     std::lock_guard lk(mu);
     if(mode=="open-failure"){errno=EACCES;return nullptr;}
+    if(std::strchr(access,'r')) {
+        if(!files.count(name)){errno=ENOENT;return nullptr;}
+        auto s=std::make_unique<Stream>();s->path=name;
+        FILE* f=reinterpret_cast<FILE*>(s.get());live.emplace(f,std::move(s));return f;
+    }
     if(std::strchr(access,'x') && files.count(name)){errno=EEXIST;return nullptr;}
     files[name].clear();auto s=std::make_unique<Stream>();s->path=name;
     FILE* f=reinterpret_cast<FILE*>(s.get());live.emplace(f,std::move(s));return f;
 }
+size_t png_read(void* data,size_t size,size_t count,FILE* f){
+    std::lock_guard lk(mu);auto& s=*live.at(f);auto& in=files.at(s.path);
+    size_t n=std::min(size*count,in.size()-s.offset);std::memcpy(data,in.data()+s.offset,n);s.offset+=n;return size?n/size:0;
+}
+int png_ferror(FILE*){return 0;}
 size_t png_write(const void* data,size_t size,size_t count,FILE* f){
     std::lock_guard lk(mu);auto& out=files.at(live.at(f)->path);writes++;
     const bool fail=(fail_write && writes==fail_write);
@@ -50,8 +64,14 @@ int png_rename(const char* from,const char* to){
     files[to]=std::move(files.at(from));files.erase(from);return 0;
 }
 [[maybe_unused]] int png_link(const char* from,const char* to){
-    std::lock_guard lk(mu);if(files.count(to)){errno=EEXIST;return -1;}
+    std::lock_guard lk(mu);if(mode=="fallback"){errno=EOPNOTSUPP;return -1;}if(files.count(to)){errno=EEXIST;return -1;}
     files[to]=files.at(from);return 0;
+}
+[[maybe_unused]] long png_syscall(long, int, const char* from, int, const char* to, unsigned) {
+    std::lock_guard lk(mu);
+    if(mode=="fallback"){errno=EOPNOTSUPP;return -1;}
+    if(files.count(to)){errno=EEXIST;return -1;}
+    files[to]=std::move(files.at(from));files.erase(from);return 0;
 }
 #ifndef MOVEFILE_REPLACE_EXISTING
 #define MOVEFILE_REPLACE_EXISTING 1
@@ -70,26 +90,39 @@ thread_local unsigned move_error=0;
     files[to]=std::move(files.at(from));files.erase(from);return 1;
 }
 [[maybe_unused]] unsigned png_last_error(){return move_error;}
+[[maybe_unused]] unsigned long png_long_path(const char*, char*, unsigned long){return 0;}
 #define fopen png_open
 #define fwrite png_write
+#define fread png_read
+#define ferror png_ferror
 #define fclose png_close
 #define remove png_remove
 #define rename png_rename
 #define link png_link
+#define syscall png_syscall
 #define MoveFileExA png_move
 #define GetLastError png_last_error
-bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr);
+#define GetLongPathNameA png_long_path
+bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr, std::string* = nullptr);
 /* PNG */
+const uint32_t kShotW=257,kShotH=251;
+struct ShotAsk { std::string path; void (*done)(void*, int64_t, int, const char*); void* ctx; };
+/* SHOT */
 #undef fopen
 #undef fwrite
+#undef fread
+#undef ferror
 #undef fclose
 #undef remove
 #undef rename
 #undef link
+#undef syscall
 #undef MoveFileExA
 #undef GetLastError
-const uint32_t kShotW=257,kShotH=251;
+#undef GetLongPathNameA
 /* ANNOUNCE */
+struct Reply { int ok = -1; std::string scene; };
+static void reply(void* ctx, int64_t, int ok, const char* scene){auto* r=static_cast<Reply*>(ctx);r->ok=ok;r->scene=scene?scene:"";}
 static std::vector<uint8_t> pixels(unsigned seed){
     std::vector<uint8_t> out(size_t(kShotW)*kShotH*4);
     for(size_t i=0;i<out.size();i+=4){out[i]=uint8_t(seed);out[i+1]=73;out[i+2]=211;out[i+3]=127;}
@@ -128,6 +161,26 @@ int main(int argc,char**argv){
         collision=true;
         need(write_png("new.png",rgba.data(),kShotW,kShotH,&collision) && !collision,"new destination published");
         need(files.size()==2 && live.empty(),"successful publication removes temporary");emit(argv[2]);return 0;
+    }
+    if(mode=="fallback"){
+        auto rgba=pixels(17);bool collision=false;std::string scene;
+        files["longshot-scene-0.png"]=previous;
+        need(write_png("longshot-scene",rgba.data(),kShotW,kShotH,&collision,&scene),"copy fallback publishes");
+        need(scene=="longshot-scene-1.png" && files["longshot-scene-0.png"]==previous,"fallback preserves occupied name");
+        need(files.size()==3 && live.empty(),"fallback removes temporary and closes streams");emit(argv[2]);return 0;
+    }
+    if(mode=="companion"){
+        for(unsigned i=0;i<100;i++) files["longshot-scene-"+std::to_string(i)+".png"]=previous;
+        auto px=std::make_shared<std::vector<uint8_t>>(pixels(17));
+        const size_t bytes=px->size();auto annotated=*px;px->insert(px->end(),annotated.begin(),annotated.end());
+        Reply first;finish_shot(px,{target,reply,&first},1,bytes);
+        need(first.ok==1 && first.scene=="longshot-scene-100.png","companion skips occupied names");
+        need(closes==2,"companion is encoded once despite collisions");
+        auto saved_scene=files[first.scene];
+        Reply second;finish_shot(px,{first.scene,reply,&second},2,bytes);
+        need(second.ok==0 && files[first.scene]==saved_scene,"later primary cannot replace companion");
+        need(!files.count("longshot-scene-101.png"),"failed primary cleans up its companion");
+        emit(argv[2]);return 0;
     }
     if(mode=="parallel" || mode=="same-target"){
         std::atomic<unsigned> ready{0};std::atomic<bool> go{false};std::vector<std::thread> workers;

@@ -52,8 +52,12 @@ void tick() {
 }
 #ifndef _WIN32
 #include <unistd.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/syscall.h>
 #endif
-bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr);
+#endif
+bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr, std::string* = nullptr);
 /* PNG */
 int main(int argc,char**argv) {
     require(argc>=3,"fixture arguments");
