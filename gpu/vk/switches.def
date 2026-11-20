@@ -284,6 +284,7 @@ SW(RX_VK_BG_IMPORT, attempt, bool, "off: pools are imported by chunk at first us
 SW(RX_VK_BLOCK_PROBE, diag, bool, "off (512-byte miss-log slices)", "Set, counts entries into each IR block of the probed programs (16 KB slices) and writes them in the stats dump.")
 SW(RX_VK_CALL_COUNT, diag, bool, "off: nothing counted", "=1 counts the replay's Vulkan calls by kind and logs them a frame and a draw every 120 presents.")
 SW(RX_VK_CAPTURE, kill, bool, "on: written pages are captured at each submit", "0 turns off the submit-time capture of written pages; the replay collects them itself, as before.")
+SW(RX_VK_CAPTURE_ASM, kill, bool, "on: x86-64 builds copy captures with the hand-written kernels (lsasm_copy; lsasm_copy_nt with RX_VK_CAPTURE_NT=1)", "=0 (or off, false, no) copies with memcpy and the C copy_nt, as before; the bytes copied are the same.")
 SW(RX_VK_CAPTURE_EAGER, tune, int, "0: new pools stay in the captures with no limit", "Keeps a newly made pool in the captures only for its first n captures.")
 SW(RX_VK_CAPTURE_NT, attempt, bool, "off: memcpy", "1 copies captures with non-temporal stores instead of memcpy.")
 SW(RX_VK_CAPTURE_POOL_MB, tune, int, "64 MB", "Largest game pool, in MB, that joins the captures from when it is made; 0 takes none.")

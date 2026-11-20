@@ -50,6 +50,10 @@
 #include "linux_pressure.h"
 #include "page_marks.h"   // (wb_ever: invalidate_quick)
 #include "page_table_census.h"   // (the page table's windows, and the census of the pools outside them)
+#if defined(__x86_64__) || defined(_M_X64)
+#include "../asm/copy.h"     // (lsasm_copy: the capture's copies)
+#include "asm/copy_nt.h"     // (lsasm_copy_nt: RX_VK_CAPTURE_NT=1)
+#endif
 #include "mem_account.h"
 #include <atomic>
 #include <unordered_set>
@@ -1999,15 +2003,17 @@ uint64_t memory_writeback_value(uint64_t guest, uint64_t size, bool* ever, uint6
 /// costs a memcpy; ReadProcessMemory per page was ~2.3 us each). Not inlined, and the copy a call: without
 /// -fasync-exceptions clang catches a fault in a __try block only across a call, and a 4 KB memcpy inlined into the
 /// block (the per-page retry) faulted past the handler: the crash that kept the texture storage out of the capture.
-/// (longshot) The capture's copy with non-temporal stores (x86-64; opt-in, RX_VK_CAPTURE_NT=1; memcpy otherwise). A capture's
-/// buffer comes from a pool that cycles through some thirty buffers (cap_bufs, cap_free): memory last written several
-/// frames ago, in no cache by now. A plain store reads each line before it overwrites it (the read for ownership: the
-/// copy asks for twice the memory traffic it needs), and the copy then stays in the caches, where nothing reads it
-/// again: the GPU takes the buffer from memory, and ~28 MB a frame (Kokiri Forest: ~5 MB a submit, six submits) went
-/// through the L3, pushing the game's own data out of it. A non-temporal store writes the line straight to memory
-/// through the write-combining buffers: no read, nothing in the caches. Whole 64-byte lines only: the head up to the
-/// destination's next line and the tail are plain copies. A fault on the source (a page unmapped meanwhile) leaves
-/// through guarded_copy's handler as memcpy's does: not inlined, a call inside the __try block.
+/// (longshot) The capture's copies (x86-64; memcpy otherwise): gpu/asm/copy.S's lsasm_copy, or with RX_VK_CAPTURE_NT=1
+/// gpu/vk/asm/copy_nt.S's lsasm_copy_nt, with non-temporal stores; RX_VK_CAPTURE_ASM=0: memcpy and the C copy_nt below,
+/// as before (the same bytes either way). A capture's buffer comes from a pool that cycles through some thirty buffers
+/// (cap_bufs, cap_free): memory last written several frames ago, in no cache by now. A plain store reads each line before
+/// it overwrites it (the read for ownership: the copy asks for twice the memory traffic it needs), and the copy then
+/// stays in the caches, where nothing reads it again: the GPU takes the buffer from memory, and ~28 MB a frame (Kokiri
+/// Forest: ~5 MB a submit, six submits) went through the L3, pushing the game's own data out of it. A non-temporal store
+/// writes the line straight to memory through the write-combining buffers: no read, nothing in the caches. Whole 64-byte
+/// lines only: the head up to the destination's next line and the tail are plain copies. A fault on the source (a page
+/// unmapped meanwhile) leaves through guarded_copy's handler: each copy is a call inside the __try block, the kernels
+/// unwound through their SEH data (tests/test_asm_copy.py).
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((noinline)) void* copy_nt(void* dst, const void* src, size_t n) {
     uint8_t* d = (uint8_t*)dst;
@@ -2044,13 +2050,27 @@ bool capture_nt() {
     static const bool on = getenv("RX_VK_CAPTURE_NT") && atoi(getenv("RX_VK_CAPTURE_NT")) != 0;
     return on;
 }
-void* (*volatile guarded_memcpy)(void*, const void*, size_t) = capture_nt() ? copy_nt : std::memcpy;
-/// (a copy that left at a fault did not reach its fence, and the next reader is another thread)
+// (longshot) The asm kernels for the capture's copies (gpu/asm/copy.S, gpu/vk/asm/copy_nt.S): on unless an off value
+// (env_value_off), read once. Micro-benchmarks on the branch: at parity with memcpy and with the C copy_nt
+bool capture_asm() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_CAPTURE_ASM");
+        return !e || !env_value_off(e);
+    }();
+    return on;
+}
+void* (*volatile guarded_memcpy)(void*, const void*, size_t) =
+    capture_nt() ? (capture_asm() ? lsasm_copy_nt : copy_nt) : (capture_asm() ? lsasm_copy : std::memcpy);
+// (copy_part's copies between our own buffers)
+void* (*const capture_copy)(void*, const void*, size_t) = capture_asm() ? lsasm_copy : std::memcpy;
+/// (a copy that left at a fault did not reach its fence, and the next reader is another thread: lsasm_copy and the
+/// UCRT's memcpy stream too, over 1.5 MB)
 inline void copy_fence() {
-    if (capture_nt()) _mm_sfence();
+    _mm_sfence();
 }
 #else
 void* (*volatile guarded_memcpy)(void*, const void*, size_t) = std::memcpy;
+void* (*const capture_copy)(void*, const void*, size_t) = std::memcpy;
 inline void copy_fence() {}
 #endif
 #ifdef _WIN32
@@ -2087,7 +2107,7 @@ struct CopyPart {
 };
 void copy_part(const CopyPart& w) {
     if (w.pairs) {
-        for (int64_t i = w.i0; i < w.i1; i++) std::memcpy(w.pairs[i].dst, w.pairs[i].src, 4096);
+        for (int64_t i = w.i0; i < w.i1; i++) capture_copy(w.pairs[i].dst, w.pairs[i].src, 4096);
         return;
     }
     uint8_t* const base = (uint8_t*)host->guest_base();   // (guest addresses: no GPU translation per page)
@@ -2111,13 +2131,13 @@ void copy_part(const CopyPart& w) {
         auto staged = [&](int64_t a, int64_t b) {
             uint8_t* const st = w.stage + (uint64_t)w.sidx[a] * 4096;
             if (guarded_copy(st, base + ((uint64_t)w.pages[a] << kPageShift), (SIZE_T)(b - a) * 4096)) {
-                std::memcpy(w.out + (uint64_t)a * 4096, st, (size_t)(b - a) * 4096);
+                capture_copy(w.out + (uint64_t)a * 4096, st, (size_t)(b - a) * 4096);
                 std::memset(w.ok + a, 1, (size_t)(b - a));
             } else {
                 for (int64_t q = a; q < b; q++) {
                     uint8_t* const sq = w.stage + (uint64_t)w.sidx[q] * 4096;
                     const bool good = guarded_copy(sq, base + ((uint64_t)w.pages[q] << kPageShift), 4096);
-                    if (good) std::memcpy(w.out + (uint64_t)q * 4096, sq, 4096);
+                    if (good) capture_copy(w.out + (uint64_t)q * 4096, sq, 4096);
                     w.ok[q] = good;
                 }
                 copy_fence();
