@@ -5080,7 +5080,7 @@ std::deque<ShotAsk> shot_asks;   // (shot_ask_mu)
 struct { bool on; uint64_t value; int64_t present; ShotAsk ask; } shot_asked{};   // (replay_mu: the one being read back)
 // The readback's image and buffer of one kind of shot. The control bridge's (and the bug report's) keep theirs, at RX_VK_SHOT_W x
 // RX_VK_SHOT_H; the player's screenshot has its own, at the picture's size, which the writer thread reads from where the GPU wrote
-// them (no copy of 15 MB, 33 MB at 4K, on this thread), and which are let go after 30 s without one (shot_ask_idle)
+// them (no copy of 15 MB, 33 MB at 4K, on this thread), and which are made and used once ahead (nat_warm), kept for the session
 struct ShotRes {
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation image_alloc = nullptr, buf_alloc = nullptr;
@@ -5090,7 +5090,7 @@ struct ShotRes {
 };
 ShotRes ask_res, nat_res;
 std::atomic<bool> nat_writing{false};   // (the writer thread is reading nat_res's buffer: not reused, not let go)
-std::chrono::steady_clock::time_point nat_used;   // (replay_mu: the last native shot's recording or read back)
+uint32_t nat_touched_w = 0, nat_touched_h = 0;   // (replay_mu: the size of nat_res's image and buffer once the GPU has used them, nat_warm)
 
 int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx) {
     if (!path || !*path || !done) return 0;
@@ -5173,21 +5173,47 @@ bool nat_prepare(uint32_t w, uint32_t h, bool& failed) {
     }).detach();
     return false;
 }
-/// (do_present, replay_mu) the player's screenshot's image and buffer, let go once 30 s have passed without one and its picture
-/// is written: 66 MB at 4K is not kept for good
-void shot_ask_idle() {
-    if (!nat_res.image || shot_asked.on || nat_writing.load(std::memory_order_acquire)) return;
-    if (std::chrono::steady_clock::now() - nat_used > std::chrono::seconds(30)) shot_ask_free(nat_res);
+/// (do_present, replay_mu) the player's readback made, and used once, in the first presents of a session: the first use of an
+/// image and a buffer of 15 MB (33 MB at 4K) stalled the queue for 130-180 ms at 1440p (the driver making them ready; the same
+/// whether they were made in the press's present or by a thread beforehand), on the first press of a session. Made here, that
+/// is a hitch while the game starts, not under the player's finger; kept after, 30 MB at 1440p, 66 MB at 4K of 9.8 GB. A new
+/// picture size (the output resolution) does it again for the new size, and a press that comes first waits for it as before.
+void nat_warm(VkCommandBuffer cmd, uint32_t sw, uint32_t sh, const int crop[4]) {
+    static uint32_t failed_w = 0, failed_h = 0;
+    const PresentSourceRect own = present_source_rect(sw, sh, crop);
+    if (!shot_size_ok(own.w, own.h) || nat_writing.load(std::memory_order_acquire) || (own.w == failed_w && own.h == failed_h)) return;
+    if (nat_touched_w == own.w && nat_touched_h == own.h && nat_res.image && nat_res.w == own.w && nat_res.h == own.h) return;
+    bool failed = false;
+    if (!nat_prepare(own.w, own.h, failed)) {
+        if (failed) failed_w = own.w, failed_h = own.h;   // (not tried again at this size: a press says so)
+        return;
+    }
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+    image_barrier(cmd, nat_res.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdClearColorImage(cmd, nat_res.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+    image_barrier(cmd, nat_res.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {own.w, own.h, 1}};
+    vkCmdCopyImageToBuffer(cmd, nat_res.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, nat_res.buf, 1, &c);
+    capture_host_read_barrier(cmd, nat_res.buf, (VkDeviceSize)own.w * own.h * 4);
+    nat_touched_w = own.w, nat_touched_h = own.h;
 }
 /// (do_present, replay_mu) the copy of this present for the first shot asked for before it, unless one is being read back
 void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], uint64_t value) {
     if (shot_asked.on || !src) return;
     ShotAsk a;
+    bool none;
     {
         std::lock_guard lk(shot_ask_mu);
-        if (shot_asks.empty() || shot_asks.front().after >= presents) return;
-        a = std::move(shot_asks.front());
-        shot_asks.pop_front();
+        none = shot_asks.empty();
+        if (!none && shot_asks.front().after < presents) {
+            a = std::move(shot_asks.front());
+            shot_asks.pop_front();
+        }
+    }
+    if (!a.done) {   // (no ask for this present: the player's readback made and used ahead, while no ask is queued)
+        if (none) nat_warm(cmd, sw, sh, crop);
+        return;
     }
     // (the player's screenshot: the crop's own size, the game's picture as it is; the others RX_VK_SHOT_W x RX_VK_SHOT_H)
     const PresentSourceRect own = present_source_rect(sw, sh, crop);
@@ -5213,7 +5239,6 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
         a.done(a.ctx, presents, 0);
         return;
     }
-    if (a.native) nat_used = std::chrono::steady_clock::now();
     image_barrier(cmd, r.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     blit_crop(cmd, src, sw, sh, crop, r.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, dw, dh);
     image_barrier(cmd, r.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5224,7 +5249,6 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
 }
 /// (do_present, replay_mu) the shot being read back, once the GPU is past it: never waited for
 void shot_ask_take() {
-    shot_ask_idle();
     if (!shot_asked.on || completed() < shot_asked.value) return;
     ShotAsk a = std::move(shot_asked.ask);
     ShotRes& r = a.native ? nat_res : ask_res;
@@ -5238,7 +5262,6 @@ void shot_ask_take() {
     const uint8_t* pixels = (const uint8_t*)r.map;
     if (a.native) {
         nat_writing.store(true, std::memory_order_release);
-        nat_used = std::chrono::steady_clock::now();
     } else {
         px = std::make_shared<std::vector<uint8_t>>(pixels, pixels + (size_t)w * h * 4);
         pixels = px->data();

@@ -501,6 +501,14 @@ class ScreenshotButtonTests(unittest.TestCase):
         self.assertNotIn("create_", prepare[: prepare.index("std::thread(")])
         self.assertIn("shot_ask_make(", prepare[prepare.index("std::thread("):])
         self.assertNotIn("create_", record)
+        # (their first use stalled the queue 130-180 ms too, thread or not: made and used once ahead, in the first presents,
+        # and kept: nothing lets them go but a new size)
+        self.assertIn("nat_warm(cmd, sw, sh, crop)", record)
+        warm = block(replay, "void nat_warm(")
+        self.assertIn("nat_prepare(", warm)
+        self.assertIn("vkCmdClearColorImage(", warm)
+        self.assertIn("vkCmdCopyImageToBuffer(", warm)
+        self.assertNotIn("shot_ask_idle", replay)
 
 
 if __name__ == "__main__":
