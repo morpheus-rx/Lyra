@@ -101,7 +101,10 @@ pipeline where a draw first needs it, as before the workers, and `RX_D3D12_PIPE_
 draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatch wait for its pipeline, and
 `RX_D3D12_FALLBACK_DEPTH_HOLD=0` lets a list's depth-only mesh draw run while its colour draw is left out.
 `RX_D3D12_HOLD_MS` and `RX_D3D12_HOLD_GPU_MS` tune the waits for the game's signals ([d3d12.md](d3d12.md) §6),
-`RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there).
+`RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there). `RX_D3D12_BORDER_COLORS=unused` makes
+a sampler that samples no border (no address mode of `BORDER`) with a zero border colour; `static` does that, and gives
+one that does the nearest of transparent black, opaque black and opaque white. Off by default, the game's colours; the
+log names the mode, or says a value is not one.
 
 ## 3. The debug layer and GPU-based validation
 
@@ -173,6 +176,9 @@ draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatc
   With `RX_D3D12_MARKERS=2` (a marker before each draw and dispatch) its report named the draw: list 0, 670 of 933
   operations done, after mark 25 of 29, `native mesh: program <n>, key <key>, indirect`. Without the markers it names
   the operation and the pass only. What in the draw hung (which loop, which branch) no tool shows (§9).
+- **`RX_D3D12_SERIAL=1`:** a UAV barrier on everything after each draw and dispatch, so that each waits for the
+  one before it, and a removed device's breadcrumbs stop at the operation that faulted rather than at the oldest of
+  those the GPU ran together. The log says when it is on. Off by default.
 - **Seen too:** a removal by an invalid call at the first present, where DRED had nothing (the GPU had not failed) and
   the debug layer named the cause. The B580 gave no page-fault address for the hang. DRED's cost is not measured.
 
