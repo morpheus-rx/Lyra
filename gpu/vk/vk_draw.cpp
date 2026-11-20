@@ -4193,6 +4193,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
     // build made dozens of them
     const UbReadsScope ub_reads;   // (the uniform copies' reads made together when the build is over: ub_read_batch_mode)
     DescWriter& out = dw();
+    // (a hint, first: the lines of each stage's Shader::Info the build reads, from the uniform buffers' used sizes to the image
+    // descriptors (the lists are kept inside the Stage, ~10 lines of it). Their first loads were among build_descriptors' busiest
+    // instructions in the branch's profiles, each a miss a list, one after another between the calls of the list before; asked
+    // for now, they overlap. Nothing changes but when the lines arrive)
+    for (const Stage& st : p.stages)
+        for (const char *a = (const char*)&st.info.constant_buffer_used_sizes, *e = (const char*)(&st.info.image_descriptors + 1);
+             a < e; a += 64)
+            __builtin_prefetch(a);
     out.reset();
     out.prog = &p;
     desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
