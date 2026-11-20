@@ -39,9 +39,10 @@ def main():
         raise SystemExit(f"target_write_mask reads {sorted(reads(mask))} but the program's write mask word is made from {sorted(reads(sig))}")
     body = block(source, "void dynamic_state(")
     # (the program in the key is what its write masks are made from: a draw of another program with the same masks is the same
-    # state. The word is dyn_pack's argument, which dynamic_state gives it from the draw's program)
-    if ("std::memcpy(raw + atb, &wm_sig, 8);" not in pack or
-            "dyn_pack(s, at, topo, mesh, program_wm_sig(p), df, du, db)" not in body):
+    # state. The word is dyn_pack's argument, which dynamic_state gives it from the draw's program, once: the write masks
+    # below are made from it too, RX_VK_BIND_CHANGED's write_mask_of)
+    if ("std::memcpy(raw + atb, &wm_sig, 8);" not in pack or "const uint64_t wm_sig = program_wm_sig(p);" not in body or
+            "dyn_pack(s, at, topo, mesh, wm_sig, df, du, db)" not in body):
         raise SystemExit("dynamic state is remembered by program, not by what the program makes of the write masks")
     if body.index("dyn_same(") > body.index("std::memset(&d, 0"):
         raise SystemExit("dynamic state is built before checking the draw before it")

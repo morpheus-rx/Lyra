@@ -1751,6 +1751,14 @@ uint64_t program_wm_sig(const Program& p) {
     p.wm_sig.store((int64_t)sig, std::memory_order_relaxed);   // (replay threads may ask at once: the same word)
     return sig;
 }
+/// (longshot, RX_VK_BIND_CHANGED) target_write_mask from the program's word (program_wm_sig: all that function reads of the
+/// program, 6 bits a target) and the state's channel mask: the program's stages are not walked for each target of each draw
+uint32_t write_mask_of(uint64_t sig, uint32_t chmask, int i) {
+    if (i < 0 || i >= 8) return 0;
+    const uint32_t b = (uint32_t)(sig >> (6 * i)) & 63u;   // (stored | 2 when some components are named | those << 2)
+    if (!(b & 1u)) return 0;
+    return (chmask >> (4 * i)) & 0xFu & (!(b & 2u) ? 0xFu : (b >> 2) & 0xFu);
+}
 
 // ---- (longshot) The precompile, as TotK Recomp's (runtime/vk_pipeline.c vk_pipeline_prewarm, keys in pipeline-keys.bin): each
 // pipeline the game asks for is noted in longshot_pipelines.bin, by what built it; a release build, before the game starts,
@@ -5496,7 +5504,9 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     float df[kDynF];
     uint32_t du[kDynU];
     uint8_t db[160];
-    const int nb = dyn_pack(s, at, topo, mesh, program_wm_sig(p), df, du, db);
+    const bool masks_of_word = bind_changed_on();   // (longshot, RX_VK_BIND_CHANGED: the masks from the program's word below)
+    const uint64_t wm_sig = program_wm_sig(p);
+    const int nb = dyn_pack(s, at, topo, mesh, wm_sig, df, du, db);
     if (!dump_on() && cb.dyn_valid && cb.dyn_fast.on && cb.dyn_fast.nb == nb &&
         dyn_same(df, kDynF, du, kDynU, db, nb, cb.dyn_fast.fp, cb.dyn_fast.up, cb.dyn_fast.raw)) {
         ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;   // (the pass trace still sees the masks)
@@ -5623,7 +5633,7 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
         d.en[i] = (s.color.blend_en >> i & 1) && at.color_format[i] ? VK_TRUE : VK_FALSE;
         d.eq[i] = {blend_factor(b.src_rgb), blend_factor(b.dst_rgb), blend_op(b.eq_rgb), blend_factor(b.src_a),
                    blend_factor(b.dst_a), blend_op(b.eq_a)};
-        d.wm[i] = target_write_mask(p, s, i);
+        d.wm[i] = masks_of_word ? write_mask_of(wm_sig, s.chmask.mask, i) : target_write_mask(p, s, i);
     }
     if (dump_on()) {   // (RX_VK_DUMP: the state a program draws with, once per change)
         char line[400];
@@ -5964,8 +5974,14 @@ void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& 
 uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, const Targets& at, uint16_t& samples) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     uint16_t writes = 0;
-    for (int i = 0; i < at.n; i++)
-        if (at.color[i] && target_write_mask(p, s, i)) writes |= (uint16_t)(1u << i);
+    if (bind_changed_on()) {   // (longshot: the masks from the program's word, write_mask_of; =0: its stages walked for each target)
+        const uint64_t sig = program_wm_sig(p);
+        for (int i = 0; i < at.n; i++)
+            if (at.color[i] && write_mask_of(sig, s.chmask.mask, i)) writes |= (uint16_t)(1u << i);
+    } else {
+        for (int i = 0; i < at.n; i++)
+            if (at.color[i] && target_write_mask(p, s, i)) writes |= (uint16_t)(1u << i);
+    }
     if (at.depth && s.ds.dw) writes |= 1u << 8;
     samples = 0;
     for (const Texture* t : gfx_sampled()) {
