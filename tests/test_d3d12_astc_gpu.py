@@ -6,9 +6,11 @@ layers at a time (kAstcRunBytes at most), and has the GPU's decoder (the Vulkan 
 each level of the run's layers (astc_decode, gpu/d3d12/d3d_draw.cpp); astc_fits says which textures it takes
 (docs/d3d12.md section 8.3). They are cut out of the source with level_geo and run here on stand-ins for the host's layout, the
 ring and the decoder, which keep what each run was given:
-  - a 2D texture: one run of its levels, each with its offset, its groups of 8 x 8 blocks, and the push block
-    gpu/vk/vk_texture.cpp upload_astc_gpu pushes (the block's size, the layer stride, a row of GOBs' bytes, the x shift, the
-    block height and its mask, the Switch 2's tiling);
+  - a 2D texture: one run of its levels, each with its offset, its groups of 8 x 8 blocks, and its push block: every push
+    constant the decoder declares (its source, gpu/vk/host_shaders/astc_decoder.comp, read here), in its order, as
+    gpu/vk/vk_texture.cpp upload_astc_gpu gives it (the block's size, the layer stride, a row of GOBs' bytes, the x shift,
+    the block height and its mask, the Switch 2's tiling, the blocks across and down). A push constant the decoder gains
+    that this check does not know fails it: the Vulkan back end's value for it goes in VULKAN_PUSH;
   - a 2D array of 90 layers: runs of 32 MB at most, each layer once and in order, each run its layers' stride apart and as
     long as the last one's levels, read from where the run's first layer is;
   - a cube's 6 faces: one run;
@@ -21,6 +23,7 @@ It checks what the decoder is given, not the decoder: no GPU, no shader.
 """
 import argparse
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +37,23 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 TEXTURE = ROOT / "gpu" / "d3d12" / "d3d_texture.cpp"
 INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
+SHADER = ROOT / "gpu" / "vk" / "host_shaders" / "astc_decoder.comp"   # (the decoder: ASTC_DECODER_COMP_SPV is built from it)
+
+# What gpu/vk/vk_texture.cpp upload_astc_gpu gives each of the decoder's push constants (its AstcPush), for one level, in
+# the harness's terms: tw and th, the level's blocks across and down; t, its block height (log2 GOBs); stride, the bytes
+# from a layer to the next; gobs_x and x_shift, as upload_astc_gpu works them out
+VULKAN_PUSH = {
+    "block_dims": ["(uint32_t)host->bw", "(uint32_t)host->bh"],
+    "layer_stride": ["(uint32_t)stride"],
+    "block_size": ["gobs_x << x_shift"],
+    "x_shift": ["x_shift"],
+    "block_height": ["t"],
+    "block_height_mask": ["(1u << t) - 1"],
+    "native_tiling": ["1u"],
+    "blocks_x": ["tw"],
+    "blocks_y": ["th"],
+}
+WORDS = {"uint": 1, "uvec2": 2}
 
 HARNESS = r"""
 #include <algorithm>
@@ -161,8 +181,8 @@ static Tex texture(int target, uint32_t w, uint32_t h, uint32_t levels, uint32_t
 }
 
 // A run's levels as gpu/vk/vk_texture.cpp upload_astc_gpu pushes them (its tail0 is 0: the texture keeps the storage's first
-// level): block_dims, layer_stride, block_size, x_shift, block_height, block_height_mask, native_tiling; and each level's
-// offset and groups of 8 x 8 blocks
+// level): each of the decoder's push constants, in its order (the check fills them in from the shader and VULKAN_PUSH); and
+// each level's offset and groups of 8 x 8 blocks. What differs is printed
 static bool pushed_as_vulkan(const Tex& x, const Run& r, uint64_t stride) {
     bool ok = r.levels.size() == x.levels;
     for (uint32_t level = 0; ok && level < x.levels; level++) {
@@ -171,10 +191,23 @@ static bool pushed_as_vulkan(const Tex& x, const Run& r, uint64_t stride) {
         const uint32_t th = (std::max(1u, x.d.height >> level) + host->bh - 1) / host->bh;
         const unsigned t = host->tile_h(&x.d, level);
         const uint32_t gobs_x = (tw * 16 + 63) >> 6, x_shift = 9 + t;
-        const uint32_t push[8] = {(uint32_t)host->bw, (uint32_t)host->bh, (uint32_t)stride, gobs_x << x_shift, x_shift, t,
-                                  (1u << t) - 1, 1};
-        ok = a.level == level && a.offset == host->tex_level_offset(&x.d, level) && a.groups[0] == (tw + 7) / 8 &&
-             a.groups[1] == (th + 7) / 8 && !std::memcmp(a.push, push, sizeof push);
+        const uint32_t push[] = {%(push_words)s};
+        static const char* const names[] = {%(push_names)s};
+        const size_t words = sizeof push / sizeof push[0], given = sizeof a.push / sizeof a.push[0];
+        if (given != words) {
+            std::printf("  the push block has %%zu words; the decoder takes %%zu:", given, words);
+            for (size_t i = given; i < words; i++) std::printf(" %%s", names[i]);
+            std::printf("%%s\n", given < words ? " never pushed" : "");
+            return false;
+        }
+        for (size_t i = 0; i < words; i++)
+            if (a.push[i] != push[i]) {
+                std::printf("  level %%u: push word %%zu (%%s) is %%u, the Vulkan back end pushes %%u\n", level, i, names[i],
+                            a.push[i], push[i]);
+                ok = false;
+            }
+        ok = ok && a.level == level && a.offset == host->tex_level_offset(&x.d, level) && a.groups[0] == (tw + 7) / 8 &&
+             a.groups[1] == (th + 7) / 8;
     }
     return ok;
 }
@@ -282,7 +315,27 @@ def main():
     args = p.parse_args()
     src = TEXTURE.read_text(encoding="utf-8")
     internal = INTERNAL.read_text(encoding="utf-8")
+    words, names = [], []
+    start = "\nBEGIN_PUSH_CONSTANTS\n"   # (the block itself: the #define lines above it name it too)
+    for line in between(SHADER.read_text(encoding="utf-8"), start, "END_PUSH_CONSTANTS")[len(start):].splitlines():
+        if not line.strip():
+            continue
+        m = re.fullmatch(r"UNIFORM\(\d+\) (\w+) (\w+);", line.strip())
+        if not m or m.group(1) not in WORDS:
+            print("FAIL: %s's push block has a line this check does not read: %r" % (SHADER.name, line))
+            return 1
+        if m.group(2) not in VULKAN_PUSH or len(VULKAN_PUSH[m.group(2)]) != WORDS[m.group(1)]:
+            print("FAIL: the decoder takes the push constant %s %s, which this check does not know: put what"
+                  " gpu/vk/vk_texture.cpp upload_astc_gpu gives it in VULKAN_PUSH" % (m.group(1), m.group(2)))
+            return 1
+        words += VULKAN_PUSH[m.group(2)]
+        names += [m.group(2)] * WORDS[m.group(1)]
+    if not words:
+        print("FAIL: no push constants read from %s" % SHADER.name)
+        return 1
     code = HARNESS % {
+        "push_words": ", ".join(words),
+        "push_names": ", ".join('"%s"' % n for n in names),
         "astc_level": block(internal, "struct AstcLevel {"),
         "run_bytes": between(internal, "constexpr uint64_t kAstcRunBytes", ";"),
         "level_geo_struct": block(src, "struct LevelGeo {"),
