@@ -9,8 +9,10 @@ with fakes for the clock, the option, the player and the tap it sends.
     python -I -B tests/test_skip_title.py [--cc gcc]
 """
 import argparse
+import contextlib
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -65,7 +67,7 @@ int main(int argc, char **argv) {
     if (argc != 3) return 2;
 
     /* the newest save, by progress.sav's mtime, not the slot's name */
-    char path[260] = "";
+    char path[1024] = "";
     CHECK(hos_oot_newest_save(argv[1], path, sizeof path) > 0);
     CHECK(strstr(path, "slot_02") != NULL);
     CHECK(hos_oot_newest_save(argv[2], path, sizeof path) == 0);
@@ -75,6 +77,20 @@ int main(int argc, char **argv) {
     CHECK(hos_oot_newest_save(unicode_user, path, sizeof path) > 0);
     CHECK(strstr(path, "slot_02") != NULL);
     CHECK(strstr(path, "\xe6\xb8\xac\xe8\xa9\xa6") != NULL);
+#ifdef _WIN32
+    char long_user[1024];
+    snprintf(long_user, sizeof long_user, "%s/", argv[1]);
+    for (int i = 0; i < 80; i++) strcat(long_user, "\xe6\xb8\xac");
+    CHECK(hos_oot_newest_save(long_user, path, sizeof path) > 0);
+    CHECK(strlen(path) > 260);
+    CHECK(strstr(path, "slot_02\\progress.sav") != NULL);
+    char deep_user[1024];
+    strcpy(deep_user, long_user);
+    strcat(deep_user, "/");
+    for (int i = 0; i < 140; i++) strcat(deep_user, "d");
+    CHECK(hos_oot_newest_save(deep_user, path, sizeof path) > 0);
+    CHECK(strstr(path, "slot_02\\progress.sav") != NULL);
+#endif
 
     if (getenv("HOS_TEST_AUTOLOAD")) {
         /* Test override is process-local and still requires a save. */
@@ -87,6 +103,18 @@ int main(int argc, char **argv) {
         at(0), hos_oot_autoload_input();
         at(20000), hos_oot_autoload_input();
         CHECK(taps == 1);
+#ifdef _WIN32
+        hos_user_dir = long_user;
+        hos_oot_autoload_reset(), taps = 0;
+        at(0), hos_oot_autoload_input();
+        at(20000), hos_oot_autoload_input();
+        CHECK(taps == 1);
+        hos_user_dir = deep_user;
+        hos_oot_autoload_reset(), taps = 0;
+        at(0), hos_oot_autoload_input();
+        at(20000), hos_oot_autoload_input();
+        CHECK(taps == 1);
+#endif
         player = 1;
         at(22000), hos_oot_autoload_input();
         CHECK(taps == 1);
@@ -173,7 +201,7 @@ def main():
     p.add_argument("--cc", default=os.environ.get("CC", "gcc"))
     a = p.parse_args()
     check_menu()
-    with tempfile.TemporaryDirectory(prefix="skip-title-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="skip-title-") as tmp, contextlib.ExitStack() as cleanup:
         root = Path(tmp).resolve()
         profile = root / "user" / "save" / ("0" * 32)
         for slot, age in (("slot_00", 30), ("slot_01", 60), ("slot_02", 10)):
@@ -185,6 +213,21 @@ def main():
         unicode_slot = root / "user" / "測試" / "save" / "設定" / "slot_02"
         unicode_slot.mkdir(parents=True)
         (unicode_slot / "progress.sav").write_bytes(b"save")
+        if os.name == "nt":
+            long_slot = root / "user" / ("測" * 80) / "save" / "profile" / "slot_02"
+            long_save = long_slot / "progress.sav"
+            assert len(str(long_save).encode("utf-8")) > 260 and len(str(long_save)) < 260
+            long_slot.mkdir(parents=True)
+            long_save.write_bytes(b"save")
+            deep_user = root / "user" / ("測" * 80) / ("d" * 140)
+            deep_save = deep_user / "save" / "profile" / "slot_02" / "progress.sav"
+            assert len(str(deep_save).encode("utf-16-le")) // 2 > 260
+            assert len(str(deep_save).encode("utf-8")) < 1024
+            extended_user = Path("\\\\?\\" + str(deep_user))
+            cleanup.callback(shutil.rmtree, extended_user, ignore_errors=True)
+            extended_save = extended_user / "save" / "profile" / "slot_02" / "progress.sav"
+            extended_save.parent.mkdir(parents=True)
+            extended_save.write_bytes(b"save")
         empty = root / "empty"
         (empty / "user" / "save" / ("0" * 32) / "slot_00").mkdir(parents=True)
         src = root / "skip_title_test.c"
