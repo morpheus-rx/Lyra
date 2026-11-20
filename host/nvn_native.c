@@ -1808,14 +1808,15 @@ static void check_handle(uint64_t h) {
     if (!live || ((const copy_prefix *)(uintptr_t)h - 1)->magic != COPY_MAGIC)
         die("command handle %#llx is not a live recording", (unsigned long long)h);
 }
+/* (a live handle's records: BEGIN and END left out) */
+static size_t called_size(uint64_t h) {
+    const size_t total = (size_t)((const copy_prefix *)(uintptr_t)h - 1)->bytes - sizeof(copy_prefix);
+    return total > 16 ? total - 16 : 0;   /* BEGIN, the records, END: the records in one copy */
+}
 /* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
-   caller is submitted) */
-static void inline_recording(nvn_cmd *o, uint64_t h) {
-    check_handle(h);
-    const copy_prefix *pre = (const copy_prefix *)(uintptr_t)h - 1;
-    const size_t total = (size_t)pre->bytes - sizeof *pre;   /* BEGIN, the records, END: the records in one copy */
-    if (total <= 16) return;
-    const size_t n = total - 16;
+   caller is submitted): its n records (called_size, the handle checked) */
+static void inline_recording(nvn_cmd *o, uint64_t h, size_t n) {
+    if (!n) return;
     cmd_rec *r = cmd_host(o);
     cmd_reserve_rec(r, n);
     memcpy(r->cur, (const uint8_t *)(uintptr_t)h + 8, n);
@@ -1824,19 +1825,46 @@ static void inline_recording(nvn_cmd *o, uint64_t h) {
     o->hw_used += n;
     o->last_rec = 0;
 }
+/* (longshot) A call of several recordings checks them all and makes the caller's room for all of them first, then
+   copies each: one at a time, each one that did not fit grew the segment by doubling, a copy of all it held at each
+   step. The bytes recorded are the same (tests/test_nvn_call_reserve.py; a handle that is not live dies before any is
+   copied, which the game does not see). Not measured on its own. HOS_NVN_CALL_RESERVE=0: one at a time, as before */
+static int call_reserve_on(void) {
+    /* (read once, at the first call of several recordings. Threads recording at once can come first together: each
+       reads the switch, and the first answer stored is the one every thread keeps; -1 until then) */
+    static int v = -1;
+    int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (on < 0) {
+        int unread = -1;
+        on = env_on_or("HOS_NVN_CALL_RESERVE", 1);
+        if (!__atomic_compare_exchange_n(&v, &unread, on, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) on = unread;
+    }
+    return on;
+}
+static void inline_recordings(Ctx *c, nvn_cmd *o, const uint64_t *h, int n, const char *how) {
+    if (n > 1 && call_reserve_on()) {
+        size_t all = 0;
+        for (int i = 0; i < n; i++) check_handle(h[i]), all += called_size(h[i]);
+        if (all) cmd_reserve_rec(cmd_host(o), all);
+        for (int i = 0; i < n; i++) {
+            if (nwatch_handles) watch_handle_called(c, h[i], how);
+            inline_recording(o, h[i], called_size(h[i]));
+        }
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        if (nwatch_handles) watch_handle_called(c, h[i], how);
+        check_handle(h[i]);
+        inline_recording(o, h[i], called_size(h[i]));
+    }
+}
 NV(nvnCommandBufferCallCommands) {
     const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
-    for (int i = 0; i < I(1); i++) {
-        if (nwatch_handles) watch_handle_called(c, h[i], "called");
-        inline_recording(CB(P(0)), h[i]);
-    }
+    inline_recordings(c, CB(P(0)), h, I(1), "called");
 }
 NV(nvnCommandBufferCopyCommands) {
     const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
-    for (int i = 0; i < I(1); i++) {
-        if (nwatch_handles) watch_handle_called(c, h[i], "copied");
-        inline_recording(CB(P(0)), h[i]);
-    }
+    inline_recordings(c, CB(P(0)), h, I(1), "copied");
 }
 
 /* records: payload after the header, zeroed */
