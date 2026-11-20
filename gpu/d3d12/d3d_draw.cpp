@@ -154,7 +154,9 @@ struct Ring {
 };
 
 Ring upload, views, storage, bounce;
+Ring upload_vram;   // (RX_D3D12_UPLOAD_VRAM's: made when the switch is on or HOS_AB names it, with a GPU upload heap)
 Ref<ID3D12Resource> upload_buf;
+Ref<ID3D12Resource> upload_vram_buf;   // (GPU upload heap: VRAM the CPU writes through resizable BAR)
 Ref<ID3D12Resource> storage_buf;   // (GPU upload heap: the CPU writes it, the shaders read it through raw UAVs)
 Ref<ID3D12Resource> bounce_buf;    // (a DEFAULT heap: copies from the pools and back, raw UAVs; storage_view)
 Ref<ID3D12Resource> home_buf;      // (a DEFAULT heap: the bounce's homes, HomeSet)
@@ -186,6 +188,8 @@ int blocks_number = 0;
 uint8_t* storage_cpu = nullptr;
 uint8_t* upload_cpu = nullptr;
 D3D12_GPU_VIRTUAL_ADDRESS upload_va = 0;
+uint8_t* upload_vram_cpu = nullptr;
+D3D12_GPU_VIRTUAL_ADDRESS upload_vram_va = 0;
 Ref<ID3D12DescriptorHeap> view_heap, samp_heaps[kSamplerHeaps];
 ID3D12DescriptorHeap* samp_heap = nullptr;   // (the sampler heap in use: samp_cpu and samp_gpu are its start)
 UINT view_step = 0, samp_step = 0;
@@ -205,6 +209,37 @@ std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
 int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
+
+/// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
+/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY and RX_D3D12_UPLOAD_VRAM. A list's draws all see
+/// one value, so what it keeps for its later draws (BankCache, CbufCopy: nothing past the list) is made under one. The
+/// environment's values with no A/B, in its warm-up and on side 0, and from a host older than version 36
+struct ListSwitches {
+    uint64_t list = ~0ull;
+    bool whole_cbufs = false;
+    int send_every = 128;
+    bool upload_vram = false;
+};
+const ListSwitches& list_switches() {
+    static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
+    static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    static ListSwitches w;
+    if (w.list != flushes) {
+        const bool ab = host->version >= 36 && host->ab_value;
+        w.list = flushes;
+        w.whole_cbufs = ab ? host->ab_value("RX_D3D12_WHOLE_CBUFS", whole) != 0 : whole;
+        w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
+        w.upload_vram = ab ? host->ab_value("RX_D3D12_UPLOAD_VRAM", vram) != 0 : vram;
+    }
+    return w;
+}
+
+/// Whether setup makes the upload ring in VRAM, RX_D3D12_UPLOAD_VRAM's: the switch on, or HOS_AB flipping it (its text starts
+/// with the switch's name, host/hos_ab.c ab_parse), whichever side wants it
+bool upload_vram_wanted() {
+    const char* ab = getenv("HOS_AB");
+    return env_on("RX_D3D12_UPLOAD_VRAM") || (ab && !strncmp(ab, "RX_D3D12_UPLOAD_VRAM=", 21));
+}
 
 /// Heap k of the samplers' takes the new tables (samp_cpu), and the lists bind it from the next one on (set_heaps)
 void sampler_heap_use(uint32_t k) {
@@ -317,12 +352,14 @@ void log_global_memory(const Program& p) {
 D3D12_CPU_DESCRIPTOR_HANDLE view_at(uint64_t slot) { return {view_cpu.ptr + (SIZE_T)(slot + kReservedViews) * view_step}; }
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu_at(uint64_t slot) { return {view_gpu.ptr + (slot + kReservedViews) * view_step}; }
 
-/// n bytes of the upload ring: where the CPU writes them, and their GPU address (null: none)
+/// n bytes of the upload ring: where the CPU writes them, and their GPU address (null: none). A draw's constants, vertices and
+/// indices: from the ring in VRAM on a list of RX_D3D12_UPLOAD_VRAM's (list_switches), when there is one
 uint8_t* upload_take(uint64_t n, uint64_t align, D3D12_GPU_VIRTUAL_ADDRESS* va) {
-    const uint64_t at = upload.alloc(n, align);
+    const bool vram = upload_vram.size && list_switches().upload_vram;
+    const uint64_t at = (vram ? upload_vram : upload).alloc(n, align);
     if (at == kNone) return nullptr;
-    *va = upload_va + at;
-    return upload_cpu + at;
+    *va = (vram ? upload_vram_va : upload_va) + at;
+    return (vram ? upload_vram_cpu : upload_cpu) + at;
 }
 
 // ---------------------------------------------------------------- setup
@@ -432,6 +469,25 @@ bool setup() {
                 storage_buf.reset(), storage_cpu = nullptr;
         }
         if (!storage.size) logf("d3d12: draws: no GPU upload heap here: the shaders' storage buffers read 0");
+        // (RX_D3D12_UPLOAD_VRAM: a second upload ring there, for the lists that take a draw's constants, vertices and indices
+        // from VRAM, as the Vulkan back end's streams are where the card has resizable BAR)
+        if (upload_vram_wanted()) {
+            D3D12_HEAP_PROPERTIES gp{};
+            gp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            if (o16.GPUUploadHeapSupported &&
+                SUCCEEDED(dev.dev->CreateCommittedResource(&gp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(upload_vram_buf.put()))) &&
+                SUCCEEDED(upload_vram_buf->Map(0, &none, reinterpret_cast<void**>(&upload_vram_cpu)))) {
+                upload_vram_va = upload_vram_buf->GetGPUVirtualAddress();
+                upload_vram.size = kUploadBytes;
+                name_object(upload_vram_buf.get(), "the upload ring in VRAM");
+                logf("d3d12: draws: RX_D3D12_UPLOAD_VRAM: an upload ring of %llu MB in VRAM (a GPU upload heap) for the lists "
+                     "that take it", (unsigned long long)(kUploadBytes >> 20));
+            } else {
+                upload_vram_buf.reset(), upload_vram_cpu = nullptr;
+                logf("d3d12: draws: RX_D3D12_UPLOAD_VRAM: no GPU upload heap here: every list takes system memory");
+            }
+        }
     }
     {   // (the bounce ring: without it, storage buffers that atomics write stay in place)
         D3D12_HEAP_PROPERTIES dp{};
@@ -920,28 +976,6 @@ void copy_census_add(int kind, uint64_t addr, uint64_t bytes) {
     c.n[kind]++, c.bytes[kind] += (int64_t)bytes;
     if (!c.list_seen.insert(key).second) c.list_n[kind]++, c.list_bytes[kind] += (int64_t)bytes;
     if (!c.frame_seen.insert(key).second) c.frame_n[kind]++, c.frame_bytes[kind] += (int64_t)bytes;
-}
-
-/// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
-/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS and RX_D3D12_SEND_EVERY. A list's draws all see one value, so what it
-/// keeps for its later draws (BankCache, CbufCopy: nothing past the list) is made under one. The environment's values with no
-/// A/B, in its warm-up and on side 0, and from a host older than version 36
-struct ListSwitches {
-    uint64_t list = ~0ull;
-    bool whole_cbufs = false;
-    int send_every = 128;
-};
-const ListSwitches& list_switches() {
-    static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS");
-    static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
-    static ListSwitches w;
-    if (w.list != flushes) {
-        const bool ab = host->version >= 36 && host->ab_value;
-        w.list = flushes;
-        w.whole_cbufs = ab ? host->ab_value("RX_D3D12_WHOLE_CBUFS", whole) != 0 : whole;
-        w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
-    }
-    return w;
 }
 
 /// (replay_mu) The last of each driver bank and stage the open list holds: its place in the upload ring and its bytes. A bank
@@ -3292,8 +3326,8 @@ void inplace_flush() {
 std::string rings_line() {
     std::string s = "; rings:";
     char b[160];
-    const std::pair<const char*, Ring*> rings[] = {{"upload", &upload}, {"views", &views}, {"storage", &storage},
-                                                   {"bounce", &bounce}};
+    const std::pair<const char*, Ring*> rings[] = {{"upload", &upload}, {"upload in VRAM", &upload_vram}, {"views", &views},
+                                                   {"storage", &storage}, {"bounce", &bounce}};
     for (const auto& [name, r] : rings) {
         if (!r->size) continue;
         if (r == &views) snprintf(b, sizeof b, " %s %lld taken", name, (long long)r->taken);
@@ -3497,6 +3531,7 @@ void rings_flushed(uint64_t value) {
     drawn_at_send = st_drawn.load(std::memory_order_relaxed);
     if (!ready) return;
     upload.flushed(value);
+    upload_vram.flushed(value);
     views.flushed(value);
     storage.flushed(value);
     bounce.flushed(value);
@@ -3504,12 +3539,11 @@ void rings_flushed(uint64_t value) {
 
 uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64_t* offset) {
     if (!setup()) return nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS va = 0;
-    uint8_t* p = upload_take(n, align, &va);
-    if (!p) return nullptr;
+    const uint64_t at = upload.alloc(n, align);   // (a copy's source: system memory whatever the list's RX_D3D12_UPLOAD_VRAM)
+    if (at == kNone) return nullptr;
     *buffer = upload_buf.get();
-    *offset = va - upload_va;
-    return p;
+    *offset = at;
+    return upload_cpu + at;
 }
 
 static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {
@@ -5280,7 +5314,7 @@ void draw_spans(std::vector<VaSpan>& out) {
         {pages_buf.get(), "guest memory's page table"}, {constants_buf.get(), "the attributes' constants"},
         {indirect_args.get(), "the indirect arguments"}, {fb.records.get(), "the mesh draws' records"},
         {fb.payload.get(), "the mesh draws' payloads"}, {fb.consts.get(), "the mesh draws' header"},
-        {mesh_ones.get(), "the native mesh draws' ones"},
+        {mesh_ones.get(), "the native mesh draws' ones"}, {upload_vram_buf.get(), "the upload ring in VRAM"},
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
         {check_buf.get(), "the home check's copies"},   {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},

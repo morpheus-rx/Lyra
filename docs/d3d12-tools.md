@@ -118,9 +118,15 @@ log names the mode, or says a value is not one.
 
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
-switches `RX_D3D12_WHOLE_CBUFS` and `RX_D3D12_SEND_EVERY` take part: each is read once a command list
-(`list_switches`), so what a list keeps for its later draws is made under one value. `python -I scripts/dev.py ab
---runtime <game folder> --set RX_D3D12=1 --env RX_D3D12_WHOLE_CBUFS=1` measures both values in each of its runs.
+switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY` and `RX_D3D12_UPLOAD_VRAM` take part: each is read once a command
+list (`list_switches`), so what a list keeps for its later draws is made under one value.
+
+`scripts/dev.py ab` cannot drive this back end yet: it skips the title screen with the options file's Skip title screen
+row, which reaches the game through a back end's option hook, and this one has none (`rx_option`, `host/rx_backend.c`), so
+its run waits at the title. Start the run yourself with `HOS_AB=<switch>=<value>,3,<warm-up s>` and `RX_VK_FRAME_TRACE=1`,
+press through the title, and give the trace to `python -I scripts/perf.py ab logs/longshot_frames.csv`. In the market
+(2026-11-20) `RX_D3D12_WHOLE_CBUFS=1` came out +1.16 % in frame time (95 % interval +0.65 to +1.64 %), the replay thread
+15.46 ms a frame against 14.78 without it.
 
 ## 3. The debug layer and GPU-based validation
 
