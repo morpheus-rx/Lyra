@@ -566,6 +566,85 @@ bool create_device() {
     queues(dev.queue_family, 1);
     if (compute_family != UINT32_MAX) queues(compute_family, 1);
     (void)q;
+    // (longshot, diagnosis) The queues' global priority (VK_KHR_global_priority, else VK_EXT_global_priority): low, medium,
+    // high or realtime; RX_VK_QUEUE_PRIORITY for the replay's queue, RX_VK_PRESENT_QUEUE_PRIORITY for the presents' own
+    // (RX_VK_PRESENT_QUEUE=1). Unset: none asked, the driver's own. A level the queue's family does not list is not asked, and
+    // a device refused with them is made again without them; the log says what was asked and what the device was made with.
+    // For where the game frame's present waits on the GPU with frame generation (RX_VK_PRESENT_PROBE, vk_replay.cpp).
+    VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
+                                                                  {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
+    const char* priority_ext = nullptr;   // (set when a priority is chained: the extension added to `want`)
+    {
+        const char* const names[2] = {"RX_VK_QUEUE_PRIORITY", "RX_VK_PRESENT_QUEUE_PRIORITY"};
+        const char* const whose[2] = {"the replay's queue", "the presents' own queue"};
+        const uint32_t family_of[2] = {dev.queue_family, compute_family};
+        const char* const ext = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)   ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+                                : has_extension(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME
+                                                                                             : nullptr;
+        const bool can_list = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
+                              has_extension(exts, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME);
+        auto level_name = [](VkQueueGlobalPriorityKHR l) {
+            return l == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR      ? "low"
+                   : l == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR ? "medium"
+                   : l == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR   ? "high"
+                   : l == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime"
+                                                                : "?";
+        };
+        for (int k = 0; k < 2; k++) {
+            const char* const e = getenv(names[k]);
+            if (!e || !*e) continue;
+            VkQueueGlobalPriorityKHR level = (VkQueueGlobalPriorityKHR)0;
+            for (VkQueueGlobalPriorityKHR l : {VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
+                                               VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR, VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR})
+                if (!strcmp(e, level_name(l))) level = l;
+            if (!level) {
+                logf("vk: %s=%s: not low, medium, high or realtime; no priority asked for %s", names[k], e, whose[k]);
+                continue;
+            }
+            if (family_of[k] == UINT32_MAX) {
+                logf("vk: %s=%s: the presents have no queue of their own (RX_VK_PRESENT_QUEUE); no priority asked", names[k], e);
+                continue;
+            }
+            if (!ext) {
+                logf("vk: %s=%s: the driver has no VK_KHR_global_priority nor VK_EXT_global_priority; no priority asked", names[k], e);
+                continue;
+            }
+            std::string listed = "not listed (no VK_KHR_global_priority nor VK_EXT_global_priority_query)";
+            bool in_list = true;
+            if (can_list) {
+                auto props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)instance_proc()(dev.instance,
+                                                                                            "vkGetPhysicalDeviceQueueFamilyProperties2");
+                uint32_t count = 0;
+                if (props2) props2(dev.physical, &count, nullptr);
+                if (props2 && family_of[k] < count) {
+                    std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
+                    std::vector<VkQueueFamilyProperties2> fp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+                    for (uint32_t i = 0; i < count; i++) fp[i].pNext = &gp[i];
+                    props2(dev.physical, &count, fp.data());
+                    const VkQueueFamilyGlobalPriorityPropertiesKHR& g = gp[family_of[k]];
+                    listed.clear();
+                    in_list = false;
+                    for (uint32_t i = 0; i < g.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++) {
+                        listed += (listed.empty() ? "" : "/");
+                        listed += level_name(g.priorities[i]);
+                        if (g.priorities[i] == level) in_list = true;
+                    }
+                    if (listed.empty()) listed = "none";
+                }
+            }
+            logf("vk: %s=%s for %s (family %u): the family lists %s%s", names[k], e, whose[k], family_of[k], listed.c_str(),
+                 in_list ? "" : "; not asked");
+            if (!in_list) continue;
+            for (auto& x : qs)
+                if (x.queueFamilyIndex == family_of[k]) {
+                    queue_priority[k].globalPriority = level;
+                    x.pNext = &queue_priority[k];
+                    priority_ext = ext;
+                }
+        }
+        if (priority_ext && std::find_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }) == want.end())
+            want.push_back(priority_ext);
+    }
     // (the presenter thread's waits for its presents to be shown: VK_KHR_present_id + VK_KHR_present_wait, where the driver has them)
     const bool want_present_wait = has_extension(exts, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                                    has_extension(exts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
@@ -884,7 +963,22 @@ bool create_device() {
     ci.pQueueCreateInfos = qs.data();
     ci.enabledExtensionCount = (uint32_t)want.size();
     ci.ppEnabledExtensionNames = want.data();
-    if (vkCreateDevice(dev.physical, &ci, nullptr, &dev.device) != VK_SUCCESS) {
+    VkResult made = vkCreateDevice(dev.physical, &ci, nullptr, &dev.device);
+    if (priority_ext) {   // (the queues' global priority, RX_VK_QUEUE_PRIORITY / RX_VK_PRESENT_QUEUE_PRIORITY above)
+        if (made == VK_SUCCESS) {
+            logf("vk: the device was made with the queues' global priority asked (%s; the replay's %s, the presents' own %s)",
+                 priority_ext, queue_priority[0].globalPriority ? getenv("RX_VK_QUEUE_PRIORITY") : "unasked",
+                 queue_priority[1].globalPriority ? getenv("RX_VK_PRESENT_QUEUE_PRIORITY") : "unasked");
+        } else {
+            logf("vk: vkCreateDevice refused the queues' global priority (VkResult %d): made again without it", (int)made);
+            for (auto& x : qs) x.pNext = nullptr;
+            want.erase(std::remove_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }), want.end());
+            ci.enabledExtensionCount = (uint32_t)want.size();
+            ci.ppEnabledExtensionNames = want.data();
+            made = vkCreateDevice(dev.physical, &ci, nullptr, &dev.device);
+        }
+    }
+    if (made != VK_SUCCESS) {
         logf("vk: vkCreateDevice failed");
         return false;
     }
