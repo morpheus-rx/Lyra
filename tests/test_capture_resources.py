@@ -2,21 +2,15 @@
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
+from srccut import between, block   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def block(source, signature):
-    start = source.index(signature)
-    end = source.index("{", start) + 1
-    depth = 1
-    while depth:
-        depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[start:end]
 
 
 def main():
@@ -31,9 +25,8 @@ def main():
     actual += "\n" + block(source, "bool made_shot_init()")
     actual += "\n" + block(source, "void capture_host_read_barrier(")
     fixture = template.replace("/* ACTUAL_FUNCTION */", actual)
-    start = source.index("            if (made_src && !made_shot_init())")
-    end = source.index("            if (shot) {", start)
-    fixture = fixture.replace("/* ACTUAL_RECORDING */", source[start:end])
+    recording = between(source, "            if (made_src && !made_shot_init())", "            if (shot) {")
+    fixture = fixture.replace("/* ACTUAL_RECORDING */", recording)
     with tempfile.TemporaryDirectory(prefix="capture-resources-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")
