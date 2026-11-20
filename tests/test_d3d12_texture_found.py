@@ -162,6 +162,8 @@ bool make_srv(ID3D12Resource* res, DXGI_FORMAT, UINT, const nvn_view*, D3D12_SRV
     return true;
 }
 void refused(const char*, const nvn_tex*, D3D12_SRV_DIMENSION) { given = nullptr; }
+// (no draw's colour targets noted here: the view as it is. tests/test_d3d12_colour_sampled.py runs the source's)
+const nvn_view* colour_view(const Target*, const nvn_view* v, uint32_t, uint32_t*, nvn_view*) { return v; }
 
 // ---- gpu/d3d12/d3d_texture.cpp, cut: the key and its hash
 @@KEY@@;

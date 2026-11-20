@@ -269,6 +269,18 @@ constexpr D3D12_RESOURCE_STATES kDepthSampled = D3D12_RESOURCE_STATE_DEPTH_READ 
 extern Target* draw_depth;
 extern uint32_t draw_depth_level;
 extern bool draw_depth_sampled;
+/// (replay_mu) The colour targets of the draw whose tables are being taken (n: 0 while none is), the level each slot draws into,
+/// and the slots the draw writes (a colour write mask not 0). texture_srv sampling one at a level it draws into (all its layers
+/// are in RENDER_TARGET as it draws: Target::level_states) marks the slot: unbound, a slot the draw does not write, which the
+/// draw then leaves unbound and in kSampled; feedback, one it writes, which D3D12 has no state for. A view that covers the
+/// drawn level and those before it is cut to those before it (a chain drawn level by level: the ambient light's cube)
+struct DrawColour {
+    uint32_t n = 0;
+    Target* t[8]{};
+    uint32_t level[8]{};
+    uint8_t written = 0, unbound = 0, feedback = 0;
+};
+extern DrawColour draw_colour;
 void target_state(Target* t, D3D12_RESOURCE_STATES to);   // transition barriers on the open list: all its levels
 /// The same for `count` of its levels from `first` (all their layers): the others keep theirs
 void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to);

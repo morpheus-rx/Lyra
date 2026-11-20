@@ -624,8 +624,8 @@ Target* target_for(const nvn_tex* t) {
     x->upload_gen = memory_generation();   // (what the CPU writes into it from here on is taken while no draw wrote it)
     static const bool log_new = env_on("RX_D3D12_LOG_TEXTURES");
     if (log_new)
-        logf("d3d12: render target: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u samples at %#llx", t->d.format, (int)format,
-             target, t->d.width, t->d.height, rd.DepthOrArraySize, samples, (unsigned long long)t->gpu);
+        logf("d3d12: render target: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u levels, %u samples at %#llx", t->d.format,
+             (int)format, target, t->d.width, t->d.height, rd.DepthOrArraySize, x->levels, samples, (unsigned long long)t->gpu);
     // (in the map and counted once it is made: one that could not be leaves no address with none, and no bytes counted)
     n_targets++, target_bytes += x->bytes;
     auto& at = targets[t->gpu];
@@ -766,6 +766,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE depth_view_read_only(const Attachment& a) {
 Target* draw_depth = nullptr;
 uint32_t draw_depth_level = 0;
 bool draw_depth_sampled = false;
+DrawColour draw_colour;
 
 // ---------------------------------------------------------------- sampled textures
 
@@ -1346,6 +1347,28 @@ void target_refresh(Target* rt, const nvn_tex* t, const SampleFormat& tf) {
     st_uploads++;
 }
 
+/// The view texture_srv makes of rt, levels [level0, level0 + *nlevels), when the draw whose tables are taken draws into rt
+/// (draw_colour): a view over a level it draws into after others is cut to the levels before it (*nlevels, and `narrow`, the
+/// view with those levels: its LOD still from level0, a read of a level before reads the same texels), and those levels alone
+/// are moved; the drawn one stays in RENDER_TARGET for bind_targets. A view from the drawn level marks its slot: unbound when
+/// the draw does not write it (it is left in kSampled and not bound), feedback when it does (no D3D12 state allows it)
+const nvn_view* colour_view(const Target* rt, const nvn_view* v, uint32_t level0, uint32_t* nlevels, nvn_view* narrow) {
+    DrawColour& c = draw_colour;
+    bool cut = false;
+    for (uint32_t i = 0; i < c.n; i++) {
+        if (c.t[i] != rt) continue;
+        const uint32_t drawn = c.level[i];
+        if (drawn < level0 || drawn >= level0 + *nlevels) continue;   // (a level it does not sample: the chain's next)
+        if (drawn > level0) *nlevels = drawn - level0, cut = true;
+        else if (c.written >> i & 1) c.feedback |= (uint8_t)(1u << i);
+        else c.unbound |= (uint8_t)(1u << i);
+    }
+    if (!cut) return v;
+    *narrow = v ? *v : nvn_view{};
+    narrow->set_levels = 1, narrow->base_level = (uint8_t)level0, narrow->nlevels = (uint8_t)*nlevels;
+    return narrow;
+}
+
 void refused(const char* why, const nvn_tex* t, D3D12_SRV_DIMENSION dim) {
     st_refused++;
     static int logged;
@@ -1366,8 +1389,10 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
             // (RGB9E5 bits a shader stored as integers: sampled as RGB9E5, through its castable view)
             uint32_t level0, nlevels;
             view_levels(rt->levels, v, &level0, &nlevels);
+            nvn_view narrow;
+            const nvn_view* sv = colour_view(rt, v, level0, &nlevels, &narrow);
             target_level_state(rt, level0, nlevels, kSampled);
-            if (make_srv(rt->res.get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping(t->d, v, sample_format(t->d.format)), v, dim, at,
+            if (make_srv(rt->res.get(), DXGI_FORMAT_R9G9B9E5_SHAREDEXP, mapping(t->d, v, sample_format(t->d.format)), sv, dim, at,
                          &rt->srvs))
                 return true;
             refused("a render target there, as RGB9E5", t, dim);
@@ -1399,11 +1424,13 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         target_refresh(rt, t, tf);
         uint32_t level0, nlevels;   // (only the levels it samples: another may be drawn into meanwhile, the next of a chain)
         view_levels(rt->levels, v, &level0, &nlevels);
+        nvn_view narrow;   // (a colour target the draw draws into: the levels before the one it draws, colour_view)
+        const nvn_view* sv = colour_view(rt, v, level0, &nlevels, &narrow);
         // (the level the draw tests depth against: bound read-only for it, bind_targets, in DEPTH_READ as well)
         const bool own_depth = rt == draw_depth && level0 <= draw_depth_level && draw_depth_level < level0 + nlevels;
         if (own_depth) draw_depth_sampled = true;
         target_level_state(rt, level0, nlevels, own_depth ? kDepthSampled : kSampled);
-        if (make_srv(rt->res.get(), vf.view, map, v, dim, at, &rt->srvs)) return true;
+        if (make_srv(rt->res.get(), vf.view, map, sv, dim, at, &rt->srvs)) return true;
         refused("a render target there", t, dim);
         return false;
     }

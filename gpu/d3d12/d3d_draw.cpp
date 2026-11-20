@@ -204,6 +204,7 @@ int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
+int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
 
 /// Heap k of the samplers' takes the new tables (samp_cpu), and the lists bind it from the next one on (set_heaps)
 void sampler_heap_use(uint32_t k) {
@@ -3008,6 +3009,50 @@ bool draw_targets(const Attachment color[8], const Attachment& depth, DrawTarget
     return g.width && g.height;
 }
 
+/// (before a draw's tables are taken, as draw_depth) Its colour targets, the level each slot draws into and the slots it writes
+/// (blend: its pipeline's), for texture_srv (draw_colour): a target it samples at a level it draws into is not sampled in
+/// RENDER_TARGET
+void colour_note(const DrawTargets& g, const D3D12_BLEND_DESC& blend) {
+    DrawColour& c = draw_colour;
+    c.n = g.nrt, c.written = c.unbound = c.feedback = 0;
+    for (UINT i = 0; i < g.nrt && i < 8; i++) {
+        c.t[i] = g.ct[i], c.level[i] = g.ct_level[i];
+        if (g.ct[i] && blend.RenderTarget[blend.IndependentBlendEnable ? i : 0].RenderTargetWriteMask) c.written |= (uint8_t)(1u << i);
+    }
+}
+
+/// (after its tables are taken, or given up) What texture_srv found of the draw's colour targets: the slots it samples at the
+/// level drawn and does not write (returned: left unbound, bound_as), and a draw that samples one at the level it writes (a
+/// feedback loop: what it reads there is undefined) counted in the replay's line and its program named, once a program, as the
+/// Vulkan back end names those (gpu/vk/vk_draw.cpp draw_hazards)
+uint8_t colour_taken(uint64_t program, const DrawTargets& g) {
+    DrawColour& c = draw_colour;
+    const uint8_t unbound = c.unbound, feedback = c.feedback;
+    c.n = 0, c.unbound = c.feedback = 0;
+    if (!feedback) return unbound;
+    st_colour_feedback++;
+    static std::unordered_set<uint64_t> named;
+    if (named.insert(program).second)
+        for (UINT i = 0; i < g.nrt && i < 8; i++)
+            if (feedback >> i & 1) {
+                logf("d3d12: a draw (program %016llx) samples the colour target it writes (c%u, %ux%u, level %u): read undefined where "
+                     "it writes; counted in the replay's line", (unsigned long long)program, i, g.ct[i]->d.width, g.ct[i]->d.height,
+                     g.ct_level[i]);
+                break;
+            }
+    return unbound;
+}
+
+/// The targets bind_targets binds for a draw: g, or (unbound: colour_taken's slots) a copy in `own` with the null view at those
+/// slots, whose targets then keep the shader-resource state texture_srv left them in
+const DrawTargets& bound_as(const DrawTargets& g, uint8_t unbound, DrawTargets* own) {
+    if (!unbound) return g;
+    *own = g;
+    for (UINT i = 0; i < g.nrt && i < 8; i++)
+        if (unbound >> i & 1) own->ct[i] = nullptr, own->rtvh[i] = null_rtv;
+    return *own;
+}
+
 /// Whether a stage writes memory: global memory, or a storage buffer, buffer image or image (gpu/vk/vk_draw.cpp writes_memory)
 bool stage_writes_memory(const Stage& st) {
     const auto& info = st.info;
@@ -3271,6 +3316,11 @@ std::string rings_line() {
         snprintf(b, sizeof b, "; mesh draws %lld native, %lld by the fallback", (long long)st_mesh_native.exchange(0),
                  (long long)st_mesh_fallback.exchange(0));
         s += b;
+    }
+    if (st_colour_feedback) {   // (colour_taken's: what each read where it wrote is undefined)
+        snprintf(b, sizeof b, "; draws that sample a colour target where they write it %lld", (long long)st_colour_feedback);
+        s += b;
+        st_colour_feedback = 0;
     }
     snprintf(b, sizeof b, "; samplers made %llu in %llu tables (%zu distinct), border colours %zu (%zu of samplers that sample the "
              "border)", (unsigned long long)borders.made, (unsigned long long)borders.tables, borders.distinct.size(),
@@ -3546,8 +3596,10 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     for (const Stage& st : p->stages) global |= st.info.uses_global_memory;
     if (stress_buf && global)   // (RX_D3D12_COPY_STRESS: where live_prepare's copies back go)
         if (ID3D12GraphicsCommandList* c = cmd()) c->CopyBufferRegion(stress_buf.get(), 0, upload_buf.get(), 0, 256), list_copied();
-    // (whether it samples the level of its depth target it tests against: texture_srv says)
+    // (whether it samples the level of its depth target it tests against, or a colour target at the level it draws into:
+    // texture_srv says)
     draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
+    colour_note(tg, fx.blend);
     bool taken = false;
     if (in_place) {
         taken = take_all(
@@ -3561,7 +3613,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             in_place = false;
             st_geo_given_up++;
             if (const char* why = read_geometry()) {
-                draw_depth = nullptr;
+                draw_depth = nullptr, draw_colour.n = 0;
                 return left(st_other, why);
             }
         }
@@ -3580,6 +3632,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     const uint64_t index_count = scanned || in_place ? (uint64_t)a.count : (uint64_t)draw_indices.size();
     const bool depth_read = draw_depth && draw_depth_sampled;
     draw_depth = nullptr;
+    const uint8_t unbound = colour_taken(p->key, tg);
     if (!taken) return left(st_other, "the rings (indices, vertices, views)");
     if (depth_read) {   // (bound read-only: a pipeline that writes neither depth nor stencil, made here the first time)
         Pipe* ro = read_only_depth_pipe(*p, fx, il, tg, pipe);
@@ -3598,7 +3651,8 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     l->SetPipelineState(pso);
     l->IASetPrimitiveTopology(topology);
     D3D12_VIEWPORT vp[16];
-    bind_targets(l, s, tg, depth, vp, depth_read);
+    DrawTargets own;
+    bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
     uint32_t push[kPushWords];
     push_block(*p, tg.width, tg.height, push);
     l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
@@ -4682,6 +4736,7 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     live_prepare(s, p, indirect ? m.indirect : 0, indirect ? 8 : 0, false);
     bool depth_read = false;   // (its fragment stage samples the level of its depth target it tests against: draw_one's)
     const bool taken = take_all([&] {
+        colour_note(tg, fx.blend);   // (any of its stages sampling a colour target at the level drawn: draw_one's)
         if (as && !stage_tables(s, *as, &t[0])) return false;
         if (!stage_tables(s, ms, &t[1])) return false;
         draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
@@ -4689,6 +4744,7 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
         depth_read = draw_depth && draw_depth_sampled, draw_depth = nullptr;
         return drawn;
     });
+    const uint8_t unbound = colour_taken(p.key, tg);
     if (!taken) return left(st_other, "the rings (views)"), -1;
     ID3D12PipelineState* pso = pipe->pso.get();
     if (depth_read && fx.depth.DepthEnable &&
@@ -4726,7 +4782,8 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     }
     l->SetPipelineState(pso);
     D3D12_VIEWPORT vp[16];
-    bind_targets(l, s, tg, depth, vp, depth_read);
+    DrawTargets own;
+    bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
     l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_vertex_runtime_data rt{};   // (Mesa's runtime data for the fragment stage, as the fallback's draw sets it)
@@ -4830,6 +4887,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         for (size_t k = 0; k < p->mesh_cs.size(); k++)
             if (!stage_tables(s, p->mesh_cs[k], &ct[k])) return false;
         draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
+        colour_note(tg, fx.blend);   // (its draw's stages: the task and mesh stages are dispatches before it)
         const bool drawn = program_tables(s, *p, gt);
         depth_read = draw_depth && draw_depth_sampled, draw_depth = nullptr;
         if (!drawn) return false;
@@ -4847,6 +4905,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         }
         return true;
     });
+    const uint8_t unbound = colour_taken(p->key, tg);
     if (!taken) return left(st_other, "the rings (views)");
     if (depth_read) {   // (bound read-only: draw_one's; its pipeline as mesh_pipes_ready says, the others made)
         Pipe* ro = read_only_depth_pipe(*p, fx, no_inputs, tg, pipe);
@@ -4948,7 +5007,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     l->SetPipelineState(pso);
     l->IASetPrimitiveTopology(topology);
     D3D12_VIEWPORT vp[16];
-    bind_targets(l, s, tg, depth, vp, depth_read);
+    DrawTargets own;
+    bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
     l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_vertex_runtime_data rt{};   // (the records from vertex 0, one instance)
