@@ -154,8 +154,9 @@ log names the mode, or says a value is not one.
   the menu's and the loading's pipelines were patched when bound without it. Whether something in our shaders sets it
   off is not known.
 - **What it found:** error 1358 in the save's loading, in both `2` runs: pixel stages reading through SRVs textures in the
-  RENDER_TARGET layout, subresources 1, 6 and 7 of a 128x128x6 cube target and a 1920x1080 target. Not fixed yet
-  ([d3d12.md](d3d12.md) §11).
+  RENDER_TARGET layout, subresources 1, 6 and 7 of a 128x128x6 cube target and a 1920x1080 target. Fixed 2026-11-20
+  but where a draw samples the level it writes ([d3d12.md](d3d12.md) §8.5): the loading validated again reports
+  none.
 - **So:** on this PC it validates the title menu and the save's loading, not a frame of play. A newer layer, the Agility
   SDK's (which this back end would load through `ID3D12SDKConfiguration1::CreateDeviceFactory`), is not tried.
 - **Naming a crash in the layer** (or in another Windows DLL): Microsoft's public symbols name its functions.
@@ -372,8 +373,8 @@ between two submits, the next one still being recorded.
 | Not seen | Would it matter? | The cheapest way to see it |
 |---|---|---|
 | The time of each program's draws and dispatches in the game. Passes are timed; a PIX timing capture times each call but names none (§5.1); RenderDoc's times are the replay's, over 13 times the game's. | Yes, where the GPU holds the frame: the GPU's 19 to 27 ms a frame on the route are in 550 to 1050 passes, and which programs cost them is not known. | Timestamps around each draw of the draw log's frame: `RX_D3D12_GPU_TIMES`' queries, at a finer grain. Not built, about an hour. Or the markers in WinPixEventRuntime's format, which a timing capture names: not built. |
-| Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | Fix the 1358s and validate the loading again. A newer debug layer (the Agility SDK's) might reach play: not tried. |
-| Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Fix the 1358s (reads the replay need not repeat), then capture and compare again (§6.3). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
+| Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | The loading's 1358s are fixed, and it validates without error ([d3d12.md](d3d12.md) §8.5, 2026-11-20). A newer debug layer (the Agility SDK's) might reach play: not tried. |
+| Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Capture and compare again (§6.3): the loading's 1358s are fixed ([d3d12.md](d3d12.md) §8.5), and the draws that sample the target they write are counted in the replay's line (at the loading, three programs in the 1920x1080, 960x540 and 480x270 images). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
 | Why a program is slow on the B580: occupancy, stalls, caches, bandwidth. | Not until the costly draws are known. | Intel's counters (PIX's Intel plugin, or Intel GPA, not installed). RenderDoc has none on Intel. |
 | What in a draw hangs the GPU. DRED with markers names the draw, nothing inside it. | For native mesh shaders, off until their hang is understood ([d3d12.md](d3d12.md) §11). | The program writing how far each thread got into memory the CPU reads after the removal. Not built. |
 | The frame on the display: present mode, when it was shown, the GPU's busy time in each frame. | Some: the stutters are the replay's (`HOS_PRESENT_TRACE`) until the frame rate is steady. | PresentMon, elevated (§7). |
