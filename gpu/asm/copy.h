@@ -13,6 +13,8 @@ extern "C" {
 /* memcpy: no overlap, any size and alignment; dst returned. Over 1.5 MB it streams to memory (fenced before it returns),
    as the UCRT's memcpy does */
 LSASM_ABI void* lsasm_copy(void* dst, const void* src, size_t n);
+/* the same bytes, rep movsb from 4 KB: for a destination in no cache (the capture's buffers) */
+LSASM_ABI void* lsasm_copy_cold(void* dst, const void* src, size_t n);
 #ifdef __cplusplus
 }
 #endif

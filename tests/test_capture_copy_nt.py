@@ -7,14 +7,16 @@ RX_VK_CAPTURE_ASM=0 keeps) and checks the kernel against it for sizes 0-9300 and
 and destination within a line, with guard bytes on both sides of the destination, at both CPU levels and in both
 conventions (tests/asm_kit.py).
 
-The wiring: capture_nt, capture_asm, the guarded copy (guarded_memcpy) and copy_part's copy (capture_copy) are cut out of
-the source as they stand there and linked with the kernels; each run is a process of its own started with exactly the
-switches given (RX_VK_CAPTURE_NT, RX_VK_CAPTURE_ASM: unset, 0, off, " No ", 1, yes, 2 (not one of the off words), NT=1 with
-ASM unset and =0, and ASM=0 again) and checks the copies they select: lsasm_copy for both, lsasm_copy_nt for the guarded
-one with RX_VK_CAPTURE_NT=1; memcpy and copy_nt with RX_VK_CAPTURE_ASM=0. Each run then sets both variables the other
-way and checks the readers still answer the same (read once). From the source's text: copy_part's own copies go through
-capture_copy, and copy_part fences after its page-by-page retry, whichever copy runs (a copy that left at a fault did not
-reach its own fence; lsasm_copy and memcpy stream too over 1.5 MB).
+The wiring: capture_nt, capture_asm, capture_rep, copy_part's copy (capture_copy) and the guarded copy (guarded_memcpy) are
+cut out of the source as they stand there, in its order, and linked with the kernels; each run is a process of its own
+started with exactly the switches given (RX_VK_CAPTURE_NT, RX_VK_CAPTURE_ASM, RX_VK_CAPTURE_REP: each unset, 0, off,
+" No ", 1, yes, 2 (not one of the off words), REP with ASM=0, NT=1 with the others unset and with ASM=0, and REP=0 again)
+and checks the copies they select: lsasm_copy_cold for both (lsasm_copy with RX_VK_CAPTURE_REP=0), lsasm_copy_nt for the
+guarded one with RX_VK_CAPTURE_NT=1; memcpy and copy_nt with RX_VK_CAPTURE_ASM=0 whatever RX_VK_CAPTURE_REP says (the
+guarded copy reads capture_copy: set up after it). Each run then sets the variables the other way and checks the readers
+still answer the same (read once). From the source's text: copy_part's own copies go through capture_copy, and
+copy_part fences after its page-by-page retry, whichever copy runs (a copy that left at a fault did not reach its own
+fence; lsasm_copy_cold, lsasm_copy and memcpy stream too over 1.5 MB).
 A fault inside the kernels: tests/test_asm_copy.py.
 
 python -I -B tests/test_capture_copy_nt.py --cxx <compiler>
@@ -35,20 +37,26 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = asm_kit.ROOT
 
-SWITCHES = ("RX_VK_CAPTURE_NT", "RX_VK_CAPTURE_ASM")
+SWITCHES = ("RX_VK_CAPTURE_NT", "RX_VK_CAPTURE_ASM", "RX_VK_CAPTURE_REP")
 # (the switches in each run's own environment (None: unset), and the copies they select: copy_part's (capture_copy), the
 # guarded copy's (guarded_memcpy))
 WIRING_RUNS = (
-    ((None, None), "lsasm_copy", "lsasm_copy"),
-    ((None, "0"), "memcpy", "memcpy"),
-    ((None, "off"), "memcpy", "memcpy"),
-    ((None, " No "), "memcpy", "memcpy"),
-    ((None, "1"), "lsasm_copy", "lsasm_copy"),
-    ((None, "yes"), "lsasm_copy", "lsasm_copy"),
-    ((None, "2"), "lsasm_copy", "lsasm_copy"),
-    (("1", None), "lsasm_copy", "lsasm_copy_nt"),
-    (("1", "0"), "memcpy", "copy_nt"),
-    ((None, "0"), "memcpy", "memcpy"),
+    ((None, None, None), "lsasm_copy_cold", "lsasm_copy_cold"),
+    ((None, None, "0"), "lsasm_copy", "lsasm_copy"),
+    ((None, None, "off"), "lsasm_copy", "lsasm_copy"),
+    ((None, None, " No "), "lsasm_copy", "lsasm_copy"),
+    ((None, None, "1"), "lsasm_copy_cold", "lsasm_copy_cold"),
+    ((None, None, "yes"), "lsasm_copy_cold", "lsasm_copy_cold"),
+    ((None, None, "2"), "lsasm_copy_cold", "lsasm_copy_cold"),
+    ((None, "0", None), "memcpy", "memcpy"),
+    ((None, "off", "1"), "memcpy", "memcpy"),
+    ((None, " No ", "0"), "memcpy", "memcpy"),
+    ((None, "yes", None), "lsasm_copy_cold", "lsasm_copy_cold"),
+    ((None, "2", "0"), "lsasm_copy", "lsasm_copy"),
+    (("1", None, None), "lsasm_copy_cold", "lsasm_copy_nt"),
+    (("1", None, "0"), "lsasm_copy", "lsasm_copy_nt"),
+    (("1", "0", None), "memcpy", "copy_nt"),
+    ((None, None, "0"), "lsasm_copy", "lsasm_copy"),
 )
 
 # (the wiring as gpu/vk/vk_memory.cpp has it, from capture_nt to the guarded copy's fence; argv names the copies expected)
@@ -66,8 +74,8 @@ WIRING = r'''
 /* WIRING */
 typedef void* (*Copy)(void*, const void*, size_t);
 static const char* name_of(Copy f) {
-    return f == lsasm_copy ? "lsasm_copy" : f == lsasm_copy_nt ? "lsasm_copy_nt" : f == copy_nt ? "copy_nt"
-         : f == (Copy)std::memcpy ? "memcpy" : f ? "another copy" : "none";
+    return f == lsasm_copy_cold ? "lsasm_copy_cold" : f == lsasm_copy ? "lsasm_copy" : f == lsasm_copy_nt ? "lsasm_copy_nt"
+         : f == copy_nt ? "copy_nt" : f == (Copy)std::memcpy ? "memcpy" : f ? "another copy" : "none";
 }
 static void set_env(const char* name, const char* v) {   // (the process's own environment, as getenv reads it)
 #ifdef _WIN32
@@ -83,10 +91,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "capture_copy is %s, the guarded copy %s: %s and %s expected\n", copy, guarded, argv[1], argv[2]);
         return 1;
     }
-    const bool nt = capture_nt(), as = capture_asm();
+    const bool nt = capture_nt(), as = capture_asm(), rep = capture_rep();
     set_env("RX_VK_CAPTURE_NT", nt ? "0" : "1");
     set_env("RX_VK_CAPTURE_ASM", as ? "0" : "1");
-    if (capture_nt() != nt || capture_asm() != as) {
+    set_env("RX_VK_CAPTURE_REP", rep ? "0" : "1");
+    if (capture_nt() != nt || capture_asm() != as || capture_rep() != rep) {
         std::fprintf(stderr, "a switch read again after its variable was set the other way\n");
         return 1;
     }

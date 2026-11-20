@@ -20,17 +20,15 @@
 #define LSASM_COPY_NT 0x180000
 #endif
 
-/* void* lsasm_copy(void* dst, const void* src, size_t n): dst returned */
-LSASM_FUNC lsasm_copy
-    LSASM_ARGS 3
-    LSASM_END_PROLOGUE
+/* rdx bytes rsi -> rdi, rax = dst, then on past the macro: rep movsb from rep bytes (r8-r11, rcx, xmm0-xmm3) */
+.macro COPY_BODY rep
     mov rax, rdi
     cmp rdx, 256
-    ja .Lcopy_big
-    COPY_LE256 rdx, .Lcopy_done
-.Lcopy_big:
-    cmp rdx, LSASM_COPY_REP
-    jae .Lcopy_rep
+    ja .Lbig\@
+    COPY_LE256 rdx, .Ldone\@
+.Lbig\@:
+    cmp rdx, \rep
+    jae .Lrep\@
     lea r10, [rdi + rdx]   /* (the ends: the last 4 vectors are copied from them, over the loop's last bytes) */
     lea r11, [rsi + rdx]
     LOADU V0, [rsi]   /* (the head unaligned, then dst aligned for the loop's stores) */
@@ -41,7 +39,7 @@ LSASM_FUNC lsasm_copy
     add rdi, r8
     add rsi, r8
     sub rdx, r8   /* (over 4 vectors still: n > 256) */
-.Lcopy_loop:
+.Lloop\@:
     LOADU V0, [rsi]
     LOADU V1, [rsi + VEC]
     LOADU V2, [rsi + 2 * VEC]
@@ -54,12 +52,12 @@ LSASM_FUNC lsasm_copy
     add rdi, 4 * VEC
     sub rdx, 4 * VEC
     cmp rdx, 4 * VEC
-    ja .Lcopy_loop
+    ja .Lloop\@
     COPY_4V r10, r11, -4*VEC
-    jmp .Lcopy_done
-.Lcopy_rep:
+    jmp .Ldone\@
+.Lrep\@:
     cmp rdx, LSASM_COPY_NT
-    ja .Lcopy_nt
+    ja .Lnt\@
     COPY_4V rdi, rsi, 0   /* (the head unaligned; rep movsb runs at its best with dst on a line) */
     mov r8, rdi
     neg r8
@@ -69,9 +67,30 @@ LSASM_FUNC lsasm_copy
     mov rcx, rdx
     sub rcx, r8
     rep movsb
-    jmp .Lcopy_done
-.Lcopy_nt:
-    COPY_NT .Lcopy_done
-.Lcopy_done:
+    jmp .Ldone\@
+.Lnt\@:
+    COPY_NT .Ldone\@
+.Ldone\@:
+.endm
+
+/* void* lsasm_copy(void* dst, const void* src, size_t n): dst returned */
+LSASM_FUNC lsasm_copy
+    LSASM_ARGS 3
+    LSASM_END_PROLOGUE
+    COPY_BODY LSASM_COPY_REP
     LSASM_RET
 LSASM_ENDFUNC lsasm_copy
+
+/* void* lsasm_copy_cold(void* dst, const void* src, size_t n): lsasm_copy with rep movsb from 4 KB, for a destination in no
+   cache (the capture's buffers, which cycle through some thirty). The vector loop's stores read each line of it for
+   ownership first; the string stores of a rep movsb this long write whole lines without that read. Cold, scattered 4-12 KB
+   runs (~1.6 MB: the capture's, 48 MB touched between rounds; work/ bench, i7-9700): 155-227 us against the loop's 185-311
+   on one thread, 98-129 against 160-181 split over three (the CPU time 12-30% less); 4 KB from a warm source into a cold
+   slot (copy_pairs): 118 us against 193 for 400. Where both are in the L1 the loop stays ~8 ns ahead a copy (rep movsb's
+   start) */
+LSASM_FUNC lsasm_copy_cold
+    LSASM_ARGS 3
+    LSASM_END_PROLOGUE
+    COPY_BODY 4096
+    LSASM_RET
+LSASM_ENDFUNC lsasm_copy_cold

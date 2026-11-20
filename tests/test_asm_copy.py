@@ -1,9 +1,10 @@
-"""The capture's temporal copy (gpu/asm/copy.S lsasm_copy) copies memcpy's bytes and nothing past them, and a fault on the
-source inside either copy kernel (lsasm_copy, gpu/vk/asm/copy_nt.S lsasm_copy_nt) unwinds to the caller.
+"""The capture's temporal copies (gpu/asm/copy.S lsasm_copy, lsasm_copy_cold) copy memcpy's bytes and nothing past them, and
+a fault on the source inside any copy kernel (those two, gpu/vk/asm/copy_nt.S lsasm_copy_nt) unwinds to the caller.
 
-lsasm_copy is the guarded copy's default and copy_part's own copy (gpu/vk/vk_memory.cpp; RX_VK_CAPTURE_ASM=0: memcpy).
-Checked against memcpy for sizes 0-9300 at every alignment of source and destination within a line, the sizes around each
-of its strategies' edges (256 bytes, 16 KB, 1.5 MB) and up to 9 MB, with guard bytes on both sides of the destination. On
+lsasm_copy_cold is the guarded copy's default and copy_part's own copy (gpu/vk/vk_memory.cpp), lsasm_copy, the same body
+with rep movsb from 16 KB (AVX2), with RX_VK_CAPTURE_REP=0; memcpy with RX_VK_CAPTURE_ASM=0. Each checked against memcpy
+for sizes 0-9300 at every alignment of source and destination within a line, the sizes around each of its strategies'
+edges (256 bytes, 4 KB, 16 KB, 1.5 MB) and up to 9 MB, with guard bytes on both sides of the destination. On
 Windows guarded_copy calls the kernel inside __try: a source that runs into a PAGE_NOACCESS page in each of the kernels'
 paths (the small copies, the vector loop, rep movsb, the streamed lines, a head and a tail) faults, a vectored handler
 unwinds the kernel through its SEH data (RtlVirtualUnwind), and the caller (tests/asm_copy_harness.S) must go on with
@@ -37,13 +38,13 @@ FIXTURE = r'''
 typedef void* (LSASM_ABI *Copy)(void*, const void*, size_t);
 extern "C" LSASM_ABI uint64_t lsasm_copy_harness(Copy fn, const uint64_t args[3], uint64_t* result);
 
-// (every alignment of src and dst within a line for n: lsasm_copy against memcpy, the bytes around dst unchanged)
-static long check_size(uint8_t* sbase, uint8_t* dbase, uint8_t* wbase, size_t n) {
+// (every alignment of src and dst within a line for n: the kernel against memcpy, the bytes around dst unchanged)
+static long check_size(Copy fn, uint8_t* sbase, uint8_t* dbase, uint8_t* wbase, size_t n) {
     long checked = 0;
     for (size_t so = 0; so < 64; so++)
         for (size_t dof = 0; dof < 64; dof++) {
             std::memcpy(wbase + dof, sbase + so, n);
-            CHECK(lsasm_copy(dbase + dof, sbase + so, n) == dbase + dof);
+            CHECK(fn(dbase + dof, sbase + so, n) == dbase + dof);
             if (std::memcmp(dbase - 64, wbase - 64, n + 192) != 0) {
                 std::fprintf(stderr, "n %zu, src +%zu, dst +%zu\n", n, so, dof);
                 CHECK(!"the bytes differ");
@@ -82,37 +83,39 @@ int main() {
     uint8_t* const sbase = (uint8_t*)(((uintptr_t)src.data() + 63) & ~(uintptr_t)63);
     uint8_t* const dbase = (uint8_t*)(((uintptr_t)dst.data() + 63) & ~(uintptr_t)63) + 64;   // (64 guard bytes before)
     uint8_t* const wbase = want.data() + (dbase - dst.data());
-    long checked = 0;
-    for (size_t n = 0; n <= M; n += n < 640 ? 1 : 37) checked += check_size(sbase, dbase, wbase, n);
-    for (size_t n : {1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 9216})
-        checked += check_size(sbase, dbase, wbase, n);
-    {   // (around rep movsb's edge (16 KB) and the streamed one (1.5 MB), a 9 MB run; a few alignments each)
-        const size_t big = (9u << 20) + 4093;
-        std::vector<uint8_t> s2(big + 128), d2(big + 256), w2(big + 256);
-        for (size_t i = 0; i < s2.size(); i++) s2[i] = (uint8_t)((i >> 3) * 2654435761u + i);
-        uint8_t* const s = (uint8_t*)(((uintptr_t)s2.data() + 63) & ~(uintptr_t)63);
-        uint8_t* const d = (uint8_t*)(((uintptr_t)d2.data() + 63) & ~(uintptr_t)63) + 64;
-        uint8_t* const w = w2.data() + (d - d2.data());
-        static const size_t sizes[] = {16383, 16384, 16385, 65539, (1u << 20) + 77, 0x17FFFF, 0x180000, 0x180001, 0x180040,
-                                       (2u << 20) + 1, big};
-        static const size_t offs[][2] = {{0, 0}, {13, 51}, {63, 1}, {1, 63}, {32, 32}};
-        for (size_t n : sizes)
-            for (auto& o : offs) {
-                std::memset(d2.data(), 0xA5, d2.size());
-                std::memset(w2.data(), 0xA5, w2.size());
-                std::memcpy(w + o[1], s + o[0], n);
-                CHECK(lsasm_copy(d + o[1], s + o[0], n) == d + o[1]);
-                CHECK(std::memcmp(d2.data(), w2.data(), d2.size()) == 0);
-                checked++;
-            }
-    }
-    std::printf("PASS lsasm_copy: %ld copies (%s)\n", checked,
+    for (Copy fn : {(Copy)lsasm_copy, (Copy)lsasm_copy_cold}) {
+        long checked = 0;
+        for (size_t n = 0; n <= M; n += n < 640 ? 1 : 37) checked += check_size(fn, sbase, dbase, wbase, n);
+        for (size_t n : {1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 9216})
+            checked += check_size(fn, sbase, dbase, wbase, n);
+        {   // (around rep movsb's edges (4 KB, 16 KB) and the streamed one (1.5 MB), a 9 MB run; a few alignments each)
+            const size_t big = (9u << 20) + 4093;
+            std::vector<uint8_t> s2(big + 128), d2(big + 256), w2(big + 256);
+            for (size_t i = 0; i < s2.size(); i++) s2[i] = (uint8_t)((i >> 3) * 2654435761u + i);
+            uint8_t* const s = (uint8_t*)(((uintptr_t)s2.data() + 63) & ~(uintptr_t)63);
+            uint8_t* const d = (uint8_t*)(((uintptr_t)d2.data() + 63) & ~(uintptr_t)63) + 64;
+            uint8_t* const w = w2.data() + (d - d2.data());
+            static const size_t sizes[] = {4095, 4096, 4097, 12288, 16383, 16384, 16385, 65539, (1u << 20) + 77, 0x17FFFF,
+                                           0x180000, 0x180001, 0x180040, (2u << 20) + 1, big};
+            static const size_t offs[][2] = {{0, 0}, {13, 51}, {63, 1}, {1, 63}, {32, 32}};
+            for (size_t n : sizes)
+                for (auto& o : offs) {
+                    std::memset(d2.data(), 0xA5, d2.size());
+                    std::memset(w2.data(), 0xA5, w2.size());
+                    std::memcpy(w + o[1], s + o[0], n);
+                    CHECK(fn(d + o[1], s + o[0], n) == d + o[1]);
+                    CHECK(std::memcmp(d2.data(), w2.data(), d2.size()) == 0);
+                    checked++;
+                }
+        }
+        std::printf("PASS %s: %ld copies (%s)\n", fn == (Copy)lsasm_copy ? "lsasm_copy" : "lsasm_copy_cold", checked,
 #ifdef __AVX2__
-                "AVX2"
+                    "AVX2"
 #else
-                "SSE2"
+                    "SSE2"
 #endif
-    );
+        );
+    }
 
     // (each path of both kernels through the harness: the callee-saved registers come back; on Windows, the source
     // running into a no-access page: the kernel unwound, the caller goes on with them)
@@ -144,6 +147,10 @@ int main() {
         {"lsasm_copy, streamed lines", lsasm_copy, 2u << 20, 1u << 20, 0},
         {"lsasm_copy, streamed head", lsasm_copy, 2u << 20, 10, 1},
         {"lsasm_copy, streamed tail", lsasm_copy, (2u << 20) + 5, (2u << 20) + 3, 0},
+        {"lsasm_copy_cold, the vector loop", lsasm_copy_cold, 3000, 1500, 5},
+        {"lsasm_copy_cold, rep movsb from 4 KB", lsasm_copy_cold, 8192, 6000, 0},
+        {"lsasm_copy_cold, rep movsb's head", lsasm_copy_cold, 4096, 10, 7},
+        {"lsasm_copy_cold, streamed lines", lsasm_copy_cold, 2u << 20, 1u << 20, 0},
         {"lsasm_copy_nt, under 256 bytes", lsasm_copy_nt, 200, 100, 0},
         {"lsasm_copy_nt, its head", lsasm_copy_nt, 1000, 10, 1},
         {"lsasm_copy_nt, streamed lines", lsasm_copy_nt, 9000, 4000, 0},

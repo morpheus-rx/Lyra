@@ -2059,10 +2059,23 @@ bool capture_asm() {
     }();
     return on;
 }
+// (longshot) lsasm_copy_cold: rep movsb from 4 KB, which writes a cold destination's lines without reading them first. The
+// capture's copies are runs of 1-3 pages into buffers last written frames ago, and the vector loop ran at 4-5.5 GB/s there
+// in play (the profile: its samples on the loads, behind the stores' reads). Cold, scattered runs of ~1.6 MB: 98-129 us
+// against 160-181 over the submitting thread and two helpers (gpu/asm/copy.S). RX_VK_CAPTURE_REP=0 (or off, false, no): the
+// vector loop below 16 KB, as before (lsasm_copy). The bytes copied are the same either way
+bool capture_rep() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_CAPTURE_REP");
+        return !e || !env_value_off(e);
+    }();
+    return on;
+}
+// (copy_part's copies between our own buffers, and the guarded copy's without RX_VK_CAPTURE_NT)
+void* (*const capture_copy)(void*, const void*, size_t) =
+    !capture_asm() ? std::memcpy : capture_rep() ? lsasm_copy_cold : lsasm_copy;
 void* (*volatile guarded_memcpy)(void*, const void*, size_t) =
-    capture_nt() ? (capture_asm() ? lsasm_copy_nt : copy_nt) : (capture_asm() ? lsasm_copy : std::memcpy);
-// (copy_part's copies between our own buffers)
-void* (*const capture_copy)(void*, const void*, size_t) = capture_asm() ? lsasm_copy : std::memcpy;
+    capture_nt() ? (capture_asm() ? lsasm_copy_nt : copy_nt) : capture_copy;
 /// (a copy that left at a fault did not reach its fence, and the next reader is another thread: lsasm_copy and the
 /// UCRT's memcpy stream too, over 1.5 MB)
 inline void copy_fence() {
