@@ -32,7 +32,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block, between   # noqa: E402
+from srccut import block, between, find   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -496,21 +496,47 @@ int main(int argc, char** argv) {
 """
 
 
+def named(path):
+    """A source as srccut's messages name it: from the repo root when it is in it"""
+    try:
+        return path.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
 def strip_comments(text):
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     return re.sub(r"//[^\n]*", " ", text)
 
 
-def drop_groups(text, opening, closing):
-    out, depth = [], 0
-    for ch in text:
-        if ch == opening:
-            depth += 1
-        elif ch == closing and depth:
-            depth -= 1
-        elif not depth:
-            out.append(ch)
-    return "".join(out)
+def drop_blocks(text, where):
+    """text without its { } blocks (nested types' and inline functions' bodies, brace initializers): srccut's block cuts
+    each from its {"""
+    out = []
+    while "{" in text:
+        at = text.index("{")
+        out.append(text[:at])
+        text = text[at + len(block(text[at:], "{", where, unique=False)):]
+    return "".join(out) + text
+
+
+def masked_groups(text):
+    """text with each < > and [ ] group written over with _, innermost first: the same length, and a comma in one is not
+    a declarator's end"""
+    while True:
+        masked = re.sub(r"<[^<>\[\]]*>|\[[^<>\[\]]*\]", lambda m: "_" * len(m.group(0)), text)
+        if masked == text:
+            return text
+        text = masked
+
+
+def without_brackets(text):
+    """text without its [ ] groups (array bounds, attributes), innermost first"""
+    while True:
+        dropped = re.sub(r"\[[^\[\]]*\]", "", text)
+        if dropped == text:
+            return text
+        text = dropped
 
 
 def declared(statement):
@@ -518,44 +544,22 @@ def declared(statement):
     s = re.sub(r"\b(public|private|protected)\s*:", " ", " ".join(statement.split())).strip()
     if not s or re.match(r"(static|struct|enum|using|typedef|template|friend|class|union)\b", s):
         return []
-    s = drop_groups(s, "{", "}")   # (initializers)
     if "(" in s:
         return []
-    parts, depth, cur = [], 0, ""
-    for ch in s:
-        if ch in "<[":
-            depth += 1
-        elif ch in ">]":
-            depth -= 1
-        if ch == "," and depth == 0:
-            parts.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    parts.append(cur)
+    ends = [m.start() for m in re.finditer(",", masked_groups(s))]
+    parts = [s[a + 1:b] for a, b in zip([-1] + ends, ends + [len(s)])]
     names = []
     for part in parts:
-        m = re.search(r"([A-Za-z_]\w*)\s*$", drop_groups(part.split("=")[0], "[", "]"))
+        m = re.search(r"([A-Za-z_]\w*)\s*$", without_brackets(part.split("=")[0]))
         if m:
             names.append(m.group(1))
     return names
 
 
-def members_of(body):
-    """The data members a struct's body (from `struct X {` to its closing brace) declares, in order"""
-    inner = strip_comments(body[body.index("{") + 1:body.rindex("}")])
-    names, depth, statement = [], 0, ""
-    for ch in inner:
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-        if ch == ";" and depth == 0:
-            names += declared(statement)
-            statement = ""
-        else:
-            statement += ch
-    return names
+def members_of(body, where):
+    """The data members a struct's body (block's cut, from `struct X {` to its closing brace) declares, in order"""
+    inner = drop_blocks(strip_comments(body[body.index("{") + 1:-1]), where)   # (initializers, nested bodies)
+    return [name for statement in inner.split(";") for name in declared(statement)]
 
 
 def py_function(text, name):
@@ -581,12 +585,14 @@ def env_reads(paths):
 
 def wiring(fails):
     src, header, cache = (p.read_text(encoding="utf-8") for p in (SHADER, SHADER_H, CACHE))
+    in_src, in_header, in_cache = (named(p) for p in (SHADER, SHADER_H, CACHE))
     # program_for: a key's kept variants read at its first want, before the variants are asked; each program translated kept
-    pf = block(src, "const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]) {")
+    pf = block(src, "const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]) {", in_src)
     if pf.find("std::lock_guard<std::mutex> lk(shader_mu);") < 0:
         fails.append("program_for: shader_mu held (progcache_load and progcache_save run under it)")
-    mesh = between(pf, "if (!compute && stage_code[7]) {", "if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;")
-    rest = pf[pf.index("if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;"):]
+    no_stages = "if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;"
+    mesh = between(pf, "if (!compute && stage_code[7]) {", no_stages, in_src)
+    rest = pf[find(pf, no_stages, in_src):]
     for what, part, translate in (("a mesh program", mesh, "translate_mesh_into(*p, "), ("a program", rest, "translate_into(*p, ")):
         at = [part.find(t) for t in ("if (variants.empty()) progcache_load(key, variants);", "for (auto& p : variants) {",
                                      translate, "progcache_save(*p);", "variants.push_back(std::move(p));")]
@@ -597,15 +603,15 @@ def wiring(fails):
     # one whose front end failed, which has no back half)
     if "if (!p->making) progcache_save(*p);" not in rest:
         fails.append("program_for: a program whose front end failed (no back half) is kept as failed")
-    back = block(src, "void translate_back(Program& p, Back& b) {")
+    back = block(src, "void translate_back(Program& p, Back& b) {", in_src)
     at = [back.find(t) for t in ("finish_stage(", "} catch (const std::exception& e) {", "progcache_save(p);")]
     if min(at) < 0 or at != sorted(at):
         fails.append("translate_back: the program kept once its stages' DXIL is made, failed or not")
-    into = block(src, "void translate_into(Program& p, const State& s,")
+    into = block(src, "void translate_into(Program& p, const State& s,", in_src)
     if "p.making = job_push(" not in into or into.find("record_answers(p, s);") > into.find("p.making = job_push("):
         fails.append("translate_into: the back half pushed to the workers after the answers are recorded")
     # the stamp
-    stamp = block(src, "uint64_t translator_stamp() {")
+    stamp = block(src, "uint64_t translator_stamp() {", in_src)
     off = re.search(r"for \(const char\* e : \{([^}]*)\}\)\s*if \(const char\* v = getenv\(e\); v && \*v\) return 0;", stamp)
     off = set(re.findall(r"\"(\w+)\"", off.group(1))) if off else set()
     if not off:
@@ -621,7 +627,7 @@ def wiring(fails):
     for fact in sorted(set(re.findall(r"\bdev\.caps\.\w+", outside))):
         if fact not in stamp:
             fails.append("translator_stamp: the translation reads %s: put it in the stamp" % fact)
-    init = block(src, "void translator_init() {")
+    init = block(src, "void translator_init() {", in_src)
     for setting in re.findall(r"Shader::Backend::SPIRV::(\w+)\s*=", init):
         if not re.search(r"\b%s\b" % setting, stamp):
             fails.append("translator_stamp: translator_init sets %s: put it in the stamp" % setting)
@@ -644,7 +650,7 @@ def wiring(fails):
     if '"-DLONGSHOT_D3D12_SHADER_STAMP=0x%sull" % shader_stamp()' not in py_function(build, "own_flags"):
         fails.append("gpu/d3d12/build.py own_flags: -DLONGSHOT_D3D12_SHADER_STAMP")
     # the cache's switches, and what it is off for
-    opened = block(cache, "void file_open() {")
+    opened = block(cache, "void file_open() {", in_cache)
     if 'env_on("RX_D3D12_NO_PROGRAM_CACHE")' not in opened or "if (!stamp) return" not in opened:
         fails.append("file_open: off for RX_D3D12_NO_PROGRAM_CACHE=1 and for a stamp of 0")
     # every member of Stage and Program in the records
@@ -654,8 +660,8 @@ def wiring(fails):
             ("struct Program {", "std::vector<uint8_t> record_of(const Program& p) {",
              "std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {", "p.", "p->",
              PROGRAM_NOT_KEPT)):
-        names = members_of(block(header, struct))
-        writes, reads = block(cache, put), block(cache, get)
+        names = members_of(block(header, struct, in_header), in_header)
+        writes, reads = block(cache, put, in_cache), block(cache, get, in_cache)
         for name in names:
             if name in not_kept:
                 continue
@@ -666,7 +672,7 @@ def wiring(fails):
         if len(names) < 8:
             fails.append("d3d_shader.h %s: %d members read (%s): the test's reading of it" % (struct, len(names), names))
     # Shader::Info: its members but INFO_CONTAINERS plain data (the harness asserts each)
-    info = members_of(block(INFO_H.read_text(encoding="utf-8"), "struct Info {"))
+    info = members_of(block(INFO_H.read_text(encoding="utf-8"), "struct Info {", named(INFO_H)), named(INFO_H))
     containers = info_containers(cache)
     if len(info) < 80 or "is_task" not in info or "image_descriptors" not in info:
         fails.append("shader_info.h struct Info: %d members read: the test's reading of it" % len(info))
@@ -680,8 +686,8 @@ def wiring(fails):
         "INFO_CONTAINERS (gpu/d3d12/d3d_progcache.cpp) and write it on its own\");\n" % (n, n)
         for n in info if n not in containers)
     pieces = {
-        "shader_types.inc": between(header, "enum RegClass", "/// The program variant for the bound state"),
-        "progcache.inc": between(cache, "constexpr uint32_t kMagic", "ProgramFile file;"),
+        "shader_types.inc": between(header, "enum RegClass", "/// The program variant for the bound state", in_header),
+        "progcache.inc": between(cache, "constexpr uint32_t kMagic", "ProgramFile file;", in_cache),
         "info_members.inc": asserts,
     }
     return pieces
