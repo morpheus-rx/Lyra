@@ -1,4 +1,7 @@
-"""Check capture pool enumeration, expiry and range invalidation. Run python -I -B tests/test_capture_pool_refresh.py."""
+"""Check capture pool enumeration, expiry and range invalidation. Run python -I -B tests/test_capture_pool_refresh.py.
+
+refresh_pool_ranges_locked runs with pool_ranges as vk_memory.cpp has it: on x86-64 linked with gpu/vk/asm/memory.S
+(lsasm_pool_ranges), and everywhere with its C++ loop (the x86-64 branch turned off)."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -9,6 +12,9 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 from srccut import block
+import asm_kit
+
+X86 = "#if defined(__x86_64__) || defined(_M_X64)"
 
 
 def main():
@@ -25,6 +31,9 @@ def main():
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include "gpu/vk/asm/memory.h"
+#endif
 using Range = std::pair<uint64_t, uint64_t>;
 static uint64_t captures_made, pool_cap_built, cap_ranges_ver = 1, expiry;
 static uint32_t pool_cap_gen, generation = 1;
@@ -70,13 +79,28 @@ int main(int argc, char**) {
     }
 }
 """
+    ranges = block(source, "int64_t pool_ranges(")
+    if X86 not in ranges:
+        raise SystemExit("vk_memory.cpp: pool_ranges() no longer has its x86-64 branch")
+    refresh = block(source, "void refresh_pool_ranges_locked()")
+    builds = [("c", ranges.replace(X86, "#if 0"), [])]
+    if asm_kit.x86_64():
+        builds.insert(0, ("asm", ranges, [ROOT / "gpu/vk/asm/memory.S"]))
     with tempfile.TemporaryDirectory() as temp:
-        fixture = Path(temp) / "refresh.cpp"
-        fixture.write_text(harness + block(source, "void refresh_pool_ranges_locked()") + cases)
-        exe = fixture.with_suffix(".exe")
-        subprocess.run([args.cxx, "-std=c++17", "-O2", str(fixture), "-o", str(exe)], check=True)
-        for mode in ([], ["expiry"]):
-            subprocess.run([str(exe), *mode], check=True)
+        for name, cut, asm in builds:
+            fixture = Path(temp) / ("refresh_%s.cpp" % name)
+            fixture.write_text(harness + cut + "\n" + refresh + cases)
+            exe = fixture.with_suffix(".exe")
+            objs = []
+            for s in asm:
+                obj = Path(temp) / (s.stem + ".o")
+                subprocess.run([args.cxx, "-x", "assembler-with-cpp", "-c", str(s), "-o", str(obj)], check=True)
+                objs.append(str(obj))
+            subprocess.run([args.cxx, "-std=c++17", "-O2", "-I", str(ROOT), str(fixture), *objs, "-o", str(exe)],
+                           check=True)
+            for mode in ([], ["expiry"]):
+                subprocess.run([str(exe), *mode], check=True)
+            print("PASS: capture pool refresh (%s pool_ranges)" % name)
 
 
 if __name__ == "__main__":

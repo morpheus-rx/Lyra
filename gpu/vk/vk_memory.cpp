@@ -51,6 +51,9 @@
 #include "page_marks.h"   // (wb_ever: invalidate_quick)
 #include "page_table_census.h"   // (the page table's windows, and the census of the pools outside them)
 #include "mem_account.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "asm/memory.h"      // (lsasm_pool_ranges: refresh_pool_ranges_locked's pass)
+#endif
 #include <atomic>
 #include <unordered_set>
 #ifdef __linux__
@@ -1502,6 +1505,25 @@ uint64_t eager_captures() {
     static const uint64_t v = getenv("RX_VK_CAPTURE_EAGER") ? (uint64_t)atoll(getenv("RX_VK_CAPTURE_EAGER")) : 0;
     return v;
 }
+/// (longshot) The host's pools ({start, size}, n of them) of 1 to max bytes starting below 1 TB, as whole pages, merged where
+/// they overlap or touch, into out (room for n): their count, as sorting and merging them makes it. -1 when the list is not by
+/// address (hos_gpu_pools gives its mappings in that order) or an end wraps: the caller sorts. gpu/vk/asm/memory.S on x86-64:
+/// ~3 us for ~1,465 pools on an i7-9700, this loop ~6 us once its branches' history is gone (tests/test_asm_memory.py --bench)
+int64_t pool_ranges(const std::array<uint64_t, 2>* list, int64_t n, uint64_t max, std::pair<uint64_t, uint64_t>* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return lsasm_pool_ranges(reinterpret_cast<const uint64_t(*)[2]>(list), (uint64_t)n, max, reinterpret_cast<uint64_t(*)[2]>(out));
+#else
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (!list[i][1] || list[i][1] > max || list[i][0] >= (1ull << 40)) continue;
+        const uint64_t lo = list[i][0] & ~4095ull, hi = (list[i][0] + list[i][1] + 4095) & ~4095ull;
+        if (hi <= lo || (k && lo < out[k - 1].first)) return -1;
+        if (k && lo <= out[k - 1].second) out[k - 1].second = std::max(out[k - 1].second, hi);
+        else out[k++] = {lo, hi};
+    }
+    return k;
+#endif
+}
 void refresh_pool_ranges_locked() {   // (cap_ranges_mu held)
     if (!capture_pool_max()) return;
     const uint32_t g = host->maps_generation();
@@ -1512,6 +1534,19 @@ void refresh_pool_ranges_locked() {   // (cap_ranges_mu held)
     pool_cap_gen = g, pool_cap_built = captures_made;
     static std::vector<std::array<uint64_t, 2>> list(8192);
     const int n = host->gpu_pools(reinterpret_cast<uint64_t(*)[2]>(list.data()), (int)list.size());
+    // (longshot) Without RX_VK_CAPTURE_EAGER (no ages, no map of them) the host's list, by address, is kept, rounded and
+    // merged in one pass (pool_ranges) instead of copied, sorted and merged: ~1,465 pools rebuilt about once a frame while the
+    // game streams. A list not by address goes the way below. The version moves only when the ranges did
+    if (!expiry && n >= 0) {
+        static std::vector<std::pair<uint64_t, uint64_t>> fresh;
+        fresh.resize((size_t)n);
+        const int64_t k = pool_ranges(list.data(), n, capture_pool_max(), fresh.data());
+        if (k >= 0) {
+            fresh.resize((size_t)k);
+            if (fresh != pool_cap_ranges) pool_cap_ranges.swap(fresh), cap_ranges_ver++;
+            return;
+        }
+    }
     std::vector<std::pair<uint64_t, uint64_t>> v;
     std::unordered_map<uint64_t, uint64_t> seen;
     v.reserve((size_t)std::max(n, 0));
