@@ -69,6 +69,12 @@ int main(int argc, char **argv) {
     CHECK(hos_oot_newest_save(argv[1], path, sizeof path) > 0);
     CHECK(strstr(path, "slot_02") != NULL);
     CHECK(hos_oot_newest_save(argv[2], path, sizeof path) == 0);
+    /* Build the UTF-8 path here so Windows' narrow argv conversion cannot change its characters. */
+    char unicode_user[260];
+    snprintf(unicode_user, sizeof unicode_user, "%s/\xe6\xb8\xac\xe8\xa9\xa6", argv[1]);
+    CHECK(hos_oot_newest_save(unicode_user, path, sizeof path) > 0);
+    CHECK(strstr(path, "slot_02") != NULL);
+    CHECK(strstr(path, "\xe6\xb8\xac\xe8\xa9\xa6") != NULL);
 
     if (getenv("HOS_TEST_AUTOLOAD")) {
         /* Test override is process-local and still requires a save. */
@@ -176,6 +182,9 @@ def main():
             (d / "progress.sav").write_bytes(b"save")
             when = time.time() - age
             os.utime(d / "progress.sav", (when, when))
+        unicode_slot = root / "user" / "測試" / "save" / "設定" / "slot_02"
+        unicode_slot.mkdir(parents=True)
+        (unicode_slot / "progress.sav").write_bytes(b"save")
         empty = root / "empty"
         (empty / "user" / "save" / ("0" * 32) / "slot_00").mkdir(parents=True)
         src = root / "skip_title_test.c"
