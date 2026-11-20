@@ -409,9 +409,9 @@ typedef struct MkwVkRenderer {
        the offscreen image's) */
     void (*frame_info)(int64_t *presents, int64_t *draws, int *width, int *height);
     /* a PNG of the first present replayed after present `after` (-1: the next one), RX_VK_SHOTS' size, written to
-       path on a thread of its own, which then calls done(ctx, the present, 1 when the file was written). 0: not taken
+       path on a thread of its own, which then calls done(ctx, present, ok, scene), with an optional clean companion path. 0: not taken
        (too many waiting) */
-    int (*shot)(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx);
+    int (*shot)(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok, const char *scene), void *ctx);
     /* the Insert menu's settings rows (shown on this PC; not the headings or the debug tools): the index-th, to list them (0:
        past the last; an index is no name, rows come and go), and the one whose longshot_options.ini key is key set to value
        as the menu's Left and Right set it, kept in the options file, out the row after it (1 set, 0 no such row, -1 nothing

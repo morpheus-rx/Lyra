@@ -350,7 +350,7 @@ static struct {
     char path[1024], base_dir[1040], shots_dir[1060];   /* base_dir: relative shot paths and shots/ (with its separator) */
     ctl_mutex mu;     /* inputs, memory requests, shot results: the controller's read and the shot writer take it */
     Input inputs[CTL_INPUTS];
-    struct { int token, done, ok; int64_t present; } shots[CTL_PENDING];   /* (by the shot's pending slot; G.mu) */
+    struct { int token, done, ok; int64_t present; char scene[1200]; } shots[CTL_PENDING];   /* (by the shot's pending slot; G.mu) */
     int next_group, next_token, shot_count;
     Conn conns[CTL_CONNS];
     int conn_gen;
@@ -1037,11 +1037,14 @@ static int wait_done(Pending *p, Conn *c, int64_t now) {
 /* ---- shot ---- */
 /* (the renderer's writer thread) a shot written or not: kept by its token in G.shots, which only G.mu guards (the pending
    requests are the bridge thread's own). A shot whose request timed out finds no token and is dropped */
-static void shot_done(void *ctx, int64_t present, int ok) {
+static void shot_done(void *ctx, int64_t present, int ok, const char *scene) {
     const int token = (int)(intptr_t)ctx;
     ctl_lock(&G.mu);
     for (int i = 0; i < CTL_PENDING; i++)
-        if (G.shots[i].token == token) G.shots[i].done = 1, G.shots[i].ok = ok, G.shots[i].present = present;
+        if (G.shots[i].token == token) {
+            G.shots[i].done = 1, G.shots[i].ok = ok, G.shots[i].present = present;
+            snprintf(G.shots[i].scene, sizeof G.shots[i].scene, "%s", scene ? scene : "");
+        }
     ctl_unlock(&G.mu);
 }
 #ifdef _WIN32
@@ -1112,6 +1115,8 @@ static int shot_finished(Pending *p, Conn *c, int64_t now) {
     ctl_lock(&G.mu);
     const int done = G.shots[slot].token == p->token && G.shots[slot].done, ok = G.shots[slot].ok;
     const int64_t present = G.shots[slot].present;
+    char scene[1200];
+    snprintf(scene, sizeof scene, "%s", G.shots[slot].scene);
     if (done || now >= p->deadline) G.shots[slot].token = 0;   /* (answered: a late writer finds nothing) */
     ctl_unlock(&G.mu);
     if (!done && now < p->deadline) return 0;
@@ -1122,6 +1127,7 @@ static int shot_finished(Pending *p, Conn *c, int64_t now) {
         reply_start(&b, p->id, 1);
         buf_printf(&b, ",\"present\":%lld,\"path\":", (long long)present);
         buf_str(&b, p->path);
+        if (*scene) buf_puts(&b, ",\"scene_path\":"), buf_str(&b, scene);
         unsigned char h[24];   /* (its size from the PNG's header: 1280x720 unless RX_VK_SHOT_W / RX_VK_SHOT_H) */
         FILE *f = fopen(p->path, "rb");
         if (f && fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "\x89PNG\r\n\x1a\n", 8) && !memcmp(h + 12, "IHDR", 4))
@@ -2469,7 +2475,7 @@ void ExitProcess(unsigned int code);   /* (host/posix/win32_posix.c; Windows: wi
 extern volatile int64_t hos_present_count;   /* (display.c, posix/display_sdl.c: the game's presents; LONG64) */
 const char *rx_describe(void);
 int rx_control_frame_info(int64_t *presents, int64_t *draws, int *width, int *height);
-int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx);
+int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok, const char *scene), void *ctx);
 int rx_control_setting(int index, HosControlSetting *out);   /* (rx_backend.c: MkwVkSetting's fields) */
 int rx_control_setting_set(const char *key, int value, HosControlSetting *out);
 int hos_mem_region(uint64_t addr, uint64_t size);           /* (hos_mem.c) */

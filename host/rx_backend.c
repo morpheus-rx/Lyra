@@ -802,7 +802,7 @@ int rx_control_frame_info(int64_t *presents, int64_t *draws, int *width, int *he
     vk->frame_info(presents, draws, width, height);
     return 1;
 }
-int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx) {
+int rx_control_shot(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok, const char *scene), void *ctx) {
     return vk && vk->shot ? vk->shot(path, after, done, ctx) : 0;
 }
 #define CTL_SAME(f) (sizeof ((HosControlSetting *)0)->f == sizeof ((MkwVkSetting *)0)->f)

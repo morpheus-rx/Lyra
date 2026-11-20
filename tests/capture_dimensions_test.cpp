@@ -50,6 +50,10 @@ void tick() {
     /* GATE */ { capture_entries++; }
     /* PRESENT_TAIL */
 }
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr);
 /* PNG */
 int main(int argc,char**argv) {
     require(argc>=3,"fixture arguments");

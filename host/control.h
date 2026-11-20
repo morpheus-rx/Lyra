@@ -41,8 +41,8 @@ typedef struct HosControlGame {
     int64_t (*frame)(void);   /* the game's presents so far */
     /* the presents replayed, the draws recorded so far, the picture's size: 0 when there is no such renderer */
     int (*frame_info)(int64_t *replayed, int64_t *draws, int *width, int *height);
-    /* a PNG of the first present after `after`; done(ctx, present, ok) from any thread. 0: not taken */
-    int (*shot)(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok), void *ctx);
+    /* a PNG of the first present after `after`; done(ctx, present, ok, scene) from any thread; scene is the optional clean companion path. 0: not taken */
+    int (*shot)(const char *path, int64_t after, void (*done)(void *ctx, int64_t present, int ok, const char *scene), void *ctx);
     int (*setting)(int index, HosControlSetting *out);   /* the index-th settings row, to list them: 0 past the last */
     /* the row whose longshot_options.ini key is key set to value as the menu sets it, out the row after it: 1 set, 0 no such
        row, -1 nothing to choose on this PC, -2 no step of a list row reaches value here, left as it was (out the row as it

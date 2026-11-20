@@ -86,7 +86,7 @@ static int fake_frame_info(int64_t *replayed, int64_t *draws, int *w, int *h) {
     *replayed = fake_frame(), *draws = draws_total, *w = 1280, *h = 720;
     return 1;
 }
-typedef struct { char path[1100]; void (*done)(void *, int64_t, int); void *ctx; int64_t after; } Shot;
+typedef struct { char path[1100]; void (*done)(void *, int64_t, int, const char *); void *ctx; int64_t after; } Shot;
 static void *shot_thread(void *p) {
     Shot *s = (Shot *)p;
     while (fake_frame() <= s->after) sleep_ms(1);
@@ -95,11 +95,11 @@ static void *shot_thread(void *p) {
     static const unsigned char head[24] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R',
                                            0, 0, 2, 0x80, 0, 0, 1, 0x68};   /* (a PNG's header: 640x360) */
     if (f) fwrite(head, 1, sizeof head, f), fclose(f);
-    s->done(s->ctx, at, f != NULL);
+    s->done(s->ctx, at, f != NULL, NULL);
     free(s);
     return NULL;
 }
-static int fake_shot(const char *path, int64_t after, void (*done)(void *, int64_t, int), void *ctx) {
+static int fake_shot(const char *path, int64_t after, void (*done)(void *, int64_t, int, const char *), void *ctx) {
     Shot *s = (Shot *)calloc(1, sizeof *s);
     snprintf(s->path, sizeof s->path, "%s", path);
     s->done = done, s->ctx = ctx, s->after = after;

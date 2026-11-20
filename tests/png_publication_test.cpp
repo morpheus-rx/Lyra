@@ -16,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 static void need(bool ok,const char* why){if(!ok){std::fprintf(stderr,"FAIL: %s\n",why);std::exit(1);}}
 std::mutex mu;
 std::map<std::string,std::vector<uint8_t>> files;
@@ -46,24 +49,43 @@ int png_rename(const char* from,const char* to){
     std::lock_guard lk(mu);if(mode=="publish-failure"){errno=EACCES;return -1;}
     files[to]=std::move(files.at(from));files.erase(from);return 0;
 }
-[[maybe_unused]] int png_move(const char* from,const char* to,unsigned){return png_rename(from,to)==0;}
-[[maybe_unused]] unsigned png_last_error(){return 5;}
+[[maybe_unused]] int png_link(const char* from,const char* to){
+    std::lock_guard lk(mu);if(files.count(to)){errno=EEXIST;return -1;}
+    files[to]=files.at(from);return 0;
+}
 #ifndef MOVEFILE_REPLACE_EXISTING
 #define MOVEFILE_REPLACE_EXISTING 1
 #endif
+#ifndef ERROR_FILE_EXISTS
+#define ERROR_FILE_EXISTS 80
+#endif
+#ifndef ERROR_ALREADY_EXISTS
+#define ERROR_ALREADY_EXISTS 183
+#endif
+thread_local unsigned move_error=0;
+[[maybe_unused]] int png_move(const char* from,const char* to,unsigned flags){
+    std::lock_guard lk(mu);
+    if(mode=="publish-failure"){move_error=5;return 0;}
+    if(!(flags&MOVEFILE_REPLACE_EXISTING) && files.count(to)){move_error=ERROR_ALREADY_EXISTS;return 0;}
+    files[to]=std::move(files.at(from));files.erase(from);return 1;
+}
+[[maybe_unused]] unsigned png_last_error(){return move_error;}
 #define fopen png_open
 #define fwrite png_write
 #define fclose png_close
 #define remove png_remove
 #define rename png_rename
+#define link png_link
 #define MoveFileExA png_move
 #define GetLastError png_last_error
+bool write_png(const char*, const uint8_t*, uint32_t, uint32_t, bool* = nullptr);
 /* PNG */
 #undef fopen
 #undef fwrite
 #undef fclose
 #undef remove
 #undef rename
+#undef link
 #undef MoveFileExA
 #undef GetLastError
 const uint32_t kShotW=257,kShotH=251;
@@ -98,6 +120,14 @@ int main(int argc,char**argv){
         need(!write_png(target.c_str(),one,1000000,1000000),"oversized IDAT rejected before source access");
         need(!write_png(nullptr,one,1,1) && !write_png("",one,1,1) && !write_png(target.c_str(),nullptr,1,1),"missing input/path rejected");
         need(files.size()==1 && files[target]==previous && !writes && !closes,"invalid input leaves destination untouched");return 0;
+    }
+    if(mode=="no-replace"){
+        auto rgba=pixels(17);bool collision=false;
+        need(!write_png(target.c_str(),rgba.data(),kShotW,kShotH,&collision) && collision,"existing destination reported");
+        need(files[target]==previous && files.size()==1,"collision preserves destination and removes temporary");
+        collision=true;
+        need(write_png("new.png",rgba.data(),kShotW,kShotH,&collision) && !collision,"new destination published");
+        need(files.size()==2 && live.empty(),"successful publication removes temporary");emit(argv[2]);return 0;
     }
     if(mode=="parallel" || mode=="same-target"){
         std::atomic<unsigned> ready{0};std::atomic<bool> go{false};std::vector<std::thread> workers;

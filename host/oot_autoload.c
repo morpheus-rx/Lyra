@@ -22,10 +22,7 @@
 #else
 #include <dirent.h>
 #define SEP_S "/"
-#ifndef MAX_PATH
-#define MAX_PATH 260
-#endif
-#define SAVE_PATH_SIZE MAX_PATH
+#define SAVE_PATH_SIZE 1024   /* Match host/nn_fs.c's HOS_FS_PATH. */
 #endif
 
 extern const char *hos_user_dir;   /* (host/nn_fs.c) */
@@ -167,18 +164,18 @@ uint64_t hos_oot_newest_save(const char *user_dir, char *path, size_t size) {
 #else
 /* (Linux: the same, with the POSIX calls the rest of the host uses) */
 static uint64_t profile_save(const char *user_dir, const char *profile, char *path, size_t size) {
-    char dir[MAX_PATH];
+    char dir[SAVE_PATH_SIZE];
     path_copy(dir, sizeof dir, user_dir);
     path_part(dir, sizeof dir, SEP_S "save" SEP_S);
     path_part(dir, sizeof dir, profile);
     DIR *d = opendir(dir);
     if (!d) return 0;
     uint64_t best = 0;
-    char best_path[MAX_PATH] = "";
+    char best_path[SAVE_PATH_SIZE] = "";
     struct dirent *e;
     while ((e = readdir(d))) {
         if (strncmp(e->d_name, "slot_", 5)) continue;
-        char progress[MAX_PATH];
+        char progress[SAVE_PATH_SIZE];
         path_copy(progress, sizeof progress, dir);
         path_part(progress, sizeof progress, SEP_S);
         path_part(progress, sizeof progress, e->d_name);
@@ -196,17 +193,17 @@ static uint64_t profile_save(const char *user_dir, const char *profile, char *pa
 
 uint64_t hos_oot_newest_save(const char *user_dir, char *path, size_t size) {
     if (!user_dir || !*user_dir) return 0;
-    char dir[MAX_PATH];
+    char dir[SAVE_PATH_SIZE];
     path_copy(dir, sizeof dir, user_dir);
     path_part(dir, sizeof dir, SEP_S "save");
     DIR *d = opendir(dir);
     if (!d) return 0;
     uint64_t best = 0;
-    char best_path[MAX_PATH] = "";
+    char best_path[SAVE_PATH_SIZE] = "";
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        char found[MAX_PATH];
+        char found[SAVE_PATH_SIZE];
         const uint64_t time = profile_save(user_dir, e->d_name, found, sizeof found);
         if (time > best) {
             best = time;

@@ -90,6 +90,16 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 140; i++) strcat(deep_user, "d");
     CHECK(hos_oot_newest_save(deep_user, path, sizeof path) > 0);
     CHECK(strstr(path, "slot_02\\progress.sav") != NULL);
+#else
+    char deep_user[1024];
+    snprintf(deep_user, sizeof deep_user, "%s/", argv[1]);
+    size_t pos = strlen(deep_user);
+    memset(deep_user + pos, 'a', 150); pos += 150;
+    deep_user[pos++] = '/';
+    memset(deep_user + pos, 'b', 150); pos += 150;
+    deep_user[pos] = 0;
+    CHECK(hos_oot_newest_save(deep_user, path, sizeof path) > 0);
+    CHECK(strlen(path) > 260 && strstr(path, "slot_02/progress.sav") != NULL);
 #endif
 
     if (getenv("HOS_TEST_AUTOLOAD")) {
@@ -109,6 +119,13 @@ int main(int argc, char **argv) {
         at(0), hos_oot_autoload_input();
         at(20000), hos_oot_autoload_input();
         CHECK(taps == 1);
+        hos_user_dir = deep_user;
+        hos_oot_autoload_reset(), taps = 0;
+        at(0), hos_oot_autoload_input();
+        at(20000), hos_oot_autoload_input();
+        CHECK(taps == 1);
+#endif
+#ifndef _WIN32
         hos_user_dir = deep_user;
         hos_oot_autoload_reset(), taps = 0;
         at(0), hos_oot_autoload_input();
@@ -228,6 +245,11 @@ def main():
             extended_save = extended_user / "save" / "profile" / "slot_02" / "progress.sav"
             extended_save.parent.mkdir(parents=True)
             extended_save.write_bytes(b"save")
+        else:
+            deep_save = root / "user" / ("a" * 150) / ("b" * 150) / "save" / "profile" / "slot_02" / "progress.sav"
+            assert 260 < len(os.fsencode(deep_save)) < 1024
+            deep_save.parent.mkdir(parents=True)
+            deep_save.write_bytes(b"save")
         empty = root / "empty"
         (empty / "user" / "save" / ("0" * 32) / "slot_00").mkdir(parents=True)
         src = root / "skip_title_test.c"

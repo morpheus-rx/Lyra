@@ -224,7 +224,8 @@ A timeout replies `timeout` with the `state` at that time.
 A PNG of the first present after the request (or after frame `after`), at the size `RX_VK_SHOTS` writes (1280x720, or
 `RX_VK_SHOT_W` x `RX_VK_SHOT_H`). A regular shot shows the game's picture. A [disposable agent test](#disposable-agent-tests)
 includes the test banner and Dev FPS counter in the shot and writes the same present's clean pixels to
-`<path>.scene.png`. The file is written under another name and renamed, so the reply's path is complete.
+a reserved companion path returned as `scene_path` (a short numbered name in the same directory). The files
+are complete when the reply arrives. An agent shot can defer to a later present while the presenter holds the UI lock.
 
 - No `path`: `shots/shot_<n>_f<frame>.png` in the socket's folder (made 0700).
 - A relative `path` is taken from the socket's folder; on Windows from `%TEMP%\longshot-control-<pipe name>\`.
@@ -436,7 +437,7 @@ Add `--headless` for an offscreen run. Stop it with `longshot_ctl.py --run <run-
 The top-center banner shows the Longshot version, public agent identifier, test label, CPU and GPU. Dev FPS
 and performance metrics stay at bottom left for the run. Both overlays appear in the window, periodic captures,
 and control-bridge screenshots. A periodic test capture can move to the next available frame while the display is busy.
-Use the bridge's `.scene.png` companion for image comparison.
+Use the bridge reply's `scene_path` companion for image comparison.
 
 ### Runs
 

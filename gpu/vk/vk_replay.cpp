@@ -28,6 +28,9 @@
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "vk_temporal.h"
 #include "vk_fsr3_inputs.h"   // (the camera jitter while AMD FSR 3.1 upscales)
@@ -4515,7 +4518,8 @@ void gpu_hang_watch_start() {
     }).detach();
 }
 
-bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h, bool* collision) {
+    if (collision) *collision = false;
     auto failed = [path](const char* phase, unsigned error = 0) {
         static std::atomic<unsigned> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -4554,7 +4558,7 @@ bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
         const uint32_t adler = b << 16 | a;
         for (int i = 3; i >= 0; i--) z.push_back((uint8_t)(adler >> (i * 8)));
 
-        // Encode before opening a file; only a completed private temporary replaces the destination.
+        // Encode before opening a file; publish only a completed private temporary.
         static std::atomic<uint64_t> next{0};
         std::string temporary;
         FILE* f = nullptr;
@@ -4597,21 +4601,28 @@ bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
         if (ok) {
             phase = "publish";
 #ifdef _WIN32
-            ok = MoveFileExA(temporary.c_str(), path, MOVEFILE_REPLACE_EXISTING) != 0;
+            ok = MoveFileExA(temporary.c_str(), path, collision ? 0 : MOVEFILE_REPLACE_EXISTING) != 0;
             if (!ok) error = GetLastError();
+            if (!ok && collision && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)) *collision = true;
 #else
-            ok = rename(temporary.c_str(), path) == 0;
+            ok = collision ? link(temporary.c_str(), path) == 0 : rename(temporary.c_str(), path) == 0;
             if (!ok) error = errno;
+            if (!ok && collision && error == EEXIST) *collision = true;
+            if (ok && collision && remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
 #endif
         }
         if (!ok) {
             if (remove(temporary.c_str()) != 0) failed("temporary cleanup", errno);
-            return failed(phase, error);
+            return collision && *collision ? false : failed(phase, error);
         }
         return true;
     } catch (const std::exception&) {
         return failed("encoding allocation");
     }
+}
+
+bool write_png(const char* path, const uint8_t* rgba, uint32_t w, uint32_t h) {
+    return write_png(path, rgba, w, h, nullptr);
 }
 
 // (do_present: the game's picture is already HDR10, Native HDR taken. Read by present_image, and by vk_dlss.cpp, whose
@@ -5026,7 +5037,7 @@ bool annotate_test_shot(VkCommandBuffer cmd, VkImage picture) {
 struct ShotAsk {
     std::string path;
     int64_t after = -1;
-    void (*done)(void* ctx, int64_t present, int ok) = nullptr;
+    void (*done)(void* ctx, int64_t present, int ok, const char* scene) = nullptr;
     void* ctx = nullptr;
     bool test_hud = false;
 };
@@ -5038,14 +5049,14 @@ VmaAllocation ask_image_alloc = nullptr, ask_buf_alloc = nullptr;
 VkBuffer ask_buf = VK_NULL_HANDLE;
 void* ask_map = nullptr;
 
-int queue_shot(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx, bool test_hud) {
+int queue_shot(const char* path, int64_t after, void (*done)(void*, int64_t, int, const char*), void* ctx, bool test_hud) {
     if (!path || !*path || !done) return 0;
     std::lock_guard lk(shot_ask_mu);
     if (shot_asks.size() >= 16) return 0;
     shot_asks.push_back({path, after, done, ctx, test_hud});
     return 1;
 }
-int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int), void* ctx) {
+int shot_ask(const char* path, int64_t after, void (*done)(void*, int64_t, int, const char*), void* ctx) {
     return queue_shot(path, after, done, ctx, menu_test_hud());
 }
 bool shot_ask_init() {
@@ -5084,7 +5095,7 @@ void shot_ask_record(VkCommandBuffer cmd, VkImage src, uint32_t sw, uint32_t sh,
         shot_asks.pop_front();
     }
     if (!shot_ask_init()) {
-        a.done(a.ctx, presents, 0);
+        a.done(a.ctx, presents, 0, nullptr);
         return;
     }
     image_barrier(cmd, ask_image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5117,7 +5128,7 @@ void shot_ask_take() {
     if (!shot_asked.on || completed() < shot_asked.value) return;
     if (shot_asked.failed) {
         shot_asked.on = false;
-        shot_asked.ask.done(shot_asked.ask.ctx, shot_asked.present, 0);
+        shot_asked.ask.done(shot_asked.ask.ctx, shot_asked.present, 0, nullptr);
         return;
     }
     const size_t bytes = (size_t)kShotW * kShotH * 4;
@@ -5128,13 +5139,38 @@ void shot_ask_take() {
     const int64_t at = shot_asked.present;
     shot_asked.on = false;
     std::thread([px, a, at, bytes] {
+        // A companion remains ours through publication, cleanup, and the bridge reply.
+        static std::mutex publication_mu;
+        std::lock_guard lk(publication_mu);
         // Keep the untouched pixels from this exact frame for automated image comparisons.
         const bool annotated = px->size() > bytes;
-        const bool ok = (!annotated || write_shot(a.path + ".scene.png", px->data())) &&
+        std::string scene;
+        bool scene_written = !annotated;
+        if (annotated) {
+#ifdef _WIN32
+            const size_t slash = a.path.find_last_of("/\\:");
+#else
+            const size_t slash = a.path.find_last_of('/');
+#endif
+            const std::string dir = slash == std::string::npos ? "" : a.path.substr(0, slash + 1);
+            for (unsigned i = 0; i < 10000; i++) {
+                scene = dir + "longshot-scene-" + std::to_string(i) + ".png";
+#ifdef _WIN32
+                if (_stricmp(scene.c_str(), a.path.c_str()) == 0) continue;
+#else
+                if (scene == a.path) continue;
+#endif
+                bool collision = false;
+                scene_written = write_png(scene.c_str(), px->data(), kShotW, kShotH, &collision);
+                if (scene_written || !collision) break;
+            }
+        }
+        const bool ok = scene_written &&
                         write_shot(a.path, px->data() + (annotated ? bytes : 0));
+        if (!ok && annotated && scene_written) std::remove(scene.c_str());
         logf("vk: present %lld %s %s (the control bridge)", (long long)at, ok ? "written to" : "could not be written to",
              a.path.c_str());
-        a.done(a.ctx, at, ok ? 1 : 0);
+        a.done(a.ctx, at, ok ? 1 : 0, ok && annotated ? scene.c_str() : nullptr);
     }).detach();
 }
 void frame_info(int64_t* replayed, int64_t* draws, int* width, int* height) {
@@ -5599,7 +5635,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
 
 } // namespace
 
-int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) { return queue_shot(path, -1, done, ctx, false); }
+int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok, const char* scene), void* ctx) { return queue_shot(path, -1, done, ctx, false); }
 
 // (longshot) RX_VK_FRAMELOG=<file>: every frame shown, the game's and the made ones, as they go to the screen, 320x180, while
 // <file>.go exists (scripts/flash.py framelog finds the flashes). Taken at the last step and written on a thread of its own, so

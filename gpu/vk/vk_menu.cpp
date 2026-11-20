@@ -2062,7 +2062,7 @@ std::string changed_rows_text(std::string& pc_options) {
 /// (the report's picture: the control bridge's kind of shot, of the next present, vk_replay.cpp shot_ask_next: an image and a
 /// buffer of its own, 1280x720, copied from the game's frame, which the menu is never drawn into, read back once the GPU is past it)
 bool bug_report_picture(const char* path, uint64_t ticket) {
-    return shot_ask_next(path, [](void* asked, int64_t, int ok) { bug_report::picture_written((uint64_t)(uintptr_t)asked, ok != 0); },
+    return shot_ask_next(path, [](void* asked, int64_t, int ok, const char*) { bug_report::picture_written((uint64_t)(uintptr_t)asked, ok != 0); },
                          (void*)(uintptr_t)ticket) != 0;
 }
 } // namespace   // (#1633: asked by the modules too, menu_module.h's "what modules ask the renderer")
