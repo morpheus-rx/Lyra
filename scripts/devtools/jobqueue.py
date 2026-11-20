@@ -563,14 +563,14 @@ def nvml_reader():
 
 def gpu_heat(samples):
     """The cards' readings over a timed run (at each sample, each card's (temperature, reasons): nvml_reader): the
-    hottest a card was and the share of the samples with a card slowed for heat. None with no reading (no card, no
-    library)"""
+    hottest a card was, how many samples had a reading and how many of those had a card slowed for heat (counts, not a
+    rounded share, so one slowed sample in a long run still shows). None with no reading (no card, no library)"""
     samples = [cards for cards in samples if cards]
     if not samples:
         return None
     slowed = sum(1 for cards in samples if any(why & NVML_SLOWED_FOR_HEAT for _, why in cards))
-    return {"gpu_temp_max": max(t for cards in samples for t, _ in cards),
-            "gpu_slowed_for_heat": round(slowed / len(samples), 2)}
+    return {"gpu_temp_max": max(t for cards in samples for t, _ in cards), "gpu_samples": len(samples),
+            "gpu_slowed_for_heat": slowed}
 
 
 def _watch_heat(noise, stop):
