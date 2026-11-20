@@ -485,6 +485,13 @@ enum Work {
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
 void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount);   // (n of them at once)
+/// Each kind's sums since the start (its time, count and amount) and the replay's runs' time: the frame trace takes their
+/// differences at each present (d3d_present.cpp, RX_VK_FRAME_TRACE)
+struct WorkTotals {
+    int64_t ns[kWorkN]{}, n[kWorkN]{}, amount[kWorkN]{};
+    int64_t replay = 0;
+};
+WorkTotals work_totals();
 /// (replay_mu) d3d_draw.cpp's storage buffers in place since the last call, into kWorkInplace (work_report, before its line)
 void inplace_flush();
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU

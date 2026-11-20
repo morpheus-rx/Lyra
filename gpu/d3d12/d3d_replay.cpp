@@ -352,10 +352,12 @@ struct WorkWindow {
     int64_t ns[kWorkN]{}, n[kWorkN]{}, longest[kWorkN]{}, amount[kWorkN]{};
     int64_t ops[kOpKinds]{};   // (replay_mu) what the op stream asked for in the window
 } work;   // (work_mu)
+WorkTotals work_sums;   // (work_mu) since the start: work_totals, the frame trace's
 
 void work_ran(int64_t ns) {
     std::lock_guard<std::mutex> g(work_mu);
     work.replay += ns, work.runs++, work.longest_run = std::max(work.longest_run, ns);
+    work_sums.replay += ns;
 }
 
 /// The window's line once it is 5 s old: when it had new programs or pipelines, or a second of replay
@@ -933,12 +935,19 @@ void work_add(Work kind, int64_t ns, int64_t amount) {
     std::lock_guard<std::mutex> g(work_mu);
     work.ns[kind] += ns, work.n[kind]++, work.amount[kind] += amount;
     work.longest[kind] = std::max(work.longest[kind], ns);
+    work_sums.ns[kind] += ns, work_sums.n[kind]++, work_sums.amount[kind] += amount;
 }
 
 void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount) {
     std::lock_guard<std::mutex> g(work_mu);
     work.ns[kind] += ns, work.n[kind] += n, work.amount[kind] += amount;
     work.longest[kind] = std::max(work.longest[kind], longest);
+    work_sums.ns[kind] += ns, work_sums.n[kind] += n, work_sums.amount[kind] += amount;
+}
+
+WorkTotals work_totals() {
+    std::lock_guard<std::mutex> g(work_mu);
+    return work_sums;
 }
 
 uint64_t fence_now() { return pushed.load(); }

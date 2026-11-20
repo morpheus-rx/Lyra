@@ -92,6 +92,9 @@ Read the GPU numbers as shares, not as an unprofiled frame's time, and never tak
 
 Texture step columns `create_ms`, `reuse_ms`, `astc_stage_ms`, `astc_record_ms`, `astc_view_ms`, and `astc_flush_ms` are CPU wall-time deltas in milliseconds since the preceding present; `astc_flushes` and `create_n` are count deltas. View and flush time are excluded from record time. Pool columns `pool_reused` (exact images), `pool_resized` (new images on pooled memory), `pool_new` (new allocations for pool-eligible images), `pool_put`, `pool_idle`, and `pool_destroyed` are count deltas. `pool_holds` and `dead_waiting` are image-count snapshots, and `compact_pass` is a 0/1 snapshot.
 
+The Direct3D 12 back end (`RX_D3D12=1`) writes the same file with fewer columns: the Vulkan ones it can fill, under
+their names, and two of its own ([d3d12-tools.md](../../d3d12-tools.md) §2.1).
+
 `RX_VK_FRAME_LOG=<csv>` is a lighter alternative: frame, seconds and frame time per present (it works headless too).
 
 ## Reading the renderer's log lines

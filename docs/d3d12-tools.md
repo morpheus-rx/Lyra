@@ -24,7 +24,7 @@ shows yet, and whether it would matter.
 | Where does the GPU's time go? | `RX_D3D12_GPU_TIMES`, by pass (§2.1); by D3D12 call, a PIX timing capture (§5.1). |
 | When does the GPU run, and what does it wait for? | A PIX timing capture, elevated (§5.1). |
 | Where does the CPU's time go? | The replay's line, every 5 s, and CPU samples (§2.1). |
-| Are the frames even, or does one stutter? | `HOS_PRESENT_TRACE`, a line a present (§2.1). |
+| Are the frames even, or does one stutter? | The frame trace, `RX_VK_FRAME_TRACE=1`, a line a present with what the replay did in the frame; `HOS_PRESENT_TRACE` (§2.1). |
 | Which draw or pass draws wrong? | The draw log and `RX_D3D12_DUMP_TARGETS`, against the Vulkan back end (§2.2, §8). |
 | What does a shader do, by thread or by pixel? | RenderDoc's shader stepping and pixel history (§6); in the game, `RX_D3D12_BLOCKS`, `RX_D3D12_PROBE` (§2.3). |
 | What does a whole frame do, call by call? | A RenderDoc capture (§6). A PIX capture leaves out what the pools hold (§5). |
@@ -62,6 +62,15 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   since the one before (`interval_ns`, the frame's time) and when the renderer began and ended it, on the host's clock.
   The fps every 5 s hides a slow frame; this does not. On the route, from 120 to 175 s: 2064 frames, median 27.6 ms,
   99th percentile 43.0 ms, 3 over 50 ms.
+- **The frame trace:** `RX_VK_FRAME_TRACE=1`, the Vulkan back end's switch, writes a line a present to
+  `logs/longshot_frames.csv` (`frames.csv` in the run's profile folder with `HOS_PROFILE=1`): the frame's time present to
+  present (`ms`), the replay's waits for translations and pipelines (`pipe_waits`, `pipe_wait_ms`), the draws,
+  dispatches and mesh draws left out meanwhile (`left_out`), the translations' and the pipelines' time, the workers' too
+  (`translate_ms`, `pipelines_ms`), the texture uploads (`uploads`, `upload_mb`), the replay's own time and its waits for
+  ring space (`replay_ms`, `ring_wait_ms`), the present on the host's clock (`at_ns`) and its side in an A/B within the
+  run (`ab_side`, §2.4). The columns the Vulkan trace has too keep its names, so `dev.py ab` and `perf.py ab` read both
+  ([profiling.md](dev/reference/profiling.md)). Like every `RX_VK_` switch it is in the program cache's stamp
+  ([d3d12.md](d3d12.md) §3.5): the first run with it set, and the first without it after, start the cache again.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([profiling.md](dev/reference/profiling.md#switches)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's

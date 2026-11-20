@@ -4,6 +4,7 @@
 // with the first shaders (M2).
 #include "d3d_draw.h"
 
+#include "../vk/vk_paths.h"   // (log_path: the game folder's logs/)
 #include "../vk/vk_present_rect.h"
 
 #include <algorithm>
@@ -34,6 +35,59 @@ struct Shot {
     void* ctx;
 };
 std::deque<Shot> shots;   // (replay_mu)
+
+/// RX_VK_FRAME_TRACE=1 (the Vulkan back end's switch, which dev.py ab sets and reads, as perf.py ab does): a line a present in
+/// logs/longshot_frames.csv (frames.csv in HOS_PROFILE_DIR's folder when that is set), the frame present to present and what
+/// the replay did in it. The Vulkan trace's names where the meaning is the same: pipe_waits and pipe_wait_ms the replay's
+/// waits for translations and pipelines (kWorkWaitProgram, kWorkWaitPipeline), left_out the draws, dispatches and mesh draws
+/// left out while theirs were made, translate_ms and pipelines_ms the time translating programs and making pipelines, on the
+/// workers too (dev.py ab's cold frames), uploads and upload_mb the texture uploads, at_ns the present on the host's clock,
+/// ab_side the frame's side in an A/B within the run (HOS_AB, host/hos_ab.c: -1 none, 0 or 1, 2 or 3 in a transition). Then
+/// the back end's own: replay_ms its runs' time (run), ring_wait_ms its waits for ring space
+struct FrameTrace {
+    FILE* f = nullptr;
+    int64_t last_ns = 0, last_at = 0;
+    WorkTotals last{};
+
+    static const char* header() {
+        return "frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,pipelines_ms,uploads,upload_mb,replay_ms,ring_wait_ms,"
+               "at_ns,ab_side\n";
+    }
+    /// (replay_mu) The present's line, number the present's and now_ns on work_clock: none at the first present, then the frame
+    /// since the last present
+    void present(int64_t number, int64_t now_ns) {
+        if (!f) return;
+        const int64_t at = host->now_ns ? host->now_ns() : 0;
+        const WorkTotals t = work_totals();
+        if (last_ns) {
+            const auto n = [&](Work k) { return (long long)(t.n[k] - last.n[k]); };
+            const auto ms = [&](Work k) { return (double)(t.ns[k] - last.ns[k]) / 1e6; };
+            // (the frame from the last present to this one, by its end: from a host of version 34 on)
+            const int side = host->version >= 34 && host->ab_frame ? host->ab_frame(last_at, at) : -1;
+            fprintf(f, "%lld,%.2f,%lld,%.2f,%lld,%.2f,%.2f,%lld,%.2f,%.2f,%.2f,%lld,%d\n", (long long)number,
+                    (double)(now_ns - last_ns) / 1e6, n(kWorkWaitProgram) + n(kWorkWaitPipeline),
+                    ms(kWorkWaitProgram) + ms(kWorkWaitPipeline), n(kWorkLeftPending) + n(kWorkLeftDispatch) + n(kWorkLeftMesh),
+                    ms(kWorkTranslate), ms(kWorkPipeline) + ms(kWorkCompute), n(kWorkUpload),
+                    (double)(t.amount[kWorkUpload] - last.amount[kWorkUpload]) / 1048576.0, (double)(t.replay - last.replay) / 1e6,
+                    ms(kWorkRingWait), (long long)at, side);
+            if (number % 60 == 0) fflush(f);   // (dev.py ab reads it while the game runs)
+        }
+        last_ns = now_ns, last_at = at, last = t;
+    }
+};
+
+FrameTrace frame_trace_open() {
+    FrameTrace t;
+    if (!env_on("RX_VK_FRAME_TRACE")) return t;
+    const char* dir = getenv("HOS_PROFILE_DIR");   // (host/profiling.c: HOS_PROFILE=1's folder for the run)
+    const std::string path = dir && *dir ? std::string(dir) + "/frames.csv" : mkwvk::log_path("longshot_frames.csv");
+    t.f = fopen(path.c_str(), "w");
+    if (t.f) fputs(FrameTrace::header(), t.f);
+    logf(t.f ? "d3d12: the frame trace is on (RX_VK_FRAME_TRACE=1): a line a present in %s"
+             : "d3d12: the frame trace's file could not be made: %s",
+         dir && *dir ? "the profile folder's frames.csv" : "logs/longshot_frames.csv");
+    return t;
+}
 
 UINT swap_flags() {
     return DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (dev.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
@@ -279,6 +333,7 @@ bool present_start(void* hwnd) {
 void present_resize(int, int) {}   // (DXGI stretches the buffers to the window: M1)
 
 void present(const nvn_tex* t, const int crop[4]) {
+    static FrameTrace trace = frame_trace_open();   // (RX_VK_FRAME_TRACE: replay_mu)
     if (waitable) WaitForSingleObjectEx(waitable, 1000, TRUE);   // (at most two frames queued: the swapchain's latency)
     {
         std::unique_lock<std::mutex> lk(replay_mu);
@@ -341,6 +396,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         debug_messages();
         presents.store(number);
+        trace.present(number, work_clock());
         {   // (RX_D3D12_LOG_DRAWS_BUSY: the frame's draws)
             static int64_t last;
             const int64_t d = draws_recorded();
