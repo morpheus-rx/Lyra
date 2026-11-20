@@ -1677,9 +1677,33 @@ bool op_is_work(uint32_t op) {
            op == NOP_DISPATCH_INDIRECT;
 }
 
+// (longshot, RX_VK_BIND_CHANGED: vk_draw.h draw_state_gen) The records by what they do to the NVN state a draw's pipeline and
+// dynamic state are made from. Those that leave it alone: draws, the program, buffer, texture, sampler and image binds, the
+// vertex buffers, uniform updates, the pools, compute's push constants, the render switches. The state records, which move
+// the generation themselves when they change a value (replay). Any other record moves it: one not known here, or one whose
+// work is handed the state (a dispatch, a clear, a copy)
+constexpr uint64_t op_bit(uint32_t op) { return 1ull << op; }
+static_assert(NOP_COUNT_ <= 64, "the records' kinds as the bits of a word");
+constexpr uint64_t kOpsKeepDrawState =
+    op_bit(NOP_BEGIN) | op_bit(NOP_JUMP) | op_bit(NOP_CALL) | op_bit(NOP_UPDATE_UB) | op_bit(NOP_BIND_PROGRAM) | op_bit(NOP_BIND_VBUF) |
+    op_bit(NOP_BIND_UBO) | op_bit(NOP_BIND_SSBO) | op_bit(NOP_BIND_TEX) | op_bit(NOP_BIND_SAMP) | op_bit(NOP_BIND_IMG) |
+    op_bit(NOP_BIND_BUFS) | op_bit(NOP_SET_TEX_POOL) | op_bit(NOP_SET_SAMP_POOL) | op_bit(NOP_COPY_STRIDE) | op_bit(NOP_PUSH_CONST) |
+    op_bit(NOP_RENDER_ENABLE) | op_bit(NOP_RENDER_COND) | op_bit(NOP_DRAW) | op_bit(NOP_DRAW_IDX) | op_bit(NOP_DRAW_INDIRECT) |
+    op_bit(NOP_DRAW_MESH);
+constexpr uint64_t kOpsDrawState =
+    op_bit(NOP_SET_RT) | op_bit(NOP_VIEWPORTS) | op_bit(NOP_SCISSOR) | op_bit(NOP_DEPTH_RANGE) | op_bit(NOP_BIND_STATE) |
+    op_bit(NOP_BIND_VATTR) | op_bit(NOP_BIND_VSTREAM) | op_bit(NOP_STENCIL) | op_bit(NOP_POLY_OFFSET) | op_bit(NOP_BLEND_COLOR) |
+    op_bit(NOP_PRIMITIVE_RESTART) | op_bit(NOP_DEPTH_CLAMP) | op_bit(NOP_RASTER_DISCARD);
+bool op_moves_draw_state(uint32_t op) {
+    return op >= 64 || !((kOpsKeepDrawState | kOpsDrawState) >> op & 1);
+}
+
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* end = nullptr) {
     // (RX_VK_LOG_RB_WRITERS, RX_VK_READBACK_EARLY: each op said, as the writer of what it writes)
     static const bool rb_writers = rb_writers_on(), early = readback_early_on(), note_ops = rb_writers || early;
+    // (longshot, RX_VK_BIND_CHANGED) another state object, or this one written since the last replay (a reset, a copy put back):
+    // what a draw kept by the generation is not for it
+    draw_state_moved();
     for (;;) {
         if (p == end) return;
         nvn_op_hdr h;
@@ -1888,19 +1912,24 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             break;
         }
         // ---- state ----
-        case NOP_SET_RT: s.rt = payload<nvn_p_set_rt>(a, avail), s.rt_serial++; break;
+        case NOP_SET_RT: s.rt = payload<nvn_p_set_rt>(a, avail), s.rt_serial++, draw_state_moved(); break;
         case NOP_VIEWPORTS: {
             const auto v = payload<nvn_p_viewports>(a, avail);
-            for (int i = 0; i < v.n && v.first + i < 16; i++) std::memcpy(s.viewport[v.first + i], v.v[i], 16);
+            for (int i = 0; i < v.n && v.first + i < 16; i++) {
+                if (std::memcmp(s.viewport[v.first + i], v.v[i], 16)) draw_state_moved();   // (longshot: vk_draw.h draw_state_gen)
+                std::memcpy(s.viewport[v.first + i], v.v[i], 16);
+            }
             break;
         }
         case NOP_SCISSOR: {
             const auto c = payload<nvn_p_scissor>(a, avail);
+            if (s.scissor[0] != c.x || s.scissor[1] != c.y || s.scissor[2] != c.w || s.scissor[3] != c.h) draw_state_moved();
             s.scissor[0] = c.x, s.scissor[1] = c.y, s.scissor[2] = c.w, s.scissor[3] = c.h;
             break;
         }
         case NOP_DEPTH_RANGE: {
             const auto d = payload<nvn_p_depth_range>(a, avail);
+            if (std::memcmp(&s.depth_near, &d.n, 4) || std::memcmp(&s.depth_far, &d.f, 4)) draw_state_moved();
             s.depth_near = d.n, s.depth_far = d.f;
             break;
         }
@@ -1916,31 +1945,55 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
         case NOP_BIND_STATE: {
             const auto b = payload<nvn_p_bind_state>(a, avail);
             switch (b.kind) {
+            // (longshot: the same state bound again leaves vk_draw.h's draw_state_gen where it is, as the binds leave bind_gen)
             case 0: {
                 nvn_blend_st st;
                 std::memcpy(&st, b.bytes, sizeof st);
+                if (std::memcmp(&s.blend[st.target & 7], &st, sizeof st)) draw_state_moved();
                 s.blend[st.target & 7] = st;
                 break;
             }
-            case 1: std::memcpy(&s.color, b.bytes, sizeof s.color); break;
-            case 2: std::memcpy(&s.chmask, b.bytes, sizeof s.chmask); break;
-            case 3: std::memcpy(&s.ms, b.bytes, sizeof s.ms); break;
-            case 4: std::memcpy(&s.poly, b.bytes, sizeof s.poly); break;
-            case 5: std::memcpy(&s.ds, b.bytes, sizeof s.ds); break;
+            case 1:
+                if (std::memcmp(&s.color, b.bytes, sizeof s.color)) draw_state_moved();
+                std::memcpy(&s.color, b.bytes, sizeof s.color);
+                break;
+            case 2:
+                if (std::memcmp(&s.chmask, b.bytes, sizeof s.chmask)) draw_state_moved();
+                std::memcpy(&s.chmask, b.bytes, sizeof s.chmask);
+                break;
+            case 3:
+                if (std::memcmp(&s.ms, b.bytes, sizeof s.ms)) draw_state_moved();
+                std::memcpy(&s.ms, b.bytes, sizeof s.ms);
+                break;
+            case 4:
+                if (std::memcmp(&s.poly, b.bytes, sizeof s.poly)) draw_state_moved();
+                std::memcpy(&s.poly, b.bytes, sizeof s.poly);
+                break;
+            case 5:
+                if (std::memcmp(&s.ds, b.bytes, sizeof s.ds)) draw_state_moved();
+                std::memcpy(&s.ds, b.bytes, sizeof s.ds);
+                break;
             default: break;
             }
             break;
         }
         case NOP_BIND_VATTR: {
             const auto v = payload<nvn_p_bind_vattr>(a, avail);
+            uint32_t was[16];
+            std::memcpy(was, s.vattr, sizeof was);
+            const int was_n = s.nvattr;
             std::memset(s.vattr, 0, sizeof s.vattr);
             for (int i = 0; i < v.n && i < 16; i++) s.vattr[i] = v.st[i];
             s.nvattr = std::min(v.n, 16);
+            if (was_n != s.nvattr || std::memcmp(was, s.vattr, sizeof was)) draw_state_moved();
             break;
         }
         case NOP_BIND_VSTREAM: {
             const auto v = payload<nvn_p_bind_vstream>(a, avail);
-            for (int i = 0; i < v.n && i < 16; i++) s.vstream[i] = v.st[i];
+            for (int i = 0; i < v.n && i < 16; i++) {
+                if (std::memcmp(&s.vstream[i], &v.st[i], sizeof v.st[i])) draw_state_moved();
+                s.vstream[i] = v.st[i];
+            }
             break;
         }
         case NOP_BIND_VBUF: {
@@ -2027,27 +2080,50 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
         }
         case NOP_STENCIL: {
             const auto st = payload<nvn_p_stencil>(a, avail);
+            uint32_t was[6];
+            std::memcpy(was, s.stencil_value_mask, 8), std::memcpy(was + 2, s.stencil_mask, 8), std::memcpy(was + 4, s.stencil_ref, 8);
             for (int f = 0; f < 2; f++) {
                 if (!(st.face & (1 << f))) continue;
                 if (st.which == 0) s.stencil_value_mask[f] = (uint32_t)st.value_mask;
                 else if (st.which == 1) s.stencil_mask[f] = (uint32_t)st.mask;
                 else s.stencil_ref[f] = (uint32_t)st.ref;
             }
+            if (std::memcmp(was, s.stencil_value_mask, 8) || std::memcmp(was + 2, s.stencil_mask, 8) ||
+                std::memcmp(was + 4, s.stencil_ref, 8))
+                draw_state_moved();
             break;
         }
         case NOP_POLY_OFFSET: {
             const auto o = payload<nvn_p_poly_offset>(a, avail);
+            const float next[3] = {o.factor, o.units, o.clamp};
+            if (std::memcmp(s.poly_offset, next, sizeof next)) draw_state_moved();
             s.poly_offset[0] = o.factor, s.poly_offset[1] = o.units, s.poly_offset[2] = o.clamp;
             break;
         }
-        case NOP_BLEND_COLOR: std::memcpy(s.blend_color, payload<nvn_p_blend_color>(a, avail).rgba, 16); break;
+        case NOP_BLEND_COLOR: {
+            const auto c = payload<nvn_p_blend_color>(a, avail);
+            if (std::memcmp(s.blend_color, c.rgba, 16)) draw_state_moved();
+            std::memcpy(s.blend_color, c.rgba, 16);
+            break;
+        }
         case NOP_PRIMITIVE_RESTART: {
             const auto r = payload<nvn_p_restart>(a, avail);
+            if (s.restart != (r.enable != 0) || s.restart_index != (uint32_t)r.index) draw_state_moved();
             s.restart = r.enable != 0, s.restart_index = (uint32_t)r.index;
             break;
         }
-        case NOP_DEPTH_CLAMP: s.depth_clamp = payload<nvn_p_flag>(a, avail).value != 0; break;
-        case NOP_RASTER_DISCARD: s.raster_discard = payload<nvn_p_flag>(a, avail).value != 0; break;
+        case NOP_DEPTH_CLAMP: {
+            const bool on = payload<nvn_p_flag>(a, avail).value != 0;
+            if (s.depth_clamp != on) draw_state_moved();
+            s.depth_clamp = on;
+            break;
+        }
+        case NOP_RASTER_DISCARD: {
+            const bool on = payload<nvn_p_flag>(a, avail).value != 0;
+            if (s.raster_discard != on) draw_state_moved();
+            s.raster_discard = on;
+            break;
+        }
         case NOP_RENDER_ENABLE:
             s.render_enabled = payload<nvn_p_flag>(a, avail).value != 0;
             if (dump_on()) logf("vk: dump-op %03d RENDER_ENABLE %d", dump_seq(), (int)s.render_enabled);
@@ -2183,6 +2259,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
         }
         default: break;
         }
+        if (op_moves_draw_state(h.op)) draw_state_moved();   // (longshot: a record not known to leave a draw's state alone)
         if (op_is_work(h.op)) {
             if (rb_writers) memory_count_work();
             maybe_split(cmd);

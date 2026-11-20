@@ -4943,10 +4943,35 @@ bool push_standing(bool on, uint64_t sent_cmd, uint64_t cmd, uint64_t sent_epoch
                    uint32_t stages, const uint8_t* sent, const uint8_t* data, size_t n) {
     return on && sent_cmd == cmd && sent_epoch == epoch && sent_stages == stages && std::memcmp(sent, data, n) == 0;
 }
+/// (longshot, RX_VK_BIND_CHANGED) What the dynamic state on the command buffer was worked out for: the NVN state's generation
+/// (vk_draw.h draw_state_gen: no record changed what it is made from since) and object, the resolved targets, the program's
+/// write-mask word, the topology. The same again, the state is the same: dyn_pack's inputs are those and nothing else. Only
+/// with cb.dyn_valid and cb.dyn_fast.on (dynamic_state)
+struct DynKept {
+    bool on = false;
+    uint64_t gen = 0, tgen = 0, prog = 0;
+    const NvnState* s = nullptr;
+    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+    bool mesh = false;
+};
+thread_local DynKept dyn_kept_state;
+/// The pipeline entry the draw before was given, and what it was asked with: the program (and its key and variant, should its
+/// address be another program's by now), the NVN state's generation and object, the resolved targets, the topology. The same
+/// again, the entry is the same: the pipeline's key is made from those and nothing else, and entries live as long as the cache
+struct PipeKept {
+    PipeEntry* pe = nullptr;
+    const Program* p = nullptr;
+    const NvnState* s = nullptr;
+    uint64_t key = 0, variant = 0, gen = 0, tgen = 0;
+    VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
+};
+thread_local PipeKept pipe_kept_state;
 /// (longshot, RX_VK_BIND_CHANGED) A recording begins (draw_begin_recording), on its thread: what the draws remember of the
-/// command buffer goes. The block of push constants last sent (a new command buffer has none)
+/// command buffer goes. The block of push constants last sent (a new command buffer has none), the dynamic state and pipeline
+/// kept by the state's generation (with cb.dyn_valid and cb.pipeline there: the program they name may be gone by now)
 void binds_begin_recording() {
     push_forget();
+    dyn_kept_state.on = false, pipe_kept_state.pe = nullptr;
 }
 
 void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at, uint32_t fallback_first = 0) {
@@ -5324,6 +5349,26 @@ const TargetsMemo& targets_memo_of(const Targets& at) {
     }
     return tm;
 }
+bool dyn_kept(const NvnState& s, uint64_t prog, VkPrimitiveTopology topo, bool mesh) {
+    const DynKept& k = dyn_kept_state;
+    return k.on && k.gen == draw_state_gen && k.tgen == targets_gen && k.s == &s && k.prog == prog && k.topo == topo &&
+           k.mesh == mesh;
+}
+void dyn_keep(const NvnState& s, uint64_t prog, VkPrimitiveTopology topo, bool mesh) {
+    dyn_kept_state = {true, draw_state_gen, targets_gen, prog, &s, topo, mesh};
+}
+PipeEntry* pipe_kept(const Program& p, const NvnState& s, VkPrimitiveTopology topo) {
+    const PipeKept& k = pipe_kept_state;
+    if (!k.pe || k.p != &p || k.s != &s || k.key != p.key || k.variant != p.variant || k.gen != draw_state_gen ||
+        k.tgen != targets_gen || k.topo != topo || !bind_changed_on())
+        return nullptr;
+    FINE_N(FC_PIPE_FAST, 1);
+    return k.pe;
+}
+void pipe_keep(PipeEntry* pe, const Program& p, const NvnState& s, VkPrimitiveTopology topo) {
+    if (!bind_changed_on()) return;
+    pipe_kept_state = {pe, &p, &s, p.key, p.variant, draw_state_gen, targets_gen, topo};
+}
 
 /// Whether the targets of a draw kept a picture from an earlier frame (a draw left out of them shows for one frame)
 bool targets_persistent(const Targets& at) {
@@ -5506,9 +5551,19 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     uint8_t db[160];
     const bool masks_of_word = bind_changed_on();   // (longshot, RX_VK_BIND_CHANGED: the masks from the program's word below)
     const uint64_t wm_sig = program_wm_sig(p);
+    // (longshot, RX_VK_BIND_CHANGED) the draw before's, while nothing it is made from moved: no record changed the NVN state it
+    // reads (draw_state_gen), the targets are the ones resolved then, the program makes the same of the write masks, the topology
+    // is the same. The inputs are not packed and compared again (dyn_pack, dyn_same below: still what a moved generation with
+    // the same values falls back to). =0: packed and compared at every draw, as before
+    if (masks_of_word && !dump_on() && cb.dyn_valid && cb.dyn_fast.on && dyn_kept(s, wm_sig, topo, mesh)) {
+        ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;   // (the pass trace still sees the masks)
+        FINE_N(FC_DYN_FAST, 1);
+        return;
+    }
     const int nb = dyn_pack(s, at, topo, mesh, wm_sig, df, du, db);
     if (!dump_on() && cb.dyn_valid && cb.dyn_fast.on && cb.dyn_fast.nb == nb &&
         dyn_same(df, kDynF, du, kDynU, db, nb, cb.dyn_fast.fp, cb.dyn_fast.up, cb.dyn_fast.raw)) {
+        if (masks_of_word) dyn_keep(s, wm_sig, topo, mesh);
         ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;   // (the pass trace still sees the masks)
         FINE_N(FC_DYN_FAST, 1);
         return;
@@ -5702,6 +5757,7 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     std::memcpy(cb.dyn_fast.raw, db, (size_t)nb);
     cb.dyn_fast.wm0 = d.n ? (uint32_t)d.wm[0] : 0, cb.dyn_fast.wm_n = (uint32_t)d.n;
     ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;
+    if (masks_of_word) dyn_keep(s, wm_sig, topo, mesh);
 }
 #undef DYN_CHANGED
 
@@ -8604,7 +8660,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             ensure_layout(p);
         }
         const int64_t pipes_new = use.on ? use_counters.pipes_new : 0;   // (another file's thread-local: read for the life log only)
-        pe = graphics_pipeline(p, s, at, topo, types);
+        // (longshot, RX_VK_BIND_CHANGED) the draw before's, while nothing its key is made from moved (pipe_kept): the key is
+        // not put together and compared again
+        pe = pipe_kept(p, s, topo);
+        if (!pe) pe = graphics_pipeline(p, s, at, topo, types), pipe_keep(pe, p, s, topo);
         if (use.on) use.pipeline(pe->ready.load(std::memory_order_acquire), use_counters.pipes_new != pipes_new);
     }
     if (!pe->ready.load(std::memory_order_acquire)) {

@@ -63,6 +63,16 @@ struct DrawArgs {
     const void* op = nullptr;
 };
 
+/// (longshot, RX_VK_BIND_CHANGED) What a draw's pipeline and dynamic state are made from in the NVN state (the viewport, scissor
+/// and depth range, the blend, colour, channel mask, multisample, polygon and depth-stencil states, the vertex attributes and
+/// streams, the stencil values, the polygon offset, the blend colour, primitive restart, depth clamp, rasterizer discard, the
+/// render targets), counted on each thread: vk_replay.cpp moves it when a record changes one of them to another value, at
+/// every record it does not know to leave them alone, and at each replay's start (another state object, or one written
+/// outside the replay). While it stands, with the same program and resolved targets, the draw keeps the pipeline and the
+/// dynamic state of the draw before it without working their keys out again (vk_draw.cpp pipe_kept, dyn_kept)
+inline thread_local uint64_t draw_state_gen = 1;
+inline void draw_state_moved() { draw_state_gen++; }
+
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals
 void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);
 /// Publish CPU writes from this slot's used streams before its commands reach the GPU.
