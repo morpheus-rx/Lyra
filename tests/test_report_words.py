@@ -22,7 +22,9 @@ def main():
     parser.add_argument('--source', type=Path, default=ROOT / 'gpu/vk/vk_memory.cpp')
     args = parser.parse_args()
     text = args.source.read_text(encoding='utf-8')
-    helper = (block(text, 'void sorted_merge(') + chr(10) + block(text, 'void cpu_words_merge(') + chr(10) +
+    # (the index of both sets' words, cpu_words_merge's, and the one object of it)
+    helper = (block(text, 'struct WordIndex {') + ';' + chr(10) + 'WordIndex cpu_words_index;' + chr(10) +
+              block(text, 'void sorted_merge(') + chr(10) + block(text, 'void cpu_words_merge(') + chr(10) +
               block(text, 'void memory_cpu_owned(') + chr(10) + block(text, 'void cut_cpu_words('))
     fixture = r'''
 #include <algorithm>
@@ -54,17 +56,16 @@ bool sets_hold(const std::set<uint64_t>& want) {
     all.insert(cpu_words_recent.begin(), cpu_words_recent.end());
     return both.empty() && cpu_words_new.empty() && all == want;
 }
-void reset() {
+void reset() {   // (the index too: the checks below set the sets directly, as no code but cpu_words_merge does)
     cpu_words.clear();
     cpu_words_recent.clear();
     cpu_words_new.clear();
+    cpu_words_index.clear();
 }
 // owned: words noted since the last merge; kept: words merged before (in the big set already)
 void check(uint64_t start, uint64_t end, std::initializer_list<uint64_t> owned, std::initializer_list<uint64_t> kept = {}) {
     const Pool pool{0x1000};
-    cpu_words.clear();
-    cpu_words_recent.clear();
-    cpu_words_new.clear();
+    reset();
     std::set<uint64_t> owned_words;
     for (uint64_t offset : kept) cpu_words.push_back(pool.lo + offset), owned_words.insert(pool.lo + offset);
     std::sort(cpu_words.begin(), cpu_words.end());
@@ -120,6 +121,11 @@ void check_clear() {
     // (65600 words: merged first, the recent set staying recent (3600, under an eighth of 62000), then both forgotten)
     memory_cpu_owned(0xA00000, 16);
     CHECK(cpu_words.empty() && cpu_words_recent.empty() && cpu_words_new == (std::vector<uint64_t>{0xA00000, 0xA00008}));
+    // (the next merge: the index forgotten with the sets, so a word that was in them is kept again, as a new one)
+    cpu_words_new.push_back(0x400000);
+    cpu_words_merge();
+    CHECK(cpu_words.empty() && cpu_words_recent == (std::vector<uint64_t>{0x400000, 0xA00000, 0xA00008}));
+    CHECK(cpu_words_index.n == 3);
 }
 // a word repeated in one batch, and one noted again while it is in the recent set: each kept once
 void check_repeats() {

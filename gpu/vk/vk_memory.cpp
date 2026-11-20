@@ -4481,21 +4481,53 @@ std::mutex cpu_words_mu;
 // once when it filled, ~4% of the replay thread in a Kokiri profile; one sorted vector with every write-back's new words
 // merged in moved the whole of it each time, ~2.4% on a 3900X there (11-08): report words come at new addresses all the time)
 std::vector<uint64_t> cpu_words, cpu_words_recent, cpu_words_new;
+// (the words of both sets, hashed: whether a noted word is kept already is one probe. Two binary searches a word (the 512 KB
+// big set's mostly cache misses) and the sort of every noted word were 0.7 and 0.4 % of a core of the replay threads in a
+// Kokiri profile; now only the fresh words are sorted. It holds what the sets hold: cpu_words_merge, the one place that
+// adds to them, adds to it too, and builds it again when the counts differ, after memory_cpu_owned forgot the sets)
+struct WordIndex {
+    static constexpr uint64_t kEmpty = ~0ull;   // (no word: words are 8-byte aligned)
+    std::vector<uint64_t> slot;                 // (open addressing, half full at most)
+    size_t n = 0;
+    bool add(uint64_t w) {   // (true: it was not there)
+        if ((n + 1) * 2 > slot.size()) grow();
+        const size_t mask = slot.size() - 1;
+        for (size_t i = (size_t)((w >> 3) * 0x9E3779B97F4A7C15ull >> 40) & mask;; i = (i + 1) & mask) {
+            if (slot[i] == w) return false;
+            if (slot[i] == kEmpty) return slot[i] = w, n++, true;
+        }
+    }
+    void grow() {
+        std::vector<uint64_t> old;
+        old.swap(slot);
+        slot.assign(old.empty() ? (size_t)1 << 16 : old.size() * 2, kEmpty), n = 0;
+        for (const uint64_t w : old)
+            if (w != kEmpty) add(w);
+    }
+    void clear() {
+        if (n) std::fill(slot.begin(), slot.end(), kEmpty), n = 0;
+    }
+};
+WordIndex cpu_words_index;
 void sorted_merge(std::vector<uint64_t>& into, const uint64_t* b, const uint64_t* e) {
-    const size_t mid = into.size();
-    into.insert(into.end(), b, e);
-    std::inplace_merge(into.begin(), into.begin() + (ptrdiff_t)mid, into.end());
+    // (from the back, in place: only the words above the smallest new one move, and no buffer is allocated for it, as
+    // std::inplace_merge did at every merge)
+    size_t i = into.size(), j = (size_t)(e - b);
+    into.resize(i + j);
+    for (size_t o = i + j; j;) into[--o] = i && into[i - 1] > b[j - 1] ? into[--i] : b[--j];
 }
 void cpu_words_merge() {   // (holding cpu_words_mu)
     if (cpu_words_new.empty()) return;
-    std::sort(cpu_words_new.begin(), cpu_words_new.end());
-    cpu_words_new.erase(std::unique(cpu_words_new.begin(), cpu_words_new.end()), cpu_words_new.end());
-    // (only the words not kept already: the same report words come every frame)
+    if (cpu_words_index.n != cpu_words.size() + cpu_words_recent.size()) {   // (the sets forgotten since: memory_cpu_owned)
+        cpu_words_index.clear();
+        for (const uint64_t w : cpu_words) cpu_words_index.add(w);
+        for (const uint64_t w : cpu_words_recent) cpu_words_index.add(w);
+    }
+    // (only the words not kept already, each once: the same report words come every frame)
     size_t fresh = 0;
     for (const uint64_t w : cpu_words_new)
-        if (!std::binary_search(cpu_words.begin(), cpu_words.end(), w) &&
-            !std::binary_search(cpu_words_recent.begin(), cpu_words_recent.end(), w))
-            cpu_words_new[fresh++] = w;
+        if (cpu_words_index.add(w)) cpu_words_new[fresh++] = w;
+    std::sort(cpu_words_new.begin(), cpu_words_new.begin() + (ptrdiff_t)fresh);
     if (fresh) sorted_merge(cpu_words_recent, cpu_words_new.data(), cpu_words_new.data() + fresh);
     if (cpu_words_recent.size() > std::max<size_t>(4096, cpu_words.size() / 8)) {
         sorted_merge(cpu_words, cpu_words_recent.data(), cpu_words_recent.data() + cpu_words_recent.size());
