@@ -225,7 +225,7 @@ SW(HOS_VSYNC_YIELD, kill, bool, "off: the vsync ticker waits on a high-resolutio
 SW(HOS_WAIT_LOG, diag, bool, "off", "Every 5 s, event waits by guest caller and thread: count, total and longest.")
 SW(HOS_WAIT_WHO, diag, string, "off", "For the named thread, logs the events it waits on and who signals them.")
 SW(HOS_WAIT_WHO_LR, diag, string, "every caller", "Narrows HOS_WAIT_WHO to waits from one guest caller (hex return address).")
-SW(HOS_WAKE_LAT, diag, bool, "off", "Every 5 s, per thread: how event and queue waits were met and the signal-to-running latency.")
+SW(HOS_WAKE_LAT, diag, bool, "off", "Every 5 s, per thread: how event and queue waits were met (ready, after spinning, after sleeping, and how many event sleepers woke to a clear event and slept again) and the signal-to-running latency.")
 SW(HOS_WATCH, diag, string, "off", "Sets CPU data breakpoints on up to 4 guest addresses listed in the named file, when it exists.")
 SW(HOS_WEB_SPIN_SLEEP, kill, bool, "web build: sleeps use a timed wait, then a short spin", "=1 spins the whole sleep, as before.")
 SW(HOS_WIDE_KEEP, diag, string, "the renderer's keep mask (the Ultrawide menus row)", "A hex mask forced over the renderer's choice of which menus stay 16:9 on a wide screen.")

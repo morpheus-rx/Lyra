@@ -904,9 +904,9 @@ static int wake_lat_on(void) {
     if (on < 0) on = env_on("HOS_WAKE_LAT");
     return on;
 }
-static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 2 slept */
+static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 2 slept, 3 slept more than once */
     static SRWLOCK lk = SRWLOCK_INIT;
-    static struct { const char *thread; int64_t n[3], lat, max; } tab[32];
+    static struct { const char *thread; int64_t n[4], lat, max; } tab[32];
     static int64_t last;
     const char *thread = hos_thread_name(hos_self());
     AcquireSRWLockExclusive(&lk);
@@ -915,6 +915,7 @@ static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 
     if (i < 32) {
         tab[i].thread = thread;
         tab[i].n[how]++;
+        if (how == 3) tab[i].n[2]++, how = 2;   /* (also a sleeper) */
         if (how == 2) {
             tab[i].lat += lat_ns;
             if (lat_ns > tab[i].max) tab[i].max = lat_ns;
@@ -925,9 +926,10 @@ static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 
         last = now;
         for (int k = 0; k < 32 && tab[k].thread; k++)
             if (tab[k].n[2] > 100)
-                hos_log("wake: %s: %lld ready, %lld after spinning, %lld after sleeping (signal to running %.1f us average, "
-                        "%.0f us longest)", tab[k].thread, (long long)tab[k].n[0], (long long)tab[k].n[1],
-                        (long long)tab[k].n[2], tab[k].lat / 1e3 / (double)tab[k].n[2], tab[k].max / 1e3);
+                hos_log("wake: %s: %lld ready, %lld after spinning, %lld after sleeping, %lld of them more than once (signal "
+                        "to running %.1f us average, %.0f us longest)", tab[k].thread, (long long)tab[k].n[0],
+                        (long long)tab[k].n[1], (long long)tab[k].n[2], (long long)tab[k].n[3],
+                        tab[k].lat / 1e3 / (double)tab[k].n[2], tab[k].max / 1e3);
         memset(tab, 0, sizeof tab);
     }
     ReleaseSRWLockExclusive(&lk);
@@ -948,7 +950,7 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
 #endif
     if (chain) hos_chain_note(HOS_CHAIN_WAIT, e->key, 0);
     spin_until_set(e, &e->signaled);
-    int got = event_peek(e), slept = 0;
+    int got = event_peek(e), slept = 0, naps = 0;   /* (naps: HOS_WAKE_LAT's "more than once", a wake that found the event clear) */
     int64_t signaled_at = 0;
     if (!got) {
         AcquireSRWLockExclusive(&e->lk);
@@ -959,13 +961,13 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
             } else {
                 hos_cv_sleep(&e->cv, &e->lk, INFINITE);
             }
-            slept = 1;
+            slept = 1, naps++;
         }
         if (got && slept && wake_lat_on()) signaled_at = __atomic_load_n(&e->sig_ns, __ATOMIC_RELAXED);
         __atomic_sub_fetch(&e->mwait, 1, __ATOMIC_SEQ_CST);
         ReleaseSRWLockExclusive(&e->lk);
     }
-    if (got && wake_lat_on()) wake_lat_note(slept ? 2 : 1, slept ? hos_now_ns() - signaled_at : 0);
+    if (got && wake_lat_on()) wake_lat_note(naps > 1 ? 3 : slept ? 2 : 1, slept ? hos_now_ns() - signaled_at : 0);
     if (chain) hos_chain_note(HOS_CHAIN_WOKE, e->key, 0);
     return got;
 }
