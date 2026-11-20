@@ -1819,10 +1819,10 @@ void target_free(Target* y) {
 /// (replay_mu, after each present) The dead render targets let go: OoT makes a frame's targets one after another in a scratch heap
 /// whose offsets shift from frame to frame, so each is a target of its own here, and one another target was drawn over since its
 /// last use holds nothing any more. One of one level and layer goes once the GPU is past the frame that last took it and no queue
-/// has it bound: drawn over from another start, over an eighth of it or more, once a present went by without it
-/// (gpu/vk/target_overlap.h, the Vulkan back end's rule, gpu/vk/dead_targets.h); drawn over from its own start, once 60 went by
-/// without it (kSameStartUnused). Kept, the market's camera turning added 1 GB of them in 5 s, past what the driver allows: it
-/// paged, 4 fps. RX_D3D12_KEEP_TARGETS=1: all kept, as before
+/// has it bound: drawn over from other starts, an eighth of it or more between them (their parts added up, an overlap once),
+/// once a present went by without it (gpu/vk/target_overlap.h, the Vulkan back end's rule, gpu/vk/dead_targets.h); drawn over
+/// from its own start, once 60 went by without it (kSameStartUnused). Kept, the market's camera turning added 1 GB of them in
+/// 5 s, past what the driver allows: it paged, 4 fps. RX_D3D12_KEEP_TARGETS=1: all kept, as before
 void targets_dead(uint64_t now, uint64_t done, const uint64_t signaled_at[64]) {
     static const bool keep = env_on("RX_D3D12_KEEP_TARGETS");
     if (keep || dump_dir() || targets.empty()) return;
@@ -1841,13 +1841,17 @@ void targets_dead(uint64_t now, uint64_t done, const uint64_t signaled_at[64]) {
         auto j = std::lower_bound(all.begin(), all.end(), lo > widest ? lo - widest : 0,
                                   [](const Target* a, uint64_t v) { return a->gpu < v; });
         const bool long_unused = now - y->used_present >= kSameStartUnused;
+        mkwvk::target_overlap::ShiftedOver shifted{lo, hi, y->used_present};   // (fed in start order, as it takes them)
         bool over = false;
         for (; j != all.end() && (*j)->gpu < hi && !over; ++j) {
             const Target* x = *j;
             if (x == y || x->written_present <= y->used_present) continue;
-            over = x->gpu == lo ? long_unused
-                                : mkwvk::target_overlap::shifted_over(lo, hi, y->used_present, x->gpu, x->gpu + x->size,
-                                                                      x->written_present);
+            if (x->gpu == lo) {
+                over = long_unused;
+            } else {
+                shifted.add(x->gpu, x->gpu + x->size, x->written_present);
+                over = shifted.an_eighth();
+            }
         }
         if (over && !target_bound(y)) dead.push_back(y);
     }

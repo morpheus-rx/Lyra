@@ -20,8 +20,8 @@ DOCS = (ROOT / "docs" / "d3d12.md", ROOT / "docs" / "d3d12-tools.md")
 PREFIX = "RX_D3D12_"
 
 # (the shapes of tests/test_switch_table.py's ROW and GONE)
-ROW = re.compile(r'^SW\((RX_[A-Z0-9_]+), (\w+), (\w+), "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"\)$')
-GONE = re.compile(r'^GONE\((RX_[A-Z0-9_]+), "(\d{4}-\d{2}-\d{2})", "((?:[^"\\]|\\.)*)"\)$')
+ROW = re.compile(r'^SW\(((?:RX|HOS|LONGSHOT)_[A-Z0-9_]+), (\w+), (\w+), "((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"\)$')
+GONE = re.compile(r'^GONE\(((?:RX|HOS|LONGSHOT)_[A-Z0-9_]+), "(\d{4}-\d{2}-\d{2})", "((?:[^"\\]|\\.)*)"\)$')
 NAME = re.compile(r"(?<![A-Za-z0-9_])RX_D3D12_[A-Z0-9_]*")
 
 
@@ -50,6 +50,8 @@ def self_test():
                             'SW(RX_D3D12_A, diag, bool, "off", "x")\n'
                             'SW(RX_D3D12_A_B, kill, int, "1", "say \\"x\\"")\n'
                             'SW(RX_VK_A, diag, bool, "off", "x")\n'
+                            'SW(HOS_A, player, int, "off", "x")\n'
+                            'GONE(LONGSHOT_A, "2026-11-11", "it does nothing")\n'
                             'GONE(RX_D3D12_OLD, "2026-11-11", "it does nothing")\n'
                             'SW(RX_D3D12_BROKEN, diag)\n')
     need = []
@@ -57,7 +59,7 @@ def self_test():
         need.append("live rows read as %s" % sorted(live))
     if gone != {"RX_D3D12_OLD"}:
         need.append("GONE rows read as %s" % sorted(gone))
-    if len(bad) != 1 or not bad[0].startswith("switches.def:6 "):
+    if len(bad) != 1 or not bad[0].startswith("switches.def:8 "):
         need.append("bad lines read as %s" % bad)
     found = named(["`RX_D3D12_A_B=1`, xRX_D3D12_X and RX_D3D12_C.", "RX_D3D12_LOG_*"])
     if found != {"RX_D3D12_A_B", "RX_D3D12_C", "RX_D3D12_LOG_"}:

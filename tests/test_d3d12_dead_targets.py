@@ -6,16 +6,16 @@ shape (target_for). OoT makes a frame's targets one after another in a scratch h
 each frame's are targets of their own. All kept, they took Castle Town's market from 1.6 GB of render targets to 26 GB in 40 s
 of the camera turning, past what the driver allows: it paged, 4 fps. After each present textures_frame lets go of the targets
 another was drawn over since their last use (targets_dead and target_free): of one level and layer, once the GPU ran the frame
-that last used them, and with no queue binding them; drawn over from another start (the Vulkan back end's rule,
-gpu/vk/target_overlap.h), once a present went by without them; drawn over from their own start, once 60 went by without them
-(docs/d3d12.md section 8.4). RX_D3D12_KEEP_TARGETS=1 keeps all of them, as before.
+that last used them, and with no queue binding them; drawn over from other starts, an eighth of them or more between those
+(the Vulkan back end's rule, gpu/vk/target_overlap.h), once a present went by without them; drawn over from their own start,
+once 60 went by without them (docs/d3d12.md section 8.4). RX_D3D12_KEEP_TARGETS=1 keeps all of them, as before.
 
 The frame's code (texture_stats up to textures_line: textures_frame, and targets_dead and target_free when they are there),
 target_rendered, target_sampled, same and target_slices are cut out of the source and run here on stand-ins for target_for, the
 views' heaps, the GPU's timeline and the queues' bindings. Each target let go is checked against the harness's own record of its
-uses and of every draw: let go only at a present's end, drawn over since its last use (from another start, over an eighth of it
-or more; from its own start, 60 presents unused), the GPU past the list of the frame that last used it, bound by no queue, of one
-level and layer, no dump asked for, its views back in their heaps. And:
+uses and of every draw: let go only at a present's end, drawn over since its last use (from other starts, an eighth of it or
+more between them, an overlap counted once; from its own start, 60 presents unused), the GPU past the list of the frame that
+last used it, bound by no queue, of one level and layer, no dump asked for, its views back in their heaps. And:
   - the scratch heap: 6 targets a frame (one of them depth) at offsets that move each frame, each pass sampling the one before,
     400 frames with the GPU a frame behind: no more than 4 frames' worth held (all 2,400 were); the picture's own target and one
     a menu drew in 10 frames only, which nothing drew over, kept;
@@ -25,6 +25,8 @@ level and layer, no dump asked for, its views back in their heaps. And:
     is kept 60 presents from its last sample;
   - drawn over in the frame that last used it, from its start or from another: stays (both are used there);
   - from another start: less than an eighth of it stays, an eighth goes, a smaller one inside it (a view of a part) stays;
+  - from two other starts: a sixteenth over its head and one over its tail, an eighth together, go; two over the same tenth of
+    it count once, and it stays;
   - the GPU: a target the stalled GPU has not run the frame of stays, and goes once it has;
   - drawn into after a present while still bound, with no new binding, then drawn over: kept until the GPU ran that frame;
   - sampled in a frame another was drawn over it in: kept until the GPU ran that frame;
@@ -350,14 +352,27 @@ uint64_t region(int i) { return 0x1000000000ull + (uint64_t)i * 0x100000000ull; 
 
 constexpr uint64_t kSameStart = 60;   // (docs/d3d12.md 8.4: the presents one drawn over from its own start goes unused first)
 
-/// Whether a draw over [lo, hi) of another target is one the rule lets a target go for, now: from its start, once it went
-/// kSameStart presents unused; from another, over an eighth of it or more and not inside it (a view of a part of it)
-bool covers(const Target* y, const Write& w) {
+/// Whether the draws over other targets since a target's last use let it go now, by the rule: one from its start, once it went
+/// kSameStart presents unused; those from other starts, their parts in it that are not inside it (a view of a part of it) an
+/// eighth of it or more between them, an overlap counted once
+bool drawn_over(const Target* y) {
     const uint64_t lo = y->gpu, hi = y->gpu + y->size;
-    if (w.lo == lo) return (uint64_t)presents_counted - y->h_used >= kSameStart;
-    if (w.lo >= lo && w.hi <= hi) return false;
-    const uint64_t a = std::max(lo, w.lo), b = std::min(hi, w.hi);
-    return b > a && (b - a) * 8 >= hi - lo;
+    std::vector<std::pair<uint64_t, uint64_t>> parts;
+    for (const Write& w : writes) {
+        if (w.x == y || w.frame <= y->h_used) continue;
+        if (w.lo == lo) {
+            if ((uint64_t)presents_counted - y->h_used >= kSameStart) return true;
+            continue;
+        }
+        if (w.lo >= lo && w.hi <= hi) continue;
+        const uint64_t a = std::max(lo, w.lo), b = std::min(hi, w.hi);
+        if (b > a) parts.push_back({a, b});
+    }
+    std::sort(parts.begin(), parts.end());
+    uint64_t covered = 0, end = lo;
+    for (const auto& [a, b] : parts)
+        if (b > end) covered += b - std::max(a, end), end = b;
+    return covered * 8 >= hi - lo;
 }
 uint32_t layers_of(const nvn_texdesc& d) {   // (its layers or slices: an array's, a cube map's faces, a 3D target's)
     const bool layered = d.target == NVN_TEXTURE_TARGET_2D_ARRAY || d.target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY ||
@@ -380,9 +395,8 @@ void on_gone(const Target* t) {
     const uint64_t its_list = flushed[t->h_used + 1];   // (sent by the present that ended the frame that last used it)
     CHECK(the_fence.completed >= its_list, "a render target let go before the GPU was past its last use (the GPU at %llu, its "
           "frame's list %llu): %s", (unsigned long long)the_fence.completed, (unsigned long long)its_list, what);
-    bool over = false;
-    for (const Write& w : writes) over = over || (w.x != t && w.frame > t->h_used && covers(t, w));
-    CHECK(over, "a render target let go that nothing was drawn over since its last use: %s", what);
+    CHECK(drawn_over(t), "a render target let go that the rule did not let go (what was drawn over it since its last use): %s",
+          what);
     bool back = !rtv_heap.out.count(t->view.ptr) && !dsv_heap.out.count(t->view.ptr);
     for (const auto& v : t->views) back = back && !rtv_heap.out.count(v.second.ptr) && !dsv_heap.out.count(v.second.ptr);
     for (const auto& v : t->read_only) back = back && !dsv_heap.out.count(v.second.ptr);
@@ -562,6 +576,25 @@ void eighth() {
     CHECK(is_alive(outer), "a render target a smaller one was drawn inside of was let go");
 }
 
+void summed() {
+    gpu_mode = kCaughtUp;
+    const uint64_t a = region(16), b = region(17);
+    const uint64_t s = 640ull * 360 * 4, s16 = s / 16, tenth = s / 10;
+    Target* both = target_for(tex(a, 640, 360));
+    Target* once = target_for(tex(b, 640, 360));
+    draw(both), draw(once);
+    present();
+    // (a sixteenth over its head, from before its start, and one over its tail, from inside it: an eighth between them)
+    draw(target_for(tex(a - s16, (uint32_t)(2 * s16 / 4), 1)));
+    draw(target_for(tex(a + s - s16, (uint32_t)(2 * s16 / 4), 1)));
+    // (two over its head, from before its start: the same tenth of it each)
+    draw(target_for(tex(b - s16, (uint32_t)((s16 + tenth) / 4), 1)));
+    draw(target_for(tex(b - 2 * s16, (uint32_t)((2 * s16 + tenth) / 4), 1)));
+    presents(3);
+    CHECK(!is_alive(both), "a render target two others were drawn over a sixteenth of each, from other starts, is kept");
+    CHECK(is_alive(once), "a render target two others were drawn over the same tenth of was let go: an overlap counted twice");
+}
+
 void gpu_behind() {
     gpu_mode = kCaughtUp;
     present();
@@ -704,7 +737,7 @@ int main(int argc, char** argv) {
     scratch(keep);
     same_start(keep);
     if (!keep) {
-        in_turn(), sampled_long(), same_frame(), eighth(), gpu_behind(), bound_across_present(), sampled_later();
+        in_turn(), sampled_long(), same_frame(), eighth(), summed(), gpu_behind(), bound_across_present(), sampled_later();
         bound_by_queue(), layered(), dumping(), long_unused(), rendered();
     }
     books();

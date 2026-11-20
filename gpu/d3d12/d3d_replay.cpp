@@ -722,11 +722,11 @@ bool step(Queue& q, bool force) {
 // RX_D3D12_HOLD_GPU_MS (1000) at most since it stopped: the Vulkan back end's rule (gpu/vk/hold_gpu.h). OoT's main thread waits
 // once a frame for the frame before's last fence and signals the event the new frame's work waits for after that wait; with
 // the GPU slower than 50 ms over that work, the new frame's work went on before the game wrote its data.
-// RX_D3D12_HOLD_GPU_MS=0: on at 50 ms, as before
+// RX_D3D12_HOLD_GPU_MS=0: on at 50 ms, as before (its most is then 50 ms)
 bool overdue(Queue& q, int64_t now) {
     static const double most_ms = getenv("RX_D3D12_HOLD_GPU_MS") ? atof(getenv("RX_D3D12_HOLD_GPU_MS")) : 1000.0;
     const double held_ms = (now - q.parked_ns) / 1e6, since_ms = (now - std::max(q.parked_ns, gpu_wait_seen.load())) / 1e6;
-    switch (mkwvk::hold_gpu::choose(most_ms > 0, gpu_waiters.load() > 0, held_ms, since_ms, 50.0, std::max(most_ms, 50.0))) {
+    switch (mkwvk::hold_gpu::choose(gpu_waiters.load() > 0, held_ms, since_ms, 50.0, std::max(most_ms, 50.0))) {
     case mkwvk::hold_gpu::Choice::Wait: return false;
     case mkwvk::hold_gpu::Choice::Hold:
         if (q.held_at != q.parked_ns) {

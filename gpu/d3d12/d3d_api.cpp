@@ -66,6 +66,9 @@ void api_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const N
 // (what a shader stores into a pool opened in place is in guest memory once the GPU passed it, which the game's wait before this
 // saw; the rest of what the GPU writes the retire thread writes, in order)
 void api_invalidate(uint64_t, uint64_t) {}
+// (version 31: what the host asks before it gives up the game thread's virtual core for nvn_invalidate. Nothing here waits:
+// done, the core kept)
+int api_invalidate_quick(uint64_t, uint64_t) { return 1; }
 int api_guest_imported(uint64_t lo, uint64_t hi) { return inplace_covers(lo, hi) ? 1 : 0; }
 void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
 void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
@@ -103,6 +106,7 @@ const MkwVkRenderer table = {
     .nvn_fence_q = api_fence_q,
     .frame_info = api_frame_info,
     .shot = api_shot,
+    .nvn_invalidate_quick = api_invalidate_quick,
 };
 
 }  // namespace
