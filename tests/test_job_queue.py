@@ -20,6 +20,8 @@ environment a job gets.
   status names it), one under a job or preparing shaders is not, one whose memory can't be read counts as nobody's;
   a build outside the queue is a python running nx2/build.py or make_game.py, backslashes or not. Checked on a made-up
   process table on any OS (the Windows code, its process reads stood in for), and on Windows with real processes.
+- A timed run on the GPU notes how hot the cards got and the share of its samples with one slowed for heat, read in the
+  queue's own process (NVIDIA's management library; nothing without it): it starts no process while the run measures.
 
 python -I -B tests/test_job_queue.py
 """
@@ -31,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -363,6 +366,51 @@ class WindowsTree(unittest.TestCase):
         self.assertEqual(runner.wait(30), 0)
         time.sleep(1)
         self.assertIsNotNone(procs._win_start(self.grand), "the job's end took what its command left running")
+
+
+class GpuHeat(unittest.TestCase):
+    """A timed run's noise says how hot the GPU got and for how much of the run a card was slowed for heat"""
+
+    # (at each sample, each card's temperature and its clocks' reasons, NVML's bits: 0x20 the software's thermal slowdown,
+    # 0x40 the hardware's, 0x1 idle, 0x4 the power cap)
+    SAMPLES = [[(81, 0x0)], [(88, 0x20)], [(89, 0x40 | 0x4)], [(76, 0x1)], [(84, 0x4)], [(70, 0x8)]]
+
+    def test_samples(self):
+        self.assertEqual(q.gpu_heat(self.SAMPLES), {"gpu_temp_max": 89, "gpu_slowed_for_heat": 0.33})
+        self.assertIsNone(q.gpu_heat([]))   # (no card read: nothing to say, which is not a cool GPU)
+        self.assertIsNone(q.gpu_heat([[], []]))
+        # (two cards: a sample counts once when either is slowed; a sample with no reading is not counted)
+        two = [[(60, 0x0), (85, 0x20)], [(62, 0x0), (80, 0x0)], []]
+        self.assertEqual(q.gpu_heat(two), {"gpu_temp_max": 85, "gpu_slowed_for_heat": 0.5})
+
+    def test_record(self):
+        n = q.Noise()
+        self.assertEqual(set(n.record()), {"cpu_pressure_max", "load_max", "builds_outside"})
+        n.heat += self.SAMPLES[:2]
+        self.assertEqual((n.record()["gpu_temp_max"], n.record()["gpu_slowed_for_heat"]), (88, 0.5))
+
+    def test_watch_starts_no_process(self):
+        # (the cards are read in this process until the run ends, so nothing is started beside a timed run; without the
+        # library nothing is read, and nothing waits)
+        n, stop = q.Noise(), threading.Event()
+        started = AssertionError("a process was started while a timed run measures")
+        with mock.patch.object(q, "nvml_reader", return_value=lambda: [(90, 0x20)]), \
+                mock.patch.object(q, "GPU_HEAT_EVERY", 0.05), \
+                mock.patch.object(q.subprocess, "run", side_effect=started), \
+                mock.patch.object(q.subprocess, "Popen", side_effect=started):
+            t = threading.Thread(target=q._watch_heat, args=(n, stop))
+            t.start()
+            deadline = time.time() + 30
+            while not n.heat and time.time() < deadline:
+                time.sleep(0.05)
+            stop.set()
+            t.join(30)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(n.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_slowed_for_heat=1.0))
+        n = q.Noise()
+        with mock.patch.object(q, "nvml_reader", return_value=None):
+            q._watch_heat(n, threading.Event())
+        self.assertEqual(n.heat, [])
 
 
 if __name__ == "__main__":

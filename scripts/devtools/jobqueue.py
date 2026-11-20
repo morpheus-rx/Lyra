@@ -498,12 +498,13 @@ def history_append(s, rec):
 
 class Noise:
     """For a timed run: how busy the rest of the PC was while it measured (PSI cpu "some" avg10, the load, builds outside
-    the queue moved off its CPUs), kept in the history so a noisy measurement shows"""
+    the queue moved off its CPUs) and how hot the GPU was (gpu_heat), kept in the history so a noisy measurement shows"""
 
     def __init__(self):
         self.cpu_pressure = 0.0
         self.load = 0.0
         self.strays = set()
+        self.heat = []   # (at each sample, each card's (temperature, reasons): _watch_heat)
 
     def sample(self):
         p = pressure("cpu", "some")
@@ -515,7 +516,69 @@ class Noise:
             pass
 
     def record(self):
-        return {"cpu_pressure_max": round(self.cpu_pressure, 1), "load_max": round(self.load, 1), "builds_outside": len(self.strays)}
+        rec = {"cpu_pressure_max": round(self.cpu_pressure, 1), "load_max": round(self.load, 1), "builds_outside": len(self.strays)}
+        rec.update(gpu_heat(list(self.heat)) or {})
+        return rec
+
+
+# (a card at its temperature limit runs its clocks slower, so a timed run's frame rate follows the card's heat and not the
+# build it measures: the history says how hot the cards got and for how much of the run one was slowed for it)
+GPU_HEAT_EVERY = 5.0
+NVML_SLOWED_FOR_HEAT = 0x20 | 0x40   # (nvmlClocksThrottleReasonSwThermalSlowdown, ...HwThermalSlowdown)
+
+
+def nvml_reader():
+    """NVIDIA's management library (nvml.dll, libnvidia-ml.so.1), loaded into this process: a function that reads each
+    card's temperature (C) and its clocks' reasons for running slower, as (temperature, reasons) pairs. None without
+    the library or a card. A read is two calls into the library: no process (nvidia-smi) is started beside the run"""
+    name = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll") if common.WINDOWS \
+        else "libnvidia-ml.so.1"
+    try:
+        import ctypes
+        lib = ctypes.CDLL(name)
+        lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
+        lib.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
+        lib.nvmlDeviceGetCurrentClocksThrottleReasons.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]
+        n = ctypes.c_uint()
+        if lib.nvmlInit_v2() or lib.nvmlDeviceGetCount_v2(ctypes.byref(n)):
+            return None
+        cards = []
+        for i in range(n.value):
+            h = ctypes.c_void_p()
+            if not lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)):
+                cards.append(h)
+    except (OSError, AttributeError, ImportError):
+        return None
+
+    def read():
+        out = []
+        for h in cards:
+            t, why = ctypes.c_uint(), ctypes.c_ulonglong()
+            if not lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t)) and \
+                    not lib.nvmlDeviceGetCurrentClocksThrottleReasons(h, ctypes.byref(why)):
+                out.append((t.value, why.value))
+        return out
+    return read if cards else None
+
+
+def gpu_heat(samples):
+    """The cards' readings over a timed run (at each sample, each card's (temperature, reasons): nvml_reader): the
+    hottest a card was and the share of the samples with a card slowed for heat. None with no reading (no card, no
+    library)"""
+    samples = [cards for cards in samples if cards]
+    if not samples:
+        return None
+    slowed = sum(1 for cards in samples if any(why & NVML_SLOWED_FOR_HEAT for _, why in cards))
+    return {"gpu_temp_max": max(t for cards in samples for t, _ in cards),
+            "gpu_slowed_for_heat": round(slowed / len(samples), 2)}
+
+
+def _watch_heat(noise, stop):
+    """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise. Read in this process:
+    nothing is started while the run measures"""
+    read = nvml_reader()
+    while read and not stop.wait(GPU_HEAT_EVERY):
+        noise.heat.append(read())
 
 
 def say(text):
@@ -632,6 +695,8 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
         if timing_cpus and not common.WINDOWS:
             threading.Thread(target=_keep_apart, args=(s, qdir, me, child.pid, cpu, timing_cpus, other_cpus, noise, stop),
                              daemon=True).start()
+        if gpu and cpu == "quiet":
+            threading.Thread(target=_watch_heat, args=(noise, stop), daemon=True).start()
         try:
             rc = child.wait()
         finally:
@@ -643,6 +708,9 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
             rec["noise"] = noise.record()
             if noise.strays or noise.cpu_pressure > 20:
                 say("%s: the PC was busy while it measured (%s): check the numbers" % (name, json.dumps(rec["noise"])))
+            if rec["noise"].get("gpu_slowed_for_heat"):
+                say("%s: a GPU was slowed for heat while it measured (%s): its frame rate follows the card's temperature, "
+                    "check the numbers" % (name, json.dumps(rec["noise"])))
         history_append(s, rec)
         return rc
     finally:
