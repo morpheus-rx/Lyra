@@ -277,9 +277,14 @@ void recording_wait(Recording& r) {
     r.submitted = false;
 }
 
+// (longshot) the timeline as any thread last read it here: it only goes up. For the host's question how far the replay is
+// (get_replayed, RX_VK_REPLAYED_CACHE)
+std::atomic<uint64_t> completed_seen{0};
 uint64_t completed() {
     uint64_t v = 0;
     vkGetSemaphoreCounterValue(dev.device, timeline, &v);
+    uint64_t was = completed_seen.load(std::memory_order_relaxed);
+    while (v > was && !completed_seen.compare_exchange_weak(was, v, std::memory_order_relaxed)) {}
     return v;
 }
 // ---- (test) RX_VK_BATCH=1: the replay's submits held and sent as one vkQueueSubmit2 ----
@@ -3046,9 +3051,29 @@ void submit_job(std::vector<uint64_t>& handles, uint64_t value, uint64_t queue) 
     schedule();   // (what it signalled may let the stopped ones on)
     burst_end();
 }
+/// RX_VK_REPLAYED_CACHE (on unless =0; read once): see get_replayed
+bool replayed_cache_on() {
+    static const bool v = [] {
+        const bool on = env_on_or("RX_VK_REPLAYED_CACHE", 1);
+        logf("vk: the host's question how far the replay is answered from the timeline as last read: %s (RX_VK_REPLAYED_CACHE=0: "
+             "the driver asked at every call)", on ? "on" : "off");
+        return on;
+    }();
+    return v;
+}
 uint64_t get_replayed() {
     queue_flush_poll();
     const uint64_t hold = replayed_hold.load();
+    // (longshot, RX_VK_REPLAYED_CACHE) The host asks this under its recordings' lock, held exclusively (host/nvn_native.c
+    // free_dead_copies, at every nvnCommandBufferAddControlMemory: 117 a frame in a CPU profile of Hyrule Field), to let go
+    // of the copies the GPU is past, and each answer was a call into the driver there. It is answered from the timeline as
+    // it was last read (completed(): at every recording begun, every submit's memory work, every wait), and read here at
+    // every 64th call so that it moves when nothing replays. A lower answer only keeps a copy until a later call. Not while
+    // the bench holds it. The saving is not measured yet. RX_VK_REPLAYED_CACHE=0: the driver asked at every call, as before
+    if (!hold && replayed_cache_on()) {
+        static std::atomic<uint32_t> asked{0};
+        if (asked.fetch_add(1, std::memory_order_relaxed) & 63) return completed_seen.load(std::memory_order_relaxed);
+    }
     return hold ? std::min(hold, completed()) : completed();
 }
 /// (longshot) Waits for the recording submission value f (or the recording of value f) was finished in, on the recordings'
