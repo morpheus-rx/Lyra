@@ -620,7 +620,20 @@ bool setup() {
 // ---------------------------------------------------------------- samplers
 
 struct SamplerTables {
-    std::unordered_map<uint64_t, uint32_t> at;   // (the samplers' contents -> the table's first slot, in the heap in use)
+    // (the samplers' contents -> the table's first slot, in the heap in use: an entry of an earlier round is none. Open
+    // addressing, in twice as many entries as the heap has slots, never half full: an unordered_map's nodes, freed as the heaps
+    // went round, were an allocation for each table made again, 8 to 11 times a second a heap of them in the market)
+    static constexpr uint32_t kEntries = 2 * kSamplers;
+    static_assert((kEntries & (kEntries - 1)) == 0, "the sampler tables' entries: a power of two");
+    struct Entry {
+        uint64_t h = 0, round = 0;   // (round: resets + 1 when made)
+        uint32_t first = 0;
+    } at[kEntries];
+    /// The entry of the table whose contents hash to h, or the free one it goes in
+    Entry* entry(uint64_t h) {
+        for (uint64_t i = (h ^ h >> 32) & (kEntries - 1);; i = (i + 1) & (kEntries - 1))
+            if (at[i].round != resets + 1 || at[i].h == h) return &at[i];
+    }
     uint32_t next = 0;
     uint32_t heap = 0;                      // (the heap in use)
     uint64_t left_at[kSamplerHeaps] = {};   // (each heap's last list: the GPU may read its tables until it is past that)
@@ -691,7 +704,7 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
         d = own.data();
     }
     const uint64_t h = hash_bytes(d, sizeof *d * n, n);
-    if (const auto it = samplers.at.find(h); it != samplers.at.end()) return it->second;
+    if (const SamplerTables::Entry* e = samplers.entry(h); e->round == samplers.resets + 1) return e->first;
     borders.made += n, borders.tables++;
     for (uint32_t k = 0; k < n; k++) {
         if (borders.distinct.size() < 1000000) borders.distinct.insert(hash_bytes(&d[k], sizeof d[k]));
@@ -715,15 +728,14 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
             samplers.wait_ns += ns;
             samplers.waits++;
         }
-        samplers.at.clear();
-        samplers.next = 0;
+        samplers.next = 0;   // (and the entries made before are an earlier round's: none)
         samplers.resets++;
         st_sampler_resets++;
     }
     const uint32_t first = samplers.next;
     samplers.next += n;
     for (uint32_t k = 0; k < n; k++) dev.dev->CreateSampler(&d[k], {samp_cpu.ptr + (SIZE_T)(first + k) * samp_step});
-    samplers.at.emplace(h, first);
+    *samplers.entry(h) = {h, samplers.resets + 1, first};   // (found again: the heap may have gone round since the look above)
     return first;
 }
 
@@ -2008,10 +2020,12 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
             if (!live.holding(v[0], v[1]))
                 if (Home* h = homes.holding(v[0], v[1]); h && !h->live) take_view[0] = v[0], take_view[1] = v[1], home_take(l, *h);
     if (live.v.empty()) return;
-    std::vector<LiveRange> out;
+    // (kept, as views and global: made for each draw while a copy was live, they were 4 allocations a draw)
+    static std::vector<LiveRange> out;                       // (the copies sent back)
+    static std::vector<std::pair<uint64_t, uint64_t>> held;   // (a stage's views)
+    out.clear();
     if (args_n) live.take_part(args, args + args_n, &out);
     for (const auto& v : views) live.take_part(v[0], v[1], &out);
-    std::vector<std::pair<uint64_t, uint64_t>> held;
     for (size_t g = 0; g < global.size(); g++) {
         if (!global[g]) continue;
         held.clear();
@@ -2594,8 +2608,10 @@ uint8_t color_type(DXGI_FORMAT f) {
 bool read_indices(const State& s, const DrawArgs& a, std::vector<uint32_t>& out, uint32_t* largest, uint32_t* least) {
     const uint32_t unit = a.itype == 0 ? 1 : a.itype == 1 ? 2 : 4;
     if (!a.ibuf || (uint64_t)a.count * unit > kMaxCopy) return false;
-    std::vector<uint8_t> raw((size_t)a.count * unit);
-    ub_read(a.ibuf, raw.data(), raw.size());
+    thread_local std::vector<uint8_t> raw;   // (kept: grown, never shrunk, so a draw allocates nothing)
+    const size_t bytes = (size_t)a.count * unit;
+    if (raw.size() < bytes) raw.resize(bytes);
+    ub_read(a.ibuf, raw.data(), bytes);
     out.resize((size_t)a.count);
     const uint32_t restart = s.restart ? s.restart_index : ~0u;
     uint32_t top = 0, bottom = ~0u;
@@ -2723,15 +2739,17 @@ bool upload_indices(const std::vector<uint32_t>& in, bool wide, uint32_t restart
     const uint32_t unit = wide ? 4 : 2;
     uint8_t* q = upload_take(n * unit, 256, &ibv->BufferLocation);
     if (!q) return false;
-    // (made in cached memory, then copied: the ring is write-combined)
+    // (made in cached memory, then copied: the ring is write-combined. Kept: grown, never shrunk, so a draw allocates nothing)
     if (wide && restart == ~0u) {
         std::memcpy(q, in.data(), n * 4);
     } else if (wide) {
-        std::vector<uint32_t> v(n);
+        thread_local std::vector<uint32_t> v;
+        if (v.size() < n) v.resize(n);
         for (uint64_t i = 0; i < n; i++) v[i] = in[i] == restart ? 0xFFFFFFFFu : in[i];
         std::memcpy(q, v.data(), n * 4);
     } else {
-        std::vector<uint16_t> v(n);
+        thread_local std::vector<uint16_t> v;
+        if (v.size() < n) v.resize(n);
         for (uint64_t i = 0; i < n; i++) v[i] = in[i] == restart ? (uint16_t)0xFFFF : (uint16_t)in[i];
         std::memcpy(q, v.data(), n * 2);
     }
@@ -3495,7 +3513,8 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     D3D12_VERTEX_BUFFER_VIEW vbv[16]{};
     GeometryPools pools;
     bool in_place = !converted && geometry_in_place(s, a, il.streams, restart, &ibv, vbv, &pools);
-    std::vector<uint32_t> indices, made;
+    thread_local std::vector<uint32_t> indices, made;   // (kept: a draw whose indices are read or made allocates nothing)
+    indices.clear(), made.clear();
     const std::vector<uint32_t>& draw_indices = converted ? made : indices;
     uint32_t largest = 0, least = 0;
     const uint8_t* scanned = nullptr;   // (scan_indices': the game's indices as its buffer has them)
