@@ -383,6 +383,11 @@ class GpuHeat(unittest.TestCase):
         two = [[(60, 0x0), (85, 0x20)], [(62, 0x0), (80, 0x0)], []]
         self.assertEqual(q.gpu_heat(two), {"gpu_temp_max": 85, "gpu_slowed_for_heat": 0.5})
 
+    def test_one_slowed_sample_is_said(self):
+        # (one sample slowed for heat among 201, a run of about 17 minutes: the history and the run's end must say so)
+        heat = q.gpu_heat([[(70, 0x0)]] * 200 + [[(88, 0x20)]])
+        self.assertTrue(heat["gpu_slowed_for_heat"], "a run with a sample slowed for heat reads as never slowed: %s" % heat)
+
     def test_record(self):
         n = q.Noise()
         self.assertEqual(set(n.record()), {"cpu_pressure_max", "load_max", "builds_outside"})
