@@ -5214,6 +5214,14 @@ int64_t st_desc_reused;
 
 thread_local uint64_t targets_serial = ~0ull;   // (the state's render targets resolved once per NOP_SET_RT)
 thread_local Targets cached_targets;
+// (longshot, RX_VK_BIND_CHANGED) what a draw keeps of its targets between their resolutions
+thread_local uint64_t targets_gen = 0;   // (moved each time targets() resolves the render targets anew)
+/// What follows from a resolved set of targets alone: worked out when they are resolved, not at every draw
+struct TargetsMemo {
+    uint64_t gen = ~0ull;   // (the targets_gen it was made at)
+    uint8_t types[8]{};     // (color_types_of)
+};
+thread_local TargetsMemo targets_memo;
 
 Targets targets(NvnState& s) {
     if (targets_serial == s.rt_serial) return cached_targets;
@@ -5268,6 +5276,7 @@ Targets targets(NvnState& s) {
         }
     }
     targets_serial = s.rt_serial;
+    targets_gen++;   // (longshot, RX_VK_BIND_CHANGED: what was kept for the targets before is not for these)
     cached_targets = at;
     return at;
 }
@@ -5279,6 +5288,33 @@ Targets bare_targets(const NvnState& s, Targets at) {
     at.height = (uint32_t)std::max(1.0f, s.viewport[0][1] + s.viewport[0][3]);
     at.width = std::min(at.width, 16384u), at.height = std::min(at.height, 16384u);
     return at;
+}
+
+/// (longshot, RX_VK_BIND_CHANGED) A draw's targets by reference: the thread's resolved ones (kept until the next NOP_SET_RT or
+/// submission), or, for a draw with no target at all, the viewport's area in a scratch of the thread's. They stand until the
+/// thread resolves targets again, which a draw does only here, at its start
+const Targets& draw_targets(NvnState& s) {
+    if (targets_serial != s.rt_serial) targets(s);
+    const Targets& at = cached_targets;
+    if (at.n || at.depth || at.width) return at;
+    static thread_local Targets bare;
+    bare = bare_targets(s, at);
+    return bare;
+}
+/// (RX_VK_BIND_CHANGED=0) The same, copied for the draw, as before
+const Targets& draw_targets_copied(NvnState& s) {
+    static thread_local Targets copy;
+    copy = bare_targets(s, targets(s));
+    return copy;
+}
+/// What follows from the draw's targets alone (TargetsMemo), made again when they were resolved anew
+const TargetsMemo& targets_memo_of(const Targets& at) {
+    TargetsMemo& tm = targets_memo;
+    if (tm.gen != targets_gen) {
+        color_types_of(at, tm.types);
+        tm.gen = targets_gen;
+    }
+    return tm;
 }
 
 /// Whether the targets of a draw kept a picture from an earlier frame (a draw left out of them shows for one frame)
@@ -8352,7 +8388,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         static int logged;
         if (logged++ < 5) logf("vk: a draw with patches");
     }
-    const Targets at = bare_targets(s, targets(s));
+    // (longshot, RX_VK_BIND_CHANGED) the targets as the thread resolved them, by reference: they were copied twice a draw, and
+    // their colour types are worked out when they are resolved anew, not at every draw. =0: copied and worked out, as before
+    const bool changed_only = bind_changed_on();
+    const Targets& at = changed_only ? draw_targets(s) : draw_targets_copied(s);
     if (!at.width || !at.height) SKIP_HERE();
     // (longshot) the scene's camera and depth for the temporal upscalers: NVIDIA DLSS and AMD FSR 4 (vk_temporal.cpp) and AMD
     // FSR 3.1 (vk_fsr3_inputs.cpp). The vertex stage's uniform buffer 3 (NVN's binding 0)
@@ -8361,7 +8400,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         fsr3_inputs::note_scene_draw(at.color[0], at.width, at.height, at.depth, s.ubo[0][0].addr, s.ubo[0][0].size);
     }
     uint8_t types[8];
-    color_types_of(at, types);
+    if (changed_only) std::memcpy(types, targets_memo_of(at).types, sizeof types);
+    else color_types_of(at, types);
     const Program* cp;
     ProgramUse use(s.prog, s.has_prog, false);   // (the program's first draw, for the census: vk_programs.h)
     {
