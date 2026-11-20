@@ -6142,6 +6142,203 @@ bool present_thread_on();
 void present_hand_off(uint32_t index, VkFence done, uint64_t reflex_id, uint64_t antilag_id, OutputTrialFrame trial);
 void present_finish(VkResult res, bool on_presenter);
 std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's present: VK_ERROR_SURFACE_LOST_KHR, for present_image)
+
+// (longshot, RX_VK_PRESENT_PROBE=<file>: diag) Where a present's time goes on the GPU. Each present of present_out has a
+// timestamp submitted alone on its queue right before it and another right after it, each with a fence of its own, and its
+// image's copy a timestamp at its end. A thread of the probe's own waits for the two fences and writes one CSV line a present:
+// the clock (QueryPerformanceCounter's ticks on Windows, as RX_VK_FG_LATENCY_LOG's; the steady clock's ns elsewhere) at each
+// probe's submit, at the present's call and return, and when each fence was seen signalled; whether the copy's fence was
+// signalled at the call and at the return; and the three GPU timestamps in ns of the GPU's own clock (a fence is seen no sooner
+// than its timestamp: the reader takes the clocks' offset from them). For the game frame's wait at its present with frame
+// generation (docs/dev/reference/architecture.md#frame-generations-presents). The presenter thread's presents
+// (RX_VK_PRESENT_THREAD) are not probed
+constexpr int kProbeSlots = 32, kProbeCopies = 64;
+struct ProbeLine {
+    int slot = 0, queue = 0, copy_query = -1, copy_at_call = -1, copy_at_return = -1;
+    uint32_t index = 0;
+    uint64_t reflex_frame = 0;
+    int64_t before_submit = 0, call = 0, ret = 0, after_submit = 0;
+};
+struct PresentProbe {
+    bool tried = false;
+    FILE* file = nullptr;   // (none: off, or not made)
+    uint32_t family = 0;    // (the queue family its command buffers are for: the presents' queue as the device was made)
+    VkQueryPool pool = VK_NULL_HANDLE;   // (2 a slot, before and after; then kProbeCopies for the copies)
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer before[kProbeSlots]{}, after[kProbeSlots]{};
+    VkFence fb[kProbeSlots]{}, fa[kProbeSlots]{};
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<ProbeLine> lines;   // (mu)
+    std::vector<int> free;         // (mu)
+    std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none)
+    int copy_next = 0;             // (present_image_mu)
+    VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
+};
+PresentProbe probe;
+bool probe_on() {
+    static const bool on = [] { const char* e = getenv("RX_VK_PRESENT_PROBE"); return e && *e; }();
+    return on;
+}
+int64_t probe_clock() {
+#ifdef _WIN32
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+#else
+    return gtl_now();
+#endif
+}
+void probe_main() {
+#ifdef _WIN32
+    SetThreadDescription(GetCurrentThread(), L"mkw_vk present probe");
+#endif
+    const double period = dev.props.limits.timestampPeriod;
+    for (uint64_t n = 1;; n++) {
+        ProbeLine l;
+        {
+            std::unique_lock lk(probe.mu);
+            probe.cv.wait(lk, [] { return !probe.lines.empty(); });
+            l = probe.lines.front();
+            probe.lines.pop_front();
+        }
+        const auto seen = [](VkFence f) {
+            return (::vkx::vkWaitForFences)(dev.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS ? probe_clock() : int64_t(-1);
+        };
+        const int64_t before_seen = seen(probe.fb[l.slot]);
+        const int64_t after_seen = seen(probe.fa[l.slot]);
+        if (before_seen < 0 || after_seen < 0) continue;   // (not signalled in 2 s, or the device lost: the slot is not used again)
+        uint64_t t[2] = {0, 0}, c = 0;
+        if ((::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * l.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            t[0] = t[1] = 0;
+        if (l.copy_query < 0 || (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c, &c, 8,
+                                                                 VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+            c = 0;
+        std::fprintf(probe.file, "%d,%u,%llu,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", l.queue, l.index,
+                     (unsigned long long)l.reflex_frame, l.copy_at_call, l.copy_at_return, (long long)l.before_submit, (long long)l.call,
+                     (long long)l.ret, (long long)l.after_submit, (long long)before_seen, (long long)after_seen,
+                     (long long)(c * period), (long long)(t[0] * period), (long long)(t[1] * period));
+        if (n % 64 == 0) std::fflush(probe.file);
+        VkFence both[2] = {probe.fb[l.slot], probe.fa[l.slot]};
+        (::vkx::vkResetFences)(dev.device, 2, both);
+        std::lock_guard lk(probe.mu);
+        probe.free.push_back(l.slot);
+    }
+}
+/// Whether present_out's present on a queue of `family` is probed: the probe made at the first (present_image_mu held)
+bool probe_ready(uint32_t family) {
+    if (!probe_on()) return false;
+    if (!probe.tried) {
+        probe.tried = true;
+        uint32_t n = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &n, nullptr);
+        std::vector<VkQueueFamilyProperties> fams(n);
+        vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &n, fams.data());
+        if (family >= n || dev.queue_family >= n || !fams[family].timestampValidBits || !fams[dev.queue_family].timestampValidBits) {
+            logf("vk: present probe: no timestamps on the presents' queue family %u: off", family);
+            return false;
+        }
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2 * kProbeSlots + kProbeCopies;
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = family;
+        if (vkCreateQueryPool(dev.device, &qi, nullptr, &probe.pool) != VK_SUCCESS ||
+            vkCreateCommandPool(dev.device, &pi, nullptr, &probe.cmd_pool) != VK_SUCCESS) {
+            logf("vk: present probe: its query pool or command pool not made: off");
+            return false;
+        }
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = probe.cmd_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        for (int s = 0; s < kProbeSlots; s++) {
+            for (int k = 0; k < 2; k++) {   // (each a reset of its query and a timestamp once all before it is done)
+                VkCommandBuffer& cb = k ? probe.after[s] : probe.before[s];
+                if (vkAllocateCommandBuffers(dev.device, &ai, &cb) != VK_SUCCESS) return false;
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                (::vkx::vkBeginCommandBuffer)(cb, &bi);
+                (::vkx::vkCmdResetQueryPool)(cb, probe.pool, 2 * s + k, 1);
+                (::vkx::vkCmdWriteTimestamp2)(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, probe.pool, 2 * s + k);
+                (::vkx::vkEndCommandBuffer)(cb);
+            }
+            if (vkCreateFence(dev.device, &fi, nullptr, &probe.fb[s]) != VK_SUCCESS ||
+                vkCreateFence(dev.device, &fi, nullptr, &probe.fa[s]) != VK_SUCCESS)
+                return false;
+            probe.free.push_back(s);
+        }
+        const char* path = getenv("RX_VK_PRESENT_PROBE");
+        FILE* f = std::fopen(path, "w");
+        if (!f) {
+            logf("vk: present probe: %s not opened: off", path);
+            return false;
+        }
+        std::fputs("queue,index,reflex_frame,copy_done_at_call,copy_done_at_return,before_submit,call,return,after_submit,"
+                   "before_seen,after_seen,gpu_copy_ns,gpu_before_ns,gpu_after_ns\n", f);
+        probe.file = f;
+        probe.family = family;
+        int64_t hz = 1000000000;
+#ifdef _WIN32
+        LARGE_INTEGER q;
+        QueryPerformanceFrequency(&q);
+        hz = q.QuadPart;
+#endif
+        logf("vk: present probe: %s, presents on the %s queue (family %u), clock %lld Hz", path,
+             dev.present_queue_supported ? "presents' own" : "replay's", family, (long long)hz);
+        std::thread(probe_main).detach();
+    }
+    return probe.file && family == probe.family;
+}
+/// The copy's timestamp, at the end of the copy into swapchain image `index` (present_image_mu held)
+void probe_copy_stamp(VkCommandBuffer cmd, uint32_t index) {
+    if (!probe.file) return;
+    if (probe.copy_query.size() <= index) probe.copy_query.resize(index + 1, -1);
+    const int q = probe.copy_next++ % kProbeCopies;
+    vkCmdResetQueryPool(cmd, probe.pool, 2 * kProbeSlots + q, 1);
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, probe.pool, 2 * kProbeSlots + q);
+    probe.copy_query[index] = q;
+}
+/// The present of present_out on `queue` between its two probes (its queue's lock held), or alone with no slot free
+VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index, uint64_t reflex_frame) {
+    int slot = -1;
+    {
+        std::lock_guard lk(probe.mu);
+        if (!probe.free.empty()) slot = probe.free.back(), probe.free.pop_back();
+    }
+    if (slot < 0) return vkQueuePresentKHR(queue, &pi);
+    const auto submit = [&](VkCommandBuffer cmd, VkFence f) {
+        VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        cb.commandBuffer = cmd;
+        VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cb;
+        vkQueueSubmit2(queue, 1, &si, f);
+    };
+    const VkFence copy = probe.copy_fence;
+    const auto copy_done = [&] { return copy ? (::vkx::vkWaitForFences)(dev.device, 1, &copy, VK_TRUE, 0) == VK_SUCCESS : -1; };
+    ProbeLine l;
+    l.slot = slot;
+    l.queue = queue == dev.queue ? 0 : 1;
+    l.index = index;
+    l.reflex_frame = reflex_frame;
+    l.copy_query = index < probe.copy_query.size() ? probe.copy_query[index] : -1;
+    l.before_submit = probe_clock();
+    submit(probe.before[slot], probe.fb[slot]);
+    l.copy_at_call = copy_done();
+    l.call = probe_clock();
+    const VkResult res = vkQueuePresentKHR(queue, &pi);
+    l.ret = probe_clock();
+    l.copy_at_return = copy_done();
+    l.after_submit = probe_clock();
+    submit(probe.after[slot], probe.fa[slot]);
+    {
+        std::lock_guard lk(probe.mu);
+        probe.lines.push_back(l);
+    }
+    probe.cv.notify_one();
+    return res;
+}
 }  // namespace
 // doc: docs/dev/reference/architecture.md#frame-generations-presents (rule 4: a frame slot per frame of both sets)
 /// (longshot) The frame slots present_image uses while frame generation runs, for the sets a swapchain is made for
@@ -6649,6 +6846,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     menu_record(f.cmd, index, dev.swap_extent.width, dev.swap_extent.height, applied_colour ? colour : 0);   // (longshot) Dear ImGui's overlays, over all of it
     menu_rumble_tick();   // (longshot: the Rumble strength row's own rumble, vk_menu.cpp)
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    probe_copy_stamp(f.cmd, index);   // (RX_VK_PRESENT_PROBE: when the copy is done)
     // Allocate the trial backing before submitting this copy, so allocation cannot hold up its presenter hand-off.
     if (trial.generation && preview_path && present_thread_on())
         make_output_trial_frame(trial, dev.swapchain_generation, OutputPath::FifoShown);
@@ -6710,9 +6908,9 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     }
     // (acquire ahead: the presenter thread asks for the next present's image right after it makes this one, a game frame's)
     present_acquire_ahead = src && acquire_ahead_wanted();
-    present_copy_done = f.done;
+    present_copy_done = probe.copy_fence = f.done;
     present_out(index, qk, trial, preview_path);
-    present_copy_done = VK_NULL_HANDLE;
+    present_copy_done = probe.copy_fence = VK_NULL_HANDLE;
     present_acquire_ahead = false;
 }
 
@@ -6789,7 +6987,9 @@ bool present_commit(const PendingPresent& p) {
     const uint64_t was = reflex_present_frame, al_was = antilag_present_frame;
     reflex_present_frame = p.reflex_frame;   // (NVIDIA Reflex: the frame this present shows, as at its copy)
     antilag_present_frame = p.antilag_frame;   // (AMD Anti-Lag 2: the same)
+    probe.copy_fence = p.done;   // (RX_VK_PRESENT_PROBE: its copy's state at the present)
     const bool shown = present_out(p.index, qk);
+    probe.copy_fence = VK_NULL_HANDLE;
     reflex_present_frame = was, antilag_present_frame = al_was;
     return shown;
 }
@@ -6843,12 +7043,14 @@ static bool present_out(uint32_t index, std::unique_lock<decltype(dev.present_mu
     const auto copy_done = [&] { return (::vkx::vkWaitForFences)(dev.device, 1, &copy, VK_TRUE, 0) == VK_SUCCESS; };
     const bool copy_was_done = copy && copy_done();
     const int64_t present_t0 = fps_breakdown_on() ? fps_clock() : 0;
+    // (RX_VK_PRESENT_PROBE: with the probe's two timestamps around it)
+    const bool probed = probe_ready(dev.present_queue_supported ? dev.present_family : dev.queue_family);
     if (dev.present_queue_supported) {
         qk.unlock();
         std::lock_guard pq(dev.present_queue_mu);
-        res = vkQueuePresentKHR(dev.present_queue, &pi);
+        res = probed ? probe_present(dev.present_queue, pi, index, reflex_present_frame) : vkQueuePresentKHR(dev.present_queue, &pi);
     } else {
-        res = vkQueuePresentKHR(dev.queue, &pi);
+        res = probed ? probe_present(dev.queue, pi, index, reflex_present_frame) : vkQueuePresentKHR(dev.queue, &pi);
     }
     if (present_t0) {
         const bool waited_gpu = copy && !copy_was_done && copy_done();
