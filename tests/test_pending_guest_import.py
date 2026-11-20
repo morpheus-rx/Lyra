@@ -27,6 +27,8 @@ def main():
 struct Pool { uint64_t lo, hi, memory; };
 std::map<uint64_t, Pool> imported;
 std::deque<decltype(imported)::node_type> retired_pools, evicted_pools;
+std::vector<Pool*> retired_held;   // (the retired pools still holding an import, as retire_pool lists them)
+bool retired_held_on() { return true; }
 std::mutex pools_mu, bg_mu;
 std::map<uint64_t, uint64_t> bg_inflight;
 std::vector<std::pair<uint64_t, Pool>> bg_ready;

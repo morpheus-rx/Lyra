@@ -77,6 +77,8 @@ static void mem_check_gpu_only(uint64_t, uint64_t) {}
 static std::vector<GuestPool> guest_pools;
 static std::map<uint64_t, Pool> imported;
 static std::deque<std::map<uint64_t, Pool>::node_type> retired_pools, evicted_pools;
+static std::vector<Pool*> retired_held;   // (the retired pools still holding an import: retire_pool's list, RX_VK_RETIRED_HELD)
+static bool retired_held_on() { return true; }
 static Pool* last_pool;
 static Pool* pool_cache[4096];
 static std::atomic<uint64_t> pools_gen{1};
@@ -102,7 +104,7 @@ static void retire_pool(std::map<uint64_t, Pool>::iterator);
 /* ACTUAL */
 
 static void reset() {
-    imported.clear(), retired_pools.clear(), evicted_pools.clear(), bg_ready.clear(), bg_queue.clear(), bg_inflight.clear();
+    imported.clear(), retired_pools.clear(), retired_held.clear(), evicted_pools.clear(), bg_ready.clear(), bg_queue.clear(), bg_inflight.clear();
     allocations.clear(), table_sets.clear();
     overlapping_imports = bg_starts = 0;
     span_bytes = 0;

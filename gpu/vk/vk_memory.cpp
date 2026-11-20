@@ -4548,6 +4548,17 @@ void cut_cpu_words(const Pool& p, std::vector<VkBufferCopy>& runs) {
 // (Extracted from the table, not erased: the node, and the Pool in it, stay where they were, so the mirror's lists and
 // the pool cache still point at a live one.)
 std::deque<std::map<uint64_t, Pool>::node_type> retired_pools;
+// (longshot) the retired pools still holding their import, in the order they were retired: what retired_imports_give_back
+// reads at every part of a submission and memory_guest_imported at every free of the game's. retired_pools only grows (a
+// pool given back stays in it); walking its nodes, apart in the heap, took 6.7-19.6 us a submission on the branch once other
+// work had them out of the cache (70-300 retired pools, 20 still imported), this list ~1.1 us. Only retired_imports_give_back
+// takes an import from a retired pool, and drops it from here as it does (tests/test_retired_held.py). RX_VK_RETIRED_HELD=0:
+// both walk retired_pools as before (the give-back past the oldest ones already given back), an A/B in one build
+std::vector<Pool*> retired_held;
+bool retired_held_on() {
+    static const bool on = env_on_or("RX_VK_RETIRED_HELD", 1);
+    return on;
+}
 
 void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     Pool* old = &it->second;
@@ -4565,6 +4576,7 @@ void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     if (old->mstate == Pool::MIRROR_ON) old->inherit_pending = true, old->retired_epoch = mirror_epoch;
     pools_gen++;
     retired_pools.push_back(imported_take(it));
+    if (old->memory && retired_held_on()) retired_held.push_back(old);
     last_pool = nullptr;
     std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
     static int logged;
@@ -5068,8 +5080,13 @@ int memory_guest_imported(uint64_t lo, uint64_t hi) {
         if (it->second.hi > lo) return 1;
         if (import_reach::beyond(live_reach, it->second.lo, lo)) break;   // (none further down reaches lo: import_reach.h)
     }
-    for (const auto& nh : retired_pools)
-        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+    if (retired_held_on()) {
+        for (const Pool* r : retired_held)
+            if (r->memory && r->lo < hi && lo < r->hi) return 1;
+    } else {
+        for (const auto& nh : retired_pools)
+            if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+    }
     // (longshot, 11-13) and the idle pools given back (imports_give_back) whose memory is not freed yet: waiting for the GPU, or
     // for their wait on AMD and Intel. Not counted, the game's freed pages under them were decommitted while the driver still
     // had them imported, which faulted the device (hos_mem.c FreeMemoryPages)
@@ -5545,13 +5562,9 @@ void retired_imports_give_back() {   // (pools_mu held)
     const int64_t now = mode == Mode::GRACE ? import_now_ms() : 0;
     uint64_t retired_bytes = 0;
     size_t retired_alive = 0;
-    // (this runs at every part of a submission. The oldest retired pools, their imports gone, are passed once: the list only
-    // grows and a retired pool is never imported again)
-    static size_t gone = 0;
-    while (gone < retired_pools.size() && !retired_pools[gone].mapped().memory) gone++;
-    for (size_t i = gone; i < retired_pools.size(); i++) {   // (in the order they were retired: the oldest first)
-        Pool& p = retired_pools[i].mapped();
-        if (!p.memory) continue;
+    // (whether a retired pool still holds its import after this pass: it is given back here once that is due)
+    const auto holds = [&](Pool& p) {
+        if (!p.memory) return false;
         const uint64_t idle = (uint64_t)std::max<int64_t>(0, now - p.retired_ms);
         // (longshot) a pool whose mirror was refused (over 1 GB, or no room in VRAM when it was asked for) has no mirror either:
         // its import goes as a MIRROR_NONE pool's does, as imports_give_back already lets it. Left out here, every such retired
@@ -5566,9 +5579,22 @@ void retired_imports_give_back() {   // (pools_mu held)
             p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0;
             pools_gen++;
             want -= std::min(want, p.hi - p.lo);   // (the short wait ends once the low watermark's worth is queued)
-            continue;
+            return false;
         }
         retired_alive++, retired_bytes += p.hi - p.lo;
+        return true;
+    };
+    if (retired_held_on()) {   // (only the retired pools still holding an import, retired_held: those given back leave it)
+        size_t kept = 0;
+        for (Pool* q : retired_held)   // (in the order they were retired: the oldest first)
+            if (holds(*q)) retired_held[kept++] = q;
+        retired_held.resize(kept);
+    } else {
+        // (this runs at every part of a submission. The oldest retired pools, their imports gone, are passed once: the list
+        // only grows and a retired pool is never imported again)
+        static size_t gone = 0;
+        while (gone < retired_pools.size() && !retired_pools[gone].mapped().memory) gone++;
+        for (size_t i = gone; i < retired_pools.size(); i++) holds(retired_pools[i].mapped());   // (the oldest first)
     }
     // (the budget line's copy, every 64th part: it is read every 600 presents, and the live pools are walked for it only then,
     // not at every part)
