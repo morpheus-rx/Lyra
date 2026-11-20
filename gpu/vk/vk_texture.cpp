@@ -3,7 +3,8 @@
 // use and when page write generations show the storage written, the GPU-owned rule (an image the GPU wrote is the
 // content), every image in GENERAL layout, deferred destruction. The GPU ASTC decode is Eden's
 // (video_core/host_shaders/astc_decoder.comp and renderer_vulkan/vk_compute_pass.cpp ASTCDecoderPass, GPL), the CPU
-// unswizzle suyu's (video_core/textures/decoders.cpp, with the Switch 2 GOB swizzle).
+// unswizzle suyu's (video_core/textures/decoders.cpp, with the Switch 2 GOB swizzle) in x86-64 assembly (asm/texture.S) where
+// texture_tiles.h does not take it.
 //
 // Formats share images by class: an image is made in the format first asked for (sRGB as its UNORM twin), with
 // MUTABLE_FORMAT, so that a texture rendered as RGBA8 and sampled as RGBA8_SRGB, or written as R32UI and read as
@@ -56,7 +57,8 @@
 #include <span>
 
 #include "video_core/textures/astc.h"
-#include "video_core/textures/decoders.h"
+#include "video_core/textures/decoders.h"   // (suyu's unswizzle: RX_VK_UNSWIZZLE_CHECK's reference for asm/texture.S's)
+#include "asm/texture.h"
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "host_shaders/astc_decoder_comp_spv.h"
@@ -1261,6 +1263,9 @@ uint32_t widen_alpha(VkFormat f) {
     }
 }
 void widen_rows(uint8_t* dst, const uint8_t* src, size_t texels, int from, int to, uint32_t alpha) {
+    // (longshot) the alphas asm/texture.S appends (UNORM8's 0xFF, half 1.0, float 1.0): its kernel; any other one here
+    if ((from == 3 && alpha == 0xFF) || (from == 6 && alpha == 0x3C00) || (from == 12 && alpha == 0x3F800000))
+        return lsasm_widen_rows(dst, src, texels, from);
     const int n = to - from;
     for (size_t i = 0; i < texels; i++) {
         std::memcpy(dst + i * to, src + i * from, from);
@@ -2018,8 +2023,10 @@ bool upload_all_zero(Texture& tex, uint64_t total, const Ranges* dirty, bool wid
 void unswizzle_upload(std::span<uint8_t> dest, std::span<const uint8_t> src, uint32_t bpb,
                       uint32_t width, uint32_t height, uint32_t depth, uint32_t tile_h, uint32_t tile_d) {
     if (depth == 1 && !tile_d && texture_tiles::unswizzle(dest, src, uint64_t(width) * bpb, height, tile_h)) return;
-    // level_geo counts GOB columns from width * bpb, including for odd-width RGB textures.
-    Tegra::Texture::UnswizzleTexture(dest, src, bpb, width, height, depth, tile_h, tile_d, 0);
+    // level_geo counts GOB columns from width * bpb, including for odd-width RGB textures: the kernel's rows are
+    // ceil(width * bpb / 64) GOBs, suyu's stride_alignment 0. (longshot) Partial tiles and 3D levels: asm/texture.S
+    const LsasmTexShape shape{bpb, width, height, depth, tile_h, tile_d};
+    lsasm_unswizzle(dest.data(), src.data(), &shape);
 }
 
 /// An image no upload takes, whatever memory there is: its upload fails every time, and it is not tried again
@@ -2188,7 +2195,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                         for (uint32_t t = 1; t < nthreads; t++) pool.emplace_back([&part, t] { helper_thread_start(), part(t); });
                         part(0);
                         for (std::thread& t : pool) t.join();
-                        static const bool check = env_on("RX_VK_UNSWIZZLE_CHECK");   // (against one thread)
+                        static const bool check = env_on("RX_VK_UNSWIZZLE_CHECK");   // (against suyu's, on one thread)
                         if (check && src) {
                             std::vector<uint8_t> ref(block_bytes);
                             Tegra::Texture::UnswizzleTexture(std::span<uint8_t>(ref.data(), block_bytes),
@@ -4116,9 +4123,10 @@ bool flush_finish(Flush& f, bool gpu_ok) {
             // (what is there: the padding between texels kept)
             if (f.only_untouched) std::memcpy(sw.data(), was.data() + (at - t.gpu), (size_t)span);
             else host->gpu_read(at, sw.data(), span);
-            Tegra::Texture::SwizzleTexture(std::span<uint8_t>(sw.data(), sw.size()),
-                                           std::span<const uint8_t>((const uint8_t*)map + p.at, p.n), (u32)t.bpb, p.g.tw,
-                                           p.g.th, p.g.td, p.g.tile_h, p.g.tile_d, 1);
+            // (stride_alignment 0, a row of ceil(tw * bpb / 64) GOBs as level_geo sizes it: the 1 this was, a log2 to suyu, is
+            // the same rows for every bpb flushable() lets through, 1 to 16 bytes, no 3-, 6- or 12-byte one)
+            const LsasmTexShape shape{(uint32_t)t.bpb, p.g.tw, p.g.th, p.g.td, p.g.tile_h, p.g.tile_d};
+            lsasm_swizzle(sw.data(), (const uint8_t*)map + p.at, &shape);
             if (!write_back(at, sw.data(), span)) ok = false;   // (marks the pages written: textures over them upload)
         }
         publish();

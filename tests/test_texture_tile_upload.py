@@ -1,4 +1,5 @@
-"""Compare the CPU texture upload path to the reference decoder. Run with --cxx clang++ or g++."""
+"""Compare the CPU texture upload path to the reference decoder: complete tiles through texture_tiles.h, the rest through
+gpu/vk/asm/texture.S's lsasm_unswizzle (assembled here). Run with --cxx clang++ or g++."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -13,23 +14,21 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 HARNESS = r"""
 #include "texture_tiles.h"
+#include "asm/texture.h"
 #include "video_core/textures/decoders.h"
 #include <cassert>
 #include <random>
 #include <vector>
 namespace texture_tiles = mkwvk::texture_tiles;
 using texture_tiles::unswizzle;
-namespace Tegra::Texture {
 unsigned fallback_calls;
-template<class... Args>
-void counted_unswizzle(Args... args) {
+void counted_unswizzle(uint8_t* dst, const uint8_t* src, const LsasmTexShape* shape) {
     ++fallback_calls;
-    UnswizzleTexture(args...);
+    lsasm_unswizzle(dst, src, shape);
 }
-}
-#define UnswizzleTexture counted_unswizzle
+#define lsasm_unswizzle counted_unswizzle
 @UPLOAD@
-#undef UnswizzleTexture
+#undef lsasm_unswizzle
 int main() {
     std::mt19937 random(817);
     for (unsigned bpb : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u})
@@ -51,11 +50,11 @@ int main() {
                         auto output = std::span(result).subspan(7, pitch*height*depth);
                         Tegra::Texture::UnswizzleTexture(std::span(ref).subspan(7,output.size()), src,
                                                         bpb,width,height,depth,tile,tile_d,0);
-                        const unsigned before = Tegra::Texture::fallback_calls;
+                        const unsigned before = fallback_calls;
                         unswizzle_upload(output,src,bpb,width,height,depth,tile,tile_d);
                         assert(ref == result);
                         const bool complete = pitch % 64 == 0 && height % 8 == 0;
-                        assert(Tegra::Texture::fallback_calls == before + (depth != 1 || !complete));
+                        assert(fallback_calls == before + (depth != 1 || !complete));
                         if (depth != 1) continue;
                         assert(unswizzle(output,src,pitch,height,tile) == complete);
                         if (complete) {
@@ -85,8 +84,10 @@ def main():
         # C++23 is needed for the vendor reference. Older Clang releases use its draft spelling.
         flags = [args.cxx, '-std=c++2b', '-O2', '-I', gpu/'vk', '-isystem', suyu]
         decoder = Path(folder)/'reference.o'
+        kernel = Path(folder)/'texture.o'
+        subprocess.run([args.cxx, '-c', gpu/'vk/asm/texture.S', '-o', kernel], check=True)
         subprocess.run([*flags, '-c', suyu/'video_core/textures/decoders.cpp', '-o', decoder], check=True)
-        subprocess.run([*flags, '-Wall', '-Wextra', '-Werror', cpp, decoder, '-o', exe], check=True)
+        subprocess.run([*flags, '-Wall', '-Wextra', '-Werror', cpp, decoder, kernel, '-o', exe], check=True)
         subprocess.run([exe],check=True)
 
 if __name__ == '__main__':

@@ -4,7 +4,8 @@ Vulkan devices rarely sample three-component formats, so upload_inner (gpu/vk/vk
 with widen_rows. The alpha it added was chosen by component size alone: 0xFF, half 1.0 or 1.0f. That read as -0.008 for
 R8G8B8_SNORM, 0.23 for R16G16B16_UNORM, 0.47 for R16G16B16_SNORM, and 255, 15360 or 0x3F800000 for the
 integer formats. widen_alpha gives each format its own one. This compiles widen_alpha and widen_rows out of the source and
-checks the alpha bytes for every format widened() widens.
+checks the alpha bytes for every format widened() widens (the three alphas gpu/vk/asm/texture.S's lsasm_widen_rows appends
+through it, assembled here).
 
 python -I -B tests/test_widen_alpha.py --cxx clang++ --headers <Vulkan-Headers include>
 """
@@ -30,6 +31,7 @@ def block(text, marker):
 
 FIXTURE = r"""
 #include <vulkan/vulkan.h>
+#include "asm/texture.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -88,8 +90,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="widen-alpha-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(FIXTURE.replace("/* ACTUAL */", actual), encoding="utf-8")
-        subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I" + str(a.headers), str(cpp), "-o",
-                        str(exe)], check=True)
+        kernel = Path(temp) / "texture.o"
+        vk = a.source / "gpu/vk"
+        subprocess.run([a.cxx, "-c", str(vk / "asm/texture.S"), "-o", str(kernel)], check=True)
+        subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I" + str(a.headers),
+                        "-I" + str(vk), str(cpp), str(kernel), "-o", str(exe)], check=True)
         if subprocess.run([str(exe)], timeout=15).returncode:
             raise SystemExit("an RGB format widened to RGBA has the wrong alpha")
     print("RGB formats widened to RGBA get their own alpha one: ok")
