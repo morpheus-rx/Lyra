@@ -615,7 +615,7 @@ def check_source():
           "policy_rule::squeeze_damped(allowed) ? (left / 4) : left;",
           "texture_rule::integrated_bytes(a, device_vram_bytes(), astc_on_cpu())",
           "own = policy_rule::integrated_texture_budget(driver_budget, system_ram, astc_on_cpu());")),
-        ("vk_replay.cpp", "bool batch_on() {", ("const bool v = dev.policy.batch_submits;",)),
+        ("vk_replay.cpp", "bool batch_wanted() {", ("const bool v = dev.policy.batch_submits;",)),
         ("vk_replay.cpp", "static bool acquire_ahead_on() {",
          ("const bool v = dev.policy.acquire_ahead;", "if (dev.policy.set(Sw::acquire_ahead))")),
         ("vk_replay.cpp", "static bool acquire_ahead_counted() {",

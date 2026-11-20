@@ -39,7 +39,7 @@ void destroy_image(VkImage image, VmaAllocation) {
 }
 }
 // Keep submission code real; the queue executes captured command buffers only on advance().
-struct Recording { int slot = 0; VkCommandBuffer cmd{}, upload{}; VkFence fence{}; uint64_t value = 0, batch = 0, part = 0; bool submitted = false; };
+struct Recording { int slot = 0; VkCommandBuffer cmd{}, upload{}; VkFence fence{}; uint64_t value = 0, batch = 0, part = 0, seq = 0; bool submitted = false; };
 Recording* rec_cur = nullptr;
 uint64_t done_max = 20, oldest = UINT64_MAX, rec_seq = 0, batch_next = 0, batch_flushed = 0;
 VkSemaphore rec_timeline = reinterpret_cast<VkSemaphore>(uintptr_t(2));
@@ -62,6 +62,11 @@ enum { FR_OTHER, FR_CAP }; int flush_reason = FR_OTHER;
 bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
+// (RX_VK_SUBMIT_BATCH, gpu/vk/vk_replay.cpp: on, as it ships: a recording's slot is free again by its number on the recordings'
+// timeline, so its submit carries no fence; the submit thread is a thread of the replay's, not this check's)
+bool submit_batch_on() { return true; }
+bool submit_thread_on() { return false; }
+void submit_thread_kick() {}
 bool texture_uploads_recorded() { return false; }
 // Stream flushing is a modeled boundary; keep the real submission's slot/order contract.
 int flushed_slot = -1;

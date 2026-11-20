@@ -74,7 +74,7 @@ std::array<std::array<BankCache,2>,2>& bank_cache() { static std::array<std::arr
 void make_dummies() {}
 /* FLUSH */
 /* BEGIN */
-struct Recording { int slot;VkCommandBuffer cmd,upload,init; VkFence fence;uint64_t value=1,batch=0,part=0;bool submitted=false; };
+struct Recording { int slot;VkCommandBuffer cmd,upload,init; VkFence fence;uint64_t value=1,batch=0,part=0;bool submitted=false;uint64_t seq=0; };
 struct Expected { BufferRef ref;std::vector<uint8_t> bytes; };
 std::map<VkCommandBuffer,std::vector<Expected>> expected;
 std::vector<int> submitted_slots;
@@ -99,6 +99,11 @@ const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; 
 uint64_t batch_next=0;std::chrono::steady_clock::time_point pend_since;
 bool batch=false;bool batch_on() { return batch; }
 int flush_reason=0;constexpr int FR_CAP=1,FR_OTHER=0;bool batch_gpu_idle() { return false; }
+// (RX_VK_SUBMIT_BATCH, gpu/vk/vk_replay.cpp: on, as it ships. A slot is free again by its recording's number where there is a
+// recordings' timeline (none here: by its fence, as before); the submit thread is a thread of the replay's, not this check's)
+bool submit_batch_on() { return true; }
+bool submit_thread_on() { return false; }
+void submit_thread_kick() {}
 void device_lost() { require(false,"unexpected device loss"); }
 void note_timeline_sent(uint64_t) {}
 bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (vk_memory.cpp: no sparse mirror binds here)

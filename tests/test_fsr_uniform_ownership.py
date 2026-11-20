@@ -29,6 +29,10 @@ def main():
     actual = "\n".join(block(draw, m) for m in ["bool stream_insert(", "bool stream_next(", "bool stream_reserve(", "uint64_t stream_alloc(", "UniformUpload uniform_upload("])
     fixture = fixture.replace("/* STREAM */", actual).replace("/* BEGIN */", block(draw, "void draw_begin_recording("))
     fixture = fixture.replace("/* RECORDING_WAIT */", block(replay, "void recording_wait(")).replace("/* RECORDING_BEGIN */", block(replay, "Recording& begin_recording("))
+    # (RX_VK_SUBMIT_BATCH: a slot free again by its recording's number on the recordings' timeline, not by a fence: the real
+    # test of the number and the real wait, ahead of recording_wait, which asks them first)
+    assert "if (slot_free_by_seq(r)) return;" in block(replay, "void recording_wait("), "recording_wait no longer asks slot_free_by_seq first"
+    fixture = fixture.replace("/* SLOT_SEQ */", block(replay, "bool rec_done(") + "\n" + block(replay, "bool slot_free_by_seq("))
     with tempfile.TemporaryDirectory(prefix="fsr-uniforms-") as tmp:
         for name in ["vk_fsr3.cpp", "vk_fsr3fi.cpp"]:
             source = (ROOT / "gpu/vk" / name).read_text(encoding="utf-8")
@@ -81,7 +85,8 @@ def main():
             cpp.write_text(code, encoding="utf-8")
             subprocess.run([args.cxx, "-std=c++20", "-include", ENV_ON_H, "-include", str(ROOT / "gpu" / "vk" / "flat_map.h"), "-O1", "-pthread", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-I" + args.headers, str(cpp), "-o", str(exe)], check=True)
             for cache in ["coherent", "noncoherent"]:
-                for case in ["queued", "growth", "reuse", "workers", "failure", "empty", "no-recording", "initial-missing", "admission-failure", "fence-reuse", "batch-reuse"]:
+                for case in ["queued", "growth", "reuse", "workers", "failure", "empty", "no-recording", "initial-missing", "admission-failure", "fence-reuse", "batch-reuse",
+                             "seq-reuse", "seq-held-reuse", "seq-done"]:
                     subprocess.run([str(exe), case, cache], check=True, timeout=20)
                     print(name, cache, case, "passed", flush=True)
 
