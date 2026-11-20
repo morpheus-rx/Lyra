@@ -62,13 +62,17 @@ class Plan(unittest.TestCase):
 
     def test_wired_from_source(self):
         found = ab.wired_switches()
-        self.assertTrue({"HOS_COLLECT_WIDE", "HOS_OS_YIELD", "HOS_OOT_BARRIER_WAIT"} <= found, found)
+        # (the host's readers, and a renderer's through MkwVkHost.ab_value: gpu/vk/vk_draw.cpp's RX_VK_MESH_CONV)
+        self.assertTrue({"HOS_COLLECT_WIDE", "HOS_OS_YIELD", "HOS_OOT_BARRIER_WAIT", "RX_VK_MESH_CONV"} <= found, found)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, "host"))
+        os.makedirs(os.path.join(d, "gpu"))
         with open(os.path.join(d, "host", "x.c"), "w") as f:
             f.write('int a = hos_ab_value("HOS_ONE", v); int b = getenv("HOS_TWO");')
-        self.assertEqual(ab.wired_switches(d), {"HOS_ONE"})
+        with open(os.path.join(d, "gpu", "y.cpp"), "w") as f:   # (hos_ab_value_at is the host's own, not a reader)
+            f.write('int c = host->ab_value("RX_THREE", v); int e = hos_ab_value_at("RX_FOUR", v, 1);')
+        self.assertEqual(ab.wired_switches(d), {"HOS_ONE", "RX_THREE"})
 
     def test_order_interleaved(self):
         self.assertEqual(ab.order(3, "separate"), [("A", 1), ("B", 1), ("A", 2), ("B", 2), ("A", 3), ("B", 3)])
