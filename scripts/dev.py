@@ -7,6 +7,7 @@ This checkout on the PC's shared bases, every step through the queue (scripts/de
     dev.py rt [--empty]                     build-linux/rt-<checkout>/ to play: the base with the pack (--empty: without)
     dev.py game [--quick | --timing] [--fsr]   a whole game folder, build-linux/game/
     dev.py vk                               the renderer alone, its exports checked
+    dev.py d3d12 [--copy-to DIR]            (Windows) the Direct3D 12 back end alone (docs/d3d12.md), its export checked
     dev.py env                              the build environment, as shell lines
     dev.py bases                            the shared bases and their packs
 Measure in the game, through the queue (scripts/devtools/ab.py):

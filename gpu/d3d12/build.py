@@ -1,9 +1,9 @@
 """Builds longshot_d3d12.dll, the Direct3D 12 back end (docs/d3d12.md), with llvm-mingw: Windows only. Python's standard library
-only. scripts/dev_build.py d3d12 runs it through the PC's job queue and checks the DLL's export.
+only. scripts/dev.py d3d12 runs it through the PC's job queue and checks the DLL's export.
 
     python -I gpu/d3d12/build.py --out DIR [--mingw DIR] [--cpm DIR] [--jobs N]
 
---mingw: the llvm-mingw folder (default LONGSHOT_MINGW, which scripts/dev_build.py's environment sets). --cpm: the CPM
+--mingw: the llvm-mingw folder (default LONGSHOT_MINGW, which scripts/dev.py's environment sets). --cpm: the CPM
 packages, for the SPIR-V headers (default RX_CPM, set there too).
 
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
@@ -179,13 +179,13 @@ def main():
     p.add_argument("--jobs", type=int, default=0)
     a = p.parse_args()
     if not a.mingw:
-        sys.exit("build.py: no llvm-mingw: --mingw <folder>, or LONGSHOT_MINGW (python -I scripts/dev_build.py env)")
+        sys.exit("build.py: no llvm-mingw: --mingw <folder>, or LONGSHOT_MINGW (python -I scripts/dev.py env)")
     cxx = os.path.join(a.mingw, "bin", "clang++.exe" if os.name == "nt" else "clang++")
     if not os.path.isfile(cxx):
         sys.exit("build.py: %s not found" % cxx)
     spirv_headers = cpm_package(a.cpm, "spirv-headers") if a.cpm else None
     if not spirv_headers:
-        sys.exit("build.py: no SPIR-V headers: --cpm <folder> with spirv-headers in it, or RX_CPM (python -I scripts/dev_build.py env)")
+        sys.exit("build.py: no SPIR-V headers: --cpm <folder> with spirv-headers in it, or RX_CPM (python -I scripts/dev.py env)")
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
     sc_dir = os.path.join(obj_dir, "sc")

@@ -1,4 +1,4 @@
-"""dev.py's build commands (scripts/devtools/build.py: base, pack, rt, game, vk, env, bases) on both systems, with no build, no network and no game: where its shared and
+"""dev.py's build commands (scripts/devtools/build.py: base, pack, rt, game, vk, d3d12, env, bases) on both systems, with no build, no network and no game: where its shared and
 per-checkout folders go (the development folder, common.dev_home: $XDG_DATA_HOME/longshot-dev, %LOCALAPPDATA%\\longshot-dev,
 read from the old places while they are there and the new ones are not; build-linux/ and build-windows/, which git
 ignores), the build tools of tools.lock's lines for the system (the variables the builders set), the game dev.py
@@ -323,6 +323,12 @@ class Linux(OnSystem):
         self.assertFalse(os.path.exists(old_base) or os.path.exists(os.path.join(home, "builder")))
         self.assertTrue(os.path.isdir(new_base) and os.path.isdir(os.path.join(home, "tools-store")))
 
+    def test_d3d12_windows_only(self):
+        """The Direct3D 12 back end is Windows only: `dev.py d3d12` stops before it builds anything"""
+        with mock.patch.object(db, "queued") as queued, self.assertRaises(SystemExit):
+            db.cmd_d3d12(mock.Mock(copy_to=None))
+        queued.assert_not_called()
+
 
 class Windows(OnSystem):
     windows = True
@@ -394,6 +400,40 @@ class Windows(OnSystem):
         for name in db.RENDERER_EXPORTS:
             self.assertIn('GetProcAddress(m, "%s")' % name, host)
 
+    def test_d3d12_builds_and_copies(self):
+        """`dev.py d3d12` builds longshot_d3d12.dll in build-windows/d3d12-work through the queue, as a light job with
+        the compilers at once `dev.py vk` takes, checks its export, and with --copy-to puts it in the game folder's bin/
+        (the folder itself when it has none)"""
+        ran = []
+        work = os.path.join(self.tmp, "d3d12-work")
+
+        def queued(name, mode, cmd, env, cwd=None):
+            ran.append((mode, cmd))
+            os.makedirs(work, exist_ok=True)
+            with open(os.path.join(work, "longshot_d3d12.dll"), "w") as f:
+                f.write("built")
+
+        game = os.path.join(self.tmp, "game")
+        os.makedirs(os.path.join(game, "bin"))
+        flat = os.path.join(self.tmp, "flat")
+        os.makedirs(flat)
+        for copy_to, dst in ((None, None), (game, os.path.join(game, "bin")), (flat, flat)):
+            with mock.patch.object(db, "own_dir", return_value=self.tmp), mock.patch.object(db, "not_on_ram"), \
+                    mock.patch.object(db, "queued", queued), mock.patch.object(db, "check_dll_exports") as exports, \
+                    mock.patch.object(db, "environment", return_value=("/the/python", {})), \
+                    mock.patch.object(db.os, "cpu_count", return_value=16), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(db.cmd_d3d12(mock.Mock(copy_to=copy_to)), 0)
+            mode, cmd = ran[-1]
+            self.assertEqual(mode, "light")
+            self.assertEqual(cmd, ["/the/python", "-I", "gpu/d3d12/build.py", "--out", work, "--jobs", "4"])
+            exports.assert_called_once_with(os.path.join(work, "longshot_d3d12.dll"), {})
+            if dst:
+                with open(os.path.join(dst, "longshot_d3d12.dll")) as f:
+                    self.assertEqual(f.read(), "built")
+                self.assertFalse(os.path.exists(os.path.join(dst, "longshot_d3d12.dll.new")))
+        self.assertFalse(os.path.exists(os.path.join(game, "longshot_d3d12.dll")))
+
 
 class Both(unittest.TestCase):
     def test_packs_of_a_checkout(self):
@@ -410,8 +450,10 @@ class Both(unittest.TestCase):
         p = dev.parser()
         for argv, func in ((["base"], db.cmd_base), (["base", "main"], db.cmd_base), (["pack"], db.cmd_pack),
                            (["rt", "--empty"], db.cmd_rt), (["game", "--quick", "--fsr"], db.cmd_game),
-                           (["vk"], db.cmd_vk), (["env"], db.cmd_env), (["bases"], db.cmd_bases)):
+                           (["vk"], db.cmd_vk), (["d3d12"], db.cmd_d3d12), (["env"], db.cmd_env),
+                           (["bases"], db.cmd_bases)):
             self.assertIs(p.parse_args(argv).func, func, argv)
+        self.assertEqual(p.parse_args(["d3d12", "--copy-to", "g"]).copy_to, "g")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             p.parse_args(["game", "--quick", "--timing"])   # (a -O1 build is never measured)
         a = p.parse_args(["packs", "base", "b", "--game", "g.nup", "--tree", "t", "--seed", "s", "--upscaler", "fsr4"])

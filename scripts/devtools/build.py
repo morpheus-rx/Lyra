@@ -13,6 +13,9 @@ docs/dev/developing.md, *Test a change against a base*.
                                 a whole game folder, build-linux/game/ (--quick: -O1 hot units, never measured;
                                 --timing: a measured build)
     dev.py vk                   the renderer alone, its exports checked
+    dev.py d3d12 [--copy-to DIR]
+                                (Windows) the Direct3D 12 back end alone, longshot_d3d12.dll (docs/d3d12.md), its export
+                                checked; --copy-to: into that game folder
     dev.py env                  the build environment as shell lines, for builds of your own
     dev.py bases                the shared bases, their packs and when each was last used
 
@@ -413,6 +416,31 @@ def cmd_vk(a):
     return 0
 
 
+def cmd_d3d12(a):
+    """(Windows) the Direct3D 12 back end alone (gpu/d3d12/build.py): longshot_d3d12.dll, which host/rx_backend.c
+    starts in place of the Vulkan back end with RX_D3D12=1 (docs/d3d12.md), compiled with as many compilers at once as
+    `dev.py vk`. --copy-to: into that game folder's bin/ (the folder itself when it has none)"""
+    if not common.WINDOWS:
+        die("the Direct3D 12 back end is Windows only")
+    work = os.path.join(own_dir(), "d3d12-work")
+    not_on_ram(work, "the work folder")
+    py, env = environment()
+    dll = os.path.join(work, "longshot_d3d12.dll")
+    jobs = packs.renderer_build_cmd(dict(env, LONGSHOT_JOB_MODE="light"), os.cpu_count() or 1, py)[-2:]   # (--jobs N)
+    queued("d3d12-" + pack_name(), "light", [py, "-I", "gpu/d3d12/build.py", "--out", work] + jobs, env)
+    if not os.path.isfile(dll):
+        die("no %s after the build" % dll)
+    check_dll_exports(dll, env)
+    say("renderer: %s (export checked)" % dll)
+    if a.copy_to:
+        bin_dir = os.path.join(a.copy_to, "bin")
+        dst = os.path.join(bin_dir if os.path.isdir(bin_dir) else a.copy_to, "longshot_d3d12.dll")
+        shutil.copyfile(dll, dst + ".new")
+        os.replace(dst + ".new", dst)
+        say("copied to %s: its game must come from the same main (MKWVK_API_VERSION), and RX_D3D12=1 starts it" % dst)
+    return 0
+
+
 def dll_exports(text):
     """The names in llvm-objdump -p's export table (its lines "  <ordinal> 0x<RVA> <name>" after "Export Table:")"""
     names, inside = set(), False
@@ -516,7 +544,7 @@ def cmd_bases(a):
 
 
 def add_commands(sub):
-    """dev.py's build commands: base, pack, rt, game, vk, env, bases"""
+    """dev.py's build commands: base, pack, rt, game, vk, d3d12, env, bases"""
     def add(name, func, text):
         p = sub.add_parser(name, help=text, description=text)
         p.set_defaults(func=func)
@@ -532,6 +560,8 @@ def add_commands(sub):
     speed.add_argument("--timing", action="store_true", help="a measured build (the queue's timing-cpu mode)")
     s.add_argument("--fsr", action="store_true", help="with AMD FSR 4 (\"fsr\": true in dev_build.json: always)")
     add("vk", cmd_vk, "the renderer alone, its exports checked")
+    add("d3d12", cmd_d3d12, "(Windows) the Direct3D 12 back end alone, its export checked").add_argument(
+        "--copy-to", metavar="DIR", help="into this game folder's bin/ (the folder itself when it has none)")
     add("env", cmd_env, "the build environment, as shell lines")
     s = add("bases", cmd_bases, "the shared bases, their packs and when each was last used")
     s.add_argument("--prune", action="store_true", help="list what nothing reads any more (an older dev.py's bases, builder/, "
