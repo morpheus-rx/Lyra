@@ -26,6 +26,13 @@ def main():
     p.add_argument("--source", type=Path, default=ROOT)
     a = p.parse_args()
     source = (a.source / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
+    # Inline frame generation can wait for the display thread to free an output set.
+    # That thread presents under present_image_mu. The replay must never wait for
+    # that mutex or hold it on entry to framegen_record.
+    present = block(source, "void do_present(const nvn_tex*")
+    assert "ui_lock.lock()" not in present, "capture blocks the display thread that frees generated frames"
+    if "ui_lock.try_lock()" in present:
+        assert present.index("framegen_record(") < present.index("ui_lock.try_lock()")
     template = (ROOT / "tests/capture_resources_test.cpp").read_text(encoding="utf-8")
     actual = block(source, "bool shot_dimensions_ready()") + "\n" + block(source, "bool offscreen_init()")
     actual += "\n" + block(source, "bool made_shot_init()")
