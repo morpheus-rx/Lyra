@@ -1925,8 +1925,9 @@ NV(nvnCommandBufferReportCounter) {
     nvn_p_counter *r = REC(CB(P(0)), NOP_REPORT_COUNTER, nvn_p_counter);
     r->type = U32(1);
     {   /* (which counters the game reads: the first report of each type, with its caller) */
-        static volatile LONG seen[64];
-        if (U32(1) < 64 && !InterlockedExchange(&seen[U32(1)], 1))
+        static volatile LONG seen[64];   /* (looked at before the exchange: a locked exchange on every report, on a line all
+                                            recording threads share, was a third of the call) */
+        if (U32(1) < 64 && !__atomic_load_n(&seen[U32(1)], __ATOMIC_RELAXED) && !InterlockedExchange(&seen[U32(1)], 1))
             hos_log("nvn: the game reports counter type %u (lr %#llx)", U32(1), (unsigned long long)c->x[30]);
     }
     r->addr = U64(2);
