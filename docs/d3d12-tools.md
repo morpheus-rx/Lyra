@@ -9,9 +9,9 @@ shows yet, and whether it would matter.
   on. None ships with the game.
 - **What they make stays on the PC.** Captures, dumps, logs and screenshots are made from the game:
   [CONTRIBUTING.md](../CONTRIBUTING.md)'s rule. Logs carry guest addresses and program keys: mask them in a line you quote.
-- **Game runs go through the job queue** ([Sharing a PC](development.md#sharing-a-pc-the-job-queue)), `--mode timing` for
-  numbers. The switches are the game's environment variables (`scripts/longshot_ctl.py launch --env NAME=VALUE`); each
-  has its row in `gpu/vk/switches.def`.
+- **Game runs go through the job queue** ([Share a PC](dev/developing.md#share-a-pc-the-job-queue)), `--mode timing`
+  for numbers. The switches are the game's environment variables
+  (`scripts/longshot_ctl.py launch --env NAME=VALUE`); each has its row in `gpu/vk/switches.def`.
 - **Checked on 2026-11-18** at the save of the walk route (Kokiri Forest to Zora's River), unless a line says otherwise.
 
 ## 1. Which tool answers what
@@ -57,11 +57,12 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   and the GPU run in turn. Then the samplers made since the start, the tables they were made in and how many of them
   were distinct (`samplers made`), and their border colours. The host cuts a log line at 1 KB: the line goes on in
   pieces, each `d3d12:   ...`.
-- **Every present:** the host's `HOS_PRESENT_TRACE=<csv>` (any back end, [cpu-profile.md](cpu-profile.md)) writes a line
-  a present of the game's: its frame, the interval since the one before (`interval_ns`, the frame's time) and when the
-  renderer began and ended it, on the host's clock. The fps every 5 s hides a slow frame; this does not. On the route,
-  from 120 to 175 s: 2064 frames, median 27.6 ms, 99th percentile 43.0 ms, 3 over 50 ms.
-- **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([cpu-profile.md](cpu-profile.md#regenerating-it)),
+- **Every present:** the host's `HOS_PRESENT_TRACE=<csv>` (any back end,
+  [profiling.md](dev/reference/profiling.md#switches)) writes a line a present of the game's: its frame, the interval
+  since the one before (`interval_ns`, the frame's time) and when the renderer began and ended it, on the host's clock.
+  The fps every 5 s hides a slow frame; this does not. On the route, from 120 to 175 s: 2064 frames, median 27.6 ms,
+  99th percentile 43.0 ms, 3 over 50 ms.
+- **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([profiling.md](dev/reference/profiling.md#switches)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
   submitting threads (the game's main thread at the save). A locked instruction draws more samples than its time: the lock

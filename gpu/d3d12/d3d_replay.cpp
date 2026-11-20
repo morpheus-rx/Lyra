@@ -144,7 +144,7 @@ void copy_memory(uint64_t dst, uint64_t src, uint64_t size) {
 
 // A counter report: 16 bytes {counter, timestamp} in stream order, as the Vulkan back end writes them (vk_replay.cpp
 // NOP_REPORT_COUNTER): SetRenderEnableConditional reads these words at replay time, and the game gates clears with them.
-// doc: docs/design.md#4-the-lessons-from-mkw-as-rules-here (rule 4: GPU timestamps drive dynamic resolution)
+// doc: docs/dev/reference/architecture.md#rules-from-mkw (rule 4: GPU timestamps drive dynamic resolution)
 // (the GPU's time as the game measures it: from the frame's present on, at a tenth of the real clock, as the Vulkan back end's
 // default; in counter ticks, 19.2 MHz. Every samples-passed count is 4096: everything visible)
 void report(const nvn_p_counter& c) {

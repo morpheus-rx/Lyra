@@ -19,7 +19,7 @@ in the repository, a pull request, a comment or the chat. The tables name progra
 
 ## Run
 
-Builds and runs go through the job queue ([Sharing a PC](../../../docs/development.md#sharing-a-pc-the-job-queue)).
+Builds and runs go through the job queue ([Share a PC](../../../docs/dev/developing.md#share-a-pc-the-job-queue)).
 
 1. Sample the cache: `python -I progcache.py census <longshot_programs.bin> census.json`, then
    `python -I progcache.py extract <longshot_programs.bin> census.json spv`.
