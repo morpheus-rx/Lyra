@@ -255,6 +255,28 @@ template <class Set> void rendered_forget(const Set& gone) {   // (before the te
 }
 uint64_t frame_no = 1;
 uint64_t total_bytes = 0;
+/// The cache's key of a texture description at a storage address, with its storage layout and its format class (texture_get's)
+Key key_for(uint64_t gpu, const nvn_texdesc& d, uint32_t layout, uint32_t cls) {
+    Key k{};
+    k.gpu = gpu;
+    k.target = (uint32_t)d.target;
+    // (a cube map and a 2D array of 6 layers over the same storage are one image; MS targets stay apart)
+    if (k.target == NVN_TEXTURE_TARGET_CUBEMAP) k.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    if (k.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) k.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    if (k.target == NVN_TEXTURE_TARGET_RECTANGLE) k.target = NVN_TEXTURE_TARGET_2D;
+    k.width = d.width, k.height = d.height;
+    k.depth = d.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : d.depth;
+    if (k.target == NVN_TEXTURE_TARGET_2D) k.depth = 1;
+    k.levels = std::max(1u, d.levels);
+    k.samples = std::max(1, d.samples);
+    k.layout = layout, k.cls = cls;
+    return k;
+}
+/// (longshot, RX_VK_RETIRE_LAZY) A texture's own key again, from the description it was made with and what create kept of its
+/// key (retire_chosen)
+Key key_of(const Texture& t) {
+    return key_for(t.gpu, t.d, t.key_layout, t.key_cls);
+}
 
 // (RX_VK_LOG_REMADE=1) Textures evicted and made again within 600 frames, and those of them that were then sampled
 // empty (storage the GPU rendered, not uploaded): what the eviction's minimum age below is measured by
@@ -293,6 +315,14 @@ struct Dead {
     uint64_t bytes = 0;
 };
 std::deque<Dead> dead;
+
+// (longshot) RX_VK_RETIRE_LAZY: on unless it is set to 0 (texture_frame says it once). The dead render targets found as they
+// die (retire_lazy, before texture_frame's pass) and a texture's end invalidating what was resolved only when it has to
+// (destroy_later); =0: as before
+bool retire_lazy_on() {
+    static const bool v = env_on_or("RX_VK_RETIRE_LAZY", 1);
+    return v;
+}
 
 // ---- (longshot) Render target images, reused. OoT makes a frame's transient targets in a scratch heap whose offsets shift with
 // what came before them in the frame (the dead targets, texture_frame): each shifted one was a texture of its own with a new image,
@@ -2529,13 +2559,24 @@ bool texture_dirty(Texture& tex, uint64_t gen, Ranges& out) {
 }
 
 uint64_t destroy_gen = 1;   // (bumped when textures go: what was resolved to them goes stale)
+uint64_t st_gone;           // (longshot: the textures gone and the cache's other invalidations, as destroy_gen counted them
+                            // before RX_VK_RETIRE_LAZY: the frame trace's textures_gone)
 
 /// (`completed`: the newest submission the GPU has finished. A render target's image it is done with goes to the pool now, not
 /// at the next present: the next frame is recorded between the two, and its target of the same shape made a new image while
 /// this one waited, to be destroyed unused 120 presents later (first seen in Hookshot-old's 7bba12ad). One the GPU may still
 /// read, a timed-out write-back's source, waits in the dead list as before)
 void destroy_later(Texture& tex, uint64_t completed) {
-    destroy_gen++;
+    // (longshot, RX_VK_RETIRE_LAZY; =0: every texture's end invalidates, as before) What a draw resolved to a texture (a handle's
+    // view, the targets, a descriptor set's reuse, the upscalers' depth) is kept with the generation it was resolved in and is
+    // good while that is still the generation: each texture's end raised it, so every resolved handle of every thread was looked
+    // up again after a retirement, for the few dead render targets of a present, several times a second. A texture is handed out
+    // by texture_get (and texture_for_present), which notes the generation then (resolved_gen); a pointer or a view of it kept
+    // anywhere was taken in that generation or an earlier one. So when the generation has been raised since, nothing that is
+    // still good names it, and its end needs no new one. Only the end of a texture handed out in the current generation raises
+    // it; the others of the same pass are then older already. Not yet measured
+    st_gone++;
+    if (!retire_lazy_on() || tex.resolved_gen == destroy_gen) destroy_gen++;
     Dead d{tex.last_value, tex.image, tex.allocation, {}, {}};
     if (tex.pool_key && tex.allocation && tex.sparse_chunks.empty() && pool_cap()) {   // (a render target's: to the pool, its views too)
         d.pool_key = tex.pool_key, d.view_map = std::move(tex.views), d.bytes = tex.bytes + tex.pad;
@@ -2553,12 +2594,14 @@ void destroy_later(Texture& tex, uint64_t completed) {
 }
 
 void vw_forget(const Texture& t);   // (below: a destroyed texture leaves the list of GPU-written ones)
+void retire_forget(Texture& t);     // (below: and the lazy retirement's notes, RX_VK_RETIRE_LAZY)
 void forget_gpu(Texture* tex) {
     {
         std::lock_guard lk(gpu_wrote_mu);
         gpu_wrote.forget(tex->id, tex->gpu, tex->gpu + tex->guest_size);
     }
     vw_forget(*tex);
+    retire_forget(*tex);
     reuse_drop(*tex);
     auto [a, b] = by_gpu.equal_range(tex->gpu);
     for (auto it = a; it != b; ++it)
@@ -3251,21 +3294,10 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     int bw = 1, bh = 1;
     const int bpb = nvn_block_size(t->d.format, &bw, &bh);
     if (bpb <= 0) return nullptr;
-    Key k{};
-    k.gpu = t->gpu;
-    k.target = (uint32_t)t->d.target;
-    // (a cube map and a 2D array of 6 layers over the same storage are one image; MS targets stay apart)
-    if (k.target == NVN_TEXTURE_TARGET_CUBEMAP) k.target = NVN_TEXTURE_TARGET_2D_ARRAY;
-    if (k.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) k.target = NVN_TEXTURE_TARGET_2D_ARRAY;
-    if (k.target == NVN_TEXTURE_TARGET_RECTANGLE) k.target = NVN_TEXTURE_TARGET_2D;
-    k.width = t->d.width, k.height = t->d.height;
-    k.depth = t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ? 6 : t->d.depth;
-    if (k.target == NVN_TEXTURE_TARGET_2D) k.depth = 1;
-    k.levels = std::max(1u, t->d.levels);
-    k.samples = std::max(1, t->d.samples);
-    k.layout = nvn_tex_is_linear(&t->d) ? 0x80000000u | (t->d.stride ? t->d.stride : host->tex_linear_stride(&t->d))
-                                        : t->L.tileH | t->L.tileD << 4;
-    k.cls = format_class(fi.format, t->d.format, bpb, fi.astc);
+    const Key k = key_for(t->gpu, t->d,
+                          nvn_tex_is_linear(&t->d) ? 0x80000000u | (t->d.stride ? t->d.stride : host->tex_linear_stride(&t->d))
+                                                   : t->L.tileH | t->L.tileD << 4,
+                          format_class(fi.format, t->d.format, bpb, fi.astc));
     Texture* tex;
     auto it = textures.find(k);
     if (it == textures.end()) {
@@ -3296,11 +3328,15 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     } else {
         tex = it->second.get();
     }
+    tex->resolved_gen = destroy_gen;   // (handed out in this generation: what destroy_later asks, RX_VK_RETIRE_LAZY)
     return texture_touch(tex, for_sampling);
 }
 
 uint64_t texture_destroy_generation() {
     return destroy_gen;
+}
+uint64_t texture_gone() {
+    return st_gone;
 }
 
 bool texture_alive(uint64_t gpu, const Texture* t, VkImage image) {
@@ -4134,6 +4170,66 @@ void vw_forget(const Texture& t) {   // (the entry goes; other listed textures a
             end = std::max(end, t.gpu + it->second->guest_size);
         }
 }
+// (longshot, RX_VK_RETIRE_LAZY) The lazy retirement's notes (retire_lazy, before texture_frame): the textures the GPU ever wrote
+// in order of where their storage starts, the longest storage among them (at least: the window an overlap is looked for in;
+// a storage over 32 MB, a shadow map's, is kept apart so that the window stays a few targets long), the ones whose GPU
+// contents began since the last present, and the candidates
+std::mutex retire_mu;   // (texture_written may come from other threads than the replay's)
+constexpr uint64_t kWrittenLong = 32ull << 20;
+std::multimap<uint64_t, Texture*> written_at;   // (storage of kWrittenLong or less)
+std::vector<Texture*> written_long;            // (and the others, sorted by start for ShiftedOver)
+uint64_t written_longest = 0;                  // (of written_at: lowered again every 600 presents, retire_lazy)
+std::vector<Texture*> write_runs;
+std::vector<Texture*> dead_maybe;
+void retire_note_run(Texture* tex) {
+    std::lock_guard lk(retire_mu);
+    if (!tex->wr_listed) {
+        tex->wr_listed = true;
+        const uint64_t n = std::max<uint64_t>(tex->guest_size, 1);
+        if (n > kWrittenLong) {
+            const auto at = std::lower_bound(written_long.begin(), written_long.end(), tex->gpu,
+                                             [](const Texture* t, uint64_t gpu) { return t->gpu < gpu; });
+            written_long.insert(at, tex);
+        } else {
+            written_at.emplace(tex->gpu, tex), written_longest = std::max(written_longest, n);
+        }
+    }
+    write_runs.push_back(tex);
+}
+/// (retire_mu held) f(o) for each texture the GPU wrote whose storage may reach [lo, hi): the ones that start in the window
+/// below hi, merged in start order with the long ones for ShiftedOver. Stops, and is true, when f is
+template <class F>
+bool written_near(uint64_t lo, uint64_t hi, F&& f) {
+    auto it = written_at.lower_bound(lo > written_longest ? lo - written_longest : 0);
+    for (Texture* o : written_long) {
+        if (o->gpu >= hi) break;
+        for (; it != written_at.end() && it->first < o->gpu; ++it)
+            if (f(it->second)) return true;
+        if (f(o)) return true;
+    }
+    for (; it != written_at.end() && it->first < hi; ++it)
+        if (f(it->second)) return true;
+    return false;
+}
+void retire_forget(Texture& t) {   // (a destroyed texture leaves them)
+    if (!t.wr_listed && !t.dead_listed) return;
+    std::lock_guard lk(retire_mu);
+    if (t.wr_listed) {
+        if (std::max<uint64_t>(t.guest_size, 1) > kWrittenLong) {
+            std::erase(written_long, &t);
+        } else {
+            auto [a, b] = written_at.equal_range(t.gpu);
+            for (auto it = a; it != b; ++it)
+                if (it->second == &t) {
+                    written_at.erase(it);
+                    break;
+                }
+        }
+        t.wr_listed = false;
+    }
+    if (t.dead_listed) std::erase(dead_maybe, &t), t.dead_listed = false;
+    std::erase(write_runs, &t);   // (none there: each present's look empties it before anything is destroyed)
+}
 // (a command buffer of its own for the read-backs, submitted and waited for at once)
 VkCommandPool rb_pool = VK_NULL_HANDLE;
 VkCommandBuffer rb_cmd = VK_NULL_HANDLE;
@@ -4686,6 +4782,9 @@ static void note_drawn_storage(Texture* tex) {
 }
 void texture_written(Texture* tex, const char* why) {
     if (!tex) return;
+    // (longshot, RX_VK_RETIRE_LAZY) its GPU contents begin, or it is written again after a frame without a write: what its
+    // storage overlaps may be dead from here on (retire_lazy)
+    if (retire_lazy_on() && (!tex->gpu_written || tex->last_written + 1 < frame_no)) retire_note_run(tex);
     vw_note(*tex);
     tex->only_cleared = false;
     if (tex->sparse && !tex->gpu_written) {
@@ -4963,7 +5062,11 @@ bool texture_resident(Texture* tex, uint32_t first, uint32_t count) {
 void texture_rendered(Texture* tex) {
     if (!tex) return;
     if (tex->sparse && !tex->first_render_frame) texture_resident(tex, 0, tex->layers);   // (rendered into: all of it)
-    if (!tex->first_render_frame) tex->first_render_frame = frame_no, rendered_targets.push_back(tex);
+    if (!tex->first_render_frame) {
+        tex->first_render_frame = frame_no;
+        rendered_targets.push_back(tex);
+        if (retire_lazy_on()) retire_note_run(tex);   // (a render target from here: one that counts as drawing over another)
+    }
     // (its storage's range as the GPU's, once a frame: render targets only. Copies and storage writes registered it
     // too, and a texture made later over such storage (MKW's terrain tiles reuse the slots of a pool) was not uploaded
     // and kept the placeholder it was made with)
@@ -5273,7 +5376,7 @@ void compact_step(uint64_t completed) {
         return;
     }
     full_barrier(cmd, "compaction: after the copies");
-    destroy_gen++;   // (what was resolved to the moved textures' views is stale)
+    st_gone++, destroy_gen++;   // (what was resolved to the moved textures' views is stale)
     compact.in_pass = true, compact.value = rec_value;
 }
 
@@ -5287,6 +5390,7 @@ Texture* texture_for_present(const nvn_tex* t) {
         if (it->second->gpu_written && (it->second->aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
             (!best || it->second->last_frame > best->last_frame))
             best = it->second;
+    if (best) best->resolved_gen = destroy_gen;   // (handed out, as texture_get's: what destroy_later asks, RX_VK_RETIRE_LAZY)
     present_source = best ? best : tex;
     return best ? best : tex;
 }
@@ -5308,6 +5412,210 @@ uint64_t linux_pressure_shortfall(uint64_t* seq) {
     return linux_shortfall_bytes.load(std::memory_order_acquire);
 }
 
+uint64_t st_dead_swept, st_dead_swept_bytes;   // (let go by dead_targets_sweep so far)
+namespace {
+// ---- (longshot) The end of the textures a pass has chosen, shared by texture_frame's pass and the lazy retirement below ----
+struct Evict { Texture* tex; bool flush, shifted, overwritten; };
+uint64_t n_dead, b_dead, dead_logged_at;   // (the dead transient targets let go so far, and the present that was last said at)
+/// The retired line: how many textures went, and why (evict_reason.h). A pass's, or the lazy retirement's last ten presents'
+void retired_line(size_t n, const evict_reason::Tally& tally) {
+    if (!n) return;
+    char why[160];
+    evict_reason::describe(tally, why, sizeof why);
+    logf("vk: %zu textures retired (%zu left, %llu MB): %s", n, textures.size(), (unsigned long long)(total_bytes >> 20), why);
+}
+/// The textures chosen to go: the write-backs among them first, then each one's bookkeeping and its end, as the pass did at
+/// its own end (tally: why each one goes, for the retired line; completed: the newest submission the GPU has finished). How
+/// many went
+size_t retire_chosen(const std::vector<Evict>& evict, evict_reason::Tally& tally, uint64_t completed) {
+    std::unordered_set<Texture*> gone;
+    std::unordered_set<const Texture*> flushed_ok;   // (the write-backs that worked)
+    // (and those that wait: a read-back still on the GPU, its wait timed out. They stay, their texels in their images, for a
+    // later pass once rb_fence signals; evicted now, they went with no copy and were made again empty)
+    std::unordered_set<const Texture*> flush_later;
+    {   // (the write-backs: batches of up to 64 textures or ~512 MB of staging memory, each one submission and one wait)
+        std::vector<Flush> batch;
+        uint64_t batch_bytes = 0;
+        const auto run = [&] {
+            if (batch.empty()) return;
+            flush_textures(batch);
+            for (const Flush& f : batch)
+                if (f.busy) flush_later.insert(f.t);
+                else if (f.ok) {
+                    flushed_ok.insert(f.t);
+                    static std::atomic<int64_t> flushed{0};
+                    if (++flushed % 50 == 1) logf("vk: textures the GPU drew, written back into their memory before eviction: %lld so far", (long long)flushed.load());
+                }
+            batch.clear();
+            batch_bytes = 0;
+        };
+        for (const Evict& e : evict) {
+            if (!e.flush) continue;
+            batch.push_back(Flush{e.tex, e.tex->gpu, e.tex->gpu + e.tex->guest_size});
+            batch_bytes += e.tex->guest_size;   // (what its staging buffer holds: the texels as the storage lays them out)
+            if (batch.size() >= 64 || batch_bytes >= (512ull << 20)) run();
+        }
+        run();
+    }
+    for (const Evict& e : evict) {   // (and each one's bookkeeping and its end, as before)
+        Texture* tex = e.tex;
+        if (flush_later.count(tex)) continue;
+        if (e.shifted) n_dead++, b_dead += tex->bytes;
+        {   // (longshot) why it goes, and whether its texels go with it (evict_reason.h). The flush above can fail: then they did
+            const bool lost = evict_reason::texels_lost(tex->gpu_written, e.overwritten, e.flush && flushed_ok.count(tex));
+            tally.add(evict_reason::classify(e.shifted, e.overwritten), lost, tex->bytes, tex->released);
+            static int lost_logged;
+            if (lost && lost_logged++ < 100)
+                // (always over the budget: a sweep lets only drawn-over textures go, and those lose nothing)
+                logf("vk: texture #%u %#llx %ux%ux%u x%u NVN %#x the GPU drew goes with no copy of its texels (%s, unused for %llu "
+                     "frames, over the budget): made again over this storage, it starts empty", tex->id, (unsigned long long)tex->gpu,
+                     tex->width, tex->height, tex->depth, tex->layers, tex->nvn_format, tex->released ? "finalized" : "live",
+                     (unsigned long long)(frame_no - tex->last_frame));
+        }
+        watch_tex(tex, "evicted");
+        if (!tex->gpu_written && tex->uploaded) {   // (above: made again, it is uploaded from memory)
+            std::lock_guard lk(from_memory_mu);
+            if (evicted_from_memory.size() > 50000) evicted_from_memory.clear();   // (a bound)
+            evicted_from_memory[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = tex->guest_size;
+        }
+        if (remade_log_on()) {
+            std::lock_guard lk(evicted_mu);
+            if (evicted_at.size() > 20000) evicted_at.clear();   // (a bound: only the recent ones matter)
+            evicted_at[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = {frame_no, tex->gpu_written};
+            remade.erase(tex);
+        }
+        destroy_later(*tex, completed);
+        forget_gpu(tex);
+        gone.insert(tex);
+    }
+    const size_t went = gone.size();
+    rendered_forget(gone);   // (out of the rendered targets' list before the table lets them go)
+    // (longshot, RX_VK_RETIRE_LAZY) each one out of the cache by its key, not by a walk over the cache for every retirement: the
+    // lazy retirement lets a few go each present, where the pass let them all go at once. One not found where its key says
+    // (none should be) is found by the walk, as before
+    if (retire_lazy_on())
+        for (auto it = gone.begin(); it != gone.end();) {
+            const auto at = textures.find(key_of(**it));
+            if (at == textures.end() || at->second.get() != *it) {
+                ++it;
+                continue;
+            }
+            textures.erase(at);
+            it = gone.erase(it);
+        }
+    for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {
+        if (gone.erase(it->second.get())) it = textures.erase(it);
+        else ++it;
+    }
+    if (n_dead && frame_no >= dead_logged_at + 600) {   // (the dead transient targets let go so far, every 600 presents)
+        dead_logged_at = frame_no;
+        logf("vk: render targets drawn over from another start, let go: %llu so far (%llu MB), %llu of them (%llu MB) between the "
+             "passes", (unsigned long long)(n_dead + st_dead_swept), (unsigned long long)((b_dead + st_dead_swept_bytes) >> 20),
+             (unsigned long long)st_dead_swept, (unsigned long long)(st_dead_swept_bytes >> 20));
+    }
+    return went;
+}
+
+// ---- (longshot) Dead render targets let go as they die, not found by a pass over the whole cache (RX_VK_RETIRE_LAZY; =0: the
+// sweep every RX_VK_DEAD_EVERY presents and the pass, as before). Under the budget the pass lets go of one kind of texture only:
+// one the GPU wrote that another image has drawn over since its last use (texture_frame's drawn_over and drawn_over_shifted).
+// To find them it put every texture in order of age and the rendered ones in order of address (and dead_targets_sweep every
+// present between the passes looked at every rendered target): the whole cache (900 to 1,900 textures) looked at for the few
+// that died. Here the candidates are noted when one can first become dead: a texture whose GPU contents begin, or begin again
+// after a frame without a write (texture_written and texture_rendered: retire_note_run), is looked up among the textures the
+// GPU wrote, kept in order of address (written_at); it and every texture whose storage it overlaps are candidates from then
+// on. Each present looks at the candidates alone, by the pass's own rules: unused for RX_VK_DEAD_MIN_UNUSED presents (120
+// where it is drawn over at its own start), the GPU past its last use, and drawn over. A candidate that is unused and not
+// drawn over is one no more, until the next beginning over its storage notes it again: what draws over it later either begins
+// then, or has been written in every frame since before the candidate's last use and so was counted here already. (That
+// takes a candidate unused for two presents at least: RX_VK_DEAD_MIN_UNUSED=1 is 2 here.) The pass itself still runs over the
+// budget, as before, and under it every 600 presents, as it did before the dead targets were its business; there it says what
+// this left for it. Not yet measured: the pass's choice took ~0.5 ms for 1,930 textures on a Ryzen 7 9800X3D.
+//
+// A retirement also invalidates what the draws resolved (texture_destroy_generation) only when it has to: destroy_later. A
+// candidate that was handed out since the last invalidation waits for RX_VK_DEAD_EVERY's present, as all of them did; one
+// that was not goes at once, and its image is the pool's that much sooner ----
+evict_reason::Tally lazy_tally;   // (the lazy retirements since their last retired line)
+size_t lazy_gone;
+/// (retire_mu held) texture_frame's drawn_over_shifted, over written_at in place of the pass's own list of the rendered textures
+bool dead_shifted(const Texture* tex) {
+    if (!tex->gpu_written || !tex->first_render_frame || !tex->guest_size || tex->levels != 1 || tex->layers != 1 || tex->depth > 1)
+        return false;
+    const uint64_t lo = tex->gpu, hi = tex->gpu + tex->guest_size;
+    target_overlap::ShiftedOver over{lo, hi, tex->last_frame};
+    return written_near(lo, hi, [&](const Texture* o) {
+        if (o == tex || !o->gpu_written || !o->first_render_frame || !o->guest_size) return false;   // (the pass's list: the rendered ones)
+        over.add(o->gpu, o->gpu + o->guest_size, o->last_written);
+        return over.an_eighth();
+    });
+}
+/// texture_frame's drawn_over: another image at its own start written since its last use
+bool dead_same_start(const Texture* tex) {
+    if (!tex->gpu_written) return false;
+    auto [a, e] = by_gpu.equal_range(tex->gpu);
+    for (auto o = a; o != e; ++o)
+        if (o->second != tex && o->second->last_written > tex->last_frame) return true;
+    return false;
+}
+/// Each present: the textures whose GPU contents began since the last one make candidates of what they overlap, and the
+/// candidates that are dead go (no_evict: none). The settings are texture_frame's, the eviction's own
+void retire_lazy(uint64_t completed, bool no_evict, uint64_t dead_every, uint64_t min_unused, uint64_t dead_min_unused) {
+    std::vector<Evict> evict;
+    {
+        std::lock_guard lk(retire_mu);
+        if (frame_no % 600 == 0) {   // (the window's length: the longest storage there is now, not the longest there ever was)
+            written_longest = 0;
+            for (const auto& kv : written_at)
+                written_longest = std::max(written_longest, std::max<uint64_t>(kv.second->guest_size, 1));
+        }
+        for (Texture* t : write_runs) {
+            const uint64_t lo = t->gpu, hi = t->gpu + std::max<uint64_t>(t->guest_size, 1);
+            bool any = false;
+            written_near(lo, hi, [&](Texture* o) {
+                if (o == t || o->gpu + std::max<uint64_t>(o->guest_size, 1) <= lo) return false;
+                any = true;
+                o->dead_recheck = 0;   // (something began over it: looked at now, whatever it waited for)
+                if (!o->dead_listed) o->dead_listed = true, dead_maybe.push_back(o);
+                return false;
+            });
+            // (and itself: the one it overlaps may go on being written when this one is used no more)
+            if (any && !t->dead_listed) t->dead_listed = true, dead_maybe.push_back(t);
+        }
+        write_runs.clear();
+        if (no_evict) return;
+        const uint64_t need_unused = std::max<uint64_t>(120, min_unused);   // (a sweep's: texture_frame)
+        const uint64_t need_dead = std::max<uint64_t>(2, std::min(need_unused, dead_min_unused));
+        const bool all = frame_no % dead_every == 0;   // (the present the ones handed out since the last invalidation go on)
+        size_t kept = 0;
+        for (size_t i = 0; i < dead_maybe.size(); i++) {
+            Texture* tex = dead_maybe[i];
+            const uint64_t unused = frame_no - tex->last_frame;
+            bool stays = unused < need_dead || tex->dead_recheck > frame_no || tex->last_value > completed || tex == present_source;
+            if (!stays) {
+                const bool shifted = dead_shifted(tex);
+                if (!shifted && !dead_same_start(tex)) {   // (unused and not drawn over: noted again when something begins over it)
+                    tex->dead_listed = false;
+                    continue;
+                }
+                if (!shifted && unused < need_unused) {   // (drawn over at its own start: a sweep's 120 presents unused)
+                    tex->dead_recheck = tex->last_frame + need_unused;
+                    stays = true;
+                } else if (!all && tex->resolved_gen == destroy_gen) {   // (its end would invalidate every resolved handle: above)
+                    stays = true;
+                } else {
+                    tex->dead_listed = false;
+                    evict.push_back({tex, false, shifted, true});   // (drawn over: nothing of it to write back, as in the pass)
+                    continue;
+                }
+            }
+            dead_maybe[kept++] = tex;
+        }
+        dead_maybe.resize(kept);
+    }
+    if (!evict.empty()) lazy_gone += retire_chosen(evict, lazy_tally, completed);
+}
+} // namespace
+
 // (longshot) The dead transient targets' switches (texture_frame's eviction reads them too).
 // RX_VK_DEAD_EVERY=<presents>: how often they are looked for; RX_VK_DEAD_MIN_UNUSED
 uint64_t dead_every_presents() {
@@ -5318,7 +5626,6 @@ uint64_t dead_min_unused_presents() {
     static const uint64_t n = getenv("RX_VK_DEAD_MIN_UNUSED") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_DEAD_MIN_UNUSED"))) : 1;
     return n;
 }
-uint64_t st_dead_swept, st_dead_swept_bytes;   // (let go by dead_targets_sweep so far)
 /// (longshot) Between the eviction's passes (dead_targets.h): the render targets another target was drawn over from another start
 /// since their last use (target_overlap.h), unused for RX_VK_DEAD_MIN_UNUSED presents and done with by the GPU, let go as that
 /// pass lets them go: nothing written back (their storage is another target's now), their images to the target pool
@@ -5581,7 +5888,7 @@ void texture_frame(uint64_t completed) {
     if (const int64_t d = st_deferred_frame.exchange(0, std::memory_order_relaxed)) {
         // (the views and descriptor sets resolved to the placeholder this frame go stale, as when textures go: the next frame
         // looks those textures up again, and uploads them)
-        destroy_gen++;
+        st_gone++, destroy_gen++;
         static int told;
         if (told++ < 40 || st_deferred.load(std::memory_order_relaxed) % 2000 < d)
             logf("vk: %lld new ASTC textures left for a later frame (this frame's uploads took their budget; %lld so far)", (long long)d,
@@ -5751,14 +6058,58 @@ void texture_frame(uint64_t completed) {
             }
         }
     }
+    // (the eviction's settings: read here, for each present's lazy retirement as for the pass at this function's end)
+    static const bool no_evict = env_on("RX_VK_NO_EVICT");   // (an experiment: nothing evicted)
+    // (longshot-amd) the render targets drawn over by one at another start (below): OoT makes a frame's
+    // transient targets (768 x 432 RGBA16F, 1536 x 864) in a scratch heap whose offsets shift with what came before them in the
+    // frame, so turning the camera made new ones each frame ~1.2 MB from the last, each a new image. Left for the 600-present
+    // sweep or the budget, ~200 dead ones (1.2 GB) filled an 8 GB card's VRAM in Hyrule Field, the driver paged it out and the
+    // GPU's frame went from 15 to 35 ms
+    // (longshot) every present (RX_VK_DEAD_EVERY; 10 before, 60 before that): the target pool gets the dead ones as the game makes
+    // new ones. Every 10 presents a burst of ten frames' dead targets came back at once, went over the pool's bound and were
+    // destroyed, and the next frames made new ones (target_pool.h). The choice is cheap: 1930 textures ordered in 0.3 ms, 251
+    // chosen in 0.2 (RTX 5070, Ryzen 7 9800X3D). The pass itself runs at every tenth present only (dead_targets.h): on the
+    // presents between, the lazy retirement (RX_VK_RETIRE_LAZY) or dead_targets_sweep lets them go
+    // (RX_VK_RETIRE_LAZY: the present on which the lazy retirement lets go of the dead targets a draw may still have resolved;
+    // the others go as they die, and the pass under the budget is every 600 presents)
+    static const uint64_t dead_every = dead_every_presents();
+    // (over the budget, what goes has gone unused for RX_VK_EVICT_MIN_UNUSED frames, 60 by default; it was 8. On an
+    // 8 GB laptop card the VRAM sits at the driver's limit, the budget shrinks and this runs every 10 frames: with 8,
+    // ~300 textures in a few minutes of Kokiri Forest were evicted and made again, all of them within 60 frames (200
+    // within 10), uploaded and decoded again each time; and a 260 x 260 one the GPU renders and the game samples every
+    // 40 frames came back empty each time (22 times; the lit ground black for a frame, a tiled pattern over the ground).
+    // With 60: 2. The textures that are really done with still go, 52 frames later)
+    static const uint64_t min_unused =
+        getenv("RX_VK_EVICT_MIN_UNUSED") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_EVICT_MIN_UNUSED"))) : 60;
+    // (the transient targets: a frame's own, not sampled again, their storage drawn over by another since. 16 frames left
+    // ~500 MB of them in Hyrule Castle Town's market at 20 fps (59 768 x 432 RGBA16F, 135 384 x 384, 41 1536 x 864 at a
+    // time), VRAM at the driver's limit; the GPU's own use is checked below (last_value). RX_VK_DEAD_MIN_UNUSED=<frames>, 1 (3
+    // before: with the GPU's own wait on top, a dead target came back to the pool four or five frames late, and the game had made
+    // a new one of its shape every frame meanwhile; 80 % of the images made new had last frame's one of their shape alive and unused)
+    static const uint64_t dead_min_unused = dead_min_unused_presents();
+    {   // (longshot) said once
+        static bool said;
+        if (!said) {
+            said = true;
+            logf("vk: textures: dead render targets are %s (RX_VK_RETIRE_LAZY=0: found by a sweep over the rendered targets, as "
+                 "before)", retire_lazy_on() ? "found as they die" : "found by a sweep over the rendered targets");
+        }
+    }
+    // (longshot, RX_VK_RETIRE_LAZY) this present's dead render targets: above. Their retired line, the pass's own, is said
+    // every ten presents, not at each one
+    if (retire_lazy_on()) retire_lazy(completed, no_evict, dead_every, min_unused, dead_min_unused);
+    if (frame_no % 10 == 0 && lazy_gone) {
+        retired_line(lazy_gone, lazy_tally);
+        lazy_gone = 0, lazy_tally = evict_reason::Tally{};
+    }
     // A budget: RX_VK_VRAM_MB of textures (default 4096), and less when the driver says the process is near what it
     // may have (other programs use the GPU too). The least recently used go first, down to 7/8 of it; nothing the
     // last 8 presents used, nothing recorded work may still read.
     static uint64_t own = 0;
     if (!dead_targets::pass_due(frame_no)) {
-        // (longshot) the dead transient targets on the presents between the passes (dead_targets.h)
-        static const bool evicting = !env_on("RX_VK_NO_EVICT");
-        if (dead_targets::sweep_due(frame_no, dead_every_presents(), evicting)) dead_targets_sweep(completed);
+        // (longshot) the dead transient targets on the presents between the passes (dead_targets.h): the lazy retirement's
+        // above, or with RX_VK_RETIRE_LAZY=0 a sweep of the rendered targets
+        if (!retire_lazy_on() && dead_targets::sweep_due(frame_no, dead_every, !no_evict)) dead_targets_sweep(completed);
         return;
     }
     uint64_t used = 0, allowed = 0, block_free = 0;
@@ -6143,21 +6494,17 @@ void texture_frame(uint64_t completed) {
         logf("vk: verify %ux%u: %d textures, %d changed since uploaded, %d of them unnoticed", verify_dim().first,
              verify_dim().second, checked, changed, missed);
     }
-    static const bool no_evict = env_on("RX_VK_NO_EVICT");   // (an experiment: nothing evicted)
     // (longshot) under the budget, every 600 presents: the render targets drawn over since (below), unused for 120
     const bool sweep = total_bytes <= budget;
-    // (longshot-amd) and every 60 presents for the render targets drawn over by one at another start (below): OoT makes a frame's
-    // transient targets (768 x 432 RGBA16F, 1536 x 864) in a scratch heap whose offsets shift with what came before them in the
-    // frame, so turning the camera made new ones each frame ~1.2 MB from the last, each a new image. Left for the 600-present
-    // sweep or the budget, ~200 dead ones (1.2 GB) filled an 8 GB card's VRAM in Hyrule Field, the driver paged it out and the
-    // GPU's frame went from 15 to 35 ms
-    // (longshot) every present (RX_VK_DEAD_EVERY; 10 before, 60 before that): the target pool gets the dead ones as the game makes
-    // new ones. Every 10 presents a burst of ten frames' dead targets came back at once, went over the pool's bound and were
-    // destroyed, and the next frames made new ones (target_pool.h). The choice is cheap: 1930 textures ordered in 0.3 ms, 251
-    // chosen in 0.2 (RTX 5070, Ryzen 7 9800X3D). This pass itself runs at every tenth present only (dead_targets.h): on the
-    // presents between, dead_targets_sweep above lets them go
-    static const uint64_t dead_every = dead_every_presents();
-    if (no_evict || (sweep && frame_no % dead_every)) return;
+    if (no_evict) return;
+    // (longshot, RX_VK_RETIRE_LAZY) under the budget the dead render targets are the lazy retirement's, each present: the pass
+    // over the cache is then every 600 presents, as it was before they were its business, for what that may have left. Without
+    // it, every RX_VK_DEAD_EVERY presents this pass, at every tenth present (dead_targets.h), and dead_targets_sweep between
+    if (retire_lazy_on()) {
+        if (sweep && frame_no % 600) return;
+    } else if (sweep && frame_no % dead_every) {
+        return;
+    }
     std::vector<std::pair<uint64_t, Texture*>> order;
     order.reserve(textures.size());
     for (auto& kv : textures) order.push_back({kv.second->last_frame, kv.second.get()});
@@ -6169,15 +6516,6 @@ void texture_frame(uint64_t completed) {
     std::sort(by_start.begin(), by_start.end(), [](const Texture* a, const Texture* b) { return a->gpu < b->gpu; });
     uint64_t longest = 0;
     for (const Texture* t : by_start) longest = std::max(longest, t->guest_size);
-    std::unordered_set<Texture*> gone;
-    // (over the budget, what goes has gone unused for RX_VK_EVICT_MIN_UNUSED frames, 60 by default; it was 8. On an
-    // 8 GB laptop card the VRAM sits at the driver's limit, the budget shrinks and this runs every 10 frames: with 8,
-    // ~300 textures in a few minutes of Kokiri Forest were evicted and made again, all of them within 60 frames (200
-    // within 10), uploaded and decoded again each time; and a 260 x 260 one the GPU renders and the game samples every
-    // 40 frames came back empty each time (22 times; the lit ground black for a frame, a tiled pattern over the ground).
-    // With 60: 2. The textures that are really done with still go, 52 frames later)
-    static const uint64_t min_unused =
-        getenv("RX_VK_EVICT_MIN_UNUSED") ? (uint64_t)std::max(1, atoi(getenv("RX_VK_EVICT_MIN_UNUSED"))) : 60;
     // (longshot) a render target another image has since been drawn over (same storage, another size or format:
     // OoT's dynamic resolution makes a new set at each size in the same pool memory) holds nothing any more: it
     // goes like any other. Kept, they were 3.6 GB of 4.5 GB rendered, VRAM near the driver's limit, and the
@@ -6207,12 +6545,6 @@ void texture_frame(uint64_t completed) {
         }
         return false;
     };
-    // (the transient targets: a frame's own, not sampled again, their storage drawn over by another since. 16 frames left
-    // ~500 MB of them in Hyrule Castle Town's market at 20 fps (59 768 x 432 RGBA16F, 135 384 x 384, 41 1536 x 864 at a
-    // time), VRAM at the driver's limit; the GPU's own use is checked below (last_value). RX_VK_DEAD_MIN_UNUSED=<frames>, 1 (3
-    // before: with the GPU's own wait on top, a dead target came back to the pool four or five frames late, and the game had made
-    // a new one of its shape every frame meanwhile; 80 % of the images made new had last frame's one of their shape alive and unused)
-    static const uint64_t dead_min_unused = dead_min_unused_presents();
     // (longshot) a small texture the GPU drew in one frame that the game has finalized, with nothing drawn over its storage
     // since: the game may make a texture over that storage again and sample it without drawing it. OoT's terrain does that with its
     // tiles' 260 x 260 RG8 normal maps: drawn when a chunk comes in, finalized when it goes out of range, made again and sampled as
@@ -6254,10 +6586,8 @@ void texture_frame(uint64_t completed) {
     }
     const uint64_t need_unused = sweep ? std::max<uint64_t>(120, min_unused) : min_unused;
     const uint64_t need_dead = std::min(need_unused, dead_min_unused);
-    static uint64_t n_dead, b_dead, dead_logged_at;
     // (longshot) the textures to go are chosen first and destroyed after; the write-backs among them go to the GPU in a few
     // batches (flush_textures), not one submission and one wait each: a sweep of 500 at a scene load stalled for seconds
-    struct Evict { Texture* tex; bool flush, shifted, overwritten; };
     std::vector<Evict> evict;
     uint64_t pending_bytes = 0;   // (chosen below, their bytes not yet off total_bytes)
     // (longshot, RX_VK_COMPACT) a pass the compaction's hold asked for (evict_to) lets go of the dead render targets as a sweep
@@ -6364,82 +6694,12 @@ void texture_frame(uint64_t completed) {
         }
     }
     evict_reason::Tally tally;                     // (why each one goes: the retired line below)
-    std::unordered_set<const Texture*> flushed_ok;   // (the write-backs that worked)
-    // (and those that wait: a read-back still on the GPU, its wait timed out. They stay, their texels in their images, for a
-    // later pass once rb_fence signals; evicted now, they went with no copy and were made again empty)
-    std::unordered_set<const Texture*> flush_later;
-    {   // (the write-backs: batches of up to 64 textures or ~512 MB of staging memory, each one submission and one wait)
-        std::vector<Flush> batch;
-        uint64_t batch_bytes = 0;
-        const auto run = [&] {
-            if (batch.empty()) return;
-            flush_textures(batch);
-            for (const Flush& f : batch)
-                if (f.busy) flush_later.insert(f.t);
-                else if (f.ok) {
-                    flushed_ok.insert(f.t);
-                    static std::atomic<int64_t> flushed{0};
-                    if (++flushed % 50 == 1) logf("vk: textures the GPU drew, written back into their memory before eviction: %lld so far", (long long)flushed.load());
-                }
-            batch.clear();
-            batch_bytes = 0;
-        };
-        for (const Evict& e : evict) {
-            if (!e.flush) continue;
-            batch.push_back(Flush{e.tex, e.tex->gpu, e.tex->gpu + e.tex->guest_size});
-            batch_bytes += e.tex->guest_size;   // (what its staging buffer holds: the texels as the storage lays them out)
-            if (batch.size() >= 64 || batch_bytes >= (512ull << 20)) run();
-        }
-        run();
+    const size_t n = retire_chosen(evict, tally, completed);   // (their write-backs, each one's bookkeeping and its end)
+    if (n && sweep && retire_lazy_on()) {   // (longshot: what the lazy retirement left for this sweep; none, if its notes are whole)
+        static int told;
+        if (told++ < 8) logf("vk: the 600-present sweep let go of %zu drawn-over textures the lazy retirement had left", n);
     }
-    for (const Evict& e : evict) {   // (and each one's bookkeeping and its end, as before)
-        Texture* tex = e.tex;
-        if (flush_later.count(tex)) continue;
-        if (e.shifted) n_dead++, b_dead += tex->bytes;
-        {   // (longshot) why it goes, and whether its texels go with it (evict_reason.h). The flush above can fail: then they did
-            const bool lost = evict_reason::texels_lost(tex->gpu_written, e.overwritten, e.flush && flushed_ok.count(tex));
-            tally.add(evict_reason::classify(e.shifted, e.overwritten), lost, tex->bytes, tex->released);
-            static int lost_logged;
-            if (lost && lost_logged++ < 100)
-                // (always over the budget: a sweep lets only drawn-over textures go, and those lose nothing)
-                logf("vk: texture #%u %#llx %ux%ux%u x%u NVN %#x the GPU drew goes with no copy of its texels (%s, unused for %llu "
-                     "frames, over the budget): made again over this storage, it starts empty", tex->id, (unsigned long long)tex->gpu,
-                     tex->width, tex->height, tex->depth, tex->layers, tex->nvn_format, tex->released ? "finalized" : "live",
-                     (unsigned long long)(frame_no - tex->last_frame));
-        }
-        watch_tex(tex, "evicted");
-        if (!tex->gpu_written && tex->uploaded) {   // (above: made again, it is uploaded from memory)
-            std::lock_guard lk(from_memory_mu);
-            if (evicted_from_memory.size() > 50000) evicted_from_memory.clear();   // (a bound)
-            evicted_from_memory[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = tex->guest_size;
-        }
-        if (remade_log_on()) {
-            std::lock_guard lk(evicted_mu);
-            if (evicted_at.size() > 20000) evicted_at.clear();   // (a bound: only the recent ones matter)
-            evicted_at[evicted_key(tex->gpu, tex->width, tex->height, tex->nvn_format)] = {frame_no, tex->gpu_written};
-            remade.erase(tex);
-        }
-        destroy_later(*tex, completed);
-        forget_gpu(tex);
-        gone.insert(tex);
-    }
-    rendered_forget(gone);
-    for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {
-        if (gone.erase(it->second.get())) it = textures.erase(it);
-        else ++it;
-    }
-    if (n_dead && frame_no >= dead_logged_at + 600) {   // (the dead transient targets let go so far, every 600 presents)
-        dead_logged_at = frame_no;
-        logf("vk: render targets drawn over from another start, let go: %llu so far (%llu MB), %llu of them (%llu MB) between the "
-             "passes", (unsigned long long)(n_dead + st_dead_swept), (unsigned long long)((b_dead + st_dead_swept_bytes) >> 20),
-             (unsigned long long)st_dead_swept, (unsigned long long)(st_dead_swept_bytes >> 20));
-    }
-    const size_t n = order.size() - textures.size();
-    if (n) {
-        char why[160];
-        evict_reason::describe(tally, why, sizeof why);
-        logf("vk: %zu textures retired (%zu left, %llu MB): %s", n, textures.size(), (unsigned long long)(total_bytes >> 20), why);
-    }
+    retired_line(n, tally);
 }
 
 void texture_log_guest(const Texture* t) {

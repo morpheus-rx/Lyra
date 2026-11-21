@@ -68,6 +68,49 @@ class TargetImagePoolTests(unittest.TestCase):
         # (and the pass that reads them is not the only one that looks: it runs at every tenth present, and on the presents
         # between the sweep does. tests/test_dead_targets_sweep.py has the presents)
         self.assertIn("dead_targets_sweep(completed);", frame)
+        # (RX_VK_RETIRE_LAZY: the pass under the budget every 600 presents, and only then, and the lazy retirement between the
+        # passes in the sweep's stead; =0: as before)
+        self.assertRegex(frame, r"if \(retire_lazy_on\(\)\) \{\s*if \(sweep && frame_no % 600\) return;\s*\} else if \(sweep && "
+                                r"frame_no % dead_every\) \{")
+        self.assertIn("if (!retire_lazy_on() && dead_targets::sweep_due(frame_no, dead_every, !no_evict)) dead_targets_sweep(completed);",
+                      frame)
+
+    def test_lazy_the_candidates_come_from_the_textures_whose_gpu_contents_begin(self):
+        written = block(self.tex, "void texture_written(Texture* tex, const char* why)")
+        note = "if (retire_lazy_on() && (!tex->gpu_written || tex->last_written + 1 < frame_no)) retire_note_run(tex);"
+        self.assertIn(note, written)
+        self.assertLess(written.index(note), written.index("vw_note(*tex);"))   # (before gpu_written and last_written change)
+        rendered = block(self.tex, "void texture_rendered(Texture* tex)")
+        self.assertIn("if (retire_lazy_on()) retire_note_run(tex);", rendered)
+        self.assertIn("retire_forget(*tex);", block(self.tex, "void forget_gpu(Texture* tex)"))
+        lazy = block(self.tex, "void retire_lazy(uint64_t completed, bool no_evict, uint64_t dead_every, uint64_t min_unused,")
+        for part in ("std::lock_guard lk(retire_mu);", "write_runs.clear();", "if (no_evict) return;",
+                     "tex->last_value > completed || tex == present_source", "const bool shifted = dead_shifted(tex);",
+                     "!shifted && !dead_same_start(tex)", "const bool all = frame_no % dead_every == 0;",
+                     "} else if (!all && tex->resolved_gen == destroy_gen) {", "evict.push_back({tex, false, shifted, true});",
+                     "lazy_gone += retire_chosen(evict, lazy_tally, completed);"):
+            self.assertIn(part, lazy)
+        frame = block(self.tex, "void texture_frame(uint64_t completed)")
+        call = "if (retire_lazy_on()) retire_lazy(completed, no_evict, dead_every, min_unused, dead_min_unused);"
+        self.assertIn(call, frame)
+        self.assertLess(frame.index(call), frame.index("if (!dead_targets::pass_due(frame_no)) {"))   # (each present)
+
+    def test_lazy_a_textures_end_raises_the_generation_only_when_it_was_handed_out_in_it(self):
+        later = block(self.tex, "void destroy_later(Texture& tex, uint64_t completed)")
+        self.assertIn("if (!retire_lazy_on() || tex.resolved_gen == destroy_gen) destroy_gen++;", later)
+        get = block(self.tex, "Texture* texture_get(const nvn_tex* t, bool for_sampling)")
+        self.assertLess(get.index("tex->resolved_gen = destroy_gen;"), get.index("return texture_touch(tex, for_sampling);"))
+        shown = block(self.tex, "Texture* texture_for_present(const nvn_tex* t)")
+        self.assertIn("if (best) best->resolved_gen = destroy_gen;", shown)
+        self.assertIn("uint64_t resolved_gen = 0;", self.hdr)
+        self.assertIn('env_on_or("RX_VK_RETIRE_LAZY", 1)', block(self.tex, "bool retire_lazy_on()"))
+
+    def test_lazy_a_texture_leaves_the_cache_by_its_own_key(self):
+        get = block(self.tex, "Texture* texture_get(const nvn_tex* t, bool for_sampling)")
+        self.assertIn("const Key k = key_for(t->gpu, t->d,", get)
+        self.assertIn("return key_for(t.gpu, t.d, t.key_layout, t.key_cls);", block(self.tex, "Key key_of(const Texture& t)"))
+        chosen = block(self.tex, "size_t retire_chosen(const std::vector<Evict>& evict, evict_reason::Tally& tally, uint64_t completed)")
+        self.assertIn("const auto at = textures.find(key_of(**it));", chosen)
 
     def test_a_pooled_image_is_taken_before_one_is_made_and_still_cleared_from_undefined(self):
         make = block(self.tex, "Texture* create(const Key& key")

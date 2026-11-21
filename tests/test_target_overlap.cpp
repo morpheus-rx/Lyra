@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
 #include <vector>
 
 #define CHECK(name, condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL %s at line %d\n", name, __LINE__); failed = 1; } } while (0)
@@ -13,9 +16,11 @@ namespace mkwvk {
 
 struct Texture {   // (the real one is larger; drawn_over_shifted reads these)
     uint64_t gpu = 0, guest_size = 0, last_frame = 0, last_written = 0, first_render_frame = 1;
-    bool gpu_written = true;
+    bool gpu_written = true, wr_listed = false;
     uint32_t depth = 1, levels = 1, layers = 1;
 };
+
+#include "dead_shifted.inc"
 
 struct Span { uint64_t lo, hi, written; };
 
@@ -34,7 +39,15 @@ static bool dead(uint64_t lo, uint64_t hi, const std::vector<Span>& newer) {
     uint64_t longest = 0;
     for (const Texture* t : by_start) longest = std::max(longest, t->guest_size);
 #include "drawn_over_shifted.inc"
-    return drawn_over_shifted(&all[0]);
+    written_at.clear(), written_long.clear(), write_runs.clear(), written_longest = 0;
+    for (Texture& t : all) retire_note_run(&t);
+    const bool pass = drawn_over_shifted(&all[0]);
+    if (dead_shifted(&all[0]) != pass) {
+        std::fprintf(stderr, "lazy and pass overlap disagree for [%llu, %llu)\n",
+                     (unsigned long long)lo, (unsigned long long)hi);
+        std::exit(1);
+    }
+    return pass;
 }
 
 } // namespace mkwvk
@@ -63,6 +76,10 @@ int main() {
     CHECK("a sixteenth over its head alone is not", !dead(a, e, {{a - s16, a + s16, 101}}));
     CHECK("a sixteenth over its head and one over its tail, together an eighth, are",
           dead(a, e, {{a - s16, a + s16, 101}, {e - s16, e + s16, 101}}));
+    CHECK("short tail plus a long head, discovered in reverse address order",
+          dead(a, e, {{e - s16, e + s16, 101}, {a - (64ull << 20), a + s16, 101}}));
+    CHECK("two long targets in reverse address order",
+          dead(a, e, {{e - s16, e + (64ull << 20), 101}, {a - (64ull << 20), a + s16, 101}}));
     CHECK("one written before its last use adds nothing", !dead(a, e, {{a - s16, a + s16, 101}, {e - s16, e + s16, 99}}));
     CHECK("a view inside it adds nothing", !dead(a, e, {{a - s16, a + s16, 101}, {a + 4096, a + size / 2, 101}}));
     CHECK("and the edges still add up beside one",

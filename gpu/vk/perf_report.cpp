@@ -435,7 +435,8 @@ void perf_frame(const fs::Frame& f, double wait_ms, int64_t pipe_waits) {
     const int64_t readback = texture_readback_wait_ns();
     // (the per-cause counters, all cumulative: their differences are this frame's, as the profiler's columns are)
     static int64_t l_late, l_tex, l_uploads, l_upload_bytes, l_gone, l_pipe_waits, l_main[3];
-    const int64_t late = memory_late_wait_ns(), tex = texture_frame_ns(), gone = (int64_t)texture_destroy_generation();
+    // (longshot: the textures gone, not the destroy generation, which RX_VK_RETIRE_LAZY raises less often)
+    const int64_t late = memory_late_wait_ns(), tex = texture_frame_ns(), gone = (int64_t)texture_gone();
     int64_t uploads = 0, astc = 0, upload_bytes = 0;
     texture_stats(&uploads, &astc, &upload_bytes);
     int64_t main[3] = {0, 0, 0};

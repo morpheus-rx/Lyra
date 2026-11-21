@@ -8,7 +8,7 @@ and, at its submit, the fence a queue operation still held (VUID-vkResetFences-p
 batches was evicted with no copy of its texels: made again, it started empty.
 
 Cut out of the source unmodified: the read-back's state, readback_begin, readback_submit_wait, struct Dead, struct Flush,
-flush_textures and the end of texture_frame's eviction (from its write-backs to the textures' removal). They run against a
+flush_textures and retire_chosen (the frame's eviction, from its write-backs to the textures' removal). They run against a
 stub Vulkan that tracks what is pending, a stub texture and stub write-back halves; no GPU or game is involved. The cases:
 
   begin     a read-back after a timed-out one neither resets nor resubmits what the GPU still runs; once the GPU is past it,
@@ -138,6 +138,8 @@ struct Texture {
     bool gpu_written = true, released = false, uploaded = true;
 };
 static uint64_t rec_value = 10, frame_no = 1000;
+static bool retire_lazy_on() { return true; }   // (RX_VK_RETIRE_LAZY: retire_chosen takes each texture out by its key)
+static uint64_t key_of(const Texture& t) { return t.gpu; }   // (the stub table's key)
 static void logf(const char*, ...) {}
 static void full_barrier(VkCommandBuffer, const char* = nullptr) {}
 static void destroy_buffer(VkBuffer, VmaAllocation) {}
@@ -173,15 +175,15 @@ bool flush_finish(Flush& f, bool gpu_ok) {
 }
 /* FLUSH_TEXTURES */
 
-static uint64_t n_dead, b_dead;
+static uint64_t n_dead, b_dead, dead_logged_at, st_dead_swept, st_dead_swept_bytes;
 /* EVICT_STRUCT */
+/* RETIRE_CHOSEN */
 void evict_pass(std::vector<Texture*> flush, std::vector<Texture*> other) {
     std::vector<Evict> evict;
     for (Texture* t : flush) evict.push_back({t, true, false, false});
     for (Texture* t : other) evict.push_back({t, false, false, false});
-    std::unordered_set<Texture*> gone;
-    const uint64_t completed = 0;   // (texture_frame's; the destroy_later stub ignores it)
-/* EVICT_TAIL */
+    evict_reason::Tally tally;
+    retire_chosen(evict, tally, 0);   // (the GPU's completed value: the destroy_later stub ignores it)
 }
 }
 
@@ -198,7 +200,7 @@ static std::vector<Texture*> make(int n) {
     }
     return v;
 }
-static bool kept(Texture* t) { return textures.count(t->gpu) && !destroyed.count(t); }
+static bool kept(Texture* t) { return !destroyed.count(t) && textures.count(t->gpu); }
 
 static int case_begin() {
     CHECK(readback_begin(), "the first read-back did not begin");
@@ -298,15 +300,14 @@ def main():
     source = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
     wait = block(source, "bool readback_submit_wait()")
     readback = between(source, "// (a command buffer of its own for the read-backs", wait) + wait
-    frame = block(source, "void texture_frame(uint64_t completed)")
-    evict_struct = frame[frame.index("    struct Evict {"):frame.index("\n", frame.index("    struct Evict {"))]
-    tail = between(frame, "    evict_reason::Tally tally;", "    if (n_dead && frame_no >= dead_logged_at")
+    evict_struct = block(source, "struct Evict {") + ";"
+    retire = block(source, "size_t retire_chosen(")
     fixture = (FIXTURE.replace("/* DEAD */", block(source, "struct Dead {") + ";")
                .replace("/* READBACK */", readback)
                .replace("/* FLUSH */", block(source, "struct Flush {") + ";")
                .replace("/* FLUSH_TEXTURES */", block(source, "void flush_textures(std::vector<Flush>& fs)"))
                .replace("/* EVICT_STRUCT */", evict_struct)
-               .replace("/* EVICT_TAIL */", tail))
+               .replace("/* RETIRE_CHOSEN */", retire))
     with tempfile.TemporaryDirectory(prefix="longshot-readback-timeout-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text(fixture, encoding="utf-8")

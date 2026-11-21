@@ -92,9 +92,12 @@ def wiring():
     need(gate >= 0, "texture_frame's gate is dead_targets::pass_due")
     if gate >= 0:
         body = frame[gate:frame.index("return;", gate)]
-        need("dead_targets::sweep_due(frame_no, dead_every_presents()," in body, "the gate asks sweep_due with RX_VK_DEAD_EVERY")
+        # (RX_VK_RETIRE_LAZY, on by default, lets the dead targets go each present in its stead: retire_lazy)
+        need("dead_targets::sweep_due(frame_no, dead_every, !no_evict)" in body and "static const uint64_t dead_every = "
+             "dead_every_presents();" in frame, "the gate asks sweep_due with RX_VK_DEAD_EVERY")
+        need("!retire_lazy_on() && dead_targets::sweep_due(" in body, "the sweep runs without the lazy retirement")
         need("dead_targets_sweep(completed);" in body, "the gate calls the sweep before it returns")
-        need('env_on("RX_VK_NO_EVICT")' in body and "dead_every_presents(), evicting)" in body, "the sweep is off with RX_VK_NO_EVICT")
+        need('static const bool no_evict = env_on("RX_VK_NO_EVICT");' in frame[:gate], "the sweep is off with RX_VK_NO_EVICT")
         need(frame.index("pool_trim();") < gate, "the pool is trimmed before the gate, every present")
     sweep = block(tex, "void dead_targets_sweep(uint64_t completed)")
     for part in ("dead_min_unused_presents()", "dead_targets::candidate(frame_no, tex->last_frame, need, tex->last_value, completed,",
@@ -107,12 +110,19 @@ def wiring():
          "the sweep walks rendered_targets")
     need("kv : textures" not in sweep, "the sweep walks the whole texture table again")
     rendered = block(tex, "void texture_rendered(Texture* tex)")
-    need("if (!tex->first_render_frame) tex->first_render_frame = frame_no, rendered_targets.push_back(tex);" in rendered,
+    first = rendered[rendered.index("if (!tex->first_render_frame) {"):]
+    need("tex->first_render_frame = frame_no;" in first[:first.index("}")] and
+         "rendered_targets.push_back(tex);" in first[:first.index("}")],
          "a texture joins rendered_targets when it is first rendered into, once")
     need(tex.count("rendered_targets.push_back(") == 1, "rendered_targets is added to in one place")
-    erases = tex.count("textures.erase(")
-    guarded = tex.count("    rendered_forget(gone);\n    for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {\n"
-                        "        if (gone.erase(it->second.get())) it = textures.erase(it);")
+    # (retire_chosen, the pass's and the lazy retirement's end, lets rendered_forget go first, then the table by key and by walk)
+    chosen = block(tex, "size_t retire_chosen(const std::vector<Evict>& evict, evict_reason::Tally& tally, uint64_t completed)")
+    need(chosen.count("textures.erase(") == 2 and chosen.index("rendered_forget(gone);") < chosen.index("textures.erase("),
+         "retire_chosen erases from the table only after rendered_forget(gone)")
+    rest = tex.replace(chosen, "")
+    erases = rest.count("textures.erase(")
+    guarded = rest.count("    rendered_forget(gone);\n    for (auto it = textures.begin(); it != textures.end() && !gone.empty();) {\n"
+                         "        if (gone.erase(it->second.get())) it = textures.erase(it);")
     release = block(tex, "void texture_released(const nvn_tex* t)")
     if "if (t->output_preview)" in release:
         branch = block(release, "if (t->output_preview)")

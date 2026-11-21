@@ -17,6 +17,8 @@ first-upload seed out of the source as they are, over a fake GPU mapping and fak
 - a writer that gives no reason (the upscaler's stand-ins, a texture clear), a texture below 1 TB, one already noted and
   one of no size: no page walk, as before. A texture clear's texture has its map from its first upload (resolve() samples
   it before the clear), so what the CPU writes after the clear is taken alone, as before.
+- texture_written's note for RX_VK_RETIRE_LAZY: a run of GPU writes noted once, at its first write, and again after a
+  frame without a write (retire_lazy_on as the source has it; retire_note_run counts the notes).
 Of texture_touch only those lines run: not its epoch test, gpu_dirty (a GPU buffer's write over the storage),
 RX_VK_REUPLOAD_DIM or the guard of its live check.
 
@@ -114,6 +116,12 @@ void logf_at(LogLevel, const char*, ...) {}
 void vw_note(Texture&) {}
 void watch_tex(const Texture*, const char*) {}
 void drawn_writeback_note(Texture*) {}
+// (RX_VK_RETIRE_LAZY: retire_lazy_on as the source has it; retire_note_run, which lists the texture under retire_mu for
+// retire_lazy, counts the runs it is told of instead. env_on_or: longshot_env.h's default, RX_VK_RETIRE_LAZY unset here)
+bool env_on_or(const char*, int def) { return def != 0; }
+CUT_RETIRE_ON
+std::map<const Texture*, int> runs_noted;
+void retire_note_run(Texture* tex) { runs_noted[tex]++; }
 void note_drawn_storage(Texture*) {}
 struct nvn_tex;
 void reuse_released(const nvn_tex*) {}   // (decoded ASTC used again, gpu/vk/astc_reuse.h: none here)
@@ -354,6 +362,18 @@ int main() {
     texture_written(none, "a pass's colour target");
     expect(calls == before, "a texture of no size: no page walk");
 
+    // (RX_VK_RETIRE_LAZY) a run of GPU writes noted once, at its first write, and again after a frame without one
+    expect(runs_noted[label] == 1, "the GPU's first write of a texture: its run noted once");
+    Texture* runs = make(vpool + 0x1f800000, 0x80900000, 0x10000);
+    texture_written(runs, "a pass's colour target");
+    texture_written(runs, "a pass's colour target");
+    frame_no++;
+    texture_written(runs, "a pass's colour target");
+    expect(runs_noted[runs] == 1, "written again in the same frame and the next: the same run");
+    frame_no += 2;
+    texture_written(runs, "a pass's colour target");
+    expect(runs_noted[runs] == 2, "written again after a frame without a write: a new run noted");
+
     if (failed) return 1;
     std::printf("PASS: a texture the GPU drew in a virtual pool has its page map noted at that write: after a finalize, only "
                 "what was remapped or written since is taken for written\n");
@@ -479,6 +499,7 @@ def main():
                        ("CUT_DECLARATION", declaration),
                        ("CUT_WRITTEN", cut(src, "void texture_written(Texture* tex, const char* why) {", "texture_written")),
                        ("CUT_RELEASED", cut(src, "void texture_released(const nvn_tex* t) {", "texture_released")),
+                       ("CUT_RETIRE_ON", cut(src, "bool retire_lazy_on() {", "retire_lazy_on")),
                        ("CUT_SEED", block(touch, SEED, "texture_touch")),
                        ("CUT_SINCE", line(touch, SINCE, "texture_touch")),
                        ("CUT_CHECK", line(touch, CHECK, "texture_touch")),
@@ -499,7 +520,7 @@ def main():
         if built.returncode:
             raise SystemExit("FAIL: the code cut out of %s does not build in this test's FIXTURE: if the error names a "
                              "Texture field, a global or a function that code uses, add it to FIXTURE" % a.source.name)
-        env = {k: v for k, v in os.environ.items() if k != "RX_VK_LOG_REMAP"}
+        env = {k: v for k, v in os.environ.items() if k not in ("RX_VK_LOG_REMAP", "RX_VK_RETIRE_LAZY")}
         env["PATH"] = str(Path(cxx).parent) + os.pathsep + env.get("PATH", "")   # (a compiler's runtime DLLs, llvm-mingw's)
         r = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
         print((r.stdout + r.stderr).strip())

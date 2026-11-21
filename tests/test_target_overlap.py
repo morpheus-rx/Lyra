@@ -1,7 +1,7 @@
 """Compile and run the render-target overlap rule (vk_texture.cpp's dead transient targets; no game/GPU required).
 
-texture_frame's drawn_over_shifted is cut out of the source unmodified and run over stub textures
-(tests/test_target_overlap.cpp): one newer target over a part of an old one, and several whose parts add up.
+The pass's drawn_over_shifted and lazy retirement's dead_shifted run over the same stub textures:
+one newer target over a part of an old one, and several whose parts add up across both lazy indexes.
 """
 import argparse
 import subprocess
@@ -40,8 +40,11 @@ def main():
     check_source(src)
     frame = block(src, "void texture_frame(uint64_t completed)")
     rule = block(frame, "const auto drawn_over_shifted = [&](const Texture* tex) {") + ";\n"
+    lazy = (src[src.index("std::mutex retire_mu;"):src.index("void retire_forget(Texture& t) {")] +
+            block(src, "bool dead_shifted(const Texture* tex)"))
     with tempfile.TemporaryDirectory(prefix="target-overlap-") as tmp:
         (Path(tmp) / "drawn_over_shifted.inc").write_text(rule, encoding="utf-8")
+        (Path(tmp) / "dead_shifted.inc").write_text(lazy, encoding="utf-8")
         exe = Path(tmp) / "target-overlap"
         subprocess.run([args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", tmp,
                         str(ROOT / "tests/test_target_overlap.cpp"), "-o", str(exe)], check=True)

@@ -36,6 +36,13 @@ def main():
         raise SystemExit("test_target_retention: no C++ compiler %r (pass --cxx)" % a.cxx)
     src = (ROOT / "gpu" / "vk" / "vk_texture.cpp").read_text(encoding="utf-8")
     cut = between(src, START, END)
+    # (RX_VK_RETIRE_LAZY: texture_frame reads the pass's thresholds once, above the lazy retirement that takes them too)
+    at = src.index("    static const uint64_t min_unused =")
+    cut = src[at:src.index("\n", src.index("    static const uint64_t dead_min_unused", at)) + 1] + cut
+    # (and the chosen textures' record, Evict: declared above texture_frame now, shared with the lazy retirement's retire_chosen)
+    if "struct Evict {" not in cut:
+        ev = src.index("struct Evict {")
+        cut = src[ev:src.index("\n", ev) + 1] + cut
     # (a source with no such rule: the pass is run with a stand-in that says no texture is obsolete, which is what it does without one)
     marker = "bool finalized_obsolete(const Texture& t)"
     obsolete = block(src, marker) if marker in src else "bool finalized_obsolete(const Texture&) { return false; }"

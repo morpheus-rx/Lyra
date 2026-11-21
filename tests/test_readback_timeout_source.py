@@ -95,12 +95,15 @@ struct Texture {
     VkImage image = &the_image;
     VmaAllocation allocation = &the_alloc;
     uint64_t gpu = 0x100000, guest_size = 4096, bytes = 1 << 20, pad = 0, last_value = 0, pool_key = 0;
+    uint64_t resolved_gen = 1;   // (handed out in the current generation: destroy_later raises it, RX_VK_RETIRE_LAZY)
     std::vector<VkDeviceMemory> sparse_chunks;
     std::unordered_map<uint64_t, VkImageView> views;
     struct BlockAttachment { VkImage image; VmaAllocation allocation; int format; uint32_t level; };
     std::vector<BlockAttachment> block_attachments;
 };
 static uint64_t rec_value = 0, destroy_gen = 1, total_bytes = 1 << 20;
+uint64_t st_gone = 0;   // (vk_texture.cpp's count, only counted here: not static, so -Wunused-but-set-global has nothing to say)
+static bool retire_lazy_on() { return true; }
 static void logf(const char*, ...) {}
 static void full_barrier(VkCommandBuffer, const char* = nullptr) {}
 static void destroy_buffer(VkBuffer, VmaAllocation) {}

@@ -91,6 +91,11 @@ struct Texture {
     uint32_t key_layout = 0, key_cls = 0;   // (the key's storage layout and format class)
     bool vw_listed = false;   // (in the list of GPU-written textures of virtual pools: texture_flush_to_guest)
     uint64_t pool_key = 0;    // (a render target's image: its create info's key in the pool it goes to when the texture does)
+    // (longshot, RX_VK_RETIRE_LAZY: vk_texture.cpp's lazy retirement and destroy_later)
+    uint64_t resolved_gen = 0;   // (texture_destroy_generation when it was last handed out: texture_get, texture_for_present)
+    bool wr_listed = false;      // (among the textures the GPU ever wrote, kept in order of where their storage starts)
+    bool dead_listed = false;    // (among the candidates: its storage overlaps another GPU-written texture's)
+    uint64_t dead_recheck = 0;   // (a candidate drawn over at its own start: the present it is looked at again)
     std::unordered_map<uint64_t, VkImageView> views;
     uint64_t view_failed_frame = 0;   // (transient allocation failure: retry uncached views next frame, keep cached ones usable)
     struct BlockAttachment {
@@ -129,8 +134,12 @@ Texture* texture_touch(Texture* tex, bool for_sampling);
 bool texture_touch_quick(Texture* tex, bool for_sampling);
 /// Changes with every submission (a texture touched in it is not checked again in it)
 uint32_t texture_epoch();
-/// Changes whenever a texture is destroyed (pointers to textures kept elsewhere go stale)
+/// Changes whenever pointers to textures and their views kept elsewhere may have gone stale: a texture destroyed that was
+/// handed out since the last change (every texture destroyed, with RX_VK_RETIRE_LAZY=0), views made again, an upload deferred
 uint64_t texture_destroy_generation();
+/// (longshot) The textures destroyed so far, with the changes above that destroyed none: what texture_destroy_generation
+/// counted before RX_VK_RETIRE_LAZY (the performance report's textures_gone)
+uint64_t texture_gone();
 /// (longshot) Whether t, listed at gpu, is still that texture with that image: not destroyed since (t is only compared until
 /// it is found, so a freed one is never read). Replay thread
 bool texture_alive(uint64_t gpu, const Texture* t, VkImage image);
