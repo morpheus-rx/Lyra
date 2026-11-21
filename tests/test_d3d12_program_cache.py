@@ -19,7 +19,8 @@ d3d_shader.h's Stage and Program:
 Read from the sources: that Shader::Info's members but INFO_CONTAINERS are plain data (its bytes are written as they lie, an
 address of this run in them none); that every member of Stage and Program is in the records but the key and this run's
 pipelines; program_for's wiring; and the stamp (translator_stamp, gpu/d3d12/build.py STAMPED): the translator's sources, what
-it is told of the GPU and the environment, and each switch it reads in the stamp, or the cache off while it is set.
+it is told of the GPU and the environment, and each switch it reads in the stamp, or the cache off while it is set; the
+RX_VK_ switches it leaves out (the frame trace's, kNotTranslation) read by none of the translator's sources.
 
     python -I -B tests/test_d3d12_program_cache.py [--cxx clang++]
 """
@@ -635,7 +636,16 @@ def wiring(fails):
             fails.append("translator_stamp: translator_init sets %s: put it in the stamp" % setting)
     # every switch the stamped sources and the translator read: in the stamp, turning the cache off, or not the translation's
     stamped_sources = [D3D12 / n for n in sorted(STAMPED) if n.endswith(".cpp")]
-    for name, where in sorted(env_reads(stamped_sources + TRANSLATOR).items()):
+    # (the RX_VK_ switches the stamp leaves out, kNotTranslation: none of them read by the translator or the stamped sources)
+    kept_out = re.search(r"kNotTranslation\[\] = \{([^}]*)\}", stamp)
+    kept_out = re.findall(r"\"(\w+)=\"", kept_out.group(1)) if kept_out else []
+    if not kept_out or "std::none_of(std::begin(kNotTranslation), std::end(kNotTranslation)" not in stamp:
+        fails.append("translator_stamp: the RX_VK_ switches no translation reads (kNotTranslation) left out of it")
+    reads = env_reads(stamped_sources + TRANSLATOR)
+    for name in kept_out:
+        if name in reads:
+            fails.append("translator_stamp: %s is left out of the stamp, and %s reads it" % (name, reads[name]))
+    for name, where in sorted(reads.items()):
         if name in off or name in NOT_TRANSLATION or name.startswith(("RX_VK_", "EDEN_")):
             continue
         if name in IN_STAMP:

@@ -2114,10 +2114,16 @@ uint64_t translator_stamp() {
     };
     add(words, sizeof words);
     // (and every switch the recompiler may read: gpu/vk's translation switches are RX_VK_ and EDEN_ ones, which the Vulkan back
-    // end's stamp names one by one; here all of them, sorted)
+    // end's stamp names one by one; here all of them, sorted, but those of kNotTranslation, which no translation reads: with
+    // them in, a run with the frame trace on made the cache again, and the next one without it again)
+    static const char* const kNotTranslation[] = {"RX_VK_FRAME_TRACE=", "RX_VK_PASS_TIMING=", "RX_VK_SLOW_LOG=",
+                                                  "RX_VK_PRECOMPILE="};
     std::vector<std::string> told;
     for (char** e = _environ; e && *e; e++)
-        if (!strncmp(*e, "RX_VK_", 6) || !strncmp(*e, "EDEN_", 5)) told.push_back(*e);
+        if ((!strncmp(*e, "RX_VK_", 6) || !strncmp(*e, "EDEN_", 5)) &&
+            std::none_of(std::begin(kNotTranslation), std::end(kNotTranslation),
+                         [&](const char* n) { return !strncmp(*e, n, strlen(n)); }))
+            told.push_back(*e);
     std::sort(told.begin(), told.end());
     for (const std::string& t : told) add(t.c_str(), t.size() + 1);
     return h ? h : 1;
