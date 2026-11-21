@@ -9,6 +9,10 @@ case, with HOS_NVN_WATCH_TEX set in the child's environment:
     stops at an unmapped frame (no read of it), at a frame outside the recording thread's guest stack (a link up into
     a second mapped allocation, unread) or at a link that does not go up the stack, and once 64 chains are logged one
     line saying new ones no longer are;
+  - a matching handle bound on an nn::os fiber's context (host/hos_thread.c's hos_ctx_stack, fiber_of_ctx and HosFiber
+    cut in, the fiber registered as InitializeFiber does): the fiber's frames, on its own stack in game memory, are
+    walked; the thread's own context does not walk the fiber's stack, and a fiber frame's link up into the thread's
+    stack ends the walk;
   - 8 threads binding at once for the first time: the switch read once, the chain logged once.
 
 The fixture's stacks are always mapped, so no case decides on the walk's mapping check (hos_mem_region) alone: every
@@ -26,7 +30,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
-from srccut import between  # noqa: E402
+from srccut import between, block  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SWITCH = "HOS_NVN_WATCH_TEX"
@@ -70,19 +74,22 @@ static uint64_t now_ms(void) {
 #endif
 }
 
-/* ---- the watch's world: guest memory is the recording thread's mapped stack and a second mapped allocation above it
-   (the heap, another thread's stack), every other read is counted; hos_log keeps the lines ---- */
+/* ---- the watch's world: guest memory is the recording thread's mapped stack, a second mapped allocation above it
+   (the heap, another thread's stack) and below it an nn::os fiber's stack, every other read is counted; hos_log keeps
+   the lines ---- */
 typedef struct { uint64_t x[32]; } Ctx;
 typedef struct HosThread HosThread;
+#define FIBER_G 0x8000ull
 #define STACK_G 0x10000ull
 #define HEAP_G 0x20000ull
-static uint64_t stack_mem[64], heap_mem[8];
+static uint64_t stack_mem[64], heap_mem[8], fiber_mem[16];
 static volatile long bad_reads, heap_reads, logs, env_reads, arrived;
 static int threads_n = 1;
 static char last_log[512];
 static SRWLOCK log_lock = SRWLOCK_INIT;   /* (the fixture's own: lines logged at once if dedup regresses stay whole) */
 static uint64_t guest64(uint64_t a) {
     if (a >= STACK_G && a + 8 <= STACK_G + sizeof stack_mem && !(a & 7)) return stack_mem[(a - STACK_G) / 8];
+    if (a >= FIBER_G && a + 8 <= FIBER_G + sizeof fiber_mem && !(a & 7)) return fiber_mem[(a - FIBER_G) / 8];
     if (a >= HEAP_G && a + 8 <= HEAP_G + sizeof heap_mem && !(a & 7)) {
         __atomic_fetch_add(&heap_reads, 1, __ATOMIC_SEQ_CST);
         return heap_mem[(a - HEAP_G) / 8];
@@ -92,9 +99,13 @@ static uint64_t guest64(uint64_t a) {
 }
 #define G64(a) guest64(a)
 static int in_range(uint64_t a, uint64_t n, uint64_t base, uint64_t size) { return a >= base && n <= size && a - base <= size - n; }
-static int hos_mem_region(uint64_t a, uint64_t n) { return in_range(a, n, STACK_G, sizeof stack_mem) || in_range(a, n, HEAP_G, sizeof heap_mem) ? 4 : 0; }
+static int hos_mem_region(uint64_t a, uint64_t n) {
+    return in_range(a, n, STACK_G, sizeof stack_mem) || in_range(a, n, HEAP_G, sizeof heap_mem) ||
+           in_range(a, n, FIBER_G, sizeof fiber_mem) ? 4 : 0;
+}
 static HosThread *hos_self(void) { return (HosThread *)stack_mem; }
 static void hos_thread_stack(HosThread *t, uint64_t *addr, uint64_t *size) { (void)t; *addr = STACK_G, *size = sizeof stack_mem; }
+@FIBERS@
 static void hos_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -240,6 +251,32 @@ static int race(void) {
            "chain once\n");
     return 0;
 }
+/* a bind on an nn::os fiber's context: its frame pointer is in the fiber's own stack, which the walk follows */
+static int fiber(void) {
+    static HosFiber f;   /* (registered as InitializeFiber does: its stack in game memory) */
+    f.stack = FIBER_G, f.size = sizeof fiber_mem;
+    AcquireSRWLockExclusive(&fibers_lock);
+    f.next = fibers, fibers = &f;
+    ReleaseSRWLockExclusive(&fibers_lock);
+    const uint64_t h = 0x1234;
+    fiber_mem[0] = FIBER_G + 0x10, fiber_mem[1] = 0xD1, fiber_mem[2] = 0, fiber_mem[3] = 0xD2;
+    bind_tex(&f.ctx, 0x600, FIBER_G, &h, 1);
+    CHECK(logs == 1 && expect_line("600 < d1 < d2 < 0 < 0 < 0 < 0 < 0"));
+    /* the thread's own context, its frame pointer in the fiber's stack: not its stack, not walked */
+    Ctx c = {{0}};
+    bind_tex(&c, 0x601, FIBER_G, &h, 1);
+    CHECK(logs == 2 && expect_line("601 < 0 < 0 < 0 < 0 < 0 < 0 < 0"));
+    /* a fiber frame linking up into the thread's stack: the walk stops there (ee would be the thread's frame read) */
+    fiber_mem[4] = STACK_G, fiber_mem[5] = 0xE1;
+    stack_mem[0] = 0, stack_mem[1] = 0xEE;
+    bind_tex(&f.ctx, 0x602, FIBER_G + 0x20, &h, 1);
+    CHECK(logs == 3 && expect_line("602 < e1 < 0 < 0 < 0 < 0 < 0 < 0"));
+    CHECK(bad_reads == 0 && heap_reads == 0);
+    if (failures) return 1;
+    printf("PASS: a watched bind on an nn::os fiber's context walks the fiber's own stack frames, the thread's context "
+           "does not walk the fiber's stack, and a fiber frame's link into the thread's stack ends the walk\n");
+    return 0;
+}
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     if (!strcmp(mode, "unset")) return quiet("HOS_NVN_WATCH_TEX unset");
@@ -248,6 +285,7 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "wide")) return quiet("HOS_NVN_WATCH_TEX=ffffffffffffffff, wider than a handle's 32 bits");
     if (!strcmp(mode, "match")) return match();
     if (!strcmp(mode, "race")) return race();
+    if (!strcmp(mode, "fiber")) return fiber();
     fprintf(stderr, "unknown mode %s\n", mode);
     return 2;
 }
@@ -255,7 +293,7 @@ int main(int argc, char **argv) {
 
 # (mode, HOS_NVN_WATCH_TEX in the child's environment: None unset)
 CASES = (("unset", None), ("zero", "0"), ("other", "beef"), ("wide", "ffffffffffffffff"), ("match", "1234"),
-         ("race", "1234"))
+         ("fiber", "1234"), ("race", "1234"))
 
 
 def main():
@@ -265,7 +303,11 @@ def main():
     cc = compiler(a.cc)
     nvn = (ROOT / "host" / "nvn_native.c").read_text(encoding="utf-8")
     watch = between(nvn, "/* HOS_NVN_WATCH_TEX=<handle hex>", "NV(nvnCommandBufferBindTexture)")
-    fixture = FIXTURE.replace("@WATCH@", watch)
+    thr = (ROOT / "host" / "hos_thread.c").read_text(encoding="utf-8")
+    fibers = "\n".join((between(thr, "typedef struct HosFiber {", "static HosFiber *fiber_of_ft("),   # (and the list)
+                        block(thr, "static HosFiber *fiber_of_ctx(Ctx *c) {"),
+                        block(thr, "void hos_ctx_stack(Ctx *c, uint64_t *addr, uint64_t *size) {")))
+    fixture = FIXTURE.replace("@FIBERS@", fibers).replace("@WATCH@", watch)
     failed = []
     with tempfile.TemporaryDirectory(prefix="nvn-watch-tex-") as tmp:
         c = Path(tmp) / "fixture.c"
