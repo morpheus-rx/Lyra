@@ -7377,18 +7377,23 @@ void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
                         }
                         logf("vk: write-back a submission, by pool:%s", s.c_str());
                         by_pool.clear();
-                        {   // (the report words' merges since the last line, by kind: what a frame-time outlier there cost)
-                            std::lock_guard lk(cpu_words_mu);
+                        {   // (the report words' merges since the last line, by kind: what a frame-time outlier there cost;
+                            // taken under cpu_words_mu, logged after it, as the guest CPU's memory_cpu_owned waits on that lock)
                             static const char* const kinds[4] = {"plain", "built the index", "grew it", "without it"};
                             std::string m;
-                            for (int k = 0; k < 4; k++) {
-                                const MergeTimes& t = cpu_words_times[k];
-                                char b[96];
-                                snprintf(b, sizeof b, "%s %s %llu %.1f %.1f", k ? "," : "", kinds[k], (unsigned long long)t.count,
-                                         t.count ? t.ns / 1000.0 / (double)t.count : 0.0, t.max_ns / 1000.0);
-                                m += b, cpu_words_times[k] = MergeTimes{};
+                            size_t cap;
+                            {
+                                std::lock_guard lk(cpu_words_mu);
+                                for (int k = 0; k < 4; k++) {
+                                    const MergeTimes& t = cpu_words_times[k];
+                                    char b[96];
+                                    snprintf(b, sizeof b, "%s %s %llu %.1f %.1f", k ? "," : "", kinds[k], (unsigned long long)t.count,
+                                             t.count ? t.ns / 1000.0 / (double)t.count : 0.0, t.max_ns / 1000.0);
+                                    m += b, cpu_words_times[k] = MergeTimes{};
+                                }
+                                cap = cpu_words_index.cap;
                             }
-                            logf("vk: report words' merges (count, mean and max us):%s; index %zu slots", m.c_str(), cpu_words_index.cap);
+                            logf("vk: report words' merges (count, mean and max us):%s; index %zu slots", m.c_str(), cap);
                         }
                     }
                 }
