@@ -1,4 +1,4 @@
-"""RX_VK_SUBMIT_BATCH (gpu/vk/vk_replay.cpp): fewer driver calls at a recording's end and start. A slot is free again by its
+"""RX_VK_SLOT_BY_TIMELINE (gpu/vk/vk_replay.cpp): fewer driver calls at a recording's end and start. A slot is free again by its
 recording's number on the recordings' timeline (no fence in the submit, no wait for and reset of one at each reuse), and the
 GPU timestamps of every recording that is done are read once a present. No game or GPU required.
 
@@ -13,7 +13,7 @@ Compiles, with stand-ins for the driver, each case in a fresh process:
     wait, an older one no driver call; one not reached is waited for, exactly, on the recordings' timeline (a handle of
     its own), after a held batch is sent; a slot with no number is left to its fence; a wait that fails stops the
     renderer (replay_fatal) and a lost device at the read or the wait goes to device_lost(), the slot not freed;
-  - RX_VK_SUBMIT_BATCH as the source reads it: unset, empty, 0, 1, 2, off and no, each twice, the variable flipped after
+  - RX_VK_SLOT_BY_TIMELINE as the source reads it: unset, empty, 0, 1, 2, off and no, each twice, the variable flipped after
     the first read (the flip checked).
 
 (The same slot wait also runs in tests/test_fsr_uniform_ownership.py through the real begin_recording and
@@ -24,7 +24,7 @@ Reads the source:
   - submit_recording and part_submit give a slot its recording's number in place of the fence, behind the switch;
   - a slot's timestamps are noted with the number its recording gets next, and collected once a present.
 
-python -I -B tests/test_submit_batch.py [--cxx clang++]
+python -I -B tests/test_slot_by_timeline.py [--cxx clang++]
 """
 import argparse
 import os
@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: p
 from srccut import block   # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = "RX_VK_SUBMIT_BATCH"
+NAME = "RX_VK_SLOT_BY_TIMELINE"
 
 TIMES = r"""
 #include <algorithm>
@@ -64,7 +64,7 @@ uint64_t ts_seq[kRecordings];
 int64_t st_gpu_ns, st_gpu_max_ns;
 uint64_t rec_done_seen = 0;
 bool batch_switch = true, tracking = false, timeline_file = false;
-bool submit_batch_on() { return batch_switch; }
+bool slot_by_timeline_on() { return batch_switch; }
 bool fo_tracking() { return tracking; }
 [[noreturn]] void device_lost(const char* = nullptr) { std::printf("device_lost\n"); std::fflush(stdout); std::_Exit(4); }
 // (RX_VK_GPU_TIMELINE's line and the A/B's sides, as gpu_time_collect counts them)
@@ -169,7 +169,7 @@ int main(int argc, char** argv) {
     tracking = false, timeline_file = true;
     gpu_time_collect_done();
     CHECK(calls.empty() && counter_reads == reads && ts_pending[31] && !gtl_lines);
-    // RX_VK_SUBMIT_BATCH=0: nothing here; each slot is read when it comes round, as before
+    // RX_VK_SLOT_BY_TIMELINE=0: nothing here; each slot is read when it comes round, as before
     timeline_file = false, batch_switch = false;
     gpu_time_collect_done();
     CHECK(calls.empty() && counter_reads == reads && ts_pending[31]);
@@ -312,7 +312,7 @@ def compiler(given):
     for n in ("clang++", "g++", "c++"):
         if shutil.which(n):
             return shutil.which(n)
-    raise SystemExit("test_submit_batch: no C++ compiler (pass --cxx or set CXX)")
+    raise SystemExit("test_slot_by_timeline: no C++ compiler (pass --cxx or set CXX)")
 
 
 def build(cxx, temp, name, source, *flags):
@@ -347,10 +347,10 @@ def check_slots(cxx, temp, replay):
 
 
 def check_switch_read(cxx, temp, replay):
-    """RX_VK_SUBMIT_BATCH as the source reads it, each case in a fresh process with the variable unset or set in the child's
+    """RX_VK_SLOT_BY_TIMELINE as the source reads it, each case in a fresh process with the variable unset or set in the child's
     environment, twice (a repeat); the variable flipped after the first read must not change the answer"""
-    exe = build(cxx, temp, "switch", SWITCH_MAIN.replace("@FN@", block(replay, "bool submit_batch_on() {"))
-                .replace("@CALL@", "submit_batch_on()"), "-I", str(ROOT))
+    exe = build(cxx, temp, "switch", SWITCH_MAIN.replace("@FN@", block(replay, "bool slot_by_timeline_on() {"))
+                .replace("@CALL@", "slot_by_timeline_on()"), "-I", str(ROOT))
     for value, want in KILL_ON:
         env = {k: v for k, v in os.environ.items() if k.upper() != NAME}
         if value is not None:
@@ -381,19 +381,19 @@ def main():
     need("gpu_time_note(r, t[0], t[1]);" in collect and "fo_collect(r, t);" in collect,
          "a slot read as it comes round is no longer counted by gpu_time_note, as the ones read once a present are")
 
-    switch = block(replay, "bool submit_batch_on() {")
-    need('env_on_or("RX_VK_SUBMIT_BATCH", 1)' in switch and "static const bool v = [] {" in switch,
-         "RX_VK_SUBMIT_BATCH is not read once, on unless =0")
-    need(replay.count('"RX_VK_SUBMIT_BATCH"') == 1, "RX_VK_SUBMIT_BATCH is read somewhere else too")
+    switch = block(replay, "bool slot_by_timeline_on() {")
+    need('env_on_or("RX_VK_SLOT_BY_TIMELINE", 1)' in switch and "static const bool v = [] {" in switch,
+         "RX_VK_SLOT_BY_TIMELINE is not read once, on unless =0")
+    need(replay.count('"RX_VK_SLOT_BY_TIMELINE"') == 1, "RX_VK_SLOT_BY_TIMELINE is read somewhere else too")
 
     # ---- a slot free again by its recording's number ----
     submit = block(replay, "void submit_recording(")
-    need("const bool by_seq = seq && submit_batch_on();" in submit and "by_seq ? VkFence(VK_NULL_HANDLE) : r.fence" in submit
+    need("const bool by_seq = seq && slot_by_timeline_on();" in submit and "by_seq ? VkFence(VK_NULL_HANDLE) : r.fence" in submit
          and "r.seq = r.submitted && by_seq ? seq : 0;" in submit and "r.seq = by_seq ? seq : 0;" in submit,
          "submit_recording no longer gives a slot its recording's number in place of the fence, behind the switch")
     part = block(replay, "void part_submit(const PartSubmit& s) {")
-    need("const bool by_seq = s.seq && submit_batch_on();" in part and "by_seq ? VkFence(VK_NULL_HANDLE) : r.fence" in part
-         and "r.seq = r.submitted && by_seq ? s.seq : 0;" in part and "r.seq = s.seq && submit_batch_on() ? s.seq : 0;" in part,
+    need("const bool by_seq = s.seq && slot_by_timeline_on();" in part and "by_seq ? VkFence(VK_NULL_HANDLE) : r.fence" in part
+         and "r.seq = r.submitted && by_seq ? s.seq : 0;" in part and "r.seq = s.seq && slot_by_timeline_on() ? s.seq : 0;" in part,
          "part_submit (the recorder thread's) no longer gives a slot its recording's number in place of the fence")
     wait = block(replay, "void recording_wait(")
     need(wait.index("if (!r.submitted) return;") < wait.index("if (slot_free_by_seq(r)) return;") < wait.index("vkWaitForFences"),
@@ -408,7 +408,7 @@ def main():
          and submit.index("gpu_time_end(r);") < submit.index("seq = ++rec_seq;"),
          "a slot's timestamps are no longer noted with the number submit_recording gives their recording next")
     need("gpu_time_collect_done();" in block(replay, "void log_frame_stats() {"), "the timestamps are no longer collected once a present")
-    print("PASS: RX_VK_SUBMIT_BATCH")
+    print("PASS: RX_VK_SLOT_BY_TIMELINE")
 
 
 if __name__ == "__main__":

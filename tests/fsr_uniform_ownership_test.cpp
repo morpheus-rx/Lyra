@@ -96,7 +96,7 @@ void gpu_time_collect(Recording&){} void gprof_collect(int){} void gpu_time_begi
 void occ_collect(){}   // (vk_replay.cpp: the occlusion counts' harvest, RX_VK_OCC_QUERIES)
 void gprof_begin_recording(int,VkCommandBuffer,VkCommandBuffer){}
 uint64_t completed(){return 0;}
-// (RX_VK_SUBMIT_BATCH: a slot free again by its recording's number on the recordings' timeline, gpu/vk/vk_replay.cpp's
+// (RX_VK_SLOT_BY_TIMELINE: a slot free again by its recording's number on the recordings' timeline, gpu/vk/vk_replay.cpp's
 // slot_free_by_seq, the real one below. rec_gpu: how far the GPU is on that timeline; need_flushed: the batch a held submit
 // with such a number is in, which must be sent before its wait; want_seq: the number the slot's wait must be for; the
 // results the driver gives a read and a wait of that timeline. A handle of its own, told from any other semaphore)
@@ -174,7 +174,7 @@ int main(int argc,char**argv) {
        || mode=="seq-wait-fails" || mode=="seq-wait-lost" || mode=="seq-read-lost") {
         Recording& old=recordings[0];old.slot=0;old.value=1;old.submitted=true;old.batch=mode=="batch-reuse" || mode=="seq-held-reuse"?1:0;
         old.cmd=handle<VkCommandBuffer>();old.upload=handle<VkCommandBuffer>();old.fence=handle<VkFence>();
-        // (RX_VK_SUBMIT_BATCH: a slot whose submit carried its recording's number is free again by that number on the
+        // (RX_VK_SLOT_BY_TIMELINE: a slot whose submit carried its recording's number is free again by that number on the
         // recordings' timeline, slot_free_by_seq, not by its fence)
         const bool by_seq=mode.rfind("seq-",0)==0;
         if(by_seq) { old.seq=7;rec_gpu=6;need_flushed=old.batch;want_seq=7; }

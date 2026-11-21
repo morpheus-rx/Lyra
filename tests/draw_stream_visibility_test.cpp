@@ -99,9 +99,9 @@ const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; 
 uint64_t batch_next=0;std::chrono::steady_clock::time_point pend_since;
 bool batch=false;bool batch_on() { return batch; }
 int flush_reason=0;constexpr int FR_CAP=1,FR_OTHER=0;bool batch_gpu_idle() { return false; }
-// (RX_VK_SUBMIT_BATCH, gpu/vk/vk_replay.cpp: on, as it ships. A slot is free again by its recording's number where there is a
+// (RX_VK_SLOT_BY_TIMELINE, gpu/vk/vk_replay.cpp: on, as it ships. A slot is free again by its recording's number where there is a
 // recordings' timeline (none here: by its fence, as before))
-bool submit_batch_on() { return true; }
+bool slot_by_timeline_on() { return true; }
 void device_lost() { require(false,"unexpected device loss"); }
 void note_timeline_sent(uint64_t) {}
 bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (vk_memory.cpp: no sparse mirror binds here)

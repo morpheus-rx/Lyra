@@ -62,9 +62,9 @@ enum { FR_OTHER, FR_CAP }; int flush_reason = FR_OTHER;
 bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
-// (RX_VK_SUBMIT_BATCH, gpu/vk/vk_replay.cpp: on, as it ships: a recording's slot is free again by its number on the recordings'
+// (RX_VK_SLOT_BY_TIMELINE, gpu/vk/vk_replay.cpp: on, as it ships: a recording's slot is free again by its number on the recordings'
 // timeline, so its submit carries no fence)
-bool submit_batch_on() { return true; }
+bool slot_by_timeline_on() { return true; }
 bool texture_uploads_recorded() { return false; }
 // Stream flushing is a modeled boundary; keep the real submission's slot/order contract.
 int flushed_slot = -1;

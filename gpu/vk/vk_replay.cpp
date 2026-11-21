@@ -236,7 +236,7 @@ struct Recording {
     bool submitted = false;
     uint64_t batch = 0;   // (RX_VK_BATCH: the batch it went out in, waited for on batch_tl; 0: its own fence)
     uint64_t part = 0;    // (its number among the recordings begun: the pages it writes back are noted with it, part_rec)
-    // (longshot, RX_VK_SUBMIT_BATCH: its number on the recordings' timeline, when its slot is free again by that; 0: by its
+    // (longshot, RX_VK_SLOT_BY_TIMELINE: its number on the recordings' timeline, when its slot is free again by that; 0: by its
     // fence or its batch, as before)
     uint64_t seq = 0;
 };
@@ -249,15 +249,15 @@ uint64_t rec_end_pos[kRecordings];   // (RX_VK_RECORDER_OWN: the recorder ring's
 uint64_t rec_ticket[kRecordings];    // (RX_VK_RECORDER_PARTS: each slot's last part handed to the recorder, rec::post_part's number)
 int recording_index = 0;
 
-// ---- (longshot, RX_VK_SUBMIT_BATCH) fewer driver calls at a recording's end and start. On unless =0, read once ----
+// ---- (longshot, RX_VK_SLOT_BY_TIMELINE) fewer driver calls at a recording's end and start. On unless =0, read once ----
 // A slot is free again by its recording's number on the recordings' timeline (slot_free_by_seq: no fence in the submit, no
 // wait for and reset of one at each reuse); the GPU timestamps are read once a present for every recording that is done
 // (gpu_time_collect_done), not slot by slot. =0: a fence a slot and a query read a slot, as before
-bool submit_batch_on() {
+bool slot_by_timeline_on() {
     static const bool v = [] {
-        const bool on = env_on_or("RX_VK_SUBMIT_BATCH", 1);
+        const bool on = env_on_or("RX_VK_SLOT_BY_TIMELINE", 1);
         logf("vk: recording slots freed by the recordings' timeline, GPU timestamps read once a present: %s "
-             "(RX_VK_SUBMIT_BATCH=0: as before)", on ? "on" : "off");
+             "(RX_VK_SLOT_BY_TIMELINE=0: as before)", on ? "on" : "off");
         return on;
     }();
     return v;
@@ -317,7 +317,7 @@ void recording_wait(Recording& r) {
     rec::Settled settled;
     if (!r.submitted) return;
     FpsRtWait rt_wait(fps_stats::kRtGpu);   // (the FPS counter's render lane)
-    if (slot_free_by_seq(r)) return;   // (longshot, RX_VK_SUBMIT_BATCH: by its number on the recordings' timeline)
+    if (slot_free_by_seq(r)) return;   // (longshot, RX_VK_SLOT_BY_TIMELINE: by its number on the recordings' timeline)
     if (r.batch) {
         {
             std::lock_guard lk(dev.present_mu);
@@ -542,7 +542,7 @@ int64_t st_wait_ns;   // (time the replay waited for a recording slot: the GPU b
 // round again (the work done by then)
 VkQueryPool ts_pool = VK_NULL_HANDLE;
 bool ts_pending[kRecordings];
-// (longshot, RX_VK_SUBMIT_BATCH: the recording that wrote a slot's timestamps, by its number on the recordings' timeline; 0:
+// (longshot, RX_VK_SLOT_BY_TIMELINE: the recording that wrote a slot's timestamps, by its number on the recordings' timeline; 0:
 // not known there, read when the slot comes round, as before)
 uint64_t ts_seq[kRecordings];
 int64_t st_gpu_ns, st_gpu_max_ns;
@@ -579,7 +579,7 @@ void gpu_time_collect(Recording& r) {
     gpu_time_note(r, t[0], t[1]);
     fo_collect(r, t);
 }
-/// (longshot, RX_VK_SUBMIT_BATCH) The timestamps of every recording that is done, in one call for each run of neighbouring
+/// (longshot, RX_VK_SLOT_BY_TIMELINE) The timestamps of every recording that is done, in one call for each run of neighbouring
 /// slots (one or two a present: the slots are taken in a ring), once a present (log_frame_stats; replay_mu held). Read slot by
 /// slot as each came round, gpu_time_collect was a vkGetQueryPoolResults a recording on the thread that replays: 1.0 % of a
 /// core in a CPU profile of Hyrule Field on the branch; the saving here is not measured yet. Only a slot whose recording the
@@ -591,7 +591,7 @@ void gpu_time_collect(Recording& r) {
 /// submits it (the recorder's part_submit), and recording_wait reads it after the recorder's ticket for the slot
 /// (rec::Settled), which nothing here waits for. A lost device seen by either read goes to device_lost()
 void gpu_time_collect_done() {
-    if (!ts_pool || !rec_timeline || !submit_batch_on() || fo_tracking() || gtl_on()) return;
+    if (!ts_pool || !rec_timeline || !slot_by_timeline_on() || fo_tracking() || gtl_on()) return;
     bool any = false;
     for (int s = 0; s < kRecordings && !any; s++) any = ts_pending[s] && ts_seq[s];
     if (!any) return;
@@ -654,7 +654,7 @@ void gpu_time_end(Recording& r) {
     if (!ts_pool) return;
     vkCmdWriteTimestamp2(r.cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ts_pool, 2 * r.slot + 1);
     ts_pending[r.slot] = true;
-    // (longshot, RX_VK_SUBMIT_BATCH: the number submit_recording, the only caller, gives this recording next; replay_mu)
+    // (longshot, RX_VK_SLOT_BY_TIMELINE: the number submit_recording, the only caller, gives this recording next; replay_mu)
     ts_seq[r.slot] = rec_timeline ? rec_seq + 1 : 0;
     if (gtl_on()) gtl_submit_ns[r.slot] = gtl_now();   // (the submit follows at once: submit_recording)
 }
@@ -1166,7 +1166,7 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
     }
     si.signalSemaphoreInfoCount = nsig;
     si.pSignalSemaphoreInfos = nsig ? signals : nullptr;
-    const bool by_seq = seq && submit_batch_on();   // (longshot, RX_VK_SUBMIT_BATCH: its slot is free again by seq, slot_free_by_seq)
+    const bool by_seq = seq && slot_by_timeline_on();   // (longshot, RX_VK_SLOT_BY_TIMELINE: its slot is free again by seq, slot_free_by_seq)
     // (RX_VK_RECORDER_PARTS: its two ends and its submit go to the recorder thread after the part's packets, and the replay goes on
     // into the next part at once. It is found by the waiters here, held or not: a waiter waits for its submit first, wait_rec_seq)
     // doc: docs/dev/reference/threads.md#the-hand-off-by-part
@@ -1245,7 +1245,7 @@ void part_submit(const PartSubmit& s) {
             if (s.seq) pend.rec = std::max(pend.rec, s.seq);
             r.batch = batch_next;
             r.submitted = true;
-            r.seq = s.seq && submit_batch_on() ? s.seq : 0;   // (longshot, RX_VK_SUBMIT_BATCH: its slot free again by seq)
+            r.seq = s.seq && slot_by_timeline_on() ? s.seq : 0;   // (longshot, RX_VK_SLOT_BY_TIMELINE: its slot free again by seq)
             static const size_t cap = getenv("RX_VK_BATCH_MAX") ? (size_t)std::max(1, atoi(getenv("RX_VK_BATCH_MAX"))) : 32;
             if (pend.cbs.size() >= cap) flush_reason = FR_CAP, queue_flush_locked();
             if (!pend.cbs.empty() && batch_gpu_idle()) flush_reason = FR_OTHER, queue_flush_locked();   // (the GPU idle: batch_gpu_idle)
@@ -1255,8 +1255,8 @@ void part_submit(const PartSubmit& s) {
             si.pNext = reflex_submit_id(nullptr, s.reflex);   // (NVIDIA Reflex: the frame it was recorded in)
             VkSemaphoreSubmitInfo sparse_wait;   // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE)
             if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
-            // (longshot, RX_VK_SUBMIT_BATCH: no fence; its slot is free again by its number, slot_free_by_seq)
-            const bool by_seq = s.seq && submit_batch_on();
+            // (longshot, RX_VK_SLOT_BY_TIMELINE: no fence; its slot is free again by its number, slot_free_by_seq)
+            const bool by_seq = s.seq && slot_by_timeline_on();
             const VkResult res = vkQueueSubmit2(dev.queue, 1, &si, by_seq ? VkFence(VK_NULL_HANDLE) : r.fence);
             r.submitted = res == VK_SUCCESS;
             r.seq = r.submitted && by_seq ? s.seq : 0;
@@ -4821,7 +4821,7 @@ uint64_t made_ring[32];
 int64_t made_ring_present = 0;
 void log_frame_stats() {
     log_slow_frame();
-    gpu_time_collect_done();   // (longshot, RX_VK_SUBMIT_BATCH: the timestamps of the recordings done since the last present)
+    gpu_time_collect_done();   // (longshot, RX_VK_SLOT_BY_TIMELINE: the timestamps of the recordings done since the last present)
     made_ring[presents % 32] = texture_made();
     made_ring_present = presents;
     if (presents % 600 == 0) programs_census_log("play");
