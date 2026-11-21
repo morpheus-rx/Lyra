@@ -264,15 +264,20 @@ inline uint32_t replay_queue_priority(bool windows, VkDriverId driver, int frame
     return windows && driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY && framegen >= 2 ? kPriorityLow : 0;
 }
 /// Frame generation at the start (DeviceFacts::framegen): the menu's multiplier (0 off, 1 Auto, 2 to 8 fixed), 0 where
-/// RX_VK_FRAMEGEN (its value, nullptr unset) keeps it off for the run, as vk_framegen.cpp framegen_on reads it
-inline int framegen_at_start(int menu, const char* framegen_env) {
-    return framegen_env && std::atoi(framegen_env) == 0 ? 0 : menu;
+/// RX_VK_FRAMEGEN (its value, nullptr unset) keeps it off for the run, or in a run HOS_HEADLESS says has no window
+/// (windowless), where vk_framegen.cpp framegen_on never runs it (offscreen). Whether there is a window is not known yet
+/// when the device is made: a run with none that HOS_HEADLESS does not name (rx_backend.c's --prepare-shaders) still counts
+/// the menu's multiplier here, and shows no frame
+inline int framegen_at_start(int menu, const char* framegen_env, bool windowless) {
+    return windowless || (framegen_env && std::atoi(framegen_env) == 0) ? 0 : menu;
 }
 /// Whether the replay's queue's level follows frame generation on this PC: its default differs with frame generation at a
-/// fixed multiplier and without it (replay_queue_priority), its switch did not set it, and RX_VK_FRAMEGEN does not keep frame
-/// generation off for the run. The device keeps the level it is made with, so frame generation's row then takes a restart
-inline bool replay_priority_follows_framegen(bool windows, VkDriverId driver, bool switch_set, const char* framegen_env) {
-    return !switch_set && framegen_at_start(2, framegen_env) != 0 &&
+/// fixed multiplier and without it (replay_queue_priority), its switch did not set it, and frame generation is not kept off
+/// for the run (framegen_at_start: RX_VK_FRAMEGEN=0, or no window). The device keeps the level it is made with, so frame
+/// generation's row then takes a restart
+inline bool replay_priority_follows_framegen(bool windows, VkDriverId driver, bool switch_set, const char* framegen_env,
+                                             bool windowless) {
+    return !switch_set && framegen_at_start(2, framegen_env, windowless) != 0 &&
            replay_queue_priority(windows, driver, 2) != replay_queue_priority(windows, driver, 0);
 }
 /// One queue's global priority as create_device handles it (vk_main.cpp), before the family's list is read: the level looked

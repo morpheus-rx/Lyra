@@ -250,8 +250,11 @@ A `name` is the row's key in `longshot_options.ini` (`text_speed`) or its displa
 with space or `-` read as `_`. The rows are those the menu shows on this PC with a value: no headings, no Debug tab
 tools. Each row is `{key, name, tab, value, min, max, step, restart, fixed, text}`; `restart` means it applies at the
 next start, `fixed` means there is nothing to choose on this PC. Frame generation's `restart` is true where the replay's
-queue's global priority follows it at the start (NVIDIA's driver on Windows): turned on or off (Off or Auto against 2x
-and up) it runs as it was until the next start, while Off to Auto or one multiplier to another applies at once.
+queue's global priority follows it at the start: NVIDIA's driver on Windows, whose queue family lists the levels, with
+`RX_VK_QUEUE_PRIORITY` unset and frame generation not kept off by `RX_VK_FRAMEGEN=0`, in a window (never with
+`--headless`, where frame generation does not run), and with a restart slot left in the menu (`menu_restart.h` kMax; the
+log says `no room for one more row that takes a restart` when there is none). Turned on or off (Off or Auto against 2x
+and up) it then runs as it was until the next start, while Off to Auto or one multiplier to another applies at once.
 
 `option_set` goes through the menu's own setter, as Left and Right do: clamped to the range, Quality preset turned to
 Custom where the menu would, a restart noted, saved to `longshot_options.ini`. Rows with their own step list (Upscaler,

@@ -541,20 +541,26 @@ RULES = [
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x731F; f.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY; f.windows = true; return f.rdna1(); }()", 1),
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x1114; f.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY; f.windows = true; return f.rdna3(); }()", 1),
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x130F; f.driver_id = VK_DRIVER_ID_MESA_RADV; f.storage_io16 = false; return f.radv_gcn() && f.arch() == GpuArch::AmdGcn; }()", 1),
-    # (frame generation at the start: the menu's multiplier, RX_VK_FRAMEGEN=0 keeping it off for the run; 1 does not turn it on)
-    ('(long long)policy_rule::framegen_at_start(3, nullptr)', 3),
-    ('(long long)policy_rule::framegen_at_start(3, "0")', 0),
-    ('(long long)policy_rule::framegen_at_start(1, "0")', 0),
-    ('(long long)policy_rule::framegen_at_start(3, "1")', 3),
-    ('(long long)policy_rule::framegen_at_start(0, "1")', 0),
+    # (frame generation at the start: the menu's multiplier, RX_VK_FRAMEGEN=0 keeping it off for the run, and so does a run
+    # with no window (the last argument, HOS_HEADLESS); 1 does not turn it on)
+    ('(long long)policy_rule::framegen_at_start(3, nullptr, false)', 3),
+    ('(long long)policy_rule::framegen_at_start(3, "0", false)', 0),
+    ('(long long)policy_rule::framegen_at_start(1, "0", false)', 0),
+    ('(long long)policy_rule::framegen_at_start(3, "1", false)', 3),
+    ('(long long)policy_rule::framegen_at_start(0, "1", false)', 0),
+    ('(long long)policy_rule::framegen_at_start(3, nullptr, true)', 0),
+    ('(long long)policy_rule::framegen_at_start(1, nullptr, true)', 0),
+    ('(long long)policy_rule::framegen_at_start(3, "1", true)', 0),
     # (whether the replay's queue's level follows frame generation: NVIDIA's Windows driver, its switch unset, frame generation
-    # not kept off by RX_VK_FRAMEGEN)
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr)", 1),
-    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1")', 1),
-    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0")', 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr)", 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr)", 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr)", 0),
+    # not kept off by RX_VK_FRAMEGEN nor by a run with no window)
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 1),
+    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", false)', 1),
+    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0", false)', 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr, false)", 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr, false)", 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, true)", 0),
+    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", true)', 0),
     # (one queue's global priority as create_device handles it, queue_step: the level looked for x 8, + 4 looked for only,
     # + 2 asked (chained onto the queue's create info), + 1 frame generation's row takes a restart. Arguments: the level
     # asked, whether it follows frame generation, frame generation's level, whether the family lists the level)
@@ -791,10 +797,10 @@ def check_source():
                          "switches are read and before the device")
     # (frame generation at the start is a fact before the policy is made, and once the device is made with the priority it
     # asked by it, the menu's frame generation row takes a restart)
-    if not 0 <= create.find('pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"));') \
-            < create.index("dev.policy = device_policy(pf);"):
-        raise SystemExit("FAIL: create_device: frame generation at the start (framegen_at_start: the menu's, RX_VK_FRAMEGEN over "
-                         "it) is not in the facts before the policy is made")
+    if not 0 <= create.find('pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"), '
+                            'env_on("HOS_HEADLESS"));') < create.index("dev.policy = device_policy(pf);"):
+        raise SystemExit("FAIL: create_device: frame generation at the start (framegen_at_start: the menu's, RX_VK_FRAMEGEN and a "
+                         "run with no window over it) is not in the facts before the policy is made")
     if not create.index("vkCreateDevice(dev.physical, &ci") \
             < create.find("if (fg_restart && menu_row_takes_restart(&opts.framegen)) framegen_hold();"):
         raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart, where the "
@@ -803,7 +809,7 @@ def check_source():
     # (each queue's level as the rules above have it: looked for, asked, the row's restart; queue_step's cases. Only the
     # replay's queue, k 0, follows frame generation: the presents' own queue asks its switch's level or none)
     steps = ("policy_rule::replay_priority_follows_framegen(",
-             'dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"));',
+             'dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"),',
              "const bool follows = k == 0 && follows_fg;",
              "policy_rule::queue_priority_look(asked[k], follows, fg_level);",
              "policy_rule::queue_priority_restart(look, follows, in_list);",

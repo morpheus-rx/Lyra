@@ -863,8 +863,9 @@ bool create_device() {
         pf.subgroup_size = dev.subgroup_size, pf.subgroup_max = dev.subgroup_max;
         pf.sg32_stages = dev.sg32_stages;
         // (frame generation as the run starts: the menu's row, loaded by pick_device's menu_init with RX_VK_FRAMEGEN_MULT
-        // over it; RX_VK_FRAMEGEN=0 keeps it off for the run, vk_framegen.cpp framegen_on)
-        pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"));
+        // over it; RX_VK_FRAMEGEN=0 keeps it off for the run, and so does a run with no window, HOS_HEADLESS as the host
+        // reads it: vk_framegen.cpp framegen_on, never offscreen)
+        pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"), env_on("HOS_HEADLESS"));
         dev.policy = device_policy(pf);
         // (and the switches over them, read once, by one rule: device_policy_env)
         device_policy_env(dev.policy, pf, [](const char* name) -> const char* { return getenv(name); });
@@ -885,11 +886,12 @@ bool create_device() {
     // log says what was asked and what the device was made with, and the policy's level is 0 where none was (the policy's
     // log block, after the device, shows the level the replay's queue has).
     // The device keeps the level it is made with. Where this PC's default follows frame generation (its switch unset,
-    // RX_VK_FRAMEGEN not 0: device_policy.h replay_priority_follows_framegen), the level frame generation would have is
-    // looked for even with it off or at Auto at the start, unasked; where the family lists it, turning frame generation on
-    // or off in the menu then asks for a restart (menu_row_takes_restart, once the device is made). What is asked and what
-    // takes a restart are device_policy.h's queue_priority_look, _chained and _restart. The presents' own queue's family
-    // is a compute family without graphics (above), so never the replay's: each queue's level is its own create info's
+    // RX_VK_FRAMEGEN not 0, a window: device_policy.h replay_priority_follows_framegen), the level frame generation would
+    // have is looked for even with it off or at Auto at the start, unasked; where the family lists it, turning frame
+    // generation on or off in the menu then asks for a restart (menu_row_takes_restart, once the device is made). What is
+    // asked and what takes a restart are device_policy.h's queue_priority_look, _chained and _restart. The presents' own
+    // queue's family is a compute family without graphics (above), so never the replay's: each queue's level is its own
+    // create info's
     VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
                                                                   {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
     const char* priority_ext = nullptr;   // (set when a priority is chained: the extension added to `want`)
@@ -898,7 +900,8 @@ bool create_device() {
         const DeviceFacts& pf = dev.facts;
         const uint32_t fg_level = policy_rule::replay_queue_priority(pf.windows, pf.driver_id, 2);
         const bool follows_fg = policy_rule::replay_priority_follows_framegen(
-            pf.windows, pf.driver_id, dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"));
+            pf.windows, pf.driver_id, dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"),
+            env_on("HOS_HEADLESS"));
         const char* const whose[2] = {"the replay's queue", "the presents' own queue"};
         const char* const by[2] = {dev.policy.set(Sw::replay_queue_priority) ? "its switch"
                                    : follows_fg ? "this PC's default with frame generation at 2x or more"
