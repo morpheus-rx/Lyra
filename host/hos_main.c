@@ -211,7 +211,8 @@ static int reserve_guest(void) {
     /* The window is a memfd's, shared, so the Vulkan back end can hand the GPU the game's own pages as a dma-buf
        (udmabuf, gpu/vk/vk_memory.cpp import_dma_buf) instead of a host pointer: amdgpu checks every page of a host-pointer
        import again at each command submission, 15-45 ms a submission in Kokiri Forest. Pages of a shared mapping are freed
-       with MADV_REMOVE, not MADV_DONTNEED (hos_posix_guest_discard). HOS_GUEST_MEMFD=0: anonymous memory, as before */
+       with MADV_REMOVE, not MADV_DONTNEED (hos_posix_guest_discard). HOS_GUEST_MEMFD=0: anonymous memory, as before;
+       RX_VK_NO_DMABUF=1 too (below) */
     {
         /* (only where /dev/udmabuf can be opened: a shared mapping's pages cannot be host-pointer imports (RADV:
            VK_ERROR_INVALID_EXTERNAL_HANDLE), so a pool udmabuf refused would be no import at all. A pool larger than udmabuf's
@@ -249,8 +250,14 @@ static int reserve_guest(void) {
             if (!usable && !e)
                 hos_log("mem: guest memory stays host-pointer imports for the GPU (slow submissions on AMD): "
                         "/dev/udmabuf cannot be opened");
+            else if (usable && !e && env_on("RX_VK_NO_DMABUF"))
+                hos_log("mem: RX_VK_NO_DMABUF: the guest window is anonymous memory, for host-pointer imports");
         }
-        if (e ? !env_value_off(e) : usable) {
+        /* RX_VK_NO_DMABUF (the renderer makes no dma-bufs, gpu/vk/vk_memory.cpp import_dma_buf, by the same env_on rule):
+           anonymous memory, so the pools can be the host-pointer imports the switch asks for. Over the memfd's shared
+           pages they were no imports at all, every pool copied: 2-5 fps for ~15 s after a save loads on an RX 9070 XT
+           (HeyListen, https://github.com/Sacrappy/HeyListen/pull/75). HOS_GUEST_MEMFD=1: the memfd all the same */
+        if (e ? !env_value_off(e) : usable && !env_on("RX_VK_NO_DMABUF")) {
             const int fd = (int)syscall(SYS_memfd_create, "longshot-guest", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
             if (fd >= 0 && ftruncate(fd, (off_t)GUEST_SPACE) == 0) {
                 fcntl(fd, 1033 /* F_ADD_SEALS */, 0x0002 /* F_SEAL_SHRINK */ | 0x0004 /* F_SEAL_GROW */);
