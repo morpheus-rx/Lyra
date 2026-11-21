@@ -26,5 +26,11 @@ int options_answer(int id);
 void options_set(int id, int value);
 /// One line of what the host gets for the rows that cost the GPU or that a player sees at once, for the log
 std::string options_summary();
+/// Intel XeSS asked for: the Upscaler row's Intel XeSS or its Native AA, or RX_VK_XESS=1 / 2 over the row (0: never), as the
+/// Vulkan back end reads them (xess_rules.h env_mode)
+bool options_xess();
+/// Its Native AA asked for: the row's Intel XeSS Native AA, or RX_VK_XESS=2 (and up) over the row (the render size then the
+/// output's: the anti-aliasing alone)
+bool options_xess_native();
 
 }  // namespace d3d

@@ -16,7 +16,10 @@ makes and the command list it records on:
     over the output in 8x8 groups and a UAV barrier after it;
   - the movie's (RGBA8 in, RGBA8 out, larger) is stood in for: the linear upscale, one image as RGBA8;
   - turned away, nothing recorded: the same size when the formats are not the gameplay pass's (RGBA8 into RGBA8, R11G11B10F
-    into R11G11B10F, RGB9E5 into RGBA8), an output smaller than its input, and a pass whose only image it also samples.
+    into R11G11B10F, RGB9E5 into RGBA8), an output smaller than its input, and a pass whose only image it also samples;
+  - with Intel XeSS on (d3d_temporal.cpp, stood in for here): the gameplay pass goes to XeSS first, with the pass's input and
+    output, and when XeSS draws it the stand-in records nothing; when XeSS does not this frame, the stand-in draws it as
+    before; the movie's pass and the passes turned away never reach XeSS.
 
     python -I -B tests/test_d3d12_upscale_stub.py [--cxx clang++]
 """
@@ -163,6 +166,14 @@ void set_tables(ID3D12GraphicsCommandList*, bool, const Program&, const Tables*)
 uint64_t flushes = 0, compute_root_at = kNone;
 Ref<ID3D12RootSignature> root_compute;
 bool env_on(const char*) { return false; }   // (RX_D3D12_NO_UPSCALE_STUB: not set)
+// (Intel XeSS, d3d_temporal.cpp: on or not, and whether it draws the pass it is given)
+bool temporal_on = false, xess_draws = false;
+int xess_calls = 0;
+uint64_t xess_in = 0, xess_out = 0;
+bool temporal_upscale(uint64_t, const nvn_tex& in, const nvn_view*, const nvn_tex& out, const nvn_view*) {
+    xess_calls++, xess_in = in.gpu, xess_out = out.gpu;
+    return xess_draws;
+}
 std::vector<std::string> lines;
 void logf(const char* f, ...) {
     char b[1024];
@@ -221,6 +232,7 @@ bool pass(const std::vector<int>& tex, const std::vector<int>& img) {
     tex_slots = (uint32_t)tex.size(), img_slots = (uint32_t)img.size();
     list = ID3D12GraphicsCommandList{};
     srvs.clear(), uavs.clear(), lines.clear();
+    xess_calls = 0, xess_in = xess_out = 0;
     return upscale_stub(s);
 }
 
@@ -265,6 +277,17 @@ void turned_away(const char* what, const std::vector<int>& tex, const std::vecto
         printf("FAIL: %s: stood in for (%s, %d dispatches, %zu textures and %zu images bound)\n", name.c_str(),
                list.pso ? list.pso->name : "no pipeline", list.dispatches, srvs.size(), uavs.size()),
             bad++;
+    if (xess_calls) printf("FAIL: %s: given to XeSS\n", name.c_str()), bad++;
+}
+
+// With XeSS on and drawing: the pass is XeSS's, given its input and output, and the stand-in records nothing
+void drawn_by_xess(const char* what, const std::vector<int>& tex, const std::vector<int>& img, int in, int out) {
+    const std::string name = named(what, in, out);
+    if (!pass(tex, img)) printf("FAIL: %s: not drawn with XeSS drawing it\n", name.c_str()), bad++;
+    else if (xess_calls != 1 || xess_in != textures[in].gpu || xess_out != textures[out].gpu)
+        printf("FAIL: %s: XeSS given %d calls, not the pass's input and output\n", name.c_str(), xess_calls), bad++;
+    else if (list.dispatches || list.pso || !srvs.empty() || !uavs.empty())
+        printf("FAIL: %s: the stand-in drew over XeSS's picture\n", name.c_str()), bad++;
 }
 }  // namespace d3d
 
@@ -294,9 +317,28 @@ int main() {
     turned_away("an output smaller than its input", {in}, {out}, in, out);
     in = texture(E5, 1280, 720), out = texture(R11, 2560, 1440);
     turned_away("a pass whose only image it also samples", {in, out}, {out}, in, out);
+
+    // Intel XeSS on: the gameplay pass at each share is XeSS's when it draws it
+    temporal_on = true, xess_draws = true;
+    for (const auto& sh : shares) {
+        const int i = texture(E5, sh.w, sh.h), side = texture(RG16UI, sh.w / 4, sh.h / 4), o = texture(R11, 2560, 1440);
+        drawn_by_xess(sh.name, {i}, {side, o}, i, o);
+    }
+    // XeSS not drawing this frame (no scene camera, say): the stand-in draws it, after XeSS was asked
+    xess_draws = false;
+    in = texture(E5, 1920, 1080), out = texture(R11, 2560, 1440);
+    stood_in("the gameplay pass, XeSS not drawing it", {in}, {out}, in, out);
+    if (xess_calls != 1) printf("FAIL: the gameplay pass with XeSS on: XeSS not asked first\n"), bad++;
+    // the movie's pass is never XeSS's, nor a pass turned away
+    xess_draws = true;
+    in = texture(RGBA8, 1280, 720), out = texture(RGBA8, 2560, 1440);
+    stood_in("the movie's pass with XeSS on", {in}, {out}, in, out);
+    if (xess_calls) printf("FAIL: the movie's pass given to XeSS\n"), bad++;
+    in = texture(E5, 2560, 1440), out = texture(R11, 1920, 1080);
+    turned_away("an output smaller than its input, with XeSS on", {in}, {out}, in, out);
     if (bad) return 1;
     printf("PASS: the upscale stand-in takes the gameplay pass at every Resolution share (100 %% too) and the movie's, and "
-           "turns away a pass the same size that is not the gameplay pass\n");
+           "turns away a pass the same size that is not the gameplay pass; with XeSS on, the gameplay pass is XeSS's first\n");
     return 0;
 }
 """

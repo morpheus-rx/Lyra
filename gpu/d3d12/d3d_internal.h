@@ -148,6 +148,20 @@ bool astc_gpu_ready();
 /// send the open list to the GPU
 bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint64_t bytes, uint32_t layer0, uint32_t layers,
                  const std::vector<AstcLevel>& levels);
+/// (d3d_draw.cpp) A compute shader of the back end's own: the Vulkan back end's SPIR-V, translated once (builtin_program)
+struct BuiltinPass;
+/// (d3d_draw.cpp, replay_mu) spv translated and its pipeline made, the first time: null when it does not translate or its registers
+/// are not `srvs` sampled textures (each with its sampler) and `uavs` storage images, with no constant buffer (logged once)
+BuiltinPass* builtin_pass(const char* name, const uint32_t* spv, size_t words, uint32_t srvs, uint32_t uavs);
+/// (d3d_draw.cpp, replay_mu) One dispatch of b on the open list: views(at) makes its views, its textures' at at[0..srvs) and its
+/// images' at at[srvs..srvs + uavs), in register order (false: refused, nothing recorded); samplers, its textures' samplers in
+/// the same order; push, its push constants (at most the root's 24 words); groups gx x gy. Its stores are made visible after it
+/// (a UAV barrier). Taking the views may send the open list to the GPU: cmd() is another list after it. false: not recorded
+bool builtin_dispatch(BuiltinPass* b, const std::function<bool(const D3D12_CPU_DESCRIPTOR_HANDLE* at)>& views,
+                      const D3D12_SAMPLER_DESC* samplers, const void* push, uint32_t push_bytes, uint32_t gx, uint32_t gy);
+/// (d3d_draw.cpp, replay_mu) Another library recorded on the open list (Intel's XeSS: its own descriptor heaps, root signature and
+/// pipelines): what the back end keeps of what is set on the list is forgotten, the next draw or dispatch sets all of it again
+void list_state_lost();
 
 // ---- d3d_diag.cpp: the debug layer, DRED, names, the passes' markers and GPU times, the capture tools (docs/d3d12-tools.md).
 //      Each is off unless a switch asks for it, but DRED and names ----
@@ -307,6 +321,12 @@ uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a pres
 /// is one of its size and format family, else a texture of its own, uploaded from guest memory when new or written since. false:
 /// none (a null view goes there)
 bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at);
+/// (replay_mu) An SRV at `at` of a depth target's depth (its first level and layer: the R32_FLOAT or R24_UNORM_X8 view of its
+/// format), the target left in a shader resource state until a draw binds it again. false: not a depth target it can view
+bool depth_srv(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE at);
+/// (replay_mu) Whether t is still a render target at storage address gpu: one held across draws (d3d_temporal.cpp's scene depth)
+/// may have been let go since (targets_dead). t is compared, not followed
+bool target_live(uint64_t gpu, const Target* t);
 /// How a shader uses a storage image
 struct ImageUse {
     D3D12_UAV_DIMENSION dim = D3D12_UAV_DIMENSION_TEXTURE2D;

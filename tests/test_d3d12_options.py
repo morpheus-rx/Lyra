@@ -16,7 +16,10 @@ Built here with the menu's modules and run, no game:
 - an older file's upgrades: Real time without options_version, Resolution from dynamic_resolution, Vibration strength on its
   steps of 25 as vk_menu.cpp's rumble_step (cut out and run beside it);
 - the environment over the file: HOS_REALTIME_STEP, HOS_DYNRES, HOS_SKIP_OPENING;
-- option_set: the mouse's sensitivity (the - and = keys) held to 10..500 and kept; what plays the controller.
+- option_set: the mouse's sensitivity (the - and = keys) held to 10..500 and kept; what plays the controller;
+- Intel XeSS asked for (options_xess, d3d_temporal.cpp's temporal_start at mkwvk_init): the Upscaler row's Intel XeSS or its
+  Native AA, RX_VK_XESS over the row as on the Vulkan back end (0 never, 1 and 2 always); its Native AA (options_xess_native,
+  the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up.
 
 Read from the sources: every id the host asks (rx_option( in host/) and every id the Vulkan back end answers is a case of
 options_answer, so a new one is answered on purpose; the toggle_ names are vk_menu.cpp's bind_names; d3d_api.cpp loads the
@@ -73,6 +76,8 @@ int main(int argc, char** argv) {
         printf("read %d %d %d %d\n", r.file ? 1 : 0, r.lines, r.rows, r.toggles);
         for (int i = 4; i + 2 < argc && !strcmp(argv[i], "set"); i += 3) d3d::options_set(atoi(argv[i + 1]), atoi(argv[i + 2]));
         printf("summary %s\n", d3d::options_summary().c_str());
+        printf("xess %d\n", d3d::options_xess() ? 1 : 0);
+        printf("xess_native %d\n", d3d::options_xess_native() ? 1 : 0);
         answers();
         return 0;
     }
@@ -236,6 +241,10 @@ class Runner:
                 read = tuple(int(x) for x in cells[1].split())
             elif cells[0] == "summary":
                 summary = cells[1]
+            elif cells[0] == "xess":
+                answers["xess"] = int(cells[1])
+            elif cells[0] == "xess_native":
+                answers["xess_native"] = int(cells[1])
             elif cells[0] == "answer":
                 i, v = cells[1].split()
                 answers[int(i)] = int(v)
@@ -331,6 +340,16 @@ def behaviour(exe, folder, fails):
     r.expect("HOS_REALTIME_STEP=0, HOS_DYNRES=1, HOS_SKIP_OPENING=1", a, {0: 0, 2: 1, 3: 0, o["HOS_OPT_SKIP_OPENING"]: 1})
     _, _, a = r.run(USER_LIKE.replace("resolution=1\n", "resolution=0\n"), env={"HOS_DYNRES": "0"})
     r.expect("HOS_DYNRES=0", a, {2: 0, 3: 10000})
+    # (Intel XeSS asked for: the Upscaler row's Intel XeSS (7) or its Native AA (8), RX_VK_XESS over the row: 0 never, 1 and 2
+    # always, empty the row's); and its Native AA, the 3D at the output's size (options_xess_native: the row's Native AA, or
+    # RX_VK_XESS=2 and up over the row)
+    for dlss, env, want, native in (("0", None, 0, 0), ("7", None, 1, 0), ("8", None, 1, 1), ("1", None, 0, 0),
+                                    ("6", None, 0, 0), ("7", "0", 0, 0), ("8", "0", 0, 0), ("0", "1", 1, 0), ("8", "1", 1, 0),
+                                    ("0", "2", 1, 1), ("7", "3", 1, 1), ("7", "", 1, 0), ("8", "", 1, 1), ("0", "", 0, 0)):
+        _, _, a = r.run("options_version=6\ndlss=%s\n" % dlss, env=None if env is None else {"RX_VK_XESS": env})
+        if a.get("xess") != want or a.get("xess_native") != native:
+            fails.append("dlss=%s%s: XeSS asked for: %s, not %d; its Native AA: %s, not %d" % (
+                dlss, "" if env is None else ", RX_VK_XESS=" + env, a.get("xess"), want, a.get("xess_native"), native))
     # (option_set)
     status = o["HOS_OPT_VIBRATION_STATUS"]
     for value, kept in ((600, 500), (5, 10), (150, 150)):

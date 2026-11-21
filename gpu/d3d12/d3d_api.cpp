@@ -5,9 +5,11 @@
 //
 // The host's option() and option_set() are the player's settings, longshot_options.ini read at mkwvk_init through the Insert
 // menu's own rows (d3d_options.cpp), before the host can ask. The members left null are the ones the host checks for null
-// (host/rx_backend.c), the control bridge's setting and setting_set among them (no menu here to set a row).
+// (host/rx_backend.c), the control bridge's setting and setting_set among them (no menu here to set a row). Intel XeSS's
+// (d3d_temporal.cpp) answers the host's camera jitter, and with its Native AA the 3D's scale.
 #include "d3d_draw.h"
 #include "d3d_options.h"
+#include "d3d_temporal.h"
 
 #include "../vk/auto_settings.h"
 #include "../vk/switches.h"
@@ -76,7 +78,18 @@ int api_guest_imported(uint64_t lo, uint64_t hi) { return inplace_covers(lo, hi)
 void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
 void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
 uint64_t api_fence_q(uint64_t queue) { return fence_of(queue); }
-int api_option(int id) { return options_answer(id); }
+int api_option(int id) {
+    // (the camera jitter's scene size and sequence while XeSS draws, as the Vulkan back end's jitter_option; none otherwise)
+    if (id == HOS_OPT_DLSS_JITTER_W || id == HOS_OPT_DLSS_JITTER_H || id == HOS_OPT_DLSS_JITTER_PHASES) {
+        const MkwVkJitter j = temporal_jitter_sample();
+        return (int)(id == HOS_OPT_DLSS_JITTER_W ? j.width : id == HOS_OPT_DLSS_JITTER_H ? j.height : j.phases);
+    }
+    // (XeSS's Native AA: the 3D at the output's size, not the game's dynamic resolution; the Vulkan back end's
+    // temporal_full_scale)
+    if ((id == 2 || id == 3) && temporal_full_scale()) return id == 2 ? 0 : 10000;
+    return options_answer(id);
+}
+void api_jitter_sample(MkwVkJitter* out) { *out = temporal_jitter_sample(); }
 void api_option_set(int id, int value) { options_set(id, value); }
 void api_frame_info(int64_t* presents, int64_t* draws, int* width, int* height) { frame_info(presents, draws, width, height); }
 int api_shot(const char* path, int64_t after, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
@@ -111,6 +124,7 @@ const MkwVkRenderer table = {
     .nvn_submit_q = api_submit_q,
     .nvn_fence_q = api_fence_q,
     .option_set = api_option_set,
+    .jitter_sample = api_jitter_sample,
     .frame_info = api_frame_info,
     .shot = api_shot,
     .nvn_invalidate_quick = api_invalidate_quick,
@@ -148,5 +162,6 @@ const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     if (!d3d::device_create()) return nullptr;
     d3d::description = d3d::dev.name + " (Direct3D 12)";
     d3d::settings_load();
+    d3d::temporal_start();   // (Intel XeSS, when asked for: its library, a context and its pipelines built meanwhile)
     return &d3d::table;
 }

@@ -39,6 +39,9 @@ MESA_HEADERS = os.path.join(ROOT, "third_party", "mesa-spirv-to-dxil", "include"
 # run time like Mesa's)
 SPIRV_CROSS = os.path.join(ROOT, "third_party", "spirv-cross")
 DXC_HEADERS = os.path.join(ROOT, "third_party", "dxc-api", "inc")
+# (Intel's MIT XeSS headers, for their types: d3d_xess.cpp loads the player's libxess.dll at run time, nothing of Intel's is
+# linked)
+XESS_HEADERS = os.path.join(ROOT, "third_party", "xess", "inc")
 # (what Eden's code takes for granted, which newer C++ libraries bring in by themselves: nx2/build.py's vflags, issue 48)
 FORCED = ["-include", "algorithm", "-include", "cstdio", "-include", "cstdlib", "-include", "cstring", "-include", "functional",
           "-include", "string", "-include", "vector"]
@@ -69,7 +72,7 @@ def own_flags(spirv_headers):
     """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off), and
     the translator's stamp"""
     return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS,
-                     "-isystem", SPIRV_CROSS, "-isystem", DXC_HEADERS] + \
+                     "-isystem", SPIRV_CROSS, "-isystem", DXC_HEADERS, "-isystem", XESS_HEADERS] + \
         [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
         "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
         "-DLONGSHOT_D3D12_SHADER_STAMP=0x%sull" % shader_stamp(),
@@ -165,10 +168,12 @@ def own_headers(spirv_headers):
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
     out += tree(os.path.join(HERE, "shaders"))   # (back_diff_comp_spv.h)
     out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def", "vk_paths.h",
-                                          "hold_gpu.h", "page_table_census.h", "auto_settings.h")]
+                                          "hold_gpu.h", "page_table_census.h", "auto_settings.h", "xess_rules.h",
+                                          "scene_camera.h", "dlss_math.h", "dlss_checks.h", "temporal_jitter.h")]
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
+    out += [os.path.join(VK, "shaders", f) for f in ("dlss_prep_comp_spv.h", "dlss_out_comp_spv.h")]   # (d3d_temporal.cpp's)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
-    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS) + translator_headers(spirv_headers)
+    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS, XESS_HEADERS) + translator_headers(spirv_headers)
 
 
 def flags_stamp(path, flags):

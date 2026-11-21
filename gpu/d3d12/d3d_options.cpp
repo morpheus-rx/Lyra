@@ -13,6 +13,7 @@
 #include "menu_module.h"
 #include "upscaler_rows.h"
 #include "vk_api.h"            // (HOS_OPT_*, HOS_SW_*)
+#include "xess_rules.h"        // (env_mode: RX_VK_XESS)
 
 #include <algorithm>
 #include <atomic>
@@ -246,6 +247,16 @@ std::string options_summary() {
              res, shadow, opts.fov, opts.camera_speed, opts.realtime ? "Real time" : "Per frame", opts.text_speed, opts.text_size,
              opts.fps_cap, opts.volume);
     return b;
+}
+
+bool options_xess() {
+    const int env = mkwvk::xess_rules::env_mode(getenv("RX_VK_XESS"));
+    return env > 0 || (env < 0 && mkwvk::upscaler_rows::is_xess(opts.dlss));
+}
+
+bool options_xess_native() {
+    const int env = mkwvk::xess_rules::env_mode(getenv("RX_VK_XESS"));
+    return env > 1 || (env < 0 && opts.dlss == mkwvk::upscaler_rows::XESS_AA);
 }
 
 }  // namespace d3d

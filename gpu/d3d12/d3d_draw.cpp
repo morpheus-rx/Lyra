@@ -25,6 +25,7 @@
 
 #include "d3d_draw.h"
 #include "d3d_pipeline.h"
+#include "d3d_temporal.h"
 
 #include "spirv_to_dxil.h"   // (the runtime data's layout)
 
@@ -4167,6 +4168,9 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     if (!setup()) return left(st_other, "the draws' setup failed");
     DrawTargets tg;
     if (!draw_targets(color, depth, &tg)) return left(st_other, "no target");
+    // (the scene's camera and depth for Intel XeSS, d3d_temporal.cpp: the vertex stage's uniform buffer 0, NVN's binding 0)
+    if (temporal_on && tg.nrt && tg.ct[0] && tg.ds)
+        temporal_note_scene(tg.ct[0], tg.rtv[0], tg.width, tg.height, tg.ds, tg.ds_level, s.ubo[0][0].addr, s.ubo[0][0].size);
     // the program, the topology, the pipeline
     const Program* p = program_for(s, false, tg.types);
     if (!p || p->compute || p->stages.empty()) return left(st_no_program, "its program does not translate");
@@ -4539,7 +4543,7 @@ const Program* stub_program(Stub& stub) {
 
 bool upscale_stub(const State& s) {
     static const bool off = env_on("RX_D3D12_NO_UPSCALE_STUB");
-    if (off) return false;
+    if (off && !temporal_on) return false;   // (XeSS draws without the stand-in: below)
     uint32_t ntex_slots = 0, nimg_slots = 0;   // (the program's own slots: later ones hold other passes' bindings)
     cs_slot_counts(s, &ntex_slots, &nimg_slots);
     ntex_slots = std::min(ntex_slots, 128u), nimg_slots = std::min(nimg_slots, 32u);
@@ -4598,6 +4602,12 @@ bool upscale_stub(const State& s) {
     const bool full_size = gameplay && in.t.d.format == NVN_FORMAT_RGB9E5F;
     if (!in.area || out.area < in.area || (out.area == in.area && !full_size))
         return decline("no smaller colour texture it samples");
+    // (the gameplay upscale drawn by Intel XeSS when it is asked for and has this frame's scene: d3d_temporal.cpp. Else, or when
+    // it cannot this frame, the stand-in)
+    if (gameplay && temporal_on &&
+        temporal_upscale(s.prog.serial, in.t, in.has_view ? &in.v : nullptr, out.t, out.has_view ? &out.v : nullptr))
+        return true;
+    if (off) return false;
     Stub& stub = gameplay ? stub_gameplay : stub_movie;
     const Program* p = stub_program(stub);
     if (!p) return false;
@@ -4655,6 +4665,89 @@ bool upscale_stub(const State& s) {
     return true;
 }
 }  // namespace
+
+// ---------------------------------------------------------------- the back end's own compute passes (d3d_internal.h)
+
+struct BuiltinPass {
+    std::string name;
+    Program p;
+    Ref<ID3D12PipelineState> pso;
+    uint32_t srvs = 0, uavs = 0;
+};
+
+BuiltinPass* builtin_pass(const char* name, const uint32_t* spv, size_t words, uint32_t srvs, uint32_t uavs) {
+    static std::unordered_map<const uint32_t*, std::unique_ptr<BuiltinPass>> made;   // (by its SPIR-V: once a shader)
+    if (const auto it = made.find(spv); it != made.end()) return it->second->pso ? it->second.get() : nullptr;
+    std::unique_ptr<BuiltinPass>& b = made[spv];
+    b = std::make_unique<BuiltinPass>();
+    b->name = name, b->srvs = srvs, b->uavs = uavs;
+    std::string why;
+    if (!builtin_program(spv, words, b->p, why)) {
+        logf("d3d12: %s does not translate: %s", name, why.c_str());
+        return nullptr;
+    }
+    const Stage& st = b->p.stages[0];
+    // (a sampled texture's sampler takes the texture's register: as many samplers as textures)
+    if (st.count[kCbv] || st.count[kSrv] != srvs || st.count[kUav] != uavs || st.count[kSampler] != srvs) {
+        logf("d3d12: %s's registers are not %u textures and %u images (%u, %u, %u, %u)", name, srvs, uavs, st.count[kCbv],
+             st.count[kSrv], st.count[kUav], st.count[kSampler]);
+        return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+    d.pRootSignature = root_compute.get();
+    d.CS = {st.dxil.data(), st.dxil.size()};
+    if (!device_ok(dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(b->pso.put())), "CreateComputePipelineState (a pass of "
+                                                                                         "the back end's own)")) {
+        debug_messages();
+        return nullptr;
+    }
+    return b.get();
+}
+
+bool builtin_dispatch(BuiltinPass* b, const std::function<bool(const D3D12_CPU_DESCRIPTOR_HANDLE* at)>& fill,
+                      const D3D12_SAMPLER_DESC* samplers, const void* push, uint32_t push_bytes, uint32_t gx, uint32_t gy) {
+    if (!b || !b->pso || push_bytes > kPushWords * 4 || b->srvs + b->uavs > 16 || !gx || !gy) return false;
+    if (!setup()) return false;
+    Tables t;
+    const uint32_t n = b->srvs + b->uavs;
+    const bool taken = take_all([&] {
+        t = Tables{};
+        t.n[kSrv] = t.n[kSampler] = b->srvs;
+        t.n[kUav] = b->uavs;
+        t.first = views.alloc(n, 1);
+        if (t.first == kNone) return false;
+        D3D12_CPU_DESCRIPTOR_HANDLE at[16];
+        for (uint32_t k = 0; k < n; k++) at[k] = view_at(t.first + k);
+        if (!fill(at)) return false;
+        if (b->srvs) t.samplers = sampler_table(samplers, b->srvs);
+        return true;
+    });
+    if (!taken) return false;
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return false;
+    set_heaps(l);
+    if (compute_root_at != flushes) {
+        l->SetComputeRootSignature(root_compute.get());
+        compute_root_at = flushes;
+    }
+    l->SetPipelineState(b->pso.get());
+    uint32_t words[kPushWords]{};
+    if (push_bytes) std::memcpy(words, push, push_bytes);
+    l->SetComputeRoot32BitConstants(0, kPushWords, words, 0);
+    {
+        dxil_spirv_compute_runtime_data rt{};
+        rt.group_count_x = gx, rt.group_count_y = gy, rt.group_count_z = 1;
+        uint32_t rw[kRuntimeWords]{};
+        std::memcpy(rw, &rt, sizeof rt);
+        l->SetComputeRoot32BitConstants(1, kRuntimeWords, rw, 0);
+    }
+    set_tables(l, true, b->p, &t);
+    l->Dispatch(gx, gy, 1);
+    D3D12_RESOURCE_BARRIER u{};   // (its stores before what reads them next)
+    u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    l->ResourceBarrier(1, &u);
+    return true;
+}
 
 // ---------------------------------------------------------------- ASTC decoded on the GPU
 
@@ -5513,6 +5606,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (!setup()) return left(st_other, "the draws' setup failed");
     DrawTargets tg;
     if (!draw_targets(color, depth, &tg)) return left(st_other, "no target");
+    if (temporal_on && tg.nrt && tg.ct[0] && tg.ds)   // (as draw_one's)
+        temporal_note_scene(tg.ct[0], tg.rtv[0], tg.width, tg.height, tg.ds, tg.ds_level, s.ubo[0][0].addr, s.ubo[0][0].size);
     const Program* p = program_for(s, false, tg.types);
     if (!p || p->stages.empty()) return left(st_no_program, "its program does not translate");
     if (!p->mesh || p->mesh_cs.size() != (p->mesh_task ? 2u : 1u)) return left(st_other, "a mesh draw of a program with no mesh stage");
@@ -5969,6 +6064,11 @@ void draw_spans(std::vector<VaSpan>& out) {
             const uint64_t at = gpu_start(h.get()).ptr;
             out.push_back({at, at + (uint64_t)kSamplers * samp_step, "the shaders' samplers (a heap of them)"});
         }
+}
+
+void list_state_lost() {
+    heaps_set_at = graphics_root_at = compute_root_at = mesh_root_at = ~0ull;
+    bound_targets.list = ~0ull;
 }
 
 }  // namespace d3d

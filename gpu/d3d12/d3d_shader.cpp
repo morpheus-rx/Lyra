@@ -2151,9 +2151,10 @@ uint64_t translator_stamp() {
     add(words, sizeof words);
     // (and every switch the recompiler may read: gpu/vk's translation switches are RX_VK_ and EDEN_ ones, which the Vulkan back
     // end's stamp names one by one; here all of them, sorted, but those of kNotTranslation, which no translation reads: with
-    // them in, a run with the frame trace on made the cache again, and the next one without it again)
+    // them in, a run with the frame trace on made the cache again, and the next one without it again. Intel XeSS's choose the
+    // upscaler (d3d_options.cpp, d3d_xess.cpp): a run with XeSS asked for made it again too)
     static const char* const kNotTranslation[] = {"RX_VK_FRAME_TRACE=", "RX_VK_PASS_TIMING=", "RX_VK_SLOW_LOG=",
-                                                  "RX_VK_PRECOMPILE="};
+                                                  "RX_VK_PRECOMPILE=", "RX_VK_XESS=", "RX_VK_XESS_DIR="};
     std::vector<std::string> told;
     for (char** e = _environ; e && *e; e++)
         if ((!strncmp(*e, "RX_VK_", 6) || !strncmp(*e, "EDEN_", 5)) &&

@@ -1563,6 +1563,27 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
     return true;
 }
 
+bool depth_srv(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    if (!t || !t->depth || !t->res || std::max(t->d.samples, 1) != 1 || dev.lost) return false;
+    const SampleFormat tf = sample_format(t->d.format);
+    if (tf.view == DXGI_FORMAT_UNKNOWN || !tf.depth) return false;
+    nvn_view first{};   // (its first level and layer)
+    first.set_levels = 1, first.base_level = 0, first.nlevels = 1;
+    first.set_layers = 1, first.min_layer = 0, first.nlayers = 1;
+    target_level_state(t, 0, 1, kSampled);
+    t->used_present = targets_now;
+    return make_srv(t->res.get(), tf.view, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, &first, D3D12_SRV_DIMENSION_TEXTURE2D, at,
+                    &t->srvs);
+}
+
+bool target_live(uint64_t gpu, const Target* t) {
+    const auto it = targets.find(gpu);
+    if (it == targets.end()) return false;
+    for (const auto& x : it->second)
+        if (x.get() == t) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------- the op stream's texture copies
 
 namespace {
