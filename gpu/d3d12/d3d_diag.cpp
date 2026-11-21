@@ -6,7 +6,8 @@
 //  - names on the device's objects, which DRED, the debug layer and the capture tools show
 //  - the replay's passes as PIX events (RX_D3D12_MARKERS=1; 2 marks each draw and dispatch too; on at 1 when a capture tool is in
 //    the process): PIX, RenderDoc and DRED show them
-//  - the passes' GPU times (RX_D3D12_GPU_TIMES=<presents>): timestamps at their edges, a report every <presents> presents
+//  - the passes' GPU times (RX_D3D12_GPU_TIMES=<presents>): timestamps at their edges, a report every <presents> presents,
+//    with the GPU's idle between command lists and how much of it was the GPU waiting for the replay's next list
 //  - captures of the draw log's frame: PIX (RX_D3D12_PIX=<file.wpix>) and RenderDoc (RX_D3D12_RENDERDOC=<path template>)
 // No tool is a dependency: each is loaded when a switch asks for it, and one that is missing is logged and left out.
 #include "d3d_internal.h"
@@ -602,6 +603,7 @@ struct ListTimes {
     uint64_t value = 0;          // its fence value
     uint64_t first = 0, count = 0;   // its queries: [first, first + count)
     int64_t frame = 0;
+    int64_t sent = 0;            // its submit on the CPU's clock (QueryPerformanceCounter), as it closed
     std::vector<Span> spans;     // its passes' (name 0: the list itself)
 };
 ListTimes open_list;
@@ -617,6 +619,34 @@ std::vector<Sum> sums;
 int64_t window_frames, window_first = -1, window_last = -1, last_frame_seen = -1, dropped;
 int64_t frame_now;   // (presents so far: the frame the replay records)
 int64_t presents_in_window;
+// The GPU's idle between two timed lists in a row (the gap from one's last timestamp to the next's first), on the CPU's clock
+// through a calibration taken at each report: a list the GPU began within kWaitedMs of its submit found the GPU idle, waiting
+// for it (the replay was still recording it); before one sent earlier the gap is the GPU's own, between two lists it held
+constexpr double kWaitedMs = 0.25;
+struct Idle {
+    uint64_t prev_end = 0;      // (the last timed list's last timestamp; 0: none, or a list between went untimed)
+    int64_t prev_sent = 0, prev_frame = -1;
+    uint64_t cal_gpu = 0;       // (the calibration: the GPU's timestamp and the CPU's counter at one instant)
+    int64_t cal_cpu = 0;
+    double cpu_per_tick = 0;    // (counter ticks a timestamp tick)
+    uint64_t gaps = 0, ticks = 0;                 // the window's
+    uint64_t waited = 0, waited_ticks = 0;        // (before lists the GPU began as they were sent)
+    double waited_record_ms = 0;                  // (those lists' time on the CPU since the list before was sent)
+    uint64_t frame_first_ticks = 0;               // (before a frame's first list)
+    std::vector<Sum> before;                      // waited gaps by the first pass of the list after them
+} idle;
+
+/// (RX_D3D12_GPU_TIMES) the GPU's timestamps matched to the CPU's counter again (the gaps' report)
+void idle_calibrate() {
+    UINT64 g = 0, c = 0;
+    LARGE_INTEGER hz{};
+    if (!ticks_per_s || FAILED(dev.queue->GetClockCalibration(&g, &c)) || !QueryPerformanceFrequency(&hz)) {
+        idle.cpu_per_tick = 0;
+        return;
+    }
+    idle.cal_gpu = g, idle.cal_cpu = (int64_t)c;
+    idle.cpu_per_tick = (double)hz.QuadPart / (double)ticks_per_s;
+}
 
 uint32_t name_id(const std::string& n) {
     if (const auto it = name_ids.find(n); it != name_ids.end()) return it->second;
@@ -734,6 +764,27 @@ void times_read() {
             if (b < a || s.name >= sums.size()) continue;
             sums[s.name].ticks += b - a, sums[s.name].count++;
         }
+        // (the gap before it: the list's own span is its first)
+        if (!t.spans.empty() && t.spans[0].name == 0) {
+            const uint64_t a = query_map[t.spans[0].q0 % kQueries], b = query_map[t.spans[0].q1 % kQueries];
+            if (idle.prev_end && a >= idle.prev_end && idle.cpu_per_tick > 0) {
+                const uint64_t gap = a - idle.prev_end;
+                const double began_ms = ((double)idle.cal_cpu + ((double)a - (double)idle.cal_gpu) * idle.cpu_per_tick -
+                                         (double)t.sent) / (idle.cpu_per_tick * (double)ticks_per_s / 1000.0);
+                idle.gaps++, idle.ticks += gap;
+                if (t.frame != idle.prev_frame) idle.frame_first_ticks += gap;
+                if (began_ms < kWaitedMs) {
+                    idle.waited++, idle.waited_ticks += gap;
+                    idle.waited_record_ms += (double)(t.sent - idle.prev_sent) / (idle.cpu_per_tick * (double)ticks_per_s / 1000.0);
+                    const uint32_t first = t.spans.size() > 1 ? t.spans[1].name : 0;
+                    if (idle.before.size() < names.size()) idle.before.resize(names.size());
+                    idle.before[first].ticks += gap, idle.before[first].count++;
+                }
+            }
+            idle.prev_end = b >= a ? b : 0, idle.prev_sent = t.sent, idle.prev_frame = t.frame;
+        } else {
+            idle.prev_end = 0;
+        }
         query_unread -= t.count;
         waiting.pop_front();
     }
@@ -757,6 +808,30 @@ void times_report() {
         logf("d3d12:   %7.3f ms %5.1f%%  x%-5.1f %s", (double)s.ticks * ms / f, passes ? 100.0 * (double)s.ticks / (double)passes : 0.0,
              (double)s.count / f, names[order[i]].c_str());
     }
+    if (idle.gaps) {   // (the GPU's idle between the lists)
+        std::vector<uint32_t> by;
+        for (uint32_t i = 0; i < idle.before.size(); i++)
+            if (idle.before[i].count) by.push_back(i);
+        std::sort(by.begin(), by.end(), [](uint32_t a, uint32_t b) { return idle.before[a].ticks > idle.before[b].ticks; });
+        std::string top;
+        char b[200];
+        for (size_t i = 0; i < by.size() && i < 6; i++) {
+            snprintf(b, sizeof b, "%s %.2f ms (x%.1f) %s", i ? ";" : "", (double)idle.before[by[i]].ticks * ms / f,
+                     (double)idle.before[by[i]].count / f, by[i] ? names[by[i]].c_str() : "(no pass)");
+            top += b;
+        }
+        logf("d3d12: GPU idle between lists: %.2f ms a frame in %.1f gaps, %.2f ms of it before a frame's first list; %.2f ms "
+             "(%.1f gaps) before lists the GPU began within %.2f ms of their submit, waiting for the replay (their recording "
+             "%.2f ms on average since the list before was sent), %.2f ms before lists sent earlier. Waiting before:%s",
+             (double)idle.ticks * ms / f, (double)idle.gaps / f, (double)idle.frame_first_ticks * ms / f,
+             (double)idle.waited_ticks * ms / f, (double)idle.waited / f, kWaitedMs,
+             idle.waited ? idle.waited_record_ms / (double)idle.waited : 0.0, (double)(idle.ticks - idle.waited_ticks) * ms / f,
+             top.empty() ? " none" : top.c_str());
+    }
+    idle.gaps = idle.ticks = idle.waited = idle.waited_ticks = idle.frame_first_ticks = 0;
+    idle.waited_record_ms = 0;
+    std::fill(idle.before.begin(), idle.before.end(), Sum{});
+    idle_calibrate();
     std::fill(sums.begin(), sums.end(), Sum{});
     window_frames = 0, window_first = window_last = -1, dropped = 0;
 }
@@ -791,6 +866,7 @@ void timers_make() {
     name_object(query_read.get(), "GPU times: their readback");
     logf("d3d12: RX_D3D12_GPU_TIMES: the passes are timed, a report every %d presents (timestamps at %llu Hz)", times_every,
          (unsigned long long)ticks_per_s);
+    idle_calibrate();
 }
 
 }  // namespace
@@ -929,6 +1005,9 @@ void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value) {
     l->ResolveQueryData(query_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, (UINT)first, (UINT)a, query_read.get(), first * 8);
     if (a < count) l->ResolveQueryData(query_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, (UINT)(count - a), query_read.get(), 0);
     open_list.value = value;
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    open_list.sent = (int64_t)now_qpc.QuadPart;   // (its ExecuteCommandLists follows at once: cmd_flush)
     waiting.push_back(std::move(open_list));
     open_list = ListTimes{};
 }
