@@ -98,6 +98,10 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   `RX_D3D12_LOG_DRAWS_BUSY=N[:after]` takes the frame `after` presents (5) past the first that drew N: `1000:150` is a
   gameplay frame at the save. `RX_D3D12_LOG_DISPATCH`, `RX_D3D12_LOG_SIGS` (each stage's inputs and outputs as the DXIL
   has them) and `RX_D3D12_LOG_TEXTURES` log more.
+- **Marks while playing:** with `RX_D3D12_MARK_KEY=1`, F9 in the game's window marks a spot to look at later: the next
+  frame's picture goes to `logs/marks/mark<n>_present<p>.png` and its draws to the log (the draw log, 4000 of them unless
+  `RX_D3D12_LOG_DRAWS_MAX` says), after the line `mark <n>`. `RX_D3D12_MARK_FILE=<path>`: that file appearing marks too,
+  for a test that steers the game (the walk's `touch`). A mark takes the draw log's frame from `RX_D3D12_LOG_DRAWS`.
 - **Dumps of the logged frame:** `RX_D3D12_DUMP_TARGETS=<folder>` writes its render targets and storage images as DDS
   files, each as the frame left it (1 GB in all; at the save 106 targets, 386 MB). `RX_D3D12_DUMP_AFTER` adds colour
   targets after chosen draws, or after every draw of chosen programs.

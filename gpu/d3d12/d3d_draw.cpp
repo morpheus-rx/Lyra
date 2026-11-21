@@ -316,12 +316,13 @@ int64_t log_frame() {
     }
     return n;
 }
+std::atomic<bool> log_marked{false};   // (RX_D3D12_MARK_KEY: the draw log's frame is a mark's: a whole frame, 4000 by default)
 int log_max() {
     static const int n = [] {
         const char* e = getenv("RX_D3D12_LOG_DRAWS_MAX");
-        return e && *e ? std::max(atoi(e), 1) : 400;
+        return e && *e ? std::max(atoi(e), 1) : 0;
     }();
-    return n;
+    return n ? n : log_marked ? 4000 : 400;
 }
 thread_local std::string* dlog;       // (while a draw or a dispatch is logged: its textures, as they were bound)
 thread_local const char* left_why;    // (why the last one was left out)
@@ -5725,6 +5726,13 @@ std::function<void()> draw_log_after() {
 
 bool draw_log_on() { return logging_now(); }
 int64_t draw_log_frame() { return log_frame(); }
+
+void draw_log_mark(int64_t number) {
+    log_frame();   // (RX_D3D12_LOG_DRAWS read first: the mark's frame replaces its)
+    log_marked = true;
+    logged_draws = 0;
+    log_at = number;
+}
 
 void draw_log_present(int64_t number, int64_t frame_draws) {
     // (N[:after]: the frame `after` presents (5) past the first with N draws; the first few after a load may not be the game's

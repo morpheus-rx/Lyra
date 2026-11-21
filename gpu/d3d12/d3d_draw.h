@@ -51,6 +51,9 @@ void cbuf_retired_write(uint64_t dst, uint64_t n);
 void homes_note(const char* what);
 /// The present the draw log's frame follows; -1 while there is none
 int64_t draw_log_frame();
+/// (replay_mu, d3d_present.cpp: an F9 mark, RX_D3D12_MARK_KEY) the draw log takes the frame after present `number`, whole
+/// (RX_D3D12_LOG_DRAWS_MAX, else 4000 draws), in place of any frame it took or was to take
+void draw_log_mark(int64_t number);
 /// (d3d_present.cpp, the logged frame's present) what to log once the GPU ran the frame: its indirect mesh draws' arguments as
 /// the GPU left them in guest memory (null: none)
 std::function<void()> draw_log_after();

@@ -318,6 +318,45 @@ std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r,
     };
 }
 
+void mark_written(void* ctx, int64_t present, int ok) {
+    logf("d3d12: mark %d: the picture of present %lld %s", (int)(intptr_t)ctx, (long long)present,
+         ok ? "written" : "not written");
+}
+
+/// (replay_mu, at each present) RX_D3D12_MARK_KEY=1: F9, pressed in the game's window, marks the spot for a later look. The next
+/// frame's picture goes to logs/marks/mark<n>_present<p>.png and its draws to the log (the draw log: RX_D3D12_LOG_DRAWS_MAX of
+/// them, else 4000), which says "mark <n>". 64 marks a run at most. RX_D3D12_MARK_FILE=<path>: that file appearing marks too
+/// (looked for every 10 presents, then deleted): a test that steers the game marks where it stands
+void mark_key(int64_t number) {
+    static const bool key = env_on("RX_D3D12_MARK_KEY");
+    static const char* file = getenv("RX_D3D12_MARK_FILE");
+    static bool was_down;
+    static int marks;
+    if (!key && !(file && *file)) return;
+    const bool down = key && (GetAsyncKeyState(VK_F9) & 0x8000) != 0 && window &&
+                      GetForegroundWindow() == GetAncestor(window, GA_ROOT);
+    const bool pressed = down && !was_down;
+    was_down = down;
+    const bool filed = !pressed && file && *file && number % 10 == 0 && GetFileAttributesA(file) != INVALID_FILE_ATTRIBUTES &&
+                       DeleteFileA(file);
+    if (!pressed && !filed) return;
+    if (marks >= 64) return logf("d3d12: %s at present %lld: no mark, 64 made", pressed ? "F9" : "the mark file", (long long)number);
+    const int n = ++marks;
+    static const std::string dir = [] {
+        const std::string d = mkwvk::log_path("marks");
+        CreateDirectoryA(d.c_str(), nullptr);
+        return d;
+    }();
+    char name[64];
+    snprintf(name, sizeof name, "/mark%d_present%lld.png", n, (long long)(number + 1));
+    const bool shot = shots.size() < 16;
+    if (shot) shots.push_back({dir + name, number, mark_written, (void*)(intptr_t)n});
+    draw_log_mark(number);
+    logf("d3d12: mark %d (%s) at present %lld: the next frame's draws are logged, its picture %s%s", n,
+         pressed ? "F9" : "the mark file", (long long)number, shot ? "goes to " : "is not kept (16 shots wait)",
+         shot ? (dir + name).c_str() : "");
+}
+
 }  // namespace
 
 bool present_start(void* hwnd) {
@@ -405,6 +444,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             draw_log_present(number, d - last);
             last = d;
         }
+        mark_key(number);   // (RX_D3D12_MARK_KEY: F9 marks the next frame)
         draws_frame_end();
         textures_frame(number);
         diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
