@@ -462,28 +462,140 @@ class GpuHeat(unittest.TestCase):
                     self.assertIsNone(q.nvml_reader())
                 lib.nvmlShutdown.assert_called_once_with()
 
-    def test_worker_stops_before_publishing(self):
+    @staticmethod
+    def watcher(alive, exitcode=0):
+        """A _HeatWatcher over a stand-in process (is_alive answers alive in turn) and one published sample"""
         ctx = mock.Mock()
         shared = [0] * 9
         receiver, sender = mock.Mock(), mock.Mock()
         process = ctx.Process.return_value
         ctx.Array.return_value = shared
         ctx.Pipe.return_value = (receiver, sender)
-        process.is_alive.side_effect = [True, True, False]
+        process.is_alive.side_effect = alive
+        process.exitcode = exitcode
         with mock.patch.object(q.multiprocessing, "get_context", return_value=ctx):
             watcher = q._HeatWatcher()
-        samples = q._HeatSamples(shared)
-        samples.append([(90, 0x20), (None, 0)])
+        q._HeatSamples(shared).append([(90, 0x20), (None, 0)])
+        return watcher, process, sender
+
+    def test_worker_stops_before_publishing(self):
+        # (killed after terminate failed: the sample it published is kept, and the record says it was killed)
+        watcher, process, sender = self.watcher([True, True, False], exitcode=-9)
         noise = q.Noise()
         watcher.stop(noise)
         self.assertEqual(noise.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_samples=1,
-                                              gpu_slowed_for_heat=1, gpu_incomplete_samples=1))
+                                              gpu_slowed_for_heat=1, gpu_incomplete_samples=1, gpu_monitor="killed"))
         self.assertEqual(process.join.call_args_list, [mock.call(1), mock.call(1), mock.call(1)])
         process.terminate.assert_called_once_with()
         process.kill.assert_called_once_with()
         process.close.assert_called_once_with()
         watcher.stop(noise)
         sender.close.assert_called_once_with()
+
+    def test_worker_that_survives_the_kill(self):
+        # (a driver call it cannot leave: stop escalates once and does not raise, the record says the worker was not
+        # stopped, and a second stop does nothing)
+        watcher, process, sender = self.watcher(lambda: True, exitcode=None)
+        noise = q.Noise()
+        watcher.stop(noise)
+        self.assertEqual(noise.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_samples=1,
+                                              gpu_slowed_for_heat=1, gpu_incomplete_samples=1, gpu_monitor="not stopped"))
+        watcher.stop(noise)
+        process.terminate.assert_called_once_with()
+        process.kill.assert_called_once_with()
+        self.assertEqual(process.join.call_count, 3)
+        process.close.assert_not_called()   # (close() refuses a live process)
+        sender.close.assert_called_once_with()
+
+    def test_worker_that_failed(self):
+        # (it ended by itself, not with status 0, after one sample: kept, and marked so it does not read as a whole run)
+        watcher, process, _ = self.watcher(lambda: False, exitcode=1)
+        noise = q.Noise()
+        watcher.stop(noise)
+        self.assertEqual(noise.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_samples=1, gpu_slowed_for_heat=1,
+                                              gpu_incomplete_samples=1, gpu_monitor="failed (exit code 1)"))
+        process.terminate.assert_not_called()
+        # (status 0: a normal end, nothing added)
+        watcher, process, _ = self.watcher(lambda: False, exitcode=0)
+        noise = q.Noise()
+        watcher.stop(noise)
+        self.assertNotIn("gpu_monitor", noise.record())
+
+
+class GpuHeatRun(unittest.TestCase):
+    """run() around the heat worker, with a real command and ticket: the worker is optional to the timed command, and
+    the command and its ticket are dealt with whatever the worker does"""
+
+    def run_timed(self, watcher, seconds=0.0, popen=None):
+        with tempfile.TemporaryDirectory() as d:
+            env = q.without_queue_vars(os.environ)
+            env.update(LONGSHOT_QUEUE_DIR=os.path.join(d, "q"), LONGSHOT_QUEUE_STATE=os.path.join(d, "s"),
+                       LONGSHOT_QUEUE_SCOPE="0", LONGSHOT_QUEUE_MIN_FREE_GB="0", LONGSHOT_QUEUE_MAX_PRESSURE="100",
+                       LONGSHOT_QUEUE_MAX_SWAP_GB="100000")
+            out = {"said": [], "children": []}
+            real_popen = subprocess.Popen
+
+            def started(*a, **k):   # (each command kept, to see it ended)
+                out["children"].append((popen or real_popen)(*a, **k))
+                return out["children"][-1]
+            cmd = [sys.executable, "-I", "-c", "import time; time.sleep(%r)" % seconds]
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(q, "_HeatWatcher", watcher), \
+                    mock.patch.object(q, "user_playing", return_value=False), \
+                    mock.patch.object(q, "heavy_procs", return_value=[]), \
+                    mock.patch.object(q, "memory_short", return_value=None), \
+                    mock.patch.object(q, "say", side_effect=out["said"].append), \
+                    mock.patch.object(q.subprocess, "Popen", side_effect=started):
+                try:
+                    out["rc"] = q.run("heat", "timing", cmd, environ=env, s=q.settings(env), cwd=d)
+                except BaseException as e:   # (KeyboardInterrupt too: a cancel)
+                    out["error"] = e
+            try:
+                out["ended"] = [c.poll() is not None for c in out["children"]]
+            finally:
+                for c in out["children"]:   # (a command a broken run left running)
+                    if c.poll() is None:
+                        c.kill()
+                        c.wait(30)
+            out["tickets"] = [f for f in os.listdir(os.path.join(d, "q")) if f.endswith(".json")]
+            history = os.path.join(d, "s", "history.jsonl")
+            with open(history, encoding="utf-8") if os.path.exists(history) else io.StringIO() as f:
+                out["history"] = [json.loads(line) for line in f]
+            return out
+
+    def test_worker_that_cannot_start(self):
+        # (at a process limit, say: the command runs to its end without GPU readings, and the history says why)
+        out = self.run_timed(mock.Mock(side_effect=OSError("no more processes")), seconds=0.5)
+        self.assertEqual(out.get("rc"), 0, out)
+        self.assertTrue(out["ended"] and all(out["ended"]), out)
+        self.assertEqual(out["tickets"], [])
+        self.assertEqual(out["history"][0]["noise"].get("gpu_monitor"), "not started", out)
+        self.assertTrue(any("did not start" in m for m in out["said"]), out["said"])
+
+    def test_cancel_with_a_worker_whose_stop_fails(self):
+        # (a cancel while the command runs, and a worker stop that raises: the command is still ended and the ticket
+        # removed, the error passed on)
+        class Broken:
+            def stop(self, noise):
+                raise RuntimeError("GPU heat worker did not stop")
+
+        class Interrupted(subprocess.Popen):
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise KeyboardInterrupt
+                return super().wait(timeout)
+        out = self.run_timed(Broken, seconds=60, popen=Interrupted)
+        self.assertIsInstance(out.get("error"), RuntimeError, out)
+        self.assertTrue(out["ended"] and all(out["ended"]), "the cancelled command was left running")
+        self.assertEqual(out["tickets"], [], "the cancelled run's ticket was left")
+
+    def test_real_worker(self):
+        # (the worker process itself, spawned and stopped around a 3 s command: the command's status, its ticket
+        # removed, and a normal end, so no gpu_monitor; a reading comes 5 s in, so none here)
+        out = self.run_timed(q._HeatWatcher, seconds=3)
+        self.assertEqual(out.get("rc"), 0, out)
+        self.assertEqual(out["tickets"], [])
+        self.assertNotIn("gpu_monitor", out["history"][0]["noise"], out)
+        self.assertNotIn("gpu_samples", out["history"][0]["noise"], out)
 
 
 if __name__ == "__main__":
