@@ -478,14 +478,16 @@ int main(int argc, char** argv) {
             dev.props.limits.minStorageBufferOffsetAlignment = 1024;
             fail_staging_at = 2;
             if (upload_astc_gpu(tex, 0, nullptr)) fail("late staging failure was accepted");
-            if (events != std::vector<char>{'B', 'D', 'D', 'B'} || decoded_layers != std::vector<uint32_t>{0, 1})
-                fail("wrong dispatch or barrier sequence before staging failure");
+            // (a late staging failure fails the upload before anything of it is recorded: no decode into the shared scratch,
+            // so nothing for the next upload to be ordered after; only upload_cmd's barrier was recorded)
+            if (events != std::vector<char>{'B'} || !decoded_layers.empty())
+                fail("a late staging failure recorded decoder writes before failing: " + std::string(events.begin(), events.end()));
             fail_staging_at = 0;
             Texture next = make_tex(32, 64, 64, 7, 1, true);
             active_tex = &next;
             if (!upload_astc_gpu(next, 0, nullptr)) fail("next texture failed");
-            if (events.size() < 5 || events[4] != 'D' || decoded_layers.size() < 3 || decoded_layers[2] != 0)
-                fail("scratch was reused without ordering after failure");
+            if (events.size() < 2 || events[1] != 'D' || decoded_layers.empty() || decoded_layers[0] != 0)
+                fail("the next texture's upload did not decode its first level first: " + std::string(events.begin(), events.end()));
         } else if (mode == "levels_split") {
             if (!upload_astc_gpu(tex, 0, nullptr)) fail("split level upload failed");
             verify_all_slices({&tex});

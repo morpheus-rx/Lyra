@@ -69,9 +69,9 @@ def main():
     need("constexpr uint32_t kBcSmallDim = 1024;" in tex, "the small scratch's size changed")
 
     upload = block(tex, "bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {")
-    small = ("const bool small = tex.bc && bc_small && !tex.bc_resized && g.w <= bc_small_px && g.h <= bc_small_px &&\n"
-             "                           (bc_small_px == kBcSmallDim || grouped);")
-    need(small in upload, "a level the small scratch can't hold (or a resized texture's) may go through it")
+    small = ("const bool small = tex.bc && bc_small && !tex.bc_resized && g.w <= bc_small_px && g.h <= bc_small_px && "
+             "(bc_small_px == kBcSmallDim || grouped);")
+    need(small in " ".join(upload.split()), "a level the small scratch can't hold (or a resized texture's) may go through it")
     need("std::min<uint64_t>(small ? bc_small_layers() : bc_layers()," in upload and "tex.bc ? bc_run" in upload,
          "a level's runs aren't the layers of the scratch they go through")
     need("(small ? bc_small_view : bc_scratch_view)" in upload, "a small level isn't decoded into the small scratch")
