@@ -610,13 +610,22 @@ class GpuHeatRun(unittest.TestCase):
         process.close.assert_not_called()   # (its state unknown: close() refuses a live process)
 
     def test_real_worker(self):
-        # (the worker process itself, spawned and stopped around a 3 s command: the command's status, its ticket
-        # removed, and a normal end, so no gpu_monitor; a reading comes 5 s in, so none here)
-        out = self.run_timed(q._HeatWatcher, seconds=3)
+        # (the worker process itself, spawned and stopped around a 10 s command, past its first reading about 5 s after
+        # it has started: the command's status, its ticket removed, a normal end, so no gpu_monitor, and readings when
+        # this PC has an NVIDIA adapter NVML can read, none when it has not)
+        reader = q.nvml_reader()
+        if reader:
+            reader[1]()
+        out = self.run_timed(q._HeatWatcher, seconds=10)
         self.assertEqual(out.get("rc"), 0, out)
         self.assertEqual(out["tickets"], [])
-        self.assertNotIn("gpu_monitor", out["history"][0]["noise"], out)
-        self.assertNotIn("gpu_samples", out["history"][0]["noise"], out)
+        noise = out["history"][0]["noise"]
+        self.assertNotIn("gpu_monitor", noise, out)
+        if reader:
+            self.assertGreaterEqual(noise.get("gpu_samples", 0), 1, out)
+            self.assertIn("gpu_slowed_for_heat", noise, out)
+        else:
+            self.assertNotIn("gpu_samples", noise, out)
 
 
 if __name__ == "__main__":
