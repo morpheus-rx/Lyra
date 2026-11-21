@@ -47,6 +47,9 @@ void hos_crash_record_fatal(const uint64_t *guest_registers, const char *reason)
    single-line diagnostic fields: known user/host identities also removed outside
    paths. Startup snapshots the private strings; never calls getenv in a handler. */
 size_t hos_crash_redact(char *out, size_t cap, const char *text, size_t size);
+/* mkw_glue.c, at startup before other threads: the record's host backtrace steps a frame through step (a guarded unwind;
+   1 stepped, 0 the walk ends); without one it walks frame pointers */
+void hos_crash_record_unwinder(int (*step)(void *context));
 #ifdef _WIN32
 /* After the text is durable: request the startup-created, opt-in dump worker.
    exception is EXCEPTION_POINTERS; the worker uses a copied exception/context. */

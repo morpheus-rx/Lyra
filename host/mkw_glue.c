@@ -299,25 +299,38 @@ void hos_crash_record_prepare(const char *log_path) {
 }
 
 #ifdef _WIN32
-/* (longshot) The x64 stack walks below (the crash report's, HOS_SAMPLE's and HOS_SAMPLE_ALL's) go one frame at a time
-   through unwind_step, which reads only the walked thread's own stack. RtlVirtualUnwind reads the frame's saved registers
-   and its return address at the stack pointer, or through the frame register when the function has one; a thread stopped
-   where its unwind data does not describe the frame (being made or ending, switching stacks, mid-prologue) gave it a
-   stack pointer that was not a stack, and its read faulted in the sampler's thread, which took the game down (0xc0000005
-   at ntdll.dll, reading 0x438, from sample_all_thread). The host is C without SEH (no -fms-extensions), so the walk is made
-   unable to fault rather than guarded: a step that would read outside [lo, hi), the thread's committed stack, ends the walk
-   there, and the sample is only cut short. What RtlVirtualUnwind will read is worked out from the frame's unwind codes
-   first (frame_on_stack), and an epilogue is unwound here instead (unwind_epilogue) */
+/* (longshot) The x64 stack walks below (the crash report's and crash record's, HOS_SAMPLE's and HOS_SAMPLE_ALL's) go one
+   frame at a time through unwind_step, which reads only the walked thread's own stack. RtlVirtualUnwind reads the frame's
+   saved registers and its return address at the stack pointer, or through the frame register when the function has one; a
+   thread stopped where its unwind data does not describe the frame (being made or ending, switching stacks, mid-prologue)
+   gave it a stack pointer that was not a stack, and its read faulted in the sampler's thread, which took the game down
+   (0xc0000005 at ntdll.dll, reading 0x438, from sample_all_thread). So a step starts only when the stack pointer (and the
+   frame the frame register sets up) is in [lo, hi), the thread's committed stack, and runs under walk_fault: a fault in it
+   (a read of a no-access page, unwind data that is not readable) ends the walk there, and the sample is only cut short.
+   The guard is a vectored handler that puts the faulting thread back where the step began (walk_guarded), not
+   __try/__except, so these helpers also build without -fms-extensions (tests/test_sampler_stack_walk.py compiles them alone) */
 typedef struct { uint64_t lo, hi; } StackRange;
+typedef LONG(NTAPI *QueryThread)(HANDLE, int, PVOID, ULONG, PULONG);
+static QueryThread query_thread;   /* (walk_init) */
+static PVOID walk_guard;           /* (walk_init: walk_fault's registration; NULL: every walk ends at its first frame) */
+static _Thread_local CONTEXT *walk_resume;   /* (while this thread's step runs: where a fault in it carries on) */
+/* a fault on a thread whose step is running: that step ends (walk_guarded returns 0); any other exception goes on */
+static LONG CALLBACK walk_fault(EXCEPTION_POINTERS *e) {
+    CONTEXT *const resume = walk_resume;
+    if (!resume) return EXCEPTION_CONTINUE_SEARCH;
+    walk_resume = NULL;
+    *e->ContextRecord = *resume;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+/* Once, on the main thread before the samplers' threads start (hos_commit_init, hos_prof_start): their creation publishes
+   query_thread and walk_guard to them, so no walk resolves anything on first use with another thread suspended */
+static void walk_init(void) {
+    if (!query_thread)
+        query_thread = (QueryThread)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    if (!walk_guard) walk_guard = AddVectoredExceptionHandler(1, walk_fault);   /* (first: before commit_on_touch) */
+}
 /* a thread's committed stack (its TEB's StackLimit to StackBase), read while it is suspended; {0, 0} when it can't be */
 static StackRange thread_stack(HANDLE th) {
-    typedef LONG(NTAPI * QueryThread)(HANDLE, int, PVOID, ULONG, PULONG);
-    static QueryThread query;
-    static int looked;
-    if (!looked) {
-        query = (QueryThread)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
-        looked = 1;
-    }
     struct {   /* (THREAD_BASIC_INFORMATION, ThreadBasicInformation = 0: not in the SDK's headers) */
         LONG exit_status;
         NT_TIB *teb;
@@ -326,7 +339,7 @@ static StackRange thread_stack(HANDLE th) {
         LONG priority, base_priority;
     } tbi = {0};
     StackRange r = {0, 0};
-    if (query && query(th, 0, &tbi, sizeof tbi, NULL) >= 0 && tbi.teb) {
+    if (query_thread && query_thread(th, 0, &tbi, sizeof tbi, NULL) >= 0 && tbi.teb) {
         r.lo = (uint64_t)tbi.teb->StackLimit;
         r.hi = (uint64_t)tbi.teb->StackBase;
     }
@@ -337,134 +350,84 @@ static StackRange own_stack(void) {
     StackRange r = {(uint64_t)tib->StackLimit, (uint64_t)tib->StackBase};
     return r;
 }
-static int on_stack(StackRange s, uint64_t p) { return p >= s.lo && p + 8 <= s.hi; }
 static int span_on(StackRange s, uint64_t p, uint64_t n) { return p >= s.lo && p <= s.hi && n <= s.hi - p; }   /* (n bytes at p) */
-/* (longshot, issue 1584) A frame stopped in its epilogue is unwound here, by running the rest of the epilogue on ctx, as
-   RtlVirtualUnwind does with one it recognises: an add or lea to rsp, pops, then a ret or a jump out of the function.
-   clang's AVX code (the lifted game, the host and the renderer at -march=native) has a vzeroupper between the last pop and
-   the ret (it is put after .seh_endepilogue: clang 23, x86_64-w64-mingw32), and Windows' unwinder takes such an epilogue
-   for the body: it undoes the whole prologue on a stack pointer the epilogue has already moved up, so it reads up to the
-   frame's size too high. Inside the stack that gives the sample wrong callers; past its top it faults (0xc0000005 in ntdll,
-   reading just past StackBase), which a large frame reaches on a thread with a shallow stack
-   above it. 1: ctx is the caller's frame; 0: no epilogue at ctx->Rip; -1: an epilogue whose reads would leave the stack s */
-static int unwind_epilogue(CONTEXT *ctx, StackRange s, DWORD64 image, const RUNTIME_FUNCTION *f, unsigned frame_reg) {
-    DWORD64 *reg = &ctx->Rax;   /* (Rax to R15: the instructions' register numbers) */
-    const BYTE *b = (const BYTE *)ctx->Rip;
-    uint64_t rsp = ctx->Rsp;
-    int32_t d;
-    if (b[0] == 0x48 && (b[1] == 0x83 || b[1] == 0x81) && b[2] == 0xc4) {   /* add rsp, imm8 / imm32 */
-        const int len = b[1] == 0x83 ? 4 : 7;
-        if (len == 4) d = (int8_t)b[3];
-        else memcpy(&d, b + 3, 4);
-        rsp += (int64_t)d;
-        b += len;
-    } else if ((b[0] & 0xfe) == 0x48 && b[1] == 0x8d && frame_reg && ((b[0] & 1u) << 3 | (b[2] & 7u)) == frame_reg &&
-               ((b[2] & 0xf8) == 0x60 || (b[2] & 0xf8) == 0xa0)) {   /* lea rsp, [frame register + disp8 / disp32] */
-        const int len = (b[2] & 0xf8) == 0x60 ? 4 : 7;
-        if (len == 4) d = (int8_t)b[3];
-        else memcpy(&d, b + 3, 4);
-        rsp = reg[frame_reg] + (int64_t)d;
-        b += len;
-    }
-    const BYTE *pops = b;
-    uint64_t n = 0;
-    for (;; n++) {   /* pop r64 (REX: r8-r15) */
-        if ((b[0] & 0xf8) == 0x58) b += 1;
-        else if ((b[0] & 0xf0) == 0x40 && (b[1] & 0xf8) == 0x58) b += 2;
+static int on_stack(StackRange s, uint64_t p) { return span_on(s, p, 8); }
+/* (an instruction's register number, 0-15: Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8-R15, as CONTEXT's named members) */
+static DWORD64 *gpr(CONTEXT *c, unsigned r) {
+    DWORD64 *const m[16] = {&c->Rax, &c->Rcx, &c->Rdx, &c->Rbx, &c->Rsp, &c->Rbp, &c->Rsi, &c->Rdi,
+                            &c->R8,  &c->R9,  &c->R10, &c->R11, &c->R12, &c->R13, &c->R14, &c->R15};
+    return m[r & 15];
+}
+/* (longshot, issue 1584) clang's AVX code (the lifted game, the host and the renderer at -march=native) ends a function with
+   its pops, then a vzeroupper, then the ret (the vzeroupper is put after .seh_endepilogue: clang 23, x86_64-w64-mingw32).
+   Windows' unwinder knows an epilogue only as an add or lea to rsp, pops and a ret or jump, so a thread stopped on one of
+   those pops or on the vzeroupper is unwound as if in the function's body: the whole prologue is undone on a stack pointer
+   the pops have already moved up, and the unwinder reads up to the frame's size too high (wrong callers inside the stack, a
+   fault past its top). Only that suffix is run here, as the processor will run it: pop r64 (0 to 16, none of rsp), vzeroupper
+   (c5 f8 77), ret (c3), every byte inside the function's own range f. Anything else (the add or lea before the pops, where
+   the body's unwind is still right; ret imm16, jumps; a suffix without the vzeroupper, which Windows recognises itself) is
+   left to RtlVirtualUnwind. Runs under walk_guarded. 1: ctx is the caller's frame; 0: not that suffix at ctx->Rip; -1: it is,
+   and its reads would leave the stack s */
+static int unwind_avx_return(CONTEXT *ctx, StackRange s, DWORD64 image, const RUNTIME_FUNCTION *f) {
+    if (ctx->Rip < image + f->BeginAddress || ctx->Rip >= image + f->EndAddress) return 0;
+    const BYTE *b = (const BYTE *)ctx->Rip, *const end = (const BYTE *)(image + f->EndAddress);
+    unsigned pops[16], n = 0;
+    for (;; n++) {
+        unsigned r;
+        if ((b[0] & 0xf8) == 0x58) r = b[0] & 7u, b += 1;   /* pop r64 */
+        else if (end - b >= 2 && (b[0] & 0xf0) == 0x40 && (b[1] & 0xf8) == 0x58) r = (b[0] & 1u) << 3 | (b[1] & 7u), b += 2;   /* REX pop */
         else break;
+        if (r == 4 || n == 16 || b >= end) return 0;   /* (pop rsp; more pops than registers; the range ends) */
+        pops[n] = r;
     }
-    const BYTE *popped = b;
-    if (b[0] == 0xc5 && b[1] == 0xf8 && b[2] == 0x77) b += 3;   /* vzeroupper (clang's, before the ret) */
-    int out = b[0] == 0xc3 || b[0] == 0xc2 || (b[0] == 0xf3 && b[1] == 0xc3) ||   /* ret, ret imm16, rep ret */
-              (b[0] == 0xff && b[1] == 0x25) || ((b[0] & 0xf0) == 0x40 && b[1] == 0xff && (b[2] & 0x38) == 0x20);   /* jmp [] */
-    if (b[0] == 0xeb || b[0] == 0xe9) {   /* jmp rel8 / rel32: a tail call (out of the function, or to its start) */
-        int64_t to = (int64_t)((uint64_t)b - image) + (b[0] == 0xeb ? 2 : 5);
-        if (b[0] == 0xeb) to += (int8_t)b[1];
-        else memcpy(&d, b + 1, 4), to += d;
-        out = to <= (int64_t)f->BeginAddress || to >= (int64_t)f->EndAddress;
-    }
-    if (!out) return 0;
-    if (!span_on(s, rsp, 8 * (n + 1))) return -1;
-    for (b = pops; b < popped; rsp += 8) {
-        const int rex = (b[0] & 0xf0) == 0x40;
-        reg[rex ? (b[0] & 1u) << 3 | (b[1] & 7u) : b[0] & 7u] = *(const uint64_t *)rsp;
-        b += rex ? 2 : 1;
-    }
+    if (end - b < 4 || b[0] != 0xc5 || b[1] != 0xf8 || b[2] != 0x77 || b[3] != 0xc3) return 0;
+    if (!span_on(s, ctx->Rsp, 8 * (uint64_t)(n + 1))) return -1;
+    uint64_t rsp = ctx->Rsp;
+    for (unsigned i = 0; i < n; i++, rsp += 8) *gpr(ctx, pops[i]) = *(const uint64_t *)rsp;
     ctx->Rip = *(const uint64_t *)rsp;
     ctx->Rsp = rsp + 8;
     return 1;
 }
-/* (UNWIND_CODE: the slots an operation takes) */
-static unsigned unwind_slots(unsigned op, unsigned op_info) {
-    return op == 1 ? (op_info ? 3 : 2) : op == 4 || op == 6 || op == 8 ? 2 : op == 5 || op == 7 || op == 9 ? 3 : 1;
-}
-/* 1 when every read RtlVirtualUnwind makes for ctx's frame, outside an epilogue, is on the stack s: the codes the prologue
-   has run (all of them past it, and a chained entry's parents'), from rf's (the primary entry's) unwind info. The pushes and
-   the return address are read at the stack pointer as the codes move it, the saves above the establisher frame: the frame
-   register less its offset once the prologue has set it (or in a chained entry), else the stack pointer */
-static int frame_on_stack(const CONTEXT *ctx, StackRange s, DWORD64 image, const RUNTIME_FUNCTION *rf) {
-    const DWORD64 *reg = &ctx->Rax;
-    const BYTE *info = (const BYTE *)(image + rf->UnwindData);
-    const uint64_t at = ctx->Rip - image - rf->BeginAddress;
-    const int prologue = at < info[1];
-    const unsigned fr = info[3] & 15;
-    int set = !prologue || info[0] >> 3 & UNW_FLAG_CHAININFO;
-    for (unsigned i = 0; fr && !set && i < info[2]; i += unwind_slots(info[5 + 2 * i] & 15, info[5 + 2 * i] >> 4))
-        set = (info[5 + 2 * i] & 15) == 3 && info[4 + 2 * i] <= at;   /* (UWOP_SET_FPREG, run) */
-    const uint64_t base = fr && set ? reg[fr] - (uint64_t)(info[3] >> 4) * 16 : ctx->Rsp;
-    uint64_t rsp = ctx->Rsp;
-    for (int link = 0;; link++) {
-        if (link == 32) return 0;
-        const unsigned n = info[2];
-        const BYTE *code = info + 4;
-        for (unsigned i = 0, len; i < n; i += len) {
-            const unsigned op = code[2 * i + 1] & 15, op_info = code[2 * i + 1] >> 4;
-            len = unwind_slots(op, op_info);
-            if (i + len > n) return 0;
-            if (!link && prologue && code[2 * i] > at) continue;   /* (not run yet) */
-            const uint64_t u16 = len < 2 ? 0 : code[2 * i + 2] | code[2 * i + 3] << 8;   /* (the operand slots) */
-            const uint64_t u32 = len < 3 ? 0 : u16 | (uint64_t)(code[2 * i + 4] | code[2 * i + 5] << 8) << 16;
-            switch (op) {
-            case 0: if (!span_on(s, rsp, 8)) return 0; rsp += 8; break;   /* UWOP_PUSH_NONVOL */
-            case 1: rsp += op_info ? u32 : u16 * 8; break;   /* UWOP_ALLOC_LARGE */
-            case 2: rsp += op_info * 8 + 8; break;   /* UWOP_ALLOC_SMALL */
-            case 3: rsp = reg[info[3] & 15] - (uint64_t)(info[3] >> 4) * 16; break;   /* UWOP_SET_FPREG */
-            case 4: if (!span_on(s, base + u16 * 8, 8)) return 0; break;   /* UWOP_SAVE_NONVOL */
-            case 5: if (!span_on(s, base + u32, 8)) return 0; break;   /* UWOP_SAVE_NONVOL_FAR */
-            case 8: if (!span_on(s, base + u16 * 16, 16)) return 0; break;   /* UWOP_SAVE_XMM128 */
-            case 9: if (!span_on(s, base + u32, 16)) return 0; break;   /* UWOP_SAVE_XMM128_FAR */
-            case 10: return span_on(s, rsp + op_info * 8, 40);   /* UWOP_PUSH_MACHFRAME: Rip, CS, EFLAGS, Rsp, SS */
-            default: break;   /* (6: version 2's UWOP_EPILOG, 7: unused; nothing read) */
-            }
-        }
-        if (!(info[0] >> 3 & UNW_FLAG_CHAININFO)) break;
-        rf = (const RUNTIME_FUNCTION *)(code + 2 * ((n + 1) & ~1u));
-        info = (const BYTE *)(image + (rf->UnwindData & ~1u));
-    }
-    return span_on(s, rsp, 8);   /* (the return address) */
-}
-/* one frame up: 1 when ctx is now its caller's frame, 0 when the walk ends (no unwind data, or a step that would read
-   outside the stack s). An empty s ({0, 0}: its limits could not be read) ends every walk at its first frame */
-static int unwind_step(CONTEXT *ctx, StackRange s) {
-    if (!on_stack(s, ctx->Rsp)) return 0;
-    DWORD64 image = 0;
-    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx->Rip, &image, NULL);
-    if (!f) return 0;
-    /* (UNWIND_INFO: version and flags, the prologue's size, the count of codes, the frame register (the low nibble, 0 for none;
-       registers 0 to 15 are Rax to R15, in CONTEXT's order) and its offset, then the codes. An entry whose UnwindData has its
-       low bit set points at the RUNTIME_FUNCTION that has it) */
+/* the step proper (walk_guarded runs it): the AVX return suffix here, any other frame by RtlVirtualUnwind */
+static int step_frame(CONTEXT *ctx, StackRange s, DWORD64 image, PRUNTIME_FUNCTION f) {
+    const int avx = unwind_avx_return(ctx, s, image, f);
+    if (avx) return avx > 0 && (on_stack(s, ctx->Rsp) || !ctx->Rip);
+    /* (UNWIND_INFO, versions 1 and 2: version and flags, the prologue's size, the count of codes, the frame register (the low
+       nibble, 0 for none) and its offset /16. Version 3's fourth byte is laid out otherwise: such a frame ends the walk. An
+       entry whose UnwindData has its low bit set points at the RUNTIME_FUNCTION that has it) */
     const RUNTIME_FUNCTION *rf = f;
     if (rf->UnwindData & 1) rf = (const RUNTIME_FUNCTION *)(image + (rf->UnwindData & ~1u));
     const BYTE *info = (const BYTE *)(image + rf->UnwindData);
-    if (ctx->Rip - image - rf->BeginAddress >= info[1]) {   /* (past the prologue: an epilogue is run here) */
-        const int epilogue = unwind_epilogue(ctx, s, image, f, info[3] & 15);
-        if (epilogue) return epilogue > 0 && (on_stack(s, ctx->Rsp) || !ctx->Rip);
-    }
-    if (!frame_on_stack(ctx, s, image, rf)) return 0;
+    if ((info[0] & 7) != 1 && (info[0] & 7) != 2) return 0;
+    const unsigned frame_reg = info[3] & 15;
+    if (frame_reg && !on_stack(s, *gpr(ctx, frame_reg) - (uint64_t)(info[3] >> 4) * 16)) return 0;
     void *handler_data;
     DWORD64 frame;
     RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx->Rip, f, ctx, &handler_data, &frame, NULL);
     return on_stack(s, ctx->Rsp) || !ctx->Rip;
+}
+/* step_frame with a fault in it contained: walk_fault puts the thread back at the RtlCaptureContext (its registers as they
+   were then), where the second pass returns 0. ctx may then be half unwound; the walk ends there */
+static __attribute__((noinline)) int walk_guarded(CONTEXT *ctx, StackRange s, DWORD64 image, PRUNTIME_FUNCTION f) {
+    CONTEXT resume;
+    volatile int passes = 0;
+    RtlCaptureContext(&resume);
+    if (passes++) return 0;   /* (back from walk_fault) */
+    walk_resume = &resume;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* (no read of the step's moved above this, nor below the end) */
+    const int stepped = step_frame(ctx, s, image, f);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    walk_resume = NULL;
+    return stepped;
+}
+/* one frame up: 1 when ctx is now its caller's frame, 0 when the walk ends (no unwind data, a step that would read outside
+   the stack s or faulted, no guard). An empty s ({0, 0}: its limits could not be read) ends every walk at its first frame */
+static int unwind_step(CONTEXT *ctx, StackRange s) {
+    if (!walk_guard || !on_stack(s, ctx->Rsp)) return 0;
+    DWORD64 image = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx->Rip, &image, NULL);
+    if (!f) return 0;
+    return walk_guarded(ctx, s, image, f);
 }
 #endif
 
@@ -592,10 +555,19 @@ static LONG CALLBACK report_fatal(EXCEPTION_POINTERS *info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifdef _WIN32
+/* the crash record's walk (host/hos_crash_record.c host_stack): the failing thread's own stack, through unwind_step */
+static int crash_step(void *context) { return unwind_step((CONTEXT *)context, own_stack()); }
+#endif
+
 void hos_commit_init(void) {
     AddVectoredExceptionHandler(1, commit_on_touch);
     AddVectoredExceptionHandler(0, report_fatal);
     SetUnhandledExceptionFilter(report_crash);
+#ifdef _WIN32
+    walk_init();   /* (the walks' guard: before any thread but this one runs) */
+    hos_crash_record_unwinder(crash_step);
+#endif
     const char *after = getenv("HOS_STATS_AFTER");
     if (after && atoi(after) > 0) CreateThread(NULL, 0, stats_after, (void *)(uintptr_t)atoi(after), 0, NULL);
 }
@@ -1026,6 +998,7 @@ static DWORD WINAPI sample_all_thread(void *p) {
 }
 
 void hos_prof_start(void) {
+    walk_init();   /* (set already unless hos_commit_init was skipped (HOS_LARGE_PAGES); before the samplers' threads below) */
     const char *tt = getenv("HOS_THREAD_TIMES");
     if (tt && atoi(tt) > 0) CreateThread(NULL, 0, thread_times_thread, (void *)(uintptr_t)atoi(tt), 0, NULL);
     const char *e = getenv("HOS_PROFILE_EVERY");

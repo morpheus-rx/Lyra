@@ -365,19 +365,21 @@ static void module_field(Text *b, const char *key, uintptr_t pc) {
     else put(b, "unknown"); /* never substitute an ASLR/heap address */
     put(b, "\n");
 }
+/* (Windows) mkw_glue.c's unwind_step on the failing thread's own stack, set at startup (hos_crash_record_unwinder): one
+   frame up under its fault guard, 0 when the walk ends. Unset (a fixture), the record takes the frame-pointer walk */
+static int (*unwind_frame)(void *context);
+void hos_crash_record_unwinder(int (*step)(void *context)) { unwind_frame = step; }
 static void host_stack(Text *b, const HosCrashContext *c) {
 #ifdef _WIN32
     CONTEXT ctx;
-    if (c->native_context && safe_read((uintptr_t)c->native_context, &ctx, sizeof ctx)) {
+    if (c->native_context && unwind_frame && safe_read((uintptr_t)c->native_context, &ctx, sizeof ctx)) {
         field(b, "host_backtrace_method", "Windows unwind");
         for (unsigned i = 0; i < FRAME_CAP && ctx.Rip; ++i) {
             module_field(b, "host_backtrace", (uintptr_t)ctx.Rip);
             DWORD64 image = 0;
-            PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(ctx.Rip, &image, NULL);
-            if (f) {
-                void *data; DWORD64 frame;
-                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx.Rip, f, &ctx, &data, &frame, NULL);
-            } else {
+            if (RtlLookupFunctionEntry(ctx.Rip, &image, NULL)) {
+                if (!unwind_frame(&ctx)) break;
+            } else {   /* (a leaf without unwind data: its return address at the stack pointer) */
                 uint64_t next;
                 if (!safe_read((uintptr_t)ctx.Rsp, &next, sizeof next)) break;
                 ctx.Rsp += 8; ctx.Rip = next;
