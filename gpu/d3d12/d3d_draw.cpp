@@ -219,12 +219,12 @@ struct ListSwitches {
     bool whole_cbufs = false;
     int send_every = 256;
     bool upload_vram = false;
-    bool mirrors = false;   // (RX_D3D12_MIRRORS: where its reads go, mirror_read)
+    bool mirrors = true;   // (RX_D3D12_MIRRORS, on unless =0: where its reads go, mirror_read)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
     static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;
-    static const bool mirror = env_on("RX_D3D12_MIRRORS");
+    static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0;
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -2233,11 +2233,11 @@ void mirror_fill(Mirror& m, uint64_t a, uint64_t b) {
     }
 }
 
-/// Whether the mirrors are made and kept: RX_D3D12_MIRRORS on, or HOS_AB flipping it (whichever side wants them)
+/// Whether the mirrors are made and kept: unless RX_D3D12_MIRRORS=0, or HOS_AB flipping it (whichever side wants them)
 bool mirrors_wanted() {
     static const bool v = [] {
         const char* ab = getenv("HOS_AB");
-        const bool w = env_on("RX_D3D12_MIRRORS") || (ab && !strncmp(ab, "RX_D3D12_MIRRORS=", 17));
+        const bool w = env_int("RX_D3D12_MIRRORS", 1) != 0 || (ab && !strncmp(ab, "RX_D3D12_MIRRORS=", 17));
         if (w)
             logf("d3d12: RX_D3D12_MIRRORS: the pools a draw's geometry or a read-only storage buffer reads get a copy in VRAM, in "
                  "the GPU upload heap, kept in step by the CPU; the pages GPU work writes are read in place");

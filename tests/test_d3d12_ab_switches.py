@@ -3,11 +3,11 @@ RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIR
 (MkwVkHost.ab_value, interface 36, host/hos_ab.c) once a command list; send_if_long, which sends the open list by the count the list was given; and the upload
 rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, ring_upload, rings_flushed and the Ring).
 
-Those are cut out of the source, with the real env_on (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
+Those are cut out of the source, with the real env_on and env_int (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
 a stand-in host whose A/B side the fixture sets and a GPU that finishes a list when it is waited for. Each run is a process
 with an environment of its own (the switches' values are read once). It checks:
   - with no A/B host (one older than version 36, or without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
-    unset and 0 for a count below 1, and the host never asked;
+    unset and 0 for a count below 1, RX_D3D12_MIRRORS on unless 0, and the host never asked;
   - with one, the host asked for each switch once a list (flushes), with the environment's value as the normal one (side 0
     and the warm-up answer it); a side flipped within a list changes nothing until the next list; a count below 0 from the
     host taken as 0;
@@ -18,7 +18,7 @@ with an environment of its own (the switches' values are read once). It checks:
     (ring_upload) always takes the one in system memory; each ring goes round three times over lists that end.
 Then broken variants must fail: the host asked at every read, an older host asked, another normal value handed to the host,
 a negative count from the host kept, send_if_long reading the environment once, RX_D3D12_UPLOAD_VRAM or RX_D3D12_MIRRORS
-from the environment only or with another switch's normal value, no ring in VRAM for HOS_AB, the ring in VRAM never taken or taken where none was
+from the environment only or with another switch's normal value, RX_D3D12_MIRRORS off unless set, no ring in VRAM for HOS_AB, the ring in VRAM never taken or taken where none was
 made, a draw's address in the other ring, a texture's copy in the list's ring, the ring in VRAM never freed, and a send that
 starts no new list.
 
@@ -68,6 +68,7 @@ int bad = 0;
 namespace d3d {
 uint64_t flushes = 0;
 %(env_on)s
+%(env_int)s
 MkwVkHost host_table{};
 const MkwVkHost* host = &host_table;
 int side = 0, ab_whole = 1, ab_every = 0, ab_vram = 1, ab_mirrors = 1;   // (the A/B's side now, and side 1's values)
@@ -293,22 +294,25 @@ int main(int argc, char** argv) {
 # (the runs: the environment, the host's version and whether it has ab_value, the values the run must read from them,
 # whether the card has GPU upload heaps, whether setup is to make the ring in VRAM, and the RX_D3D12_MIRRORS the run must read)
 RUNS = [
-    ({}, 36, 1, 0, 256, 0, 1, 0, 0),
-    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 36, 1, 1, 64, 0, 1, 0, 0),
-    ({"RX_D3D12_SEND_EVERY": "0"}, 36, 1, 0, 0, 0, 1, 0, 0),
-    ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 36, 1, 0, 0, 0, 1, 0, 0),
-    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 35, 1, 1, 32, 0, 1, 0, 0),
-    ({"RX_D3D12_SEND_EVERY": "100"}, 36, 0, 0, 100, 0, 1, 0, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 1, 1, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 0, 1, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 36, 1, 0, 256, 0, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 33, 1, 0, 256, 0, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
+    ({}, 36, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 36, 1, 1, 64, 0, 1, 0, 1),
+    ({"RX_D3D12_SEND_EVERY": "0"}, 36, 1, 0, 0, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 36, 1, 0, 0, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 35, 1, 1, 32, 0, 1, 0, 1),
+    ({"RX_D3D12_SEND_EVERY": "100"}, 36, 0, 0, 100, 0, 1, 0, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 1, 1, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 0, 1, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 36, 1, 0, 256, 0, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 33, 1, 0, 256, 0, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 36, 1, 0, 256, 0, 1, 0, 1),
     ({"RX_D3D12_MIRRORS": "1"}, 36, 1, 0, 256, 0, 1, 0, 1),
     ({"RX_D3D12_MIRRORS": "1", "RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 1),
     ({"RX_D3D12_MIRRORS": "0"}, 35, 1, 0, 256, 0, 1, 0, 0),
-    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240"}, 36, 1, 0, 256, 0, 1, 0, 0),
+    ({"RX_D3D12_MIRRORS": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
+    ({"RX_D3D12_MIRRORS": ""}, 36, 1, 0, 256, 0, 1, 0, 1),
+    ({"HOS_AB": "RX_D3D12_MIRRORS=0,3,240"}, 36, 1, 0, 256, 0, 1, 0, 1),
+    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240", "RX_D3D12_MIRRORS": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
 ]
 
 WANTED_AB = '(ab && !strncmp(ab, "RX_D3D12_UPLOAD_VRAM=", 21))'
@@ -330,6 +334,8 @@ BROKEN = [
      'w.mirrors = ab ? host->ab_value("RX_D3D12_MIRRORS", mirror) != 0 : mirror;', "w.mirrors = mirror;"),
     ("RX_D3D12_MIRRORS with another switch's normal value", "list_switches", 'host->ab_value("RX_D3D12_MIRRORS", mirror)',
      'host->ab_value("RX_D3D12_MIRRORS", vram)'),
+    ("RX_D3D12_MIRRORS off unless set", "list_switches", 'static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0;',
+     'static const bool mirror = env_on("RX_D3D12_MIRRORS");'),
     ("no ring in VRAM for HOS_AB", "wanted", WANTED_AB, "(ab && false)"),
     ("the ring in VRAM never taken", "upload_take", TAKE_VRAM, "const bool vram = false;"),
     ("the ring in VRAM taken where none was made", "upload_take", TAKE_VRAM, "const bool vram = list_switches().upload_vram;"),
@@ -377,6 +383,7 @@ def main():
     draw = DRAW.read_text(encoding="utf-8")
     cuts = {
         "env_on": block(DEVICE.read_text(encoding="utf-8"), "bool env_on(const char* name) {"),
+        "env_int": block(DEVICE.read_text(encoding="utf-8"), "int env_int(const char* name, int otherwise) {"),
         "list_switches": block(draw, "struct ListSwitches {") + ";\n" + block(draw, "const ListSwitches& list_switches() {"),
         "wanted": block(draw, "bool upload_vram_wanted() {"),
         "ring": block(draw, "struct Ring {") + ";",

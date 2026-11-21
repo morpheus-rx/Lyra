@@ -247,7 +247,8 @@ static void check(bool ok, const char* what, long long a = 0, long long b = 0) {
 }
 
 int main(int argc, char** argv) {
-    // argv: GPU upload heaps (0 or 1); the run: model, cap, audit-clean, audit-miss, audit-gpu
+    // argv: GPU upload heaps (0 or 1); the run: model, off (the model, RX_D3D12_MIRRORS=0), cap, audit-clean, audit-miss,
+    // audit-gpu
     fake.heaps = atoi(argv[1]) != 0;
     const std::string run = argv[2];
     host_table.guest_base = host_guest_base;
@@ -369,8 +370,9 @@ int main(int argc, char** argv) {
     };
     const int64_t misses = logs("RX_D3D12_MIRROR_AUDIT: missed:");
     const int64_t by_guest = logs("guest memory changed with no write found"), by_gpu = logs("the mirror changed since the CPU");
-    if (!fake.heaps) {
-        check(taken == 0 && made == 0, "mirrors made with no GPU upload heaps", (long long)taken, (long long)made);
+    if (!fake.heaps || run == "off") {   // (off: RX_D3D12_MIRRORS=0)
+        check(taken == 0 && made == 0, "mirrors made with no GPU upload heaps, or switched off", (long long)taken,
+              (long long)made);
     } else if (run == "cap") {   // (RX_D3D12_MIRROR_MB=1)
         check(made <= (1 << 20), "more mirrors held than RX_D3D12_MIRROR_MB lets", (long long)made);
         check(taken > 1000, "too few reads took a mirror under the cap", (long long)taken);
@@ -390,7 +392,7 @@ int main(int argc, char** argv) {
         check(missed_made && by_gpu >= 1 && misses == 0, "the audit missed GPU work's write into a mirror, or took it for a missed "
               "write of guest memory's", (long long)misses, (long long)by_gpu);
     check(gpu_writes > 1000, "too few GPU writes", (long long)gpu_writes);
-    if (fake.heaps) check(releases >= 1, "no mirror given up", (long long)releases);
+    if (fake.heaps && run != "off") check(releases >= 1, "no mirror given up", (long long)releases);
     check(early == 0, "a mirror given up released while the GPU may still read it", (long long)early);
     if (bad) return 1;
     std::printf("ok: %lld reads, %lld from mirrors, %lld GPU writes, %lld bytes of mirrors\n", (long long)reads, (long long)taken,
@@ -400,6 +402,9 @@ int main(int argc, char** argv) {
 """
 
 RUNS = [   # (GPU upload heaps, the run, the environment)
+    (1, "model", {}),
+    (1, "off", {"RX_D3D12_MIRRORS": "0"}),
+    (0, "model", {}),
     (1, "model", {"RX_D3D12_MIRRORS": "1"}),
     (1, "model", {"HOS_AB": "RX_D3D12_MIRRORS=1,3,240"}),
     (0, "model", {"RX_D3D12_MIRRORS": "1"}),
@@ -410,6 +415,8 @@ RUNS = [   # (GPU upload heaps, the run, the environment)
 ]
 
 BROKEN = [
+    ("the mirrors off unless asked", 'env_int("RX_D3D12_MIRRORS", 1) != 0 ||', 'env_on("RX_D3D12_MIRRORS") ||'),
+    ("RX_D3D12_MIRRORS=0 ignored", 'env_int("RX_D3D12_MIRRORS", 1) != 0 ||', "true ||"),
     ("the CPU's writes never copied in", "mirror_fill(m, a, b), mst.synced += (int64_t)(b - a);",
      "(void)a, mst.synced += (int64_t)(b - a);"),
     ("a collection read from the wrong generation", "memory_written_runs(m.lo, m.hi - m.lo, before, &runs);",
