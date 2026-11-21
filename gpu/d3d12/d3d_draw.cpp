@@ -1247,6 +1247,8 @@ struct LiveRange {
     uint64_t at;         // (its copy's offset in buf)
     void* buf = nullptr;   // (the copy's buffer: null the bounce ring, else the homes')
     bool dirty = true;     // (a view of it was written, or may have been: it goes back to its pool)
+    bool fresh = false;    // (made live for the draw being taken: it stays live past a list sent on the way (copy_split),
+                           // the take made again on the next list uses it; live_settle once the draw is drawn or left out)
 };
 
 /// The live copies: no two over the same byte
@@ -1442,6 +1444,10 @@ bool live_over(uint64_t lo, uint64_t hi) {
     return false;
 }
 bool bounce_here;   // (storage_view may bounce: a dispatch's tables are being taken)
+// (a draw's, this program's: storage_view may bounce into a home, and the copies made live for it are fresh until it is drawn
+// or left out (live_settle); null: none, or RX_D3D12_NO_DRAW_BOUNCE=1)
+const Program* bounce_draw;
+int fresh_n;   // (the live copies made fresh since the last live_settle)
 int64_t live_back_bytes, live_in_bytes;   // (rings_line's window: the bytes copied back, and in)
 // (rings_line's window: the bytes back_diffs compared, its waits for a set of views, the homes it left whole for want of one)
 int64_t st_diffed_bytes, st_diff_waits, st_diff_whole;
@@ -1847,16 +1853,30 @@ LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {
                    (unsigned long long)h.lo, (unsigned long long)(h.hi - h.lo), runs.size(), h.gen, memory_generation(), h.pool,
                    (unsigned long long)h.pool_off, (void*)now, (unsigned long long)off);
     }
-    if (!live.add({h.lo, h.hi, h.pool, h.pool_off, h.at, home_buf.get(), false})) return nullptr;
+    if (!live.add({h.lo, h.hi, h.pool, h.pool_off, h.at, home_buf.get(), false, bounce_draw != nullptr})) return nullptr;
+    fresh_n += bounce_draw != nullptr;
     h.gen = memory_generation(), h.live = true, h.used = home_frame;
     return &live.v.back();
 }
 
+/// Every live copy back to its pool but the fresh ones: a draw's, taken again on the next list when this one is sent on the
+/// way (copy_split, a ring full), which finds them live. Sent back, a copy the draw's copies in made would be made again on
+/// the next list, which would then be sent too, four times, and the draw left out
 void live_back_all(ID3D12GraphicsCommandList* l) {
     if (live.v.empty()) return;
     std::vector<LiveRange> out;
-    out.swap(live.v);
+    if (!fresh_n) out.swap(live.v);
+    else live.take_if([](const LiveRange& r) { return !r.fresh; }, &out);
     live_back(l, out);
+}
+
+/// (a draw's end, drawn or left out) The copies made fresh for it are like the others again: they go back at the list's end. Its
+/// views wrote them only when it was drawn (a fresh copy is written by no draw or dispatch before)
+void live_settle(bool drawn) {
+    if (!fresh_n) return;
+    fresh_n = 0;
+    for (LiveRange& r : live.v)
+        if (r.fresh) r.fresh = false, r.dirty = r.dirty && drawn;
 }
 
 // (RX_D3D12_WATCH_WRITES=<program key, hex>) the draw log's frame's dispatches of that program: each storage buffer they may write,
@@ -1977,7 +1997,7 @@ void watch_writes_after(ID3D12GraphicsCommandList* l) {
     }
     writes_watched.clear();
 }
-int64_t st_bounced;
+int64_t st_bounced, st_bounced_draws;
 
 /// A storage buffer's range in guest memory (element k of descriptor d), from the 16-byte aligned base the translated shader
 /// addresses it from (HostTranslateInfo::min_ssbo_alignment); false: none bound
@@ -2019,16 +2039,23 @@ bool storage_bound(const State& s, const Stage& st, const Shader::StorageBufferD
     return d.count == 1 || (*size && *size <= (256ull << 20) && host->gpu_guest(*addr & ~15ull));
 }
 
-/// No other storage buffer of the stage overlaps [lo, hi): a bounced one's stores would not reach the other's view
+/// No other storage buffer of the stage overlaps [lo, hi): a bounced one's stores would not reach the other's view. A draw's
+/// (bounce_draw): none of any stage of its program, and no other stage with global memory, whose pointers would reach the pool
 bool bounce_alone(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& self, uint32_t self_k, uint64_t lo,
                   uint64_t hi) {
-    for (const auto& d : st.info.storage_buffers_descriptors)
-        for (uint32_t k = 0; k < std::max(1u, d.count); k++) {
-            uint64_t addr = 0, size = 0;
-            bool bare = false;
-            if ((&d == &self && k == self_k) || !storage_bound(s, st, d, k, &addr, &size, &bare)) continue;
-            if ((addr & ~15ull) < hi && lo < addr + std::max<uint64_t>(size, 1)) return false;
-        }
+    const auto alone_in = [&](const Stage& t) {
+        for (const auto& d : t.info.storage_buffers_descriptors)
+            for (uint32_t k = 0; k < std::max(1u, d.count); k++) {
+                uint64_t addr = 0, size = 0;
+                bool bare = false;
+                if ((&d == &self && k == self_k) || !storage_bound(s, t, d, k, &addr, &size, &bare)) continue;
+                if ((addr & ~15ull) < hi && lo < addr + std::max<uint64_t>(size, 1)) return false;
+            }
+        return true;
+    };
+    if (!bounce_draw) return alone_in(st);
+    for (const Stage& t : bounce_draw->stages)
+        if (!alone_in(t) || (&t != &st && t.info.uses_global_memory)) return false;
     return true;
 }
 
@@ -2545,16 +2572,18 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 if (d.is_written)   // (written in place over part of a home: the pool changes under it)
                     for (uint64_t lo : homes.over(base, end)) homes.drop(lo);
             }
-            if (viewed == in && bounce_here && st.storage_atomics && d.is_written && !bare && words * 4 <= bounce_cap() &&
-                bounce_alone(s, st, d, k, base, end)) {
+            // (a draw's copy only in a home: its take is made again on the next list after the copy (copy_split), and the bounce
+            // ring's slot would go with this one)
+            if (viewed == in && (bounce_here || bounce_draw) && st.storage_atomics && d.is_written && !bare &&
+                words * 4 <= bounce_cap() && bounce_alone(s, st, d, k, base, end)) {
                 ID3D12GraphicsCommandList* l = cmd();
                 if (l && homes_on()) back_diff_ready();   // (the shadows, before the first home)
                 Home* h = l && homes_on() && end <= kHomesBelow
                               ? homes.make(base, end, in, offset, home_frame, dev.fence->GetCompletedValue())
                               : nullptr;
                 ID3D12Resource* to = h ? home_buf.get() : bounce_buf.get();
-                const uint64_t slot = h ? h->at : l ? bounce.alloc(words * 4, 256) : kNone;
-                if (l && slot != kNone && live.add({base, end, in, offset, slot, h ? to : nullptr})) {
+                const uint64_t slot = h ? h->at : l && !bounce_draw ? bounce.alloc(words * 4, 256) : kNone;
+                if (l && slot != kNone && live.add({base, end, in, offset, slot, h ? to : nullptr, true, bounce_draw != nullptr})) {
                     diag_aside("the bounce: copies into VRAM");
                     buffer_use(l, in, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     buffer_use(l, to, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -2564,13 +2593,18 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                     diag_aside_end();
                     live_in_bytes += (int64_t)words * 4;
                     if (h) h->gen = memory_generation(), h->live = true;
+                    fresh_n += bounce_draw != nullptr;
                     u.Buffer.FirstElement = slot / 4;
                     viewed = to;
                     copied = true;
-                    if (st_bounced++ == 0)
+                    if (!bounce_draw && st_bounced++ == 0)
                         logf("d3d12: a dispatch's atomics write a storage buffer of a pool opened in place: it runs on a copy in "
                              "VRAM, live until it goes back, and kept for the range's next bounce (RX_D3D12_NO_ATOMIC_BOUNCE=1: in "
                              "place; RX_D3D12_LIVE_BOUNCE=0: back after each dispatch; RX_D3D12_BOUNCE_HOMES=0: not kept)");
+                    if (bounce_draw && st_bounced_draws++ == 0)
+                        logf("d3d12: a draw's atomics write a storage buffer of a pool opened in place: it runs on a home in VRAM "
+                             "as a dispatch's would, copied in on the list before the draw's own (RX_D3D12_NO_DRAW_BOUNCE=1: in "
+                             "place)");
                 } else if (h) {
                     homes.drop(h->lo);   // (made for a copy that did not go live)
                 }
@@ -4042,6 +4076,14 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     if (!in_place)
         if (const char* why = read_geometry()) return left(st_other, why);
     Tables tables[2];
+    // (a storage buffer its atomics write runs on a home in VRAM, as a dispatch's: the copies made live for it are fresh until it
+    // is drawn or left out, its every way out. RX_D3D12_NO_DRAW_BOUNCE=1: in place, in system memory across PCIe)
+    static const bool no_draw_bounce = env_on("RX_D3D12_NO_DRAW_BOUNCE");
+    struct DrawBounce {
+        bool recorded = false;   // (the draw is on the list)
+        explicit DrawBounce(const Program* p) { bounce_draw = p; }
+        ~DrawBounce() { bounce_draw = nullptr, live_settle(recorded); }
+    } draw_bounce(no_draw_bounce || !homes_on() ? nullptr : p);
     live_prepare(s, *p, 0, 0, false);
     bool global = false;
     for (const Stage& st : p->stages) global |= st.info.uses_global_memory;
@@ -4177,6 +4219,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     // (RX_D3D12_BLOCKS on a draw's program: its counts from before the logged frame's first draw of it to after its last)
     const bool count_blocks = dlog && blocks_buf.get() && p->key == blocks_key();
     if (count_blocks && !blocks_copied) blocks_copy(l, 0);
+    draw_bounce.recorded = true;
     if (indexed) {
         l->IASetIndexBuffer(&ibv);
         l->DrawIndexedInstanced((UINT)index_count, (UINT)a.instances, 0, (INT)(base - first_vertex), (UINT)a.base_instance);

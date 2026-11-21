@@ -116,17 +116,17 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 
 ### 2.4 Switches for A/B runs
 
-`RX_D3D12_NO_INPLACE`, `RX_D3D12_NO_FOLLOW`, `RX_D3D12_NO_ATOMIC_BOUNCE`, `RX_D3D12_NO_MESH`, `RX_D3D12_NO_CASTING` and
-`RX_D3D12_NO_UPSCALE_STUB` each put back what came before a change, to measure the change against it;
-`RX_D3D12_LIVE_BOUNCE=0` and `RX_D3D12_BOUNCE_HOMES=0` too (`RX_D3D12_LIVE_BOUNCE=2` measures what a finer test for
-global memory would save, and is not safe). `RX_D3D12_NO_PROGRAM_CACHE=1` translates every program at its first draw of
-each run, as before the program cache ([d3d12.md](d3d12.md) §3.5). `RX_D3D12_WORKERS=0` makes each translation and
-pipeline where a draw first needs it, as before the workers, and `RX_D3D12_PIPE_SKIP=0` keeps the workers but has every
-draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatch wait for its pipeline, and
+`RX_D3D12_NO_INPLACE`, `RX_D3D12_NO_FOLLOW`, `RX_D3D12_NO_ATOMIC_BOUNCE`, `RX_D3D12_NO_DRAW_BOUNCE`, `RX_D3D12_NO_MESH`,
+`RX_D3D12_NO_CASTING` and `RX_D3D12_NO_UPSCALE_STUB` each put back what came before a change, to measure the change
+against it; `RX_D3D12_LIVE_BOUNCE=0` and `RX_D3D12_BOUNCE_HOMES=0` too (`RX_D3D12_LIVE_BOUNCE=2` measures what a finer
+test for global memory would save, and is not safe). `RX_D3D12_NO_PROGRAM_CACHE=1` translates every program at its first
+draw of each run, as before the program cache ([d3d12.md](d3d12.md) §3.5). `RX_D3D12_WORKERS=0` makes each translation
+and pipeline where a draw first needs it, as before the workers, and `RX_D3D12_PIPE_SKIP=0` keeps the workers but has
+every draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every dispatch wait for its pipeline, and
 `RX_D3D12_FALLBACK_DEPTH_HOLD=0` lets a list's depth-only mesh draw run while its colour draw is left out.
 `RX_D3D12_HOLD_MS` and `RX_D3D12_HOLD_GPU_MS` tune the waits for the game's signals ([d3d12.md](d3d12.md) §6),
-`RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there). `RX_D3D12_BORDER_COLORS=unused` makes
-a sampler that samples no border (no address mode of `BORDER`) with a zero border colour; `static` does that, and gives
+`RX_D3D12_BOUNCE_CAP_MB` the largest buffer the bounce copies (§5 there). `RX_D3D12_BORDER_COLORS=unused` makes a
+sampler that samples no border (no address mode of `BORDER`) with a zero border colour; `static` does that, and gives
 one that does the nearest of transparent black, opaque black and opaque white. Off by default, the game's colours; the
 log names the mode, or says a value is not one.
 
