@@ -19,7 +19,9 @@ namespace {
 
 constexpr UINT kBuffers = 3;
 HWND window;
-Ref<IDXGISwapChain3> swap;
+// (never released: released by the static destructors at the process's exit, it raised an exception in DXGI, and the crash
+// handler logged a crash at each quit; the process's end frees it)
+Ref<IDXGISwapChain3>& swap = *new Ref<IDXGISwapChain3>;
 HANDLE waitable;
 UINT sw_w, sw_h;
 DXGI_FORMAT sw_format = DXGI_FORMAT_R8G8B8A8_UNORM;
