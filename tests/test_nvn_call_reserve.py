@@ -1,6 +1,6 @@
-"""A call of several recordings given its room first (HOS_NVN_CALL_RESERVE=1, host/nvn_native.c inline_recordings) makes
-the same recordings as copying them one at a time with the segment grown for each that does not fit (unset or 0), with
-fewer segments made to grow; what it checks is what it copies, and what it copies stays allocated while it copies.
+"""A call of several recordings given its room first (HOS_NVN_CALL_RESERVE unset or 1, host/nvn_native.c inline_recordings)
+makes the same recordings as copying them one at a time with the segment grown for each that does not fit (=0), with
+fewer segments made to grow; what it checks is what it copies, and a recording released while it makes its room stops it.
 
 The real recording path cut out of the source with tests/srccut.py: the command buffers' slot table, Initialize and
 Finalize (cmd_release), cmd_reserve_rec, cmd_alloc, AddControlMemory, the recording copies' table with its live-handle
@@ -23,10 +23,10 @@ malloc pool that counts the segments asked for and poisons a recording copy it i
 - huge: a live handle claiming 2^63 bytes, alone, twice or after a small one: the call stops (more than ... bytes)
   instead of wrapping its sum or doubling a capacity through zero.
 - args: a count with no array, and a negative count, stop with the call's diagnostic; a count of 0 reads nothing.
-- pin, for CallCommands and for CopyCommands: while the call makes its room, the game's array is changed to another live
-  handle and the called recordings' control memory is added again (released) and another AddControlMemory runs with the
-  replay past them: the call copies the recordings it checked, none of them is freed while it copies, and the next
-  AddControlMemory frees them.
+- pin, for CallCommands and for CopyCommands, while the call makes its room: (array) the game's array is changed to
+  another live handle: the call copies the recordings it checked; (release) the called recordings' control memory is
+  added again (released) and another AddControlMemory runs with the replay past them: they are freed then (nothing
+  holds them), and the call stops at its second check of them (not a live recording) with nothing copied, as main would.
 - race: eight threads read the switch for the first time together, the variable reader answering each differently: every
   thread gets one answer (a separate build of call_reserve_on with its reader replaced).
 
@@ -46,8 +46,8 @@ from compiler_command import parse_compiler   # noqa: E402
 from srccut import block, between   # noqa: E402
 
 SWITCH = "HOS_NVN_CALL_RESERVE"
-# (the switch in each run's environment, None: removed; and the answer it gives)
-CASES = ((None, 0), ("0", 0), ("off", 0), ("No", 0), ("false", 0), ("", 0), ("1", 1), ("yes", 1), ("2", 1), ("0", 0))
+# (the switch in each run's environment, None: removed; and the answer it gives: on unless an off word)
+CASES = ((None, 1), ("0", 0), ("off", 0), ("No", 0), ("false", 0), ("1", 1), ("yes", 1), ("2", 1), ("0", 0))
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -350,16 +350,22 @@ static void args(int api, int n, int null) {
     finalize(b);
     printf("%s of %d handles%s: nothing read\n", api_name(api), n, null ? " at no address" : "");
 }
-/* while the call makes its room: the game's array changed, the recordings released and the replay past them */
+/* while the call makes its room: the game's array changed (release 0), or the recordings released and freed (release 1) */
 static uint64_t pin_other;
-static long long freed_during;
+static int pin_release;
 static void pin_hook(void) {
-    arr()[1] = pin_other;
+    if (!pin_release) {
+        arr()[1] = pin_other;
+        return;
+    }
     add_ctl(cmd(0), CTL_AT, 0x1000);            /* (h1, h2's control memory added again: they are released) */
     add_ctl(cmd(3), CTL_AT + 0x1000, 0x1000);   /* (another AddControlMemory: frees what the replay has passed) */
-    freed_during = copies_freed;
+    if (copies_freed != 2) {
+        fprintf(stderr, "FAIL: %lld copies freed by the AddControlMemory after their release, 2 expected\n", copies_freed);
+        exit(4);
+    }
 }
-static void pin(int api) {
+static void pin(int api, int release) {
     nvn_cmd *a = cmd(0), *b = cmd(1), *d = cmd(2);
     for (int i = 0; i < 4; i++) initialize(cmd(i));
     add_ctl(a, CTL_AT, 0x1000);
@@ -368,23 +374,16 @@ static void pin(int api) {
     arr()[1] = recording(a, 40, 1024, &e);
     pin_other = recording(d, 40, 1024, NULL);
     begin(b);
+    probe = b;
+    pin_release = release;
     seg_hook = pin_hook;
     call_at(api, b, 2, ARR_AT);
     if (seg_hook) fail("the call made no room");
-    if (freed_during) {
-        fprintf(stderr, "FAIL: %s: %lld copies freed while the call was copying\n", api_name(api), freed_during);
-        exit(4);
-    }
+    if (release) fail("a call copied recordings released while it made its room");
     same(api_name(api), end(b), &e);
-    add_ctl(cmd(3), CTL_AT + 0x2000, 0x1000);
-    if (copies_freed != 2) {
-        fprintf(stderr, "FAIL: %s: %lld copies freed after the call, 2 expected\n", api_name(api), copies_freed);
-        exit(4);
-    }
     for (int i = 0; i < 4; i++) finalize(cmd(i));
-    for (size_t i = 0; i < nfreed; i++) free(freed[i]);
-    free(freed), free(e.p);
-    printf("%s: the recordings checked copied, freed after the call\n", api_name(api));
+    free(e.p);
+    printf("%s: the recordings checked copied though the game's array changed\n", api_name(api));
 }
 int main(int argc, char **argv) {
     A64_MEM = (uint8_t *)hos_xcalloc(1, GUEST, "guest");
@@ -395,7 +394,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(mode, "bad")) bad(a1);
     else if (!strcmp(mode, "huge")) huge(a1, a2);
     else if (!strcmp(mode, "args")) args(a1, a2, a3);
-    else if (!strcmp(mode, "pin")) pin(a1);
+    else if (!strcmp(mode, "pin")) pin(a1, a2);
     else return 1;
     free(A64_MEM);
     return 0;
@@ -574,7 +573,8 @@ def main():
             stops(exe, ["bad", api], "0", "is not a live recording", probe=8 + 2 * 256)
             print("%s: a later handle not live stops the call before any of it is copied (on), after the earlier ones "
                   "(off)" % ("CopyCommands" if api else "CallCommands"))
-            print(passes(exe, ["pin", api], "1").stdout.strip())
+            print(passes(exe, ["pin", api, 0], "1").stdout.strip())
+            stops(exe, ["pin", api, 1], "1", "is not a live recording", probe=8)
             for n, null in ((2, 1), (-1, 0)):
                 stops(exe, ["args", api, n, null], "1", "handles")
             print(passes(exe, ["args", api, 0, 1], "1").stdout.strip())
