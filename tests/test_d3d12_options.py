@@ -21,8 +21,8 @@ Built here with the menu's modules and run, no game:
   Native AA, RX_VK_XESS over the row as on the Vulkan back end (0 never, 1 and 2 always); its Native AA (options_xess_native,
   the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up;
 - the rows main added since renderer interface 36: the HUD's placement (packed as widescreen.cpp's pack_placement, each held
-  to its row's limits), DualSense HD Haptics, Sprint and its Toggle (toggle_sprint=); HOS_OPT_NATIVE_ZSTD 0 before the GPU
-  is known.
+  to its row's limits), DualSense HD Haptics, Sprint and its Toggle (toggle_sprint=); HOS_OPT_NATIVE_ZSTD 0 until d3d_api.cpp
+  tells it the GPU (options_gpu), then 2 on an Intel integrated GPU and 1 elsewhere, as the Vulkan back end's device policy.
 
 Read from the sources: every id the host asks (rx_option( in host/) and every id the Vulkan back end answers is a case of
 options_answer, so a new one is answered on purpose; the toggle_ names are vk_menu.cpp's bind_names; d3d_api.cpp loads the
@@ -52,6 +52,7 @@ OPTIONS = D3D12 / "d3d_options.cpp"
 HARNESS = r'''#include "d3d_options.h"
 #include "menu_module.h"
 #include "upscaler_rows.h"
+#include "vk_api.h"   // (HOS_OPT_NATIVE_ZSTD)
 
 #include <algorithm>
 #include <cstdio>
@@ -110,6 +111,15 @@ int main(int argc, char** argv) {
             if (!s) return 3;
             printf("scale %d %d %d\n", v, d3d::options_answer(3), vk_ref::resolution_scale(std::min(std::max(v, s->lo), s->hi)));
         }
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "zstd")) {   // zstd: HOS_OPT_NATIVE_ZSTD before the GPU is told, then on each kind
+        d3d::options_load(nullptr, 4);
+        const int before = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
+        d3d::options_gpu(true);
+        const int integrated = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
+        d3d::options_gpu(false);
+        printf("zstd %d %d %d\n", before, integrated, d3d::options_answer(HOS_OPT_NATIVE_ZSTD));
         return 0;
     }
     return 1;
@@ -376,6 +386,10 @@ def behaviour(exe, folder, fails):
         o["HOS_OPT_SPRINT_TOGGLE"]: 1})
     _, _, a = r.run("options_version=6\ntoggle_sprint=0\n")
     r.expect("toggle_sprint=0", a, {o["HOS_OPT_SPRINT_TOGGLE"]: 0, o["HOS_OPT_HOLD_TOGGLE"]: 0})
+    z = subprocess.run([str(exe), "zstd"], capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if z.returncode or z.stdout.split() != ["zstd", "0", "2", "1"]:
+        fails.append("HOS_OPT_NATIVE_ZSTD before the GPU is told, on an Intel integrated GPU, on another: %r (exit %d), not "
+                     "zstd 0 2 1" % (z.stdout.strip(), z.returncode))
 
 
 def main():

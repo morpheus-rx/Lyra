@@ -53,6 +53,10 @@ int game_lang_count() { return 0; }
 const char* game_lang_name(int) { return ""; }
 }  // namespace i18n
 // ---- end of what modules ask the renderer ----
+// (the HUD rows packed as the host asks for them: menu/widescreen.cpp, built here too; vk_menu.h declares them past
+// MENU_LAYOUT_ONLY)
+void menu_sync_hud_placement();
+int menu_hud_option(int id);
 }  // namespace mkwvk
 
 namespace d3d {
@@ -66,6 +70,7 @@ bool cheats_env = false;   // (HOS_OOT_CHEATS=1: the debug tools on whatever the
 int hearts_env = -1;       // (with them, HOS_OOT_PROTECT_HEARTS=1's heart protection, 1 or 0; without, -1: the host's own)
 int auto_tier = 0;         // (Auto (this PC)'s memory tier here: the Shadow resolution's Auto with no preset's tier)
 std::atomic<int> mouse_sens{100};   // (the mouse's sensitivity: the file's, then the - and = keys', option_set 7, for the run)
+std::atomic<int> native_zstd{0};    // (HOS_OPT_NATIVE_ZSTD: this GPU's default once options_gpu is told, 0 before)
 
 /// The Switch buttons by their toggle_<name> lines: vk_menu.cpp bind_names, its first HOS_SW_N (tests/test_d3d12_options.py
 /// keeps the two the same). The - and + buttons are not toggled
@@ -139,6 +144,7 @@ OptionsRead options_load(const char* path, int tier) {
                 for (int i = 0; i < HOS_SW_N; i++)
                     if (i != HOS_SW_PLUS && i != HOS_SW_MINUS && !strcmp(line + 7, kButtons[i]))
                         opts.hold_toggle = v == 1 ? opts.hold_toggle | (1 << i) : opts.hold_toggle & ~(1 << i);
+            if (!strcmp(line, "toggle_sprint")) opts.sprint_toggle = v == 1;   // (vk_menu.cpp bind_names' HOS_KEY_SPRINT)
             has_resolution |= !strcmp(line, "resolution");
             has_vibration |= !strcmp(line, "vibration");
             versioned |= !strcmp(line, "options_version");
@@ -161,6 +167,7 @@ OptionsRead options_load(const char* path, int tier) {
     if (const char* e = getenv("HOS_SKIP_OPENING")) opts.skip_opening = !env_value_off(e);
     mouse_sens.store(opts.mouse_sens, std::memory_order_relaxed);
     for (int i = 0; i < HOS_SW_N; i++) read.toggles += (opts.hold_toggle >> i) & 1;
+    mkwvk::menu_sync_hud_placement();   // (the HUD rows packed as the host asks for them, widescreen.cpp: as menu_init)
     return read;
 }
 
@@ -223,10 +230,21 @@ int options_answer(int id) {
     case HOS_OPT_MOUSE_INVERT_X: return opts.mouse_invert_x;
     case HOS_OPT_VIBRATION: return opts.vibration;
     case HOS_OPT_VIBRATION_STATUS: return mkwvk::vibration_status_cache.load(std::memory_order_relaxed);
-    case HOS_OPT_HUD_LAYOUT: return opts.hud_layout;
+    case HOS_OPT_HUD_LAYOUT:
+    case HOS_OPT_HUD_HEALTH:
+    case HOS_OPT_HUD_BUTTONS:
+    case HOS_OPT_HUD_MINIMAP: return mkwvk::menu_hud_option(id);   // (host/hos_wide_ui.c: packed at options_load)
+    case HOS_OPT_DS_HD_HAPTICS: return opts.ds_hd_haptics;
+    case HOS_OPT_NATIVE_ZSTD: return native_zstd.load(std::memory_order_acquire);   // (host/hos_zstd.c)
+    // (Sprint: the row, and its Toggle from toggle_sprint=, which the Vulkan back end asks the host for, where its menu put
+    // it; the keys Sprint moves are the menu's hook (menu/sprint.cpp), so with no menu here Sprint stays as the host has it)
+    case HOS_OPT_SPRINT: return opts.sprint;
+    case HOS_OPT_SPRINT_TOGGLE: return opts.sprint_toggle;
     default: return 0;
     }
 }
+
+void options_gpu(bool intel_integrated) { native_zstd.store(intel_integrated ? 2 : 1, std::memory_order_release); }
 
 void options_set(int id, int value) {
     if (id == 7) mouse_sens.store(std::min(std::max(value, 10), 500), std::memory_order_relaxed);

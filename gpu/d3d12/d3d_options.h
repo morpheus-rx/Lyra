@@ -21,6 +21,9 @@ struct OptionsRead {
 OptionsRead options_load(const char* path, int tier);
 /// The host's option(id) (MkwVkRenderer.option, gpu/vk/vk_api.h): any thread
 int options_answer(int id);
+/// This GPU, for the answers the Vulkan back end takes from its device policy (device_policy.h): HOS_OPT_NATIVE_ZSTD,
+/// 2 (the zstd decode keeps its virtual core) on an Intel integrated GPU, else 1; 0 until it is told
+void options_gpu(bool intel_integrated);
 /// The host's option_set(id, value): the mouse's sensitivity (7, the - and = keys) kept for this run, not saved; what plays
 /// the controller used last (HOS_OPT_VIBRATION_STATUS)
 void options_set(int id, int value);

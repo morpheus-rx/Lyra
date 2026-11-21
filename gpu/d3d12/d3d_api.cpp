@@ -146,6 +146,7 @@ void settings_load() {
     const ::auto_settings::Choice choice = ::auto_settings::choose(hw);
     const char* path = host->options_path ? host->options_path() : nullptr;
     const OptionsRead read = options_load(path, choice.tier);
+    options_gpu(ad.VendorId == 0x8086 && hw.integrated);   // (device_policy.h native_zstd_keep_core: an Intel integrated GPU)
     if (read.file)
         logf("d3d12: the options file: %d of its %d lines are the menu's rows, read (%d buttons hold-to-toggle); Auto (this PC): %s",
              read.rows, read.lines, read.toggles, choice.why);
