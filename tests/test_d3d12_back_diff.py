@@ -4,10 +4,11 @@ the shadow each block of 256 bytes, from the range's start, where the home diffe
 A home of the bounce goes back to its pool as far as the views changed it (gpu/d3d12/d3d_draw.cpp back_diffs, docs/d3d12.md
 section 5.1): in Zora's River the homes went back whole, 68 MB a frame over PCIe, where the views had changed 1.4 MB in 2.8 MB
 of blocks. The shader's own main() is compiled as C++ here and run as the GPU runs it, a thread for each of a group's 256
-invocations and a std::barrier for barrier(), on ranges of 1 word to several groups' (the last block or group partly past the
-end, and a group past it all), with blocks that differ in one word (the first, the last, one between) or in all of them. Then
-back_diffs' dispatch: its count of words and group counts reach each word once through the shader's index (more than 65535
-groups in rows), and its views are the shader's bindings in order (u0 the home, u1 its shadow, u2 the pool).
+invocations and a std::barrier for barrier(), on ranges of 1 word to several groups' tiles of 4096 words (the last block or
+tile partly past the end, and a group past it all), with blocks that differ in one word (the first, the last, one between)
+or in all of them. Then back_diffs' dispatch: its count of words and group counts reach each word once through the shader's
+index (more than 65535 groups in rows), and its views are the shader's bindings in order (u0 the home, u1 its shadow, u2 the
+pool).
 
 back_diff_comp_spv.h names the hash of the back_diff.comp it was made from (its first line), checked against the shader as it
 is now with or without glslang; with glslangValidator the shader compiles, and with the version the header names, the rest of
@@ -83,7 +84,7 @@ static struct {
 %(shared)s
 static void shader_main() %(body)s
 
-constexpr uint kGroup = %(group)s;
+constexpr uint kGroup = %(group)s, kTile = %(tile)s;   // (a group's invocations, and the words it compares)
 
 /// gx x gy groups of the shader, one after the other, each as kGroup threads that meet at its barriers
 static void dispatch(uint gx, uint gy) {
@@ -109,7 +110,8 @@ static void check(bool ok, const char* what, long long a = 0, long long b = 0) {
 
 int main() {
     std::mt19937_64 rng(5376);
-    const uint counts[] = {1, 5, 63, 64, 65, 255, 256, 257, 700, 1024, 1041, 2048 + 64 * 3 + 9};
+    const uint counts[] = {1, 5, 63, 64, 65, 255, 256, 257, 700, 1024, 1041, 2048 + 64 * 3 + 9, 4095, 4096, 4097,
+                           2 * 4096 + 64 * 5 + 3};
     const uint kGuard = 300;   // (words past the range in each buffer: never touched)
     for (int round = 0; round < 4; round++)
         for (uint count : counts) {
@@ -131,7 +133,7 @@ int main() {
             for (uint i = count; i < n; i++) s[i] = (uint)rng();   // (past the range: the shadow differs, and stays so)
             const std::vector<uint> h0 = h, s0 = s, p0 = p;
             home.w = h.data(), shadow.w = s.data(), pool.w = p.data(), pc.count = count;
-            const uint groups = (count + kGroup - 1) / kGroup;
+            const uint groups = (count + kTile - 1) / kTile;
             dispatch(groups + (round %% 2), 1);   // (odd rounds: a group past the range too)
             for (uint i = 0; i < n; i++) {
                 const bool inside = i < count, changed = inside && differs[i / 64] != 0;
@@ -157,10 +159,15 @@ def run_shader(cxx, text, fails):
     if not group or not shared:
         fails.append("back_diff.comp: a group of local_size_x invocations, and its blocks' flags in shared memory")
         return
-    if int(group.group(1)) != 256 or int(shared.group(1)) != 4 or "changed[lane >> 6]" not in text:
-        fails.append("back_diff.comp: 256 invocations a group, a word each, in 4 blocks of 64 words (256 bytes)")
+    tile = re.search(r"const uint tile = \(gl_WorkGroupID\.x \+ gl_WorkGroupID\.y \* 65535u\) \* (\d+)u;", text)
+    if int(group.group(1)) != 256 or int(shared.group(1)) != 64 or not tile or int(tile.group(1)) != 4096 or \
+            "changed[(k * 256u + lane) >> 6]" not in text or "for (uint k = 0u; k < 16u; k++) {" not in text:
+        fails.append("back_diff.comp: 256 invocations a group, 16 words each, a tile of 4096 words in 64 blocks of 64 words "
+                     "(256 bytes)")
+        return
     body = block(text, "void main() {")[len("void main() "):]
-    src = HARNESS % {"shared": "static uint changed[%s];" % shared.group(1), "body": body, "group": group.group(1)}
+    src = HARNESS % {"shared": "static uint changed[%s];" % shared.group(1), "body": body, "group": group.group(1),
+                     "tile": tile.group(1)}
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with tempfile.TemporaryDirectory(prefix="d3d12-back-diff-") as temporary:
         folder = Path(temporary)
@@ -201,15 +208,15 @@ def dispatch_checks(text, fails):
     g = re.search(r"const uint64_t groups = \(n / 4 \+ (\d+)\) / (\d+);", diffs)
     xy = re.search(r"gx = \(uint32_t\)std::min<uint64_t>\(groups, (\d+)\), gy = \(uint32_t\)\(\(groups \+ (\d+)\) / (\d+)\);",
                    diffs)
-    index = re.search(r"const uint i = \(gl_WorkGroupID\.x \+ gl_WorkGroupID\.y \* (\d+)u\) \* (\d+)u \+ lane;", text)
-    if not g or not xy or not index:
+    index = re.search(r"const uint tile = \(gl_WorkGroupID\.x \+ gl_WorkGroupID\.y \* (\d+)u\) \* (\d+)u;", text)
+    if not g or not xy or not index or "const uint i = tile + k * 256u + lane;" not in text:
         fails.append("back_diffs: its group counts, and the shader's index, as this check reads them")
         return
     per, row = int(index.group(2)), int(index.group(1))
     if int(g.group(1)) != per - 1 or int(g.group(2)) != per or int(xy.group(1)) != row or int(xy.group(2)) != row - 1 or \
             int(xy.group(3)) != row:
-        fails.append("back_diffs: %s groups a word each, in rows of %s: the shader's" % (per, row))
-    for words in (1, 255, 256, 257, 65535 * 256, 65535 * 256 + 1, 3 * 65535 * 256 + 77, 1 << 27):
+        fails.append("back_diffs: a tile of %s words a group, in rows of %s: the shader's" % (per, row))
+    for words in (1, 4095, 4096, 4097, 65535 * 4096, 65535 * 4096 + 1, 3 * 65535 * 4096 + 77, 1 << 27):
         groups = (words + per - 1) // per
         gx, gy = min(groups, row), (groups + row - 1) // row
         if gx > 65535 or gy > 65535:

@@ -4721,7 +4721,7 @@ void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>& out,
             }
             l->SetPipelineState(homes_diff.pso.get());
         }
-        const uint64_t groups = (n / 4 + 255) / 256;
+        const uint64_t groups = (n / 4 + 4095) / 4096;   // (a tile of 4096 words a group)
         const uint32_t gx = (uint32_t)std::min<uint64_t>(groups, 65535), gy = (uint32_t)((groups + 65534) / 65535);
         uint32_t push[kPushWords]{};
         push[0] = (uint32_t)(n / 4);

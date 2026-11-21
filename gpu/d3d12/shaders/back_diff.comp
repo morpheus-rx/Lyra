@@ -3,27 +3,34 @@
 // back_diff, docs/d3d12.md section 5.1). home: the live copy in VRAM the views wrote; shadow: the home as its pool has it (its
 // copies in, and what went back); pool: the range in guest memory. Each from the range's start, count words. Each block of 64
 // words (256 bytes) where the home differs from its shadow is written whole to the pool and to the shadow; the others are left
-// as the pool has them.
+// as the pool has them. A group compares a tile of 4096 words (16 KB, 64 blocks), 16 words an invocation, a wave's lanes at
+// words side by side: the reads are the work (in Castle Town's market 68 MB a frame were compared, and 0.9 MB had changed)
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer Home { uint w[]; } home;
 layout(std430, binding = 1) buffer Shadow { uint w[]; } shadow;
 layout(std430, binding = 2) buffer Pool { uint w[]; } pool;
 layout(push_constant) uniform P { uint count; } pc;
-shared uint changed[4];   // (the group's 4 blocks: a word of it differs)
+shared uint changed[64];   // (the tile's 64 blocks: a word of it differs)
 void main() {
     const uint lane = gl_LocalInvocationID.x;
-    const uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 256u + lane;   // (past 65535 groups: rows of 65535)
-    if (lane < 4u) changed[lane] = 0u;
+    const uint tile = (gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u) * 4096u;   // (past 65535 groups: rows of 65535)
+    if (lane < 64u) changed[lane] = 0u;
     barrier();
-    const bool inside = i < pc.count;
-    uint w = 0u;
-    if (inside) {
-        w = home.w[i];
-        if (w != shadow.w[i]) atomicOr(changed[lane >> 6], 1u);
+    uint w[16];   // (the home's words this invocation read: those of a changed block are written from here)
+    for (uint k = 0u; k < 16u; k++) {
+        const uint i = tile + k * 256u + lane;
+        w[k] = 0u;
+        if (i < pc.count) {
+            w[k] = home.w[i];
+            if (w[k] != shadow.w[i]) atomicOr(changed[(k * 256u + lane) >> 6], 1u);
+        }
     }
     barrier();
-    if (inside && changed[lane >> 6] != 0u) {
-        pool.w[i] = w;
-        shadow.w[i] = w;
+    for (uint k = 0u; k < 16u; k++) {
+        const uint i = tile + k * 256u + lane;
+        if (i < pc.count && changed[(k * 256u + lane) >> 6] != 0u) {
+            pool.w[i] = w[k];
+            shadow.w[i] = w[k];
+        }
     }
 }
