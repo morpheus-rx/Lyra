@@ -223,6 +223,7 @@ void hos_vcore_yield(void);
 int hos_cv_sleep(void *cv, void *srw_lock, unsigned ms);   /* SleepConditionVariableSRW (exclusive) for guest threads */
 void hos_thread_boost(int level);
 void hos_thread_stack(HosThread *t, uint64_t *addr, uint64_t *size);
+void hos_ctx_stack(Ctx *c, uint64_t *addr, uint64_t *size);   /* the guest stack c runs on (an nn::os fiber's own) */
 uint64_t *hos_tls_slots(HosThread *t);                     /* nn::os TLS slot values */
 #define HOS_TLS_SLOTS 32
 Ctx *hos_boot_main_thread(uint64_t stack_size);           /* the calling host thread becomes the guest main thread */

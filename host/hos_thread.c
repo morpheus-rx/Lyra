@@ -1677,6 +1677,16 @@ static HosFiber *fiber_of_ctx(Ctx *c) {
     ReleaseSRWLockShared(&fibers_lock);
     return f;
 }
+/* The guest stack a context runs on, for a walk of its frames: an nn::os fiber's context runs on the stack
+   InitializeFiber gave it (its frame pointer points there, not into the thread's stack), any other on the calling
+   thread's; 0, 0 with no guest thread */
+void hos_ctx_stack(Ctx *c, uint64_t *addr, uint64_t *size) {
+    HosFiber *f = fiber_of_ctx(c);
+    HosThread *t = hos_self();
+    *addr = 0, *size = 0;
+    if (f) *addr = f->stack, *size = f->size;
+    else if (t) hos_thread_stack(t, addr, size);
+}
 static void fiber_switch(Ctx *from, HosFiber *to);
 
 static void WINAPI fiber_main(void *p) {
