@@ -1,8 +1,6 @@
 """RX_VK_SUBMIT_BATCH (gpu/vk/vk_replay.cpp): fewer driver calls at a recording's end and start. A slot is free again by its
-recording's number on the recordings' timeline (no fence in the submit, no wait for and reset of one at each reuse), the
-GPU timestamps of every recording that is done are read once a present, a later part of a submission takes the GPU's
-progress as last read, and where submits are neither batched nor the recorder thread's a submit thread sends each one.
-No game or GPU required.
+recording's number on the recordings' timeline (no fence in the submit, no wait for and reset of one at each reuse), and the
+GPU timestamps of every recording that is done are read once a present. No game or GPU required.
 
 Compiles, with stand-ins for the driver:
 
@@ -17,10 +15,7 @@ begin_recording and recording_wait.)
 Reads the source:
 
   - submit_recording and part_submit give a slot its recording's number in place of the fence, behind the switch;
-  - the submit thread only flushes what is held (queue_flush_for), is kicked where a submit is held, and gives way to
-    RX_VK_BATCH, to batched submits (RADV), to the bench and to the recorder thread (which submits each part itself);
-  - a slot's timestamps are noted with the number its recording gets next, and collected once a present;
-  - only split_part's next recording takes the timeline as last read.
+  - a slot's timestamps are noted with the number its recording gets next, and collected once a present.
 
 python -I -B tests/test_submit_batch.py [--cxx g++]
 """
@@ -270,36 +265,12 @@ def main():
     need("if (!r.seq) return false;" in free and "if (batch_flushed < r.batch) flush_reason = FR_SLOT, queue_flush_locked();" in free,
          "a slot's wait by its recording's number no longer sends a held submit first, or takes a slot that has no number")
 
-    # ---- the submit thread ----
-    thread = block(replay, "void submit_thread_main() {")
-    need("queue_flush_for(FR_OTHER);" in thread and "vkQueueSubmit2" not in thread and "queue_flush_locked" not in thread,
-         "the submit thread does more than flush what is held, under dev.present_mu")
-    need("return pend_held.load(std::memory_order_acquire);" in thread, "the submit thread no longer sleeps until a submit is held")
-    need(replay.count("submit_thread_kick();") == 1 and "if (!pend.cbs.empty()) submit_thread_kick();" in submit,
-         "the submit thread is kicked somewhere else than where submit_recording holds a submit")
-    need("submit_thread_kick" not in part, "the recorder thread's part submits are its own: no submit thread there")
-    on = block(replay, "bool submit_thread_on() {")
-    for word in ("submit_batch_on()", "!dev.policy.set(Sw::batch_submits)", "!batch_wanted()", '!getenv("RX_VK_BENCH")',
-                 "rec::mode() != rec::THREAD"):
-        need(word in on, "the submit thread no longer gives way to RX_VK_BATCH, batched submits, the bench or the recorder "
-             "thread (%s)" % word)
-    need("return (batch_wanted() || submit_thread_on()) && batch_tl != VK_NULL_HANDLE;" in block(replay, "bool batch_on() {"),
-         "a submit for the submit thread is not held as a batched one")
-
-    # ---- the timestamps, and the timeline as last read ----
+    # ---- the timestamps ----
     end = block(replay, "void gpu_time_end(Recording& r) {")
     need("ts_seq[r.slot] = rec_timeline ? rec_seq + 1 : 0;" in end and replay.count("gpu_time_end(r);") == 1
          and submit.index("gpu_time_end(r);") < submit.index("seq = ++rec_seq;"),
          "a slot's timestamps are no longer noted with the number submit_recording gives their recording next")
     need("gpu_time_collect_done();" in block(replay, "void log_frame_stats() {"), "the timestamps are no longer collected once a present")
-    later = block(replay, "uint64_t completed_for_recording() {")
-    need("rec_is_part && submit_batch_on() ? completed_seen.load(std::memory_order_relaxed) : completed()" in later,
-         "only a later part of a submission, behind the switch, may take the timeline as last read")
-    need("completed_for_recording()" in block(replay, "Recording& begin_recording(uint64_t value) {"),
-         "begin_recording no longer asks completed_for_recording")
-    split = block(replay, "void split_part(VkCommandBuffer& cmd) {")
-    need(split.index("rec_is_part = true;") < split.index("begin_recording(rec_cur_value);") < split.index("rec_is_part = false;")
-         and replay.count("rec_is_part = true;") == 1, "rec_is_part is set outside split_part's begin")
     print("PASS: RX_VK_SUBMIT_BATCH")
 
 

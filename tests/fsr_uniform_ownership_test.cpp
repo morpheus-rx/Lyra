@@ -96,7 +96,6 @@ void gpu_time_collect(Recording&){} void gprof_collect(int){} void gpu_time_begi
 void occ_collect(){}   // (vk_replay.cpp: the occlusion counts' harvest, RX_VK_OCC_QUERIES)
 void gprof_begin_recording(int,VkCommandBuffer,VkCommandBuffer){}
 uint64_t completed(){return 0;}
-uint64_t completed_for_recording(){return completed();}   // (RX_VK_SUBMIT_BATCH: a later part's cached reading; the same here)
 // (RX_VK_SUBMIT_BATCH: a slot free again by its recording's number on the recordings' timeline, gpu/vk/vk_replay.cpp's
 // slot_free_by_seq, the real one below. rec_gpu: how far the GPU is on that timeline; need_flushed: the batch a held submit
 // with such a number is in, which must be sent before its wait)

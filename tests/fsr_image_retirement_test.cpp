@@ -63,10 +63,8 @@ bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
 // (RX_VK_SUBMIT_BATCH, gpu/vk/vk_replay.cpp: on, as it ships: a recording's slot is free again by its number on the recordings'
-// timeline, so its submit carries no fence; the submit thread is a thread of the replay's, not this check's)
+// timeline, so its submit carries no fence)
 bool submit_batch_on() { return true; }
-bool submit_thread_on() { return false; }
-void submit_thread_kick() {}
 bool texture_uploads_recorded() { return false; }
 // Stream flushing is a modeled boundary; keep the real submission's slot/order contract.
 int flushed_slot = -1;

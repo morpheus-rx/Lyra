@@ -83,7 +83,6 @@ static bool memory_split_wanted() { const bool w = split_asked; split_asked = fa
 
 Recording* rec_cur = nullptr;
 uint64_t rec_cur_value = 0;
-bool rec_is_part = false;   // (vk_replay.cpp, RX_VK_SUBMIT_BATCH: split_part's next recording is a later part)
 int rec_parts = 0;
 int64_t part_work = 0;
 constexpr int kMaxParts = 32;

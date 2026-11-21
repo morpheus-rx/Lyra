@@ -252,15 +252,12 @@ int recording_index = 0;
 // ---- (longshot, RX_VK_SUBMIT_BATCH) fewer driver calls at a recording's end and start. On unless =0, read once ----
 // A slot is free again by its recording's number on the recordings' timeline (slot_free_by_seq: no fence in the submit, no
 // wait for and reset of one at each reuse); the GPU timestamps are read once a present for every recording that is done
-// (gpu_time_collect_done), not slot by slot; a later part of a submission takes the GPU's progress as it was last read
-// (completed_for_recording); and where submits are neither batched nor the recorder thread's, each is sent by the submit
-// thread (submit_thread_on). =0: a fence a slot, a query read a slot, the timeline read at every recording, and the submit
-// made by the thread that replays, as before
+// (gpu_time_collect_done), not slot by slot. =0: a fence a slot and a query read a slot, as before
 bool submit_batch_on() {
     static const bool v = [] {
         const bool on = env_on_or("RX_VK_SUBMIT_BATCH", 1);
-        logf("vk: recording slots freed by the recordings' timeline, GPU timestamps read once a present, queue submits handed to "
-             "the submit thread where neither batched nor the recorder's: %s (RX_VK_SUBMIT_BATCH=0: as before)", on ? "on" : "off");
+        logf("vk: recording slots freed by the recordings' timeline, GPU timestamps read once a present: %s "
+             "(RX_VK_SUBMIT_BATCH=0: as before)", on ? "on" : "off");
         return on;
     }();
     return v;
@@ -268,8 +265,8 @@ bool submit_batch_on() {
 // Every recording's submit signals its number on rec_timeline (submit_recording, part_submit), so the fence beside it said the
 // same thing twice: a fence in each submit, and a wait for it and a reset at each reuse, 48 recordings later, when it has long
 // been signalled. The timeline's value is kept as it was last read (it only goes up) and read again only for a number past it:
-// about once a frame, where the fence cost two driver calls a recording. A held submit (RX_VK_BATCH, the submit thread) is
-// sent first, as recording_wait does for one. replay_mu held, as for recording_wait
+// about once a frame, where the fence cost two driver calls a recording. A held submit (RX_VK_BATCH) is sent first, as
+// recording_wait does for one. replay_mu held, as for recording_wait
 uint64_t rec_done_seen = 0;   // (rec_timeline as last read; replay_mu)
 bool rec_done(uint64_t seq) {
     if (seq <= rec_done_seen) return true;
@@ -354,14 +351,6 @@ uint64_t completed() {
     }
     return v;
 }
-/// (begin_recording) The GPU's progress for the memory work's bookkeeping (memory_recording_value keeps the highest it was
-/// given: what the GPU is past may be let go). A submission's first recording reads the timeline, and so does its memory work
-/// just before (submit_memory_work); a later part of it (split_part, from maybe_split) takes that reading: a lower value only keeps
-/// what could go a part longer. RX_VK_SUBMIT_BATCH=0: read at every recording, as before
-bool rec_is_part = false;   // (the recording being begun is a later part of its submission: split_part; replay_mu)
-uint64_t completed_for_recording() {
-    return rec_is_part && submit_batch_on() ? completed_seen.load(std::memory_order_relaxed) : completed();
-}
 // ---- (test) RX_VK_BATCH=1: the replay's submits held and sent as one vkQueueSubmit2 ----
 // On amdgpu every command submission pays for all imported host memory (userptr) again; the replay made ~6 a frame.
 // Held submits go out at the next point that needs the GPU's results or the queue's order: a wait, a readback, a
@@ -376,7 +365,7 @@ bool batch_gpu_idle() {
     uint64_t done = 0;
     return vkGetSemaphoreCounterValue(dev.device, batch_tl, &done) == VK_SUCCESS && done >= batch_flushed;
 }
-bool batch_wanted() {
+bool batch_on() {
     static const bool on = [] {
         // (device_policy.h batch_submits: RADV, and (k10) not on GCN 1-4, where an RX 580 ran Kokiri Forest at 24 fps without
         // and 20 with; then the switch)
@@ -385,36 +374,7 @@ bool batch_wanted() {
              !dev.policy.set(Sw::batch_submits) && dev.facts.radv() ? dev.facts.radv_gcn() ? ", off on GCN" : ", on with RADV" : "");
         return v;
     }();
-    return on;
-}
-// ---- (longshot, RX_VK_SUBMIT_BATCH) the submit thread: where submits are not batched (RX_VK_BATCH not set, and not RADV) and
-// the recorder thread does not make them (RX_VK_RECORDER_PARTS: with the recorder thread its own part_submit sends each part,
-// main's form of the same hand-off), a recording's vkQueueSubmit2 is not made by the thread that replays it. The submit is held
-// as a batched one is, and a thread of its own sends what is held at once (submit_thread_main: queue_flush_for), while the
-// replay goes on with the next part. Sampled on the branch (i7-9700, Kokiri Forest), submit_recording was 3.1 % of a core on
-// the replaying threads, a queue submit at every part's end; what moving it saves is not measured yet.
-// The order on the queue is the held submits' own, which RADV has by default: a held submit is appended to `pend` under
-// dev.present_mu; every other submission, sparse bind, present and idle wait of the back end is made under dev.present_mu
-// after queue_flush_locked(), and the submit thread itself only calls queue_flush_for. So held submits reach the queue in the
-// order they were held, and before anything a thread puts on the queue after them: the order is the one of direct submits.
-// Nothing waits on the submit thread: every wait for a value, a fence, a recording or a slot flushes first (queue_flush_for,
-// pend_held), as it must with RX_VK_BATCH; the thread only makes that sooner. The command buffers it sends were ended by the
-// replaying thread (the recorder off, or sync or defer: their ends drain the packets first). The timeline's, the recordings'
-// and the batch's values are signalled by that submit as by a direct one. Not with RX_VK_BENCH (its vkDeviceWaitIdle is made
-// with no lock). RX_VK_SUBMIT_BATCH=0, or RX_VK_BATCH set: the replaying thread submits, as before ----
-std::atomic<bool> submit_thread_failed{false};   // (its thread could not be started: the replaying thread submits, as with =0)
-bool submit_thread_on() {
-    static const bool on = [] {
-        const bool v = submit_batch_on() && !dev.policy.set(Sw::batch_submits) && !batch_wanted() && !getenv("RX_VK_BENCH") &&
-                       rec::mode() != rec::THREAD;
-        if (v) logf("vk: a recording's queue submit is made by the submit thread (RX_VK_SUBMIT_BATCH=0 or RX_VK_BATCH=0: by the "
-                    "thread that replays it)");
-        return v;
-    }();
-    return on && batch_tl != VK_NULL_HANDLE && !submit_thread_failed.load(std::memory_order_relaxed);
-}
-bool batch_on() {
-    return (batch_wanted() || submit_thread_on()) && batch_tl != VK_NULL_HANDLE;
+    return on && batch_tl != VK_NULL_HANDLE;
 }
 } // namespace
 void queue_flush_locked() {   // (dev.present_mu held)
@@ -502,41 +462,6 @@ void queue_flush_poll() {
     if (us > 0 && std::chrono::steady_clock::now() - pend_since < std::chrono::microseconds(us)) return;
     flush_reason = FR_POLL;
     queue_flush_locked();
-}
-// (longshot, RX_VK_SUBMIT_BATCH) the submit thread (submit_thread_on, above): asleep until a submit is held, then sends what
-// is held, in the order it was held, under dev.present_mu as every flush. Above normal priority, as the recorder thread: the
-// GPU waits for what it sends
-struct SubmitThread {
-    std::mutex mu;   // (taken with dev.present_mu held, by the kick; never the other way round)
-    std::condition_variable cv;
-    bool started = false;
-} submit_thread;
-void submit_thread_main() {
-    SetThreadDescription(GetCurrentThread(), L"mkw_vk submit");
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    std::unique_lock lk(submit_thread.mu);
-    for (;;) {
-        submit_thread.cv.wait(lk, [] { return pend_held.load(std::memory_order_acquire); });
-        lk.unlock();
-        queue_flush_for(FR_OTHER);   // (nothing, when a wait, a present or the cap sent it meanwhile)
-        lk.lock();
-    }
-}
-/// A submit is held (dev.present_mu held by the caller, pend_held raised): the submit thread sends it
-void submit_thread_kick() {
-    {
-        std::lock_guard lk(submit_thread.mu);   // (the thread is asleep, or has yet to look at pend_held again: no wake-up lost)
-        if (!submit_thread.started) {
-            submit_thread.started = true;
-            try {
-                std::thread(submit_thread_main).detach();
-            } catch (const std::system_error&) {   // (no thread: what is held goes with the next wait, present or flush)
-                submit_thread_failed.store(true, std::memory_order_relaxed);
-                logf("vk: the submit thread could not be started: the thread that replays makes its submits");
-            }
-        }
-    }
-    submit_thread.cv.notify_one();
 }
 } // namespace
 namespace {
@@ -1130,7 +1055,7 @@ Recording& begin_recording(uint64_t value) {
     r.value = value;
     r.part = ++rec_part_next;
     memory_recording_part(r.part);
-    const uint64_t done = completed_for_recording();   // (longshot, RX_VK_SUBMIT_BATCH: a later part's, as last read)
+    const uint64_t done = completed();
     memory_recording_value(value, done);
     // Loads can submit work for many seconds between presents.
     if ((r.part & 31) == 0) texture_complete_writes(done);
@@ -1235,8 +1160,7 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
     if (batch_on()) {
         // (NVIDIA Reflex: the batch is tagged with the game frame its first command buffer belongs to, read here. A batch that
         // spans two game frames counts as the first's; one begun before the frame's sleep returned (reflex_frame() 0) goes
-        // untagged. Batching is on by default only with RADV, so on NVIDIA this matters only with RX_VK_BATCH=1; with the submit
-        // thread (submit_thread_on) a batch is nearly always one recording, tagged as its own direct submit would be)
+        // untagged. Batching is on by default only with RADV, so on NVIDIA this matters only with RX_VK_BATCH=1)
         if (pend.cbs.empty()) batch_next++, pend_since = std::chrono::steady_clock::now(), pend.reflex = reflex_frame();
         for (uint32_t i = 0; i < n; i++) pend.cbs.push_back(cb[i]);
         pend_held.store(true, std::memory_order_release);
@@ -1249,10 +1173,6 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
         // (RX_VK_BATCH_MAX=<command buffers>: held at most this many, default 32)
         static const size_t cap = getenv("RX_VK_BATCH_MAX") ? (size_t)std::max(1, atoi(getenv("RX_VK_BATCH_MAX"))) : 32;
         if (pend.cbs.size() >= cap) flush_reason = FR_CAP, queue_flush_locked();
-        if (submit_thread_on()) {   // (longshot, RX_VK_SUBMIT_BATCH: sent by the submit thread, now, whatever the GPU is at)
-            if (!pend.cbs.empty()) submit_thread_kick();
-            return;
-        }
         if (!pend.cbs.empty() && batch_gpu_idle()) flush_reason = FR_OTHER, queue_flush_locked();   // (the GPU idle: batch_gpu_idle)
         return;
     }
@@ -2526,9 +2446,7 @@ void split_part(VkCommandBuffer& cmd) {
     occ_copy_part(cmd);
     submit_recording(*rec_cur, false);
     if (part_flush) ub_first_of_recording = ub_updates.size();
-    rec_is_part = true;   // (longshot, RX_VK_SUBMIT_BATCH: completed_for_recording)
     Recording& r = begin_recording(rec_cur_value);
-    rec_is_part = false;
     memory_begin_submission();   // (not memory_gpu_writes_begin: the submission's GPU writes so far stay noted, vk_memory.cpp)
     full_barrier(r.cmd, "barrier (recording start)");
     rec_cur = &r;
