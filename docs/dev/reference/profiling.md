@@ -124,6 +124,12 @@ Switches that name a file (`HOS_SAMPLE_FILE`, `HOS_SAMPLE_ALL`, `HOS_SLOW_FRAMES
 | `RX_VK_PASS_TIMING=1` or `2` | GPU time per pass (`2`: per program too), logged every 600 presents. The GPU's ASTC decode is a span a texture, kind `astc`, in four rows: decoded only or re-encoded to BC too, and whether the upload budget can put it off (`RX_VK_UPLOAD_BUDGET_MS`) or never does (a layer array, or over 1024x1024) |
 | `RX_VK_SLOW_LOG=<ms>` | The replay's times for each frame over `<ms>` |
 
+`HOS_CHAIN` makes one recording a run. When `<file>.go` goes away or the buffer fills, the recording closes and the
+file is written: the recorder waits up to 5 s for notes still filling their records, leaves out any still unfinished
+then (the log says how many), writes `<file>.tmp` and renames it to `<file>`. Wait for the log's
+`chain: N records of M threads written to <file>` (or `chain: cannot write <file>: no file written`) before quitting the
+game.
+
 ## Draw statistics
 
 `RX_VK_DRAW_STATS=<folder>`: create `<folder>/draw_stats.now` while the game runs and every draw of the next frame runs

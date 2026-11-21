@@ -25,8 +25,12 @@ def load(path):
         if f.readline().strip() != b"HOSCHAIN1":
             sys.exit("%s: not a HOS_CHAIN recording" % path)
         while True:
-            line = f.readline().decode("utf-8", "replace").split()
+            # (split at the first two spaces only: host/hos_chain.c writes no space, tab or control byte in a name, and
+            # a name keeps any other character, such as U+3000)
+            line = f.readline().decode("utf-8", "replace").rstrip("\r\n").split(" ", 2)
             try:
+                if not line[0]:
+                    raise ValueError("an empty line or the end of the file before the records")
                 if line[0] == "thread":
                     names[int(line[1])] = line[2]
                 elif line[0] == "records":
