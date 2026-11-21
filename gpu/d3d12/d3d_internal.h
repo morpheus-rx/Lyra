@@ -505,7 +505,7 @@ void inplace_flush();
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU
 /// to free some and the sends of the open list to free some; the sampler heaps taken in turn
 std::string rings_line();
-/// (replay_mu, after each op) The open list goes to the GPU once it holds RX_D3D12_SEND_EVERY (128) draws and dispatches, so
+/// (replay_mu, after each op) The open list goes to the GPU once it holds RX_D3D12_SEND_EVERY (256) draws and dispatches, so
 /// the GPU runs a long submit's work while the rest of it is recorded. Sent only at each submit's end, the GPU waited for the
 /// whole of it and then the CPU for the GPU: at the save, 41 ms of recording and 45 ms of GPU work a frame, in turn
 void send_if_long();

@@ -143,7 +143,10 @@ its run waits at the title. Start the run yourself with `HOS_AB=<switch>=<value>
 press through the title, and give the trace to `python -I scripts/perf.py ab logs/longshot_frames.csv`. In the market
 (2026-11-20) `RX_D3D12_WHOLE_CBUFS=1` came out +1.16 % in frame time (95 % interval +0.65 to +1.64 %), the replay thread
 15.46 ms a frame against 14.78 without it. `RX_D3D12_SEND_EVERY=32` (2026-11-21) came out +6.4 % (+5.7 to +7.3 %): 107
-command lists a frame against 37, the GPU 24.4 ms a frame against 23.3, so 128 stays. `RX_D3D12_MIRRORS=1` came out
+command lists a frame against 37, the GPU 24.4 ms a frame against 23.3, so 128 stayed. With the lists sent at a stop
+([d3d12.md](d3d12.md) §6), `RX_D3D12_SEND_EVERY=256` came out −1.3 % (−2.0 to −0.7 %): 27.8 lists a frame against 38.7,
+the GPU's idle between lists 2.53 ms a frame against 2.85; `=512` against 256 showed no difference (+0.2 %, −0.5
+to +0.9 %; 24.4 lists a frame), so 256 is the default. `RX_D3D12_MIRRORS=1` came out
 −4.8 % (−5.3 to −4.4 %; [d3d12.md](d3d12.md) §5.2).
 
 ## 3. The debug layer and GPU-based validation

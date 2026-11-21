@@ -217,13 +217,13 @@ int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the l
 struct ListSwitches {
     uint64_t list = ~0ull;
     bool whole_cbufs = false;
-    int send_every = 128;
+    int send_every = 256;
     bool upload_vram = false;
     bool mirrors = false;   // (RX_D3D12_MIRRORS: where its reads go, mirror_read)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
-    static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;
     static const bool mirror = env_on("RX_D3D12_MIRRORS");
     static ListSwitches w;
     if (w.list != flushes) {

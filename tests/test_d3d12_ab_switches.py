@@ -6,7 +6,7 @@ rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, rin
 Those are cut out of the source, with the real env_on (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
 a stand-in host whose A/B side the fixture sets and a GPU that finishes a list when it is waited for. Each run is a process
 with an environment of its own (the switches' values are read once). It checks:
-  - with no A/B host (one older than version 36, or without ab_value) the environment's values, RX_D3D12_SEND_EVERY 128 when
+  - with no A/B host (one older than version 36, or without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
     unset and 0 for a count below 1, and the host never asked;
   - with one, the host asked for each switch once a list (flushes), with the environment's value as the normal one (side 0
     and the warm-up answer it); a side flipped within a list changes nothing until the next list; a count below 0 from the
@@ -293,22 +293,22 @@ int main(int argc, char** argv) {
 # (the runs: the environment, the host's version and whether it has ab_value, the values the run must read from them,
 # whether the card has GPU upload heaps, whether setup is to make the ring in VRAM, and the RX_D3D12_MIRRORS the run must read)
 RUNS = [
-    ({}, 36, 1, 0, 128, 0, 1, 0, 0),
+    ({}, 36, 1, 0, 256, 0, 1, 0, 0),
     ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 36, 1, 1, 64, 0, 1, 0, 0),
     ({"RX_D3D12_SEND_EVERY": "0"}, 36, 1, 0, 0, 0, 1, 0, 0),
     ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 36, 1, 0, 0, 0, 1, 0, 0),
     ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 35, 1, 1, 32, 0, 1, 0, 0),
     ({"RX_D3D12_SEND_EVERY": "100"}, 36, 0, 0, 100, 0, 1, 0, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 128, 1, 1, 1, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 128, 1, 0, 1, 0),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 128, 1, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 36, 1, 0, 128, 0, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 33, 1, 0, 128, 0, 1, 1, 0),
-    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 36, 1, 0, 128, 0, 1, 0, 0),
-    ({"RX_D3D12_MIRRORS": "1"}, 36, 1, 0, 128, 0, 1, 0, 1),
-    ({"RX_D3D12_MIRRORS": "1", "RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 128, 1, 1, 1, 1),
-    ({"RX_D3D12_MIRRORS": "0"}, 35, 1, 0, 128, 0, 1, 0, 0),
-    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240"}, 36, 1, 0, 128, 0, 1, 0, 0),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 1, 1, 0),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 0, 1, 0),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 0),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 36, 1, 0, 256, 0, 1, 1, 0),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 33, 1, 0, 256, 0, 1, 1, 0),
+    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
+    ({"RX_D3D12_MIRRORS": "1"}, 36, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_MIRRORS": "1", "RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 1),
+    ({"RX_D3D12_MIRRORS": "0"}, 35, 1, 0, 256, 0, 1, 0, 0),
+    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240"}, 36, 1, 0, 256, 0, 1, 0, 0),
 ]
 
 WANTED_AB = '(ab && !strncmp(ab, "RX_D3D12_UPLOAD_VRAM=", 21))'
@@ -321,7 +321,7 @@ BROKEN = [
     ("a negative count from the host kept", "list_switches", 'std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every))',
      'host->ab_value("RX_D3D12_SEND_EVERY", every)'),
     ("send_if_long reading the environment once", "send_if_long", "const int64_t every = list_switches().send_every;",
-     'static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;'),
+     'static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;'),
     ("RX_D3D12_UPLOAD_VRAM from the environment only", "list_switches",
      'w.upload_vram = ab ? host->ab_value("RX_D3D12_UPLOAD_VRAM", vram) != 0 : vram;', "w.upload_vram = vram;"),
     ("RX_D3D12_UPLOAD_VRAM with another switch's normal value", "list_switches", 'host->ab_value("RX_D3D12_UPLOAD_VRAM", vram)',
