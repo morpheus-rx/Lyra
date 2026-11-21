@@ -1145,6 +1145,12 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     if (!info.uses_int8 && !info.uses_int16) {
         return;
     }
+    // (longshot, Profile::hlsl_mesh) the helper is the bound storage buffers' 8- and 16-bit stores' (WriteStorageByCasLoop)
+    // alone: a program whose narrow accesses are all global (OoT's mesh stages' LoadGlobalS16) never calls it, and the
+    // capability its pointer parameter needs is one SPIRV-Cross refuses in HLSL
+    if (profile.hlsl_mesh && False(info.used_storage_buffer_types & (IR::Type::U8 | IR::Type::U16))) {
+        return;
+    }
 
     AddCapability(spv::Capability::VariablePointersStorageBuffer);
 
@@ -1712,10 +1718,41 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         }};
     std::tie(load_global_func_u32, write_global_func_u32) =
         define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
-    std::tie(load_global_func_u32x2, write_global_func_u32x2) =
-        define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
-    std::tie(load_global_func_u32x4, write_global_func_u32x4) =
-        define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+    // (longshot) without descriptor aliasing (Profile::hlsl_mesh: HLSL has one view of a buffer) a storage buffer has its u32
+    // view alone (DefineStorageBuffers), and the 64- and 128-bit helpers' searches went through views no such program declares:
+    // sirit's null Id, and 40 of OoT's mesh programs left to the fallback. There they are the u32 helpers word by word, word
+    // i at addr + 4i, as EmitLoadStorage64/128 read a bound buffer without aliasing
+    const auto define_words{[&](Id type, u32 words) {
+        const auto word_addr{[&](Id addr, u32 i) { return i == 0 ? addr : OpIAdd(U64, addr, Constant(U64, u64{4} * i)); }};
+        const Id load_func{OpFunction(type, spv::FunctionControlMask::MaskNone, TypeFunction(type, U64))};
+        const Id load_addr{OpFunctionParameter(U64)};
+        AddLabel();
+        std::array<Id, 4> loaded{};
+        for (u32 i = 0; i < words; ++i) {
+            loaded[i] = OpFunctionCall(U32[1], load_global_func_u32, word_addr(load_addr, i));
+        }
+        OpReturnValue(OpCompositeConstruct(type, std::span<const Id>(loaded.data(), words)));
+        OpFunctionEnd();
+        const Id write_func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id, U64, type))};
+        const Id write_addr{OpFunctionParameter(U64)};
+        const Id data{OpFunctionParameter(type)};
+        AddLabel();
+        for (u32 i = 0; i < words; ++i) {
+            OpFunctionCall(void_id, write_global_func_u32, word_addr(write_addr, i), OpCompositeExtract(U32[1], data, i));
+        }
+        OpReturn();
+        OpFunctionEnd();
+        return std::make_pair(load_func, write_func);
+    }};
+    if (profile.support_descriptor_aliasing) {
+        std::tie(load_global_func_u32x2, write_global_func_u32x2) =
+            define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+        std::tie(load_global_func_u32x4, write_global_func_u32x4) =
+            define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+    } else {
+        std::tie(load_global_func_u32x2, write_global_func_u32x2) = define_words(U32[2], 2);
+        std::tie(load_global_func_u32x4, write_global_func_u32x4) = define_words(U32[4], 4);
+    }
     // (longshot) the 32-bit atomics' fallbacks, as the loads': the old value, 0 where no buffer holds the address
     using Atomic = Id (Sirit::Module::*)(Id, Id, Id, Id, Id);
     static constexpr std::array<Atomic, 9> atomics{
