@@ -19,7 +19,10 @@ Built here with the menu's modules and run, no game:
 - option_set: the mouse's sensitivity (the - and = keys) held to 10..500 and kept; what plays the controller;
 - Intel XeSS asked for (options_xess, d3d_temporal.cpp's temporal_start at mkwvk_init): the Upscaler row's Intel XeSS or its
   Native AA, RX_VK_XESS over the row as on the Vulkan back end (0 never, 1 and 2 always); its Native AA (options_xess_native,
-  the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up.
+  the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up;
+- the rows main added since renderer interface 36: the HUD's placement (packed as widescreen.cpp's pack_placement, each held
+  to its row's limits), DualSense HD Haptics, Sprint and its Toggle (toggle_sprint=); HOS_OPT_NATIVE_ZSTD 0 before the GPU
+  is known.
 
 Read from the sources: every id the host asks (rx_option( in host/) and every id the Vulkan back end answers is a case of
 options_answer, so a new one is answered on purpose; the toggle_ names are vk_menu.cpp's bind_names; d3d_api.cpp loads the
@@ -67,7 +70,7 @@ int resolution_scale(int v) {
 }
 
 static void answers() {
-    for (int id = 0; id < 80; id++) printf("answer %d %d\n", id, d3d::options_answer(id));
+    for (int id = 0; id < 128; id++) printf("answer %d %d\n", id, d3d::options_answer(id));
 }
 
 int main(int argc, char** argv) {
@@ -256,6 +259,11 @@ class Runner:
                 self.fails.append("%s: option %d answers %s, not %d" % (what, i, answers.get(i), v))
 
 
+def place(x, y, scale):
+    """A HUD group's placement as the host asks it (widescreen.cpp pack_placement; HOS_HUD_DEFAULT_PLACEMENT is 0, 0, 100)"""
+    return (x + 16) | ((y + 16) << 6) | (scale << 12)
+
+
 def behaviour(exe, folder, fails):
     api = (VK / "vk_api.h").read_text(encoding="utf-8")
     o = enums(api, "HOS_OPT_")
@@ -271,7 +279,11 @@ def behaviour(exe, folder, fails):
                             o["HOS_OPT_CHEAT_HEARTS"]: -1, o["HOS_OPT_CHEAT_FLIGHT"]: -1, o["HOS_OPT_CHEAT_SPEED"]: 100,
                             o["HOS_OPT_TRANSITION_AUTOSAVE"]: 1, o["HOS_OPT_GYRO"]: 1, o["HOS_OPT_WALK_SPEED"]: 45,
                             o["HOS_OPT_VIBRATION"]: 0, o["HOS_OPT_HOLD_TOGGLE"]: 0, o["HOS_OPT_VOLUME"]: 100,
-                            o["HOS_OPT_DLSS_JITTER_W"]: 0, o["HOS_OPT_VIBRATION_STATUS"]: 0})
+                            o["HOS_OPT_DLSS_JITTER_W"]: 0, o["HOS_OPT_VIBRATION_STATUS"]: 0,
+                            o["HOS_OPT_HUD_LAYOUT"]: 0, o["HOS_OPT_HUD_HEALTH"]: place(0, 0, 100),
+                            o["HOS_OPT_HUD_BUTTONS"]: place(0, 0, 100), o["HOS_OPT_HUD_MINIMAP"]: place(0, 0, 100),
+                            o["HOS_OPT_DS_HD_HAPTICS"]: 1, o["HOS_OPT_SPRINT"]: 0, o["HOS_OPT_SPRINT_TOGGLE"]: 0,
+                            o["HOS_OPT_NATIVE_ZSTD"]: 0})
     for tier, shadow in ((0, 1), (1, 0), (2, 0), (3, 1), (4, 2), (5, 2)):
         _, _, a = r.run(None, tier=tier)
         r.expect("no file, tier %d" % tier, a, {o["HOS_OPT_SHADOW_RES"]: shadow})
@@ -355,6 +367,15 @@ def behaviour(exe, folder, fails):
     for value, kept in ((600, 500), (5, 10), (150, 150)):
         _, _, a = r.run(USER_LIKE, sets=((7, value), (status, 33)))
         r.expect("option_set(7, %d)" % value, a, {7: kept, status: 33})
+    # (the rows main added since renderer interface 36, from a file: the HUD's placement held to its rows' limits)
+    _, _, a = r.run("options_version=6\nhud_layout=2\nhud_health_x=5\nhud_health_y=-3\nhud_health_scale=120\n"
+                    "hud_minimap_x=40\nhud_minimap_scale=200\ndualsense_hd_haptics=0\nsprint=1\ntoggle_sprint=1\n")
+    r.expect("the HUD, DualSense and Sprint rows", a, {
+        o["HOS_OPT_HUD_LAYOUT"]: 2, o["HOS_OPT_HUD_HEALTH"]: place(5, -3, 120), o["HOS_OPT_HUD_BUTTONS"]: place(0, 0, 100),
+        o["HOS_OPT_HUD_MINIMAP"]: place(15, 0, 125), o["HOS_OPT_DS_HD_HAPTICS"]: 0, o["HOS_OPT_SPRINT"]: 1,
+        o["HOS_OPT_SPRINT_TOGGLE"]: 1})
+    _, _, a = r.run("options_version=6\ntoggle_sprint=0\n")
+    r.expect("toggle_sprint=0", a, {o["HOS_OPT_SPRINT_TOGGLE"]: 0, o["HOS_OPT_HOLD_TOGGLE"]: 0})
 
 
 def main():
