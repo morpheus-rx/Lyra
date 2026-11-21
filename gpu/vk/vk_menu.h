@@ -3,7 +3,11 @@
 #pragma once
 #include "auto_settings.h"
 
+// (MENU_LAYOUT_ONLY: the options alone, no Vulkan. The menu's rows built for their keys and limits, as the modules' checks
+// build them (tests/menu_model_fixture.py), and as the Direct3D 12 back end reads the options file (gpu/d3d12/d3d_options.cpp))
+#ifndef MENU_LAYOUT_ONLY
 #include "vk_internal.h"
+#endif
 
 struct GameMenuRow;   // (game/game.h)
 
@@ -182,6 +186,7 @@ bool menu_game_option(int id, int* out);   // (the option callback's answer for 
 const ::GameMenuRow* menu_game_row(const int* value);   // (the game's row whose value this is, nullptr for another)
 constexpr int kAutoPreset = 6;   // (the Quality preset Auto (this PC): menu_auto_for_gpu, auto_settings.h)
 
+#ifndef MENU_LAYOUT_ONLY
 void menu_init();             // (the options from the file, once)
 void menu_auto_for_gpu(const VkPhysicalDeviceProperties& props, ::auto_settings::Hardware hw);   // (the card chosen: Auto's profile)
 void menu_auto_tune(double gpu_ms, double draws, double fps);   // (the replay's 120-present windows: Auto (this PC) measured in play)
@@ -254,5 +259,6 @@ void startup_fade_to(float f);
 /// (longshot) The Upscaler row's one-time questions (NGX's start among them) asked on a thread of their own, once a run, as the
 /// start-up screen asks them: for a run with no window, whose start-up screen never shows (vk_temporal.cpp temporal_prewarm)
 void upscalers_probe_start();
+#endif   // (MENU_LAYOUT_ONLY)
 
 } // namespace mkwvk

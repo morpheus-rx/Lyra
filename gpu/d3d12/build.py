@@ -9,8 +9,10 @@ packages, for the SPIR-V headers (default RX_CPM, set there too).
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
 and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
 (nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp; and SPIRV-Cross's HLSL back end
-(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. The back end's own objects go to
-DIR/obj. An
+(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. And the Insert menu's model and
+modules (gpu/vk/menu_model.cpp, gpu/vk/menu/*.cpp) with d3d_options.cpp, which reads the player's settings through their rows,
+built for the rows' keys and limits alone (MENU_LAYOUT_ONLY: no Vulkan, none of a row's hooks), in DIR/obj/menu. The back
+end's own objects go to DIR/obj. An
 object is compiled again when its source, a header it may include or its flags are newer than it: a change to this script
 that leaves the translator's flags alone does not compile its 165 files again. The linker's map goes beside the DLL
 (longshot_d3d12.map), for the profilers (scripts/perf.py --maps), as longshot_vk.map does for the Vulkan back end.
@@ -97,8 +99,31 @@ LINK = TARGET + ["-fuse-ld=lld", "-static", "-shared"]
 LIBS = ["-ld3d12", "-ldxgi", "-ldxguid", "-luser32", "-lole32"]
 
 
+# (built with the menu's modules, not with the back end's own flags: d3d_options.cpp includes them as they include each other)
+MENU_OWN = ("d3d_options.cpp",)
+
+
 def own_sources():
-    return sorted(os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".cpp"))
+    return sorted(os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".cpp") and f not in MENU_OWN)
+
+
+def menu_sources():
+    """The Insert menu's model and modules, and the file of this folder that reads the settings through them"""
+    menu = os.path.join(VK, "menu")
+    modules = sorted(os.path.join(menu, f) for f in os.listdir(menu) if f.endswith(".cpp"))
+    return [os.path.join(VK, "menu_model.cpp")] + modules + [os.path.join(HERE, f) for f in MENU_OWN]
+
+
+def menu_flags(spirv_headers):
+    """The back end's own flags, with gpu/vk on the include path (a module's "menu_module.h", "menu/output.h") and its rows
+    alone (MENU_LAYOUT_ONLY)"""
+    return own_flags(spirv_headers) + ["-DMENU_LAYOUT_ONLY", "-I" + VK]
+
+
+def menu_headers():
+    """What the menu's objects may include: gpu/vk's own headers and the modules' (gpu/vk/menu), this folder's d3d_options.h"""
+    out = [os.path.join(VK, f) for f in os.listdir(VK) if f.endswith(".h")] + tree(os.path.join(VK, "menu"))
+    return out + [os.path.join(HERE, "d3d_options.h"), os.path.join(VK, "compat", "longshot_env.h")]
 
 
 SUYU_TEXTURES = os.path.join(GPU, "third_party", "suyu", "video_core", "textures")
@@ -140,7 +165,7 @@ def own_headers(spirv_headers):
     out = [os.path.join(HERE, f) for f in os.listdir(HERE) if f.endswith(".h")]
     out += tree(os.path.join(HERE, "shaders"))   # (back_diff_comp_spv.h)
     out += [os.path.join(VK, f) for f in ("vk_api.h", "vk_present_rect.h", "switches.h", "switches.def", "vk_paths.h",
-                                          "hold_gpu.h", "page_table_census.h")]
+                                          "hold_gpu.h", "page_table_census.h", "auto_settings.h")]
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
     return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS) + translator_headers(spirv_headers)
@@ -190,13 +215,16 @@ def main():
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
     sc_dir = os.path.join(obj_dir, "sc")
+    menu_dir = os.path.join(obj_dir, "menu")
     os.makedirs(tp_dir, exist_ok=True)
     os.makedirs(sc_dir, exist_ok=True)
+    os.makedirs(menu_dir, exist_ok=True)
     jobs, objs = [], []
     sets = ((own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), lambda s: os.path.basename(s)),
             (translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers),
              tp_name),
-            (sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), lambda s: os.path.basename(s)))
+            (sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), lambda s: os.path.basename(s)),
+            (menu_sources(), menu_dir, menu_flags(spirv_headers), menu_headers(), lambda s: os.path.basename(s)))
     for srcs, d, flags, deps, name in sets:
         newest = max([os.path.getmtime(h) for h in deps if os.path.exists(h)] + [flags_stamp(os.path.join(d, "flags.txt"), flags)])
         for src in srcs:

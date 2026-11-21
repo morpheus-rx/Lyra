@@ -3,10 +3,13 @@
 // Vulkan when it does not start. docs/d3d12.md has the plan; M1 is a device, the swapchain, the op stream's CPU-visible
 // operations, clears and presents.
 //
-// The members left null are the ones the host checks for null (host/rx_backend.c): no options or settings of its own yet (a
-// non-null option() that answers 0 would turn the game's options off: the host asks it for the volume, the mouse, rumble...).
+// The host's option() and option_set() are the player's settings, longshot_options.ini read at mkwvk_init through the Insert
+// menu's own rows (d3d_options.cpp), before the host can ask. The members left null are the ones the host checks for null
+// (host/rx_backend.c), the control bridge's setting and setting_set among them (no menu here to set a row).
 #include "d3d_draw.h"
+#include "d3d_options.h"
 
+#include "../vk/auto_settings.h"
 #include "../vk/switches.h"
 
 #include <cstdlib>
@@ -73,6 +76,8 @@ int api_guest_imported(uint64_t lo, uint64_t hi) { return inplace_covers(lo, hi)
 void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
 void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
 uint64_t api_fence_q(uint64_t queue) { return fence_of(queue); }
+int api_option(int id) { return options_answer(id); }
+void api_option_set(int id, int value) { options_set(id, value); }
 void api_frame_info(int64_t* presents, int64_t* draws, int* width, int* height) { frame_info(presents, draws, width, height); }
 int api_shot(const char* path, int64_t after, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
     return shot(path, after, done, ctx);
@@ -102,12 +107,37 @@ const MkwVkRenderer table = {
     .nvn_invalidate = api_invalidate,
     .guest_imported = api_guest_imported,
     .nvn_event_signal = api_event_signal,
+    .option = api_option,
     .nvn_submit_q = api_submit_q,
     .nvn_fence_q = api_fence_q,
+    .option_set = api_option_set,
     .frame_info = api_frame_info,
     .shot = api_shot,
     .nvn_invalidate_quick = api_invalidate_quick,
 };
+
+/// The player's settings, once, before the host can ask for one (d3d_options.cpp), with Auto (this PC)'s memory tier for the
+/// Shadow resolution's Auto: this card's (auto_settings.h, as the Vulkan back end's menu_auto_for_gpu chooses it)
+void settings_load() {
+    ::auto_settings::Hardware hw;
+    DXGI_ADAPTER_DESC1 ad{};
+    if (dev.adapter && SUCCEEDED(dev.adapter->GetDesc1(&ad))) hw.vram_mb = (uint32_t)(ad.DedicatedVideoMemory >> 20);
+    D3D12_FEATURE_DATA_ARCHITECTURE arch{};
+    hw.integrated = SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
+    hw.mesh_native = dev.caps.mesh_shaders;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (GlobalMemoryStatusEx(&ms)) hw.ram_mb = (uint32_t)(ms.ullTotalPhys >> 20);
+    const ::auto_settings::Choice choice = ::auto_settings::choose(hw);
+    const char* path = host->options_path ? host->options_path() : nullptr;
+    const OptionsRead read = options_load(path, choice.tier);
+    if (read.file)
+        logf("d3d12: the options file: %d of its %d lines are the menu's rows, read (%d buttons hold-to-toggle); Auto (this PC): %s",
+             read.rows, read.lines, read.toggles, choice.why);
+    else
+        logf("d3d12: no options file: every row's default; Auto (this PC): %s", choice.why);
+    logf("d3d12: settings: %s", options_summary().c_str());
+}
 
 }  // namespace
 }  // namespace d3d
@@ -117,5 +147,6 @@ const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     d3d::host = host;
     if (!d3d::device_create()) return nullptr;
     d3d::description = d3d::dev.name + " (Direct3D 12)";
+    d3d::settings_load();
     return &d3d::table;
 }
