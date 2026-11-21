@@ -301,6 +301,8 @@ Tex* tex_make(const nvn_tex*, const SampleFormat&, std::unique_ptr<Tex>&) { retu
 void tex_used(Tex*) {}
 bool tex_refresh(Tex*) { return true; }
 void transition(ID3D12Resource*, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES to) { state = to; }
+@@BARRIER_KIND@@;
+void count_barriers(BarrierKind, int64_t) {}   // (the barriers counted for the 5 s line)
 @@VIEW_LEVELS@@
 @@TARGET_LEVEL_STATE@@
 @@KEY_OF@@
@@ -608,6 +610,7 @@ def main():
                  ("@@TARGET_LEVEL_STATE@@", block(tex, "void target_level_state(Target* t, uint32_t first, uint32_t count, "
                                                        "D3D12_RESOURCE_STATES to) {")),
                  ("@@KEY_OF@@", block(tex, "Key key_of(const nvn_tex* t, DXGI_FORMAT fam) {")),
+                 ("@@BARRIER_KIND@@", block(internal, "enum BarrierKind {")),
                  ("@@TARGET_SAMPLED@@", block(tex, "Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {")),
                  ("@@DRAW_TARGETS@@", block(draw, "struct DrawTargets {")),
                  ("@@BOUND@@", block(draw, "struct BoundTargets {") + " bound_targets;"),

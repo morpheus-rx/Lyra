@@ -285,6 +285,7 @@ void transition(ID3D12Resource* res, D3D12_RESOURCE_STATES& state, D3D12_RESOURC
     if (!res || state == to) return;
     ID3D12GraphicsCommandList* c = cmd();
     if (!c) return;
+    count_barriers(kBarrierTexture, 1);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = res;
@@ -450,6 +451,7 @@ void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURC
     // (all its levels asked while they agree: one barrier for the whole resource)
     if (first == 0 && count == n && std::all_of(st.begin(), st.end(), [&](D3D12_RESOURCE_STATES s) { return s == st[0]; })) {
         if (st[0] != to) {
+            count_barriers(kBarrierTexture, 1);
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b.Transition.pResource = t->res.get();
@@ -478,7 +480,7 @@ void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURC
             }
         st[m] = to;
     }
-    if (!bs.empty()) c->ResourceBarrier((UINT)bs.size(), bs.data());
+    if (!bs.empty()) count_barriers(kBarrierTexture, (int64_t)bs.size()), c->ResourceBarrier((UINT)bs.size(), bs.data());
 }
 
 void target_state(Target* t, D3D12_RESOURCE_STATES to) {

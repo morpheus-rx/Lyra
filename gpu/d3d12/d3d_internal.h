@@ -180,6 +180,9 @@ void diag_dispatch(const char* what, uint64_t key);
 /// until diag_aside_end begins the interrupted pass again
 void diag_aside(const char* what);
 void diag_aside_end();
+/// (replay_mu) n barriers recorded, of a kind: counted for the replay's 5 s line (rings_line), to tell how many a frame takes
+enum BarrierKind { kBarrierBuffer, kBarrierGeoStorage, kBarrierTexture, kBarrierGameUav, kBarrierUav, kBarrierKinds };
+void count_barriers(BarrierKind kind, int64_t n);
 /// (replay_mu, markers 2) a marker on the open list; detail: more of it for the report alone (markers 3), not in the marker
 void diag_mark(const char* text, const std::string* detail = nullptr);
 void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list

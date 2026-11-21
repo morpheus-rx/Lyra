@@ -274,6 +274,9 @@ void buffer_use(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_
     if (u.list != flushes) u.list = flushes, u.state = D3D12_RESOURCE_STATE_COMMON;
     if (u.state == to) return;
     if (u.state != D3D12_RESOURCE_STATE_COMMON) {
+        const bool geo_storage = (u.state == kGeometryRead && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
+                                 (u.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to == kGeometryRead);
+        count_barriers(geo_storage ? kBarrierGeoStorage : kBarrierBuffer, 1);
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = r;
@@ -3746,9 +3749,12 @@ void inplace_flush() {
     inplace_tally = {};
 }
 
+int64_t st_barriers[kBarrierKinds];   // (rings_line's window, by kind)
+void count_barriers(BarrierKind kind, int64_t n) { st_barriers[kind] += n; }
+
 std::string rings_line() {
     std::string s = "; rings:";
-    char b[160];
+    char b[200];
     const std::pair<const char*, Ring*> rings[] = {{"upload", &upload}, {"upload in VRAM", &upload_vram}, {"views", &views},
                                                    {"storage", &storage}, {"bounce", &bounce}};
     for (const auto& [name, r] : rings) {
@@ -3786,6 +3792,12 @@ std::string rings_line() {
              (long long)st_splits_bare);
     s += b;
     st_splits = st_splits_bare = 0;
+    snprintf(b, sizeof b, " barriers: %lld transitions of buffers (%lld more between geometry and storage), %lld of textures' "
+             "subresources, %lld UAV (%lld more the game's),", (long long)st_barriers[kBarrierBuffer],
+             (long long)st_barriers[kBarrierGeoStorage], (long long)st_barriers[kBarrierTexture], (long long)st_barriers[kBarrierUav],
+             (long long)st_barriers[kBarrierGameUav]);
+    s += b;
+    for (int64_t& n : st_barriers) n = 0;
     snprintf(b, sizeof b, " driver banks %lld made, %lld kept (%lld made again the same),", (long long)st_banks_made,
              (long long)(st_banks_kept), (long long)st_banks_same);
     s += b;
@@ -5071,6 +5083,7 @@ bool fallback_ready(uint64_t payload) {
 }
 
 void uav_barrier(ID3D12GraphicsCommandList* l) {
+    count_barriers(kBarrierUav, 1);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     l->ResourceBarrier(1, &b);
@@ -5729,6 +5742,7 @@ void draw_log_present(int64_t number, int64_t frame_draws) {
 void barrier() {
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return;
+    count_barriers(kBarrierGameUav, 1);
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     b.UAV.pResource = nullptr;
