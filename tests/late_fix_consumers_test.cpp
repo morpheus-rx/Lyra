@@ -479,6 +479,23 @@ int main() {
     reset(); auto failed_capture = pending(); emit(); submit(); available = false; mem_completed = 30;
     reap();
     CHECK(word(failed_capture->cpu) == 7 && invalidations == 0 && late_pages.size() == 1);
+    // Nor for a consumer: a later logical signal past the failed repair's value does not make the replay's read or a texture
+    // upload take the unrepaired capture as repaired; what either gets is guest memory after the page's write-backs.
+    for (bool texture : {false, true}) {
+        reset(); (void)pending(); emit(); submit(); available = false; mem_completed = 30;
+        uint32_t value = 0;
+        if (texture) {
+            tex_merged.push_back({4096, 8192});
+            std::vector<uint8_t> scratch;
+            std::memcpy(&value, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
+        } else {
+            value = read();
+        }
+        CHECK(value == 55 && invalidations == 0 && st_lfx.rd_fixed == 0 && whole_waits == 1 && guarded_copies == 1);
+        uint32_t published = 55;   // (a texture shadow, if one was made, holds what the consumer got)
+        if (const auto s = shadow.find(1); s != shadow.end()) std::memcpy(&published, s->second.b.get(), 4);
+        CHECK(published == 55);
+    }
     reset(); auto deferred_capture = pending(); emit(); submit(); mem_completed = 20;
     const auto deferred_stamps = stamp_blocks.at(4096);
     dead_stamps.push_back({deferred_stamps.buf, deferred_stamps.alloc, 20});
