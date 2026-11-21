@@ -4497,7 +4497,8 @@ void log_dispatch(const State& s, const char* what) {
 // Two of them, by the output's format: an RGBA8 one (the movie's network) takes a linear upscale (shaders/movie_upscale.comp);
 // an R11G11B10F one (the gameplay networks, whose input the pass before them stores as RGB9E5: the square root of the scene's
 // colour, their perceptual encoding) takes the Vulkan back end's gameplay stand-in (shaders/taau_upscale.comp: FXAA on the
-// input, squared back), without its bound by the last frame (its history image is the output)
+// input, squared back), without its bound by the last frame (its history image is the output). That one also takes the
+// network's full-size pass at Resolution 100 %, whose input is the output's size
 struct Stub {
     const char* name;
     const uint32_t* spv;
@@ -4589,8 +4590,14 @@ bool upscale_stub(const State& s) {
         b.area = (uint64_t)b.t.d.width * b.t.d.height;
         if (b.area > in.area) in = b;
     }
-    if (!in.area || out.area <= in.area) return decline("no smaller colour texture it samples");
+    // (an output no larger than its input is no upscale, except the gameplay network's: at Resolution 100 % its full-size pass
+    // reads the 3D (RGB9E5) at the output's own size and writes the picture (R11G11B10F). Turned away, nothing wrote the
+    // picture: the 3D was black under the HUD at 100 %, and only there. The Vulkan back end's takes it by the network's key,
+    // gpu/vk/vk_draw.cpp gameplay_network; this one by its formats)
     const bool gameplay = out.t.d.format == NVN_FORMAT_R11G11B10F;
+    const bool full_size = gameplay && in.t.d.format == NVN_FORMAT_RGB9E5F;
+    if (!in.area || out.area < in.area || (out.area == in.area && !full_size))
+        return decline("no smaller colour texture it samples");
     Stub& stub = gameplay ? stub_gameplay : stub_movie;
     const Program* p = stub_program(stub);
     if (!p) return false;
