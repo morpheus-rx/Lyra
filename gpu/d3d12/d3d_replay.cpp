@@ -92,6 +92,7 @@ std::deque<std::unique_ptr<Retire>> retire_q;    // (retire_mu) in fence order
 std::mutex done_mu;
 std::condition_variable done_cv;                 // (done_mu) completed moved
 std::condition_variable_any watch_cv;            // (replay_mu) a queue parked: the watcher looks every millisecond
+int64_t stop_sends, stop_drawn;                  // (replay_mu) open lists sent as a queue stopped at a wait, and their draws
 
 template <class T>
 const T* payload(const nvn_op_hdr* h) {
@@ -677,6 +678,23 @@ void stopped_update() {
 }
 
 // (replay_mu) a queue's submits replayed as far as they go; false when it stopped at a wait
+// doc: docs/d3d12.md#6-sync
+// (replay_mu) A queue that stops at a wait sends the open list: the GPU runs what was recorded before the wait while the queue
+// waits for the event. Kept open, that work waited for the event's signal and for the next RX_D3D12_SEND_EVERY draws after it,
+// the GPU idle meanwhile (RX_D3D12_GPU_TIMES' idle between lists). RX_D3D12_NO_SEND_AT_STOP=1: kept open, as before (asked of
+// HOS_AB at each stop; nothing is kept between two)
+void send_at_stop() {
+    static const bool kept = env_on("RX_D3D12_NO_SEND_AT_STOP");
+    const bool ab = host->version >= 36 && host->ab_value;
+    if ((ab ? host->ab_value("RX_D3D12_NO_SEND_AT_STOP", kept) != 0 : kept) || !cmd_open()) return;
+    const int64_t n = ++stop_sends;
+    stop_drawn += drawn_unsent();
+    if (n <= 2 || n % 1200 == 0)
+        logf("d3d12: open lists sent as a queue stopped at a wait: %lld so far, %.1f draws and dispatches in each on average",
+             (long long)n, (double)stop_drawn / (double)n);
+    cmd_flush();
+}
+
 bool run(Queue& q, bool force) {
     struct Timed {
         int64_t t0 = work_clock();
@@ -687,6 +705,7 @@ bool run(Queue& q, bool force) {
         const size_t at = p.at, off = p.off;
         if (!replay(q, p, force)) {
             const bool moved = p.at != at || p.off != off;
+            const bool stopped_now = !q.parked || moved;   // (at a wait it was not stopped at before: once a stop)
             if (!q.parked) {
                 q.parked = true;
                 parked_count++;
@@ -694,6 +713,7 @@ bool run(Queue& q, bool force) {
                 watch_cv.notify_all();
             }
             if (!q.parked_ns || moved || force) q.parked_ns = host->now_ns();
+            if (stopped_now) send_at_stop();
             return false;
         }
         force = false;

@@ -352,6 +352,9 @@ WIRED = {
     # tests/test_d3d12_cbufs.py's copies flipped between lists; RX_D3D12_UPLOAD_VRAM's ring in VRAM made when HOS_AB names it,
     # RX_D3D12_MIRRORS' mirrors made and kept in step on both sides: tests/test_d3d12_mirrors.py)
     "RX_D3D12_MIRRORS": "gpu/d3d12/d3d_draw.cpp",
+    # (read at each stop of a queue at a wait (send_at_stop): whether the open list goes to the GPU then or later, nothing kept
+    # between two stops; either way the queue's work goes in order: tests/test_d3d12_resume_collects.py runs both)
+    "RX_D3D12_NO_SEND_AT_STOP": "gpu/d3d12/d3d_replay.cpp",
     "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",

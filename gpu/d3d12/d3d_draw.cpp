@@ -3827,6 +3827,8 @@ void send_if_long() {
     if (every && st_drawn.load(std::memory_order_relaxed) - drawn_at_send >= every && cmd_open()) cmd_flush();
 }
 
+int64_t drawn_unsent() { return st_drawn.load(std::memory_order_relaxed) - drawn_at_send; }
+
 void draws_list_closing(ID3D12GraphicsCommandList* l) {
     live_back_all(l);
 }

@@ -504,6 +504,7 @@ std::string rings_line();
 /// the GPU runs a long submit's work while the rest of it is recorded. Sent only at each submit's end, the GPU waited for the
 /// whole of it and then the CPU for the GPU: at the save, 41 ms of recording and 45 ms of GPU work a frame, in turn
 void send_if_long();
+int64_t drawn_unsent();   // (replay_mu) the draws and dispatches recorded since the open list was last sent
 int64_t work_clock();   // (steady) nanoseconds
 
 // ---- d3d_jobs.cpp: the workers ----

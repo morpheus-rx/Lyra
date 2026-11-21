@@ -18,6 +18,8 @@ CPU's writes so far were collected when the work was recorded. A submit stops at
   - at a present (force_parked);
   - stopped too long (settle, overdue);
   - with a later submit of the same queue behind the stopped one.
+As the queue stops, the open list goes to the GPU, once a stop, so the GPU runs the work before the wait meanwhile
+(send_at_stop; the host's A/B answering RX_D3D12_NO_SEND_AT_STOP=1 keeps it open, as before).
 It does not model threads, the GPU, or the collection itself (the host's write watch).
 
     python -I -B tests/test_d3d12_resume_collects.py [--cxx clang++]
@@ -69,8 +71,13 @@ struct Seen {
 std::vector<Seen> seen;   // (each record replayed as work, and what of the CPU's writes was collected when it was)
 
 void logf(const char*, ...) {}
+bool env_on(const char*) { return false; }
+int kept_open = -1;   // (the host's A/B's answer for RX_D3D12_NO_SEND_AT_STOP; -1: the environment's)
+int ab_stub(const char* name, int normal) { return std::strcmp(name, "RX_D3D12_NO_SEND_AT_STOP") || kept_open < 0 ? normal : kept_open; }
 struct Host {
     int64_t clock = 0;
+    int version = 36;
+    int (*ab_value)(const char*, int) = ab_stub;
     void gpu_read(uint64_t, void* p, uint64_t n) { std::memset(p, 0, n); }   // (an event's word the replay has no value of: 0)
     int64_t now_ns() { return clock += 1000; }
 } host_stub, *host = &host_stub;
@@ -84,6 +91,8 @@ void send_if_long() {}
 void homes_note(const char*) {}   // (RX_D3D12_HOME_TRACE's)
 uint64_t flushed = 0;
 uint64_t cmd_flush() { return ++flushed; }
+const void* cmd_open() { return &flushed; }   // (a list is open)
+int64_t drawn_unsent() { return 1; }
 
 %(globals)s
 
@@ -144,13 +153,15 @@ void begin() {
     queues.clear(), events.clear(), retire_q.clear(), seen.clear();
     parked_count = 0, stopped_min = UINT64_MAX;
     cpu_writes = collected = 0, overdue_now = false;
+    flushed = 0, stop_sends = stop_drawn = 0;
 }
 
 // A submit of work before a wait for kEvent and work after it; the queue stops at the wait, the CPU writes the frame's data, and
 // go() sends the queue on
 template <class Go>
-void stopped_then(const char* how, Go go, bool later_submit = false) {
+void stopped_then(const char* how, Go go, bool later_submit = false, int kept = -1) {
     begin();
+    kept_open = kept;
     Recording frame;
     frame.add(kBefore);
     frame.wait(kEvent, 1);
@@ -159,10 +170,15 @@ void stopped_then(const char* how, Go go, bool later_submit = false) {
     submit(&h, 1, kQueue);
     expect(current(kBefore), how, "the work before the wait is recorded with what the CPU wrote before its submit");
     expect(parked_count == 1 && !recorded(kAfter), how, "the queue stops at the wait");
+    if (kept == 1) expect(flushed == 0, how, "RX_D3D12_NO_SEND_AT_STOP=1: the open list is kept open at the stop");
+    else expect(flushed == 1, how, "the open list goes to the GPU as the queue stops at the wait");
+    settle();   // (looked at again, still stopped: the watcher's)
+    expect(flushed == (kept == 1 ? 0u : 1u) && parked_count == 1, how, "a stopped queue looked at again sends nothing more");
     Recording next;
     next.add(kLater);
     const uint64_t h2 = next.handle();
     if (later_submit) submit(&h2, 1, kQueue);
+    if (later_submit) expect(flushed == (kept == 1 ? 0u : 1u), how, "a later submit behind the stopped queue sends nothing more");
     cpu_writes++;   // (the frame's data)
     go();
     expect(parked_count == 0, how, "the queue goes on");
@@ -176,6 +192,8 @@ int main() {
     stopped_then("a present", [] { force_parked(); });
     stopped_then("stopped too long", [] { overdue_now = true, settle(); });
     stopped_then("a later submit behind it", [] { event_signal(kEvent, 1); }, true);
+    stopped_then("the event's signal, the list kept open at the stop", [] { event_signal(kEvent, 1); }, false, 1);
+    stopped_then("a later submit, the list kept open at the stop", [] { event_signal(kEvent, 1); }, true, 1);
     if (!fails) printf("ok: the work after a wait is recorded with what the CPU wrote while its queue was stopped\n");
     fflush(stdout);
     return fails ? 1 : 0;
@@ -221,6 +239,7 @@ def main():
         "bool replay(Queue& q, Pending& p, bool force) {",
         "void retired_ready(Retire* r, uint64_t gpu) {",
         "void stopped_update() {",
+        "void send_at_stop() {",
         "bool run(Queue& q, bool force) {",
         "bool step(Queue& q, bool force) {",
         "void settle() {",
