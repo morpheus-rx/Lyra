@@ -38,6 +38,7 @@ its room never given back, and a pool made again never mirrored again.
     python -I -B tests/test_d3d12_mirrors.py [--cxx clang++] [-v]
 """
 import argparse
+import concurrent.futures
 import os
 from pathlib import Path
 import subprocess
@@ -481,8 +482,9 @@ def build(cxx, folder, cuts, name):
     return exe, (None if rc == 0 else out)
 
 
-def check(cxx, folder, cuts, name):
-    """What is wrong with the mirrors built from these cuts (none: they do what the docstring says)"""
+def check(cxx, folder, cuts, name, every=True):
+    """What is wrong with the mirrors built from these cuts (none: they do what the docstring says): every run's, or a broken
+    variant's up to its first failing run"""
     exe, error = build(cxx, folder, cuts, name)
     if error:
         return ["it does not build:\n" + error[:3000]]
@@ -493,6 +495,8 @@ def check(cxx, folder, cuts, name):
         rc, out = run([str(exe), str(heaps), what], env=e)
         if rc:
             problems.append("%s, %s, %s: %s" % (what, env, "GPU upload heaps" if heaps else "no GPU upload heaps", out[:800]))
+            if not every:
+                break
     return problems
 
 
@@ -531,15 +535,25 @@ def main():
     }
     with tempfile.TemporaryDirectory(prefix="d3d12-mirrors-") as temporary:
         folder = Path(temporary)
-        problems = check(args.cxx, folder, cuts, "mirrors")
-        failed += ["the mirrors: " + x for x in problems]
-        if not problems:
+        # (the mirrors and the broken variants built and run at once, each variant up to its first failing run; the
+        # variants judged only when the mirrors pass)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, min(len(BROKEN) + 1, os.cpu_count() or 4))) as pool:
+            base = pool.submit(check, args.cxx, folder, cuts, "mirrors")
+            variants = []
             for i, (what, old, new) in enumerate(BROKEN):
                 if cuts["mirrors"].count(old) != 1:
                     failed.append("the broken variant %r no longer applies (%r is not in the source once): update the test"
                                   % (what, old))
                     continue
-                found = check(args.cxx, folder, dict(cuts, mirrors=cuts["mirrors"].replace(old, new)), "broken%d" % i)
+                variants.append((what, pool.submit(check, args.cxx, folder,
+                                                   dict(cuts, mirrors=cuts["mirrors"].replace(old, new)), "broken%d" % i, False)))
+            problems = base.result()
+            failed += ["the mirrors: " + x for x in problems]
+            for what, future in variants:
+                if problems:
+                    future.cancel()
+                    continue
+                found = future.result()
                 if not found:
                     failed.append("a broken variant passes: " + what)
                 elif found[0].startswith("it does not build"):   # (a variant must fail by what it does)
