@@ -238,7 +238,7 @@ struct ID3D12GraphicsCommandList {
 ID3D12GraphicsCommandList* cmd();
 ID3D12GraphicsCommandList* cmd_open();
 uint64_t cmd_flush();
-void gpu_wait(uint64_t) {}
+void gpu_wait(uint64_t, bool = false) {}
 extern bool mesh_batch_pending;
 void mesh_batch_emit();
 void logf(const char*, ...) {}

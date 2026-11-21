@@ -368,7 +368,8 @@ def run(command, env=None):
 def wiring(fails, src):
     """The paths a stopped queue goes on by reach the functions run here"""
     api = API.read_text(encoding="utf-8")
-    if "void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }" not in api:
+    signal = block(api, "void api_event_signal(uint64_t gpu, uint32_t value) {", where=API)
+    if "    event_signal(gpu, value);\n" not in signal:   # (inside the FPS counter's FpsRender, as each entry)
         fails.append("d3d_api.cpp: the game's CPU signals an event through event_signal")
     for line in ("void api_register_texture(int id, const nvn_tex* t, const nvn_view* v) { texture_registration(id, t, v); }",
                  "void api_register_sampler(int id, const nvn_samp_par* p) { sampler_registration(id, p); }"):

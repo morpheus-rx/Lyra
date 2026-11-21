@@ -122,7 +122,7 @@ struct Device {
 Fence fence_table;
 Device dev{false, &fence_table};
 uint64_t timeline = 0;   // (the last list sent's value)
-void gpu_wait(uint64_t value) { fence_table.done = std::max(fence_table.done, std::min(value, timeline)); }
+void gpu_wait(uint64_t value, bool = false) { fence_table.done = std::max(fence_table.done, std::min(value, timeline)); }
 %(ring)s
 
 constexpr uint64_t kRingBytes = 1 << 20;

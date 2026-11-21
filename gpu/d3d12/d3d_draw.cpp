@@ -140,7 +140,7 @@ struct Ring {
             if (freed) continue;
             if (!marks.empty()) {   // (the oldest work that holds it)
                 const int64_t t0 = work_clock();
-                gpu_wait(marks.front().second);
+                gpu_wait(marks.front().second, true);
                 const int64_t ns = work_clock() - t0;
                 work_add(kWorkRingWait, ns);
                 waits++, wait_ns += ns;
@@ -822,7 +822,7 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
         sampler_heap_use(samplers.heap);
         if (const uint64_t v = samplers.left_at[samplers.heap]; dev.fence && dev.fence->GetCompletedValue() < v) {
             const int64_t t0 = work_clock();
-            gpu_wait(v);
+            gpu_wait(v, true);
             const int64_t ns = work_clock() - t0;
             work_add(kWorkRingWait, ns);
             samplers.wait_ns += ns;
@@ -3642,6 +3642,7 @@ struct BoundTargets {
     D3D12_RECT sc[16]{};
     float blend[4]{};
     UINT stencil = 0;
+    int64_t passes = 0;   // (draws into other targets than the draw before's: the FPS counter's Dev line Passes)
 } bound_targets;
 
 /// false: no target
@@ -3834,8 +3835,10 @@ void targets_set(ID3D12GraphicsCommandList* l, const S& s, const DrawTargets& g,
     const bool fresh = b.list != flushes;                            // (a list opened since: none of it set on it)
     const uint64_t views = rtv_heap.changes + dsv_heap.changes;      // (after depth_view_read_only, which may make one)
     const bool has_ds = g.ds != nullptr;
-    if (fresh || b.views != views || b.nrt != g.nrt || b.has_ds != has_ds || (has_ds && b.dsv.ptr != dsv.ptr) ||
-        std::memcmp(b.rtv, g.rtvh, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) * g.nrt)) {
+    const bool other = b.nrt != g.nrt || b.has_ds != has_ds || (has_ds && b.dsv.ptr != dsv.ptr) ||
+                       std::memcmp(b.rtv, g.rtvh, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) * g.nrt);
+    if (other) b.passes++;
+    if (fresh || b.views != views || other) {
         l->OMSetRenderTargets(g.nrt, g.nrt ? g.rtvh : nullptr, FALSE, has_ds ? &dsv : nullptr);
         b.nrt = g.nrt, b.has_ds = has_ds, b.dsv = has_ds ? dsv : D3D12_CPU_DESCRIPTOR_HANDLE{0};
         std::copy(g.rtvh, g.rtvh + g.nrt, b.rtv);
@@ -5435,7 +5438,7 @@ bool fallback_ready(uint64_t payload) {
     const uint64_t bytes = std::max<uint64_t>((payload + (1ull << 20) - 1) & ~((1ull << 20) - 1), 16ull << 20);
     if (fb.payload) {
         const int64_t t0 = work_clock();
-        gpu_wait(cmd_flush());
+        gpu_wait(cmd_flush(), true);
         work_add(kWorkRingWait, work_clock() - t0);
     }
     fb.payload_bytes = 0;
@@ -5559,7 +5562,7 @@ bool batch_payload_ready(uint64_t bytes) {
     const uint64_t want = std::max<uint64_t>((bytes + (1ull << 20) - 1) & ~((1ull << 20) - 1), 64ull << 20);
     if (batch_payload) {
         const int64_t t0 = work_clock();
-        gpu_wait(cmd_flush());
+        gpu_wait(cmd_flush(), true);
         work_add(kWorkRingWait, work_clock() - t0);
     }
     batch_payload_bytes = 0;
@@ -6472,6 +6475,11 @@ void draw_stats(int64_t* drawn, int64_t* no_program, int64_t* no_pipeline, int64
     if (no_program) *no_program = st_no_program.load();
     if (no_pipeline) *no_pipeline = st_no_pipeline.load();
     if (other) *other = st_other.load();
+}
+
+void draw_counts(int64_t* passes, int64_t* mesh) {
+    if (passes) *passes = bound_targets.passes;
+    if (mesh) *mesh = st_mesh_native.load() + st_mesh_fallback.load();
 }
 
 

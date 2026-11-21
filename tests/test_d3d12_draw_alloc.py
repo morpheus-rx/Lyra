@@ -139,7 +139,7 @@ unsigned samp_step = 1;
 void sampler_heap_use(uint32_t k) { samp_cpu.ptr = (size_t)k * kSamplers; }
 uint64_t flushes = 0;
 uint64_t cmd_flush() { return ++flushes; }
-void gpu_wait(uint64_t) {}
+void gpu_wait(uint64_t, bool = false) {}
 
 // ---- gpu/d3d12/d3d_draw.cpp, cut: the sampler tables
 @HASH_BYTES@

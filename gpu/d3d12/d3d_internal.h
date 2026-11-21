@@ -120,13 +120,20 @@ bool device_create();                   // (mkwvk_init) false when there is no u
 ID3D12GraphicsCommandList* cmd();       // the open command list (one is opened when none is); null once the device is lost
 ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none is open (none is opened)
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
+int64_t submit_ns();                    // (any thread) the time in ExecuteCommandLists so far: the FPS counter's Submits
+/// (any thread) The GPU's time in the command lists timed so far, ns: a timestamp at each list's start and end while the FPS
+/// counter's Breakdown shows (vk_fps.h), read once the GPU is past the list (its GPU time)
+int64_t gpu_time_total();
 /// (replay_mu; d3d_draw.cpp, docs/d3d12.md section 7.2) Mesh draws waiting to be recorded together: cmd, cmd_open and cmd_flush
 /// record them first, so that nothing that comes after them in the stream comes before them on a list
 extern bool mesh_batch_pending;
 void mesh_batch_emit();
 /// (cmd_flush, replay_mu) the open list ends: the bounce's live copies go back to their pools on it (d3d_draw.cpp)
 void draws_list_closing(ID3D12GraphicsCommandList* l);
-void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
+/// (any thread) Until the GPU passed value: a wait the FPS counter's Breakdown takes as the GPU's (vk_fps.h; in a game's fence
+/// wait, its kind). slot: a wait for ring space, which its caller times into kWorkRingWait and the counter takes from there
+/// (d3d_menu.cpp slot_wait_ns): not timed here, or it would count twice
+void gpu_wait(uint64_t value, bool slot = false);
 bool device_ok(HRESULT hr, const char* what);   // false and logged on a failure; a removed device says why (DRED)
 void rings_flushed(uint64_t value);     // (d3d_draw.cpp; cmd_flush) the open list went to the GPU as value: what it took is freed then
 /// (d3d_draw.cpp, replay_mu) a copy or a resolve was recorded on the open list: the next draw begins a list of its own
@@ -516,6 +523,7 @@ void present_hold(std::unique_lock<std::mutex>& lk);
 void present_anchor();         // (replay_mu) the counters' timestamps are scaled from this present on
 int64_t draws_skipped();
 int64_t draws_recorded();   // (draws seen in the op stream, drawn or not: frame_info)
+int64_t dispatches_recorded();   // (dispatches recorded, not left out: the FPS counter's Dev line Dispatches)
 
 void submit(const uint64_t* handles, int n, uint64_t queue);
 uint64_t fence_now();

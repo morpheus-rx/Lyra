@@ -4,8 +4,9 @@
 // at each present (menu_tick and menu_record, d3d_present.cpp; d3d_ui.cpp draws) and answers the host's option() and the
 // control bridge's setting and setting_set (d3d_options.cpp, d3d_api.cpp). What it asks of the renderer: the device (the
 // menu's dev, filled from this back end's: its name, vendor, memory, the window's size), this back end's counters for the FPS
-// counter, Intel XeSS's state for the Upscaler row; and the Vulkan back end's own engines (DLSS, FSR, Reflex, Anti-Lag, its
-// frame generation, the output's trial), which are none here: each says so as a build without them does.
+// counter (whose measurements, vk_fps.cpp, are built in too), Intel XeSS's state for the Upscaler row; and the Vulkan back
+// end's own engines (DLSS, FSR, Reflex, Anti-Lag, its frame generation, the output's trial), which are none here: each says so
+// as a build without them does.
 #include "d3d_draw.h"
 #include "d3d_options.h"
 #include "d3d_temporal.h"
@@ -111,34 +112,50 @@ unsigned usable_cpus() {
 unsigned usable_cores() { return std::max(1u, usable_cpus() / 2); }   // (Threaded rendering's Auto only: no render thread here)
 bool pools_mirrored() { return false; }
 
-// ---- the counters: this back end's, for the FPS counter's Dev lines ----
+// ---- the counters: this back end's, for the FPS counter (vk_fps.cpp: the Breakdown's; vk_menu.cpp: the Dev lines) ----
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines) {
-    if (draws) d3d::draw_stats(draws, nullptr, nullptr, nullptr);
+    int64_t drawn = 0;
+    d3d::draw_stats(&drawn, nullptr, nullptr, nullptr);
+    const int64_t dispatched = d3d::dispatches_recorded();
+    if (draws) *draws = drawn - dispatched;   // (d3d_draw.cpp counts a dispatch drawn too)
     if (skipped) *skipped = d3d::draws_skipped();
-    if (dispatches) *dispatches = 0;
-    if (pipelines) *pipelines = 0;
+    if (dispatches) *dispatches = dispatched;
+    if (pipelines) {   // (made by the driver from their shaders: not the store's, which it compiles none of)
+        const d3d::WorkTotals w = d3d::work_totals();
+        *pipelines = w.n[d3d::kWorkPipeline] + w.n[d3d::kWorkCompute];
+    }
 }
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms) {
-    if (passes) *passes = 0;
-    if (mesh) *mesh = 0;
-    if (pipeline_ms) *pipeline_ms = 0;
+    d3d::draw_counts(passes, mesh);   // (in the present, replay_mu held: fps_texts in menu_tick)
+    if (pipeline_ms) {
+        const d3d::WorkTotals w = d3d::work_totals();
+        *pipeline_ms = (double)(w.ns[d3d::kWorkPipeline] + w.ns[d3d::kWorkCompute]) / 1e6;
+    }
+}
+/// The draws left out while their program or pipeline was made, and the replay's waits for them
+void draw_stats3(int64_t* pending_skips, int64_t* waits, double* wait_ms) {
+    const d3d::WorkTotals w = d3d::work_totals();
+    if (pending_skips) *pending_skips = w.n[d3d::kWorkLeftPending] + w.n[d3d::kWorkLeftDispatch] + w.n[d3d::kWorkLeftMesh];
+    if (waits) *waits = w.n[d3d::kWorkWaitProgram] + w.n[d3d::kWorkWaitPipeline];
+    if (wait_ms) *wait_ms = (double)(w.ns[d3d::kWorkWaitProgram] + w.ns[d3d::kWorkWaitPipeline]) / 1e6;
 }
 void texture_stats(int64_t* uploads, int64_t* astc_gpu, int64_t* bytes_uploaded) {
-    int64_t made = 0, n = 0, mb = 0;
-    d3d::texture_stats(&made, &n, &mb, nullptr, nullptr, nullptr);
+    int64_t n = 0;
+    d3d::texture_stats(nullptr, &n, nullptr, nullptr, nullptr, nullptr);
+    const d3d::WorkTotals w = d3d::work_totals();
     if (uploads) *uploads = n;
-    if (astc_gpu) *astc_gpu = 0;
-    if (bytes_uploaded) *bytes_uploaded = mb << 20;
+    if (astc_gpu) *astc_gpu = w.n[d3d::kWorkAstcGpu];
+    if (bytes_uploaded) *bytes_uploaded = w.amount[d3d::kWorkUpload];   // (bytes: the GPU's ASTC decodes' among them)
 }
 size_t texture_count() {
     int64_t made = 0;
     d3d::texture_stats(&made, nullptr, nullptr, nullptr, nullptr, nullptr);
     return (size_t)made;
 }
-uint64_t texture_bytes() { return 0; }
+uint64_t texture_bytes() { return 0; }   // (not counted here yet: the Textures line says 0.0 GB)
 void memory_stats(int64_t* mirrors, uint64_t* mirror_mb, int64_t* sync_bytes, int64_t* sync_copies, int64_t* wb_bytes) {
-    for (int64_t* p : {mirrors, sync_bytes, sync_copies, wb_bytes})
-        if (p) *p = 0;
+    for (int64_t* p : {mirrors, sync_bytes, sync_copies, wb_bytes})   // (no mirrors and no write-backs here: the GPU's writes
+        if (p) *p = 0;                                                    // are in guest memory, or the retirer's)
     if (mirror_mb) *mirror_mb = 0;
 }
 bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
@@ -152,34 +169,16 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
     if (budget) *budget = local.Budget;
     return true;
 }
-int64_t slot_wait_ns() { return 0; }
+/// The replay's waits for ring space (d3d_draw.cpp, kWorkRingWait): the recording slots' of this back end, inside its entries and
+/// timed by the replay, which vk_fps.cpp moves from the renderer's time to the GPU's (gpu_wait leaves them to it)
+int64_t slot_wait_ns() { return d3d::work_totals().ns[d3d::kWorkRingWait]; }
+int64_t gpu_time_ns() { return d3d::gpu_time_total(); }   // (vk_fps.cpp's: the GPU time, d3d_device.cpp's timestamps)
 
-// ---- the FPS counter: each present's frame time (d3d::menu_presented), in vk_fps.cpp's ring ----
-std::atomic<int> fps_level_now{0};
-namespace {
-std::mutex ring_mu;
-fps_stats::Ring<fps_stats::kRing> ring;
-}  // namespace
-int64_t fps_clock() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-bool fps_render_thread_on() { return false; }
-fps_stats::Summary fps_summary(int64_t now, int64_t window, int64_t low_window) {
-    std::lock_guard lk(ring_mu);
-    return fps_stats::summarize(ring, now, window, low_window);
-}
-float fps_graph(int64_t now, int count, fps_stats::Frame* frames, bool* marks, double* scroll) {
-    static thread_local int idx[512];
-    count = std::min(count, 512);
-    float slowest = 0;
-    std::lock_guard lk(ring_mu);
-    fps_stats::columns(ring, now, fps_stats::kGraphWindow, count, idx, marks, scroll);
-    for (int c = 0; c < count; c++) {
-        frames[c] = idx[c] >= 0 ? ring.back(idx[c]) : fps_stats::Frame{};
-        slowest = std::max(slowest, frames[c].ms);
-    }
-    return slowest;
-}
+// ---- the FPS counter's measurements are vk_fps.cpp's, built in: its frames at this back end's present (d3d_api.cpp), its clock
+// the one the menu stamps its lines with (prof_now). The launcher's performance summary (perf_report.cpp) is not built here ----
+std::atomic<bool> perf_measure{false};
+bool perf_report_init() { return false; }
+void perf_frame(const fps_stats::Frame&, double, int64_t) {}
 
 // ---- the Vulkan back end's engines: none here, each as a build without it says ----
 bool dlss_built() { return false; }
@@ -307,32 +306,10 @@ void menu_window_known() {
     mkwvk::menu_auto_for_gpu(p, hw);
 }
 
-namespace {
-/// The FPS counter's frame: present to present, while it shows the frame time or more (vk_fps.cpp fps_presented's, without
-/// the Breakdown's parts)
-void fps_presented() {
-    namespace fs = mkwvk::fps_stats;
-    static int64_t last_at = 0;
-    if (mkwvk::fps_level_now.load(std::memory_order_relaxed) < fs::kFrameTime) {
-        last_at = 0;
-        return;
-    }
-    const int64_t now = mkwvk::fps_clock();
-    if (last_at && now > last_at) {
-        fs::Frame f;
-        f.at_ns = now;
-        f.ms = (float)((now - last_at) / 1e6);
-        std::lock_guard lk(mkwvk::ring_mu);
-        mkwvk::ring.push(f);
-    }
-    last_at = now;
-}
-}  // namespace
-
 void menu_frame(ID3D12Resource* buffer, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format, uint32_t w, uint32_t h,
                 uint32_t picture_w, uint32_t picture_h) {
     mkwvk::dev.swap_extent = {w, h};   // (the mouse's place on the buffer: menu_tick maps the window's pixels to it)
-    fps_presented();
+    mkwvk::prof_ns[mkwvk::PROF_QSUBMIT] = submit_ns();   // (the FPS counter's Dev line Submits: ExecuteCommandLists' time)
     if (picture_w && picture_h) {
         mkwvk::menu_note_present_sizes(picture_w, picture_h, w, h);
         mkwvk::menu_note_frame(true);

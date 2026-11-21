@@ -135,7 +135,7 @@ uint64_t cmd_flush() {
     }
     return dev.signaled;
 }
-void gpu_wait(uint64_t value) {
+void gpu_wait(uint64_t value, bool = false) {
     if (fence_object.completed >= value) return;
     waits++, waits_this_frame++;
     if (value == dev.signaled) waits_idle++;   // (for the newest list: the GPU has nothing left after it)

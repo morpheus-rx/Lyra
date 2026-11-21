@@ -13,6 +13,7 @@
 #include "d3d_draw.h"
 
 #include "../vk/hold_gpu.h"   // (the Vulkan back end's rule for queues stopped past hold_ms: overdue)
+#include "../vk/vk_fps.h"     // (the FPS counter's Breakdown: the game's fence waits, a held present)
 
 #include <algorithm>
 #include <chrono>
@@ -108,6 +109,7 @@ std::atomic<uint64_t> completed{0};              // the last value whose GPU wor
 std::atomic<int> parked_count{0};
 std::atomic<int64_t> draws{0};                   // draws recorded (the control bridge guesses the game's state from them)
 std::atomic<int64_t> skipped{0};                 // draws and dispatches left out (M1 draws none)
+std::atomic<int64_t> dispatched{0};              // dispatches recorded (the FPS counter's Dev line)
 std::atomic<int64_t> masked_clears{0};
 std::atomic<int64_t> forced_waits{0};
 // (replay_mu) what makes a queue go past a wait that does not hold now (forced_by's index): a present, a fence wait that needs
@@ -653,14 +655,16 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
         const auto d = payload_or_zero<nvn_p_dispatch>(h);
         if (!q.render_enabled) break;
         q.s.grid[0] = (uint32_t)d.x, q.s.grid[1] = (uint32_t)d.y, q.s.grid[2] = (uint32_t)d.z;
-        if (!dispatch(q.s)) skipped++, work.ops[kOpLeftOut]++;
+        if (dispatch(q.s)) dispatched++;
+        else skipped++, work.ops[kOpLeftOut]++;
         break;
     }
     case NOP_DISPATCH_INDIRECT: {
         work.ops[kOpDispatchIndirect]++;
         const auto d = payload_or_zero<nvn_p_dispatch_indirect>(h);
         if (!q.render_enabled) break;
-        if (!d.addr || !dispatch_indirect(q.s, d.addr)) skipped++, work.ops[kOpLeftOut]++;
+        if (d.addr && dispatch_indirect(q.s, d.addr)) dispatched++;
+        else skipped++, work.ops[kOpLeftOut]++;
         break;
     }
     case NOP_BARRIER:
@@ -1000,7 +1004,12 @@ void present_hold(std::unique_lock<std::mutex>& lk) {
     }
     if (parked_count > 0 && hold_ms > 0) {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool went = unparked_cv.wait_for(lk, std::chrono::milliseconds(hold_ms), [] { return parked_count <= 0; });
+        bool went;
+        {   // (the FPS counter's Breakdown: the game's main thread, whose signal the stopped queue waits for, as the Vulkan back
+            // end's present after the CPU's signal)
+            mkwvk::FpsWait main_wait(mkwvk::fps_stats::kWaitMain);
+            went = unparked_cv.wait_for(lk, std::chrono::milliseconds(hold_ms), [] { return parked_count <= 0; });
+        }
         const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         const int64_t n = ++held_presents;
         held_ns += ns;
@@ -1017,6 +1026,7 @@ void present_hold(std::unique_lock<std::mutex>& lk) {
 void present_anchor() { ts_anchor_ns = host->ticks() * 32; }
 int64_t draws_skipped() { return skipped.load(); }
 int64_t draws_recorded() { return draws.load(); }
+int64_t dispatches_recorded() { return dispatched.load(); }
 bool target_bound(const Target* t) {
     for (const auto& [id, q] : queues) {
         if (q.depth.t == t) return true;
@@ -1111,6 +1121,10 @@ int wait_for(uint64_t fence, uint64_t timeout_ns) {
         }
         ~Waiter() { set(false); }
     } waiter;
+    // (the FPS counter's Breakdown, as the Vulkan back end's wait: the GPU's when this fence's work was replayed as it began,
+    // the renderer's (behind) when it is stopped at a wait; the stopped work replayed in here is the renderer's time)
+    mkwvk::FpsFenceWait fence_kind(stopped_min.load() > fence);
+    mkwvk::FpsRender render;
     std::unique_lock<std::mutex> lk(done_mu);
     for (;;) {
         if (completed.load() >= fence) return 1;
@@ -1130,6 +1144,7 @@ int wait_for(uint64_t fence, uint64_t timeout_ns) {
             lk.lock();
             continue;
         }
+        mkwvk::FpsWait fw(mkwvk::fps_gpu_wait_kind());
         done_cv.wait_for(lk, std::chrono::nanoseconds(std::min<uint64_t>(timeout_ns - waited, 1'000'000)));
     }
 }

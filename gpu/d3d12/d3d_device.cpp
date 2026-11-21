@@ -2,7 +2,10 @@
 // docs/d3d12.md, sections 6 and 10. The debug layer, DRED, markers and the capture tools are d3d_diag.cpp's.
 #include "d3d_internal.h"
 
+#include "../vk/vk_fps.h"   // (the FPS counter's Breakdown: its GPU waits and GPU time)
+
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -123,10 +126,67 @@ struct Slot {
     Ref<ID3D12CommandAllocator> alloc;
     Ref<ID3D12GraphicsCommandList> list;
     uint64_t done_at = 0;
+    UINT index = 0;        // (its place in slots: its two timestamps', the GPU time's)
+    bool timed = false;    // (a timestamp at its start and end: the Breakdown showed when it opened)
+    bool unread = false;   // (they are resolved, not read yet)
 };
+constexpr size_t kSlots = 64;   // (the most: all in flight, the oldest is waited for)
 std::vector<std::unique_ptr<Slot>> slots;
 Slot* open_slot;
+std::atomic<int64_t> submitted_ns{0};   // (ExecuteCommandLists' time)
+
+// The FPS counter's GPU time (vk_fps.cpp gpu_time_ns): a timestamp at each list's start and end while the Breakdown shows,
+// resolved into a readback buffer as the list closes, two a slot, and read once the GPU is past the list (cmd, as it looks for
+// a slot). The GPU runs the lists of its one queue in turn: their sum is its time, the gaps between them left out
+Ref<ID3D12QueryHeap> gt_heap;
+Ref<ID3D12Resource> gt_read;
+const uint64_t* gt_map;
+uint64_t gt_hz;
+bool gt_tried;
+std::atomic<int64_t> gt_ns{0};
+
+bool gpu_time_ready() {
+    if (gt_tried) return gt_map != nullptr;
+    gt_tried = true;
+    D3D12_QUERY_HEAP_DESC qd{};
+    qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qd.Count = 2 * (UINT)kSlots;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = 16ull * kSlots;
+    rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* p = nullptr;
+    const D3D12_RANGE all{0, (SIZE_T)rd.Width};
+    if (!device_ok(dev.dev->CreateQueryHeap(&qd, IID_PPV_ARGS(gt_heap.put())), "CreateQueryHeap (the FPS counter's GPU time)") ||
+        !device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(gt_read.put())),
+                   "CreateCommittedResource (the FPS counter's GPU time)") ||
+        FAILED(gt_read->Map(0, &all, &p)) || FAILED(dev.queue->GetTimestampFrequency(&gt_hz)) || !gt_hz) {
+        logf("d3d12: the FPS counter's GPU time: no timestamps on this queue, none shown");
+        gt_heap.reset(), gt_read.reset();
+        return false;
+    }
+    gt_map = static_cast<const uint64_t*>(p);
+    name_object(gt_heap.get(), "the FPS counter's GPU time: timestamps");
+    name_object(gt_read.get(), "the FPS counter's GPU time: their readback");
+    return true;
+}
+
+/// (cmd) A slot's GPU time, the GPU past it
+void gpu_time_read(Slot& s) {
+    if (!s.unread) return;
+    s.unread = false;
+    const uint64_t a = gt_map[2 * s.index], b = gt_map[2 * s.index + 1];
+    if (b > a) gt_ns.fetch_add((int64_t)((double)(b - a) * 1e9 / (double)gt_hz), std::memory_order_relaxed);
+}
 }  // namespace
+
+int64_t gpu_time_total() { return gt_ns.load(std::memory_order_relaxed); }
+int64_t submit_ns() { return submitted_ns.load(std::memory_order_relaxed); }
 
 ID3D12GraphicsCommandList* cmd() {
     if (mesh_batch_pending) mesh_batch_emit();   // (first: what comes after its draws in the stream comes after them here)
@@ -136,17 +196,19 @@ ID3D12GraphicsCommandList* cmd() {
     Slot* s = nullptr;
     for (auto& x : slots)
         if (x->done_at <= done) {
-            s = x.get();
-            break;
+            gpu_time_read(*x);   // (the GPU past it: its time, if it was timed)
+            if (!s) s = x.get();
         }
-    if (!s && slots.size() >= 64) {   // (all in flight: the oldest, once the GPU is past it)
+    if (!s && slots.size() >= kSlots) {   // (all in flight: the oldest, once the GPU is past it)
         s = slots[0].get();
         for (auto& x : slots)
             if (x->done_at < s->done_at) s = x.get();
         gpu_wait(s->done_at);
+        gpu_time_read(*s);
     }
     if (!s) {
         auto n = std::make_unique<Slot>();
+        n->index = (UINT)slots.size();
         if (!device_ok(dev.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(n->alloc.put())),
                        "CreateCommandAllocator") ||
             !device_ok(dev.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, n->alloc.get(), nullptr,
@@ -163,6 +225,8 @@ ID3D12GraphicsCommandList* cmd() {
     if (!device_ok(s->alloc->Reset(), "ID3D12CommandAllocator::Reset") ||
         !device_ok(s->list->Reset(s->alloc.get(), nullptr), "ID3D12GraphicsCommandList::Reset"))
         return nullptr;
+    s->timed = mkwvk::fps_breakdown_on() && gpu_time_ready();   // (the FPS counter's GPU time: the list's start)
+    if (s->timed) s->list->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index);
     open_slot = s;
     diag_list_opened(s->list.get());   // (the open pass's event and timer go on in it)
     return s->list.get();
@@ -178,10 +242,17 @@ uint64_t cmd_flush() {
     if (Slot* s = open_slot) {
         draws_list_closing(s->list.get());                    // (the bounce's live copies back to their pools)
         diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)
+        if (s->timed) {   // (the FPS counter's GPU time: the list's end, both resolved for cmd to read)
+            s->list->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index + 1);
+            s->list->ResolveQueryData(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index, 2, gt_read.get(), 16ull * s->index);
+            s->unread = true;
+        }
         open_slot = nullptr;
         if (device_ok(s->list->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
             ID3D12CommandList* lists[] = {s->list.get()};
+            const int64_t t0 = mkwvk::fps_clock();   // (the FPS counter's Dev line Submits)
             dev.queue->ExecuteCommandLists(1, lists);
+            submitted_ns.fetch_add(mkwvk::fps_clock() - t0, std::memory_order_relaxed);
             if (device_ok(dev.queue->Signal(dev.fence.get(), dev.signaled + 1), "ID3D12CommandQueue::Signal")) dev.signaled++;
         }
         s->done_at = dev.signaled;
@@ -191,9 +262,11 @@ uint64_t cmd_flush() {
     return dev.signaled;
 }
 
-void gpu_wait(uint64_t value) {
+void gpu_wait(uint64_t value, bool slot) {
     if (!dev.fence || dev.fence->GetCompletedValue() >= value) return;
+    const int64_t t0 = !slot && mkwvk::fps_breakdown_on() ? mkwvk::fps_clock() : 0;
     dev.fence->SetEventOnCompletion(value, nullptr);   // (no event: blocks until then; a removed device ends it)
+    if (t0) mkwvk::fps_wait(mkwvk::fps_gpu_wait_kind(), mkwvk::fps_clock() - t0);   // (the FPS counter's Breakdown)
 }
 
 bool device_create() {

@@ -15,6 +15,7 @@
 #include "d3d_ui.h"
 
 #include "../vk/switches.h"
+#include "../vk/vk_fps.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -47,14 +48,29 @@ void api_stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
     if (skipped) *skipped = draws_skipped();
     if (pipelines) *pipelines = 0;
 }
-void api_submit(const uint64_t* handles, int n) { submit(handles, n, 0); }
+// (the FPS counter's Breakdown, vk_fps.h FpsRender: the entries that replay or wait on the game's thread are the renderer's time
+// there, the waits in them taken out; a present ends the game's frame first, as the Vulkan back end's)
+void api_submit(const uint64_t* handles, int n) {
+    mkwvk::FpsRender fr;
+    submit(handles, n, 0);
+}
 uint64_t api_fence() { return fence_now(); }
 uint64_t api_pushed() { return pushed_now(); }
 uint64_t api_replayed() { return replayed_now(); }
-int api_wait(uint64_t fence, uint64_t timeout_ns) { return wait_for(fence, timeout_ns); }
+int api_wait(uint64_t fence, uint64_t timeout_ns) {
+    mkwvk::FpsRender fr;
+    return wait_for(fence, timeout_ns);
+}
 void api_wait_writebacks_reading(const void*, uint64_t) {}   // (nothing the GPU drew is written back yet)
-void api_finish() { finish(); }
-void api_present(const nvn_tex* t, const int crop[4]) { present(t, crop); }
+void api_finish() {
+    mkwvk::FpsRender fr;
+    finish();
+}
+void api_present(const nvn_tex* t, const int crop[4]) {
+    mkwvk::fps_presented();   // (the FPS counter: the game's frame ends here, on its presenting thread)
+    mkwvk::FpsRender fr;
+    present(t, crop);
+}
 void api_register_texture(int id, const nvn_tex* t, const nvn_view* v) { texture_registration(id, t, v); }
 void api_register_sampler(int id, const nvn_samp_par* p) { sampler_registration(id, p); }
 void api_set_texture_pool_size(int) {}
@@ -63,11 +79,13 @@ void api_program_released(const nvn_prog* p) { program_released(p); }
 // (ReadTexels, WriteTexels: the CPU's copies, after what the GPU's timeline writes before them, as the Vulkan back end)
 void api_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst, uint64_t row,
                      uint64_t img) {
+    mkwvk::FpsRender fr;
     finish();
     texels(t, level, layer0, r, dst, row, img, false);
 }
 void api_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, const uint8_t* src,
                       uint64_t row, uint64_t img) {
+    mkwvk::FpsRender fr;
     finish();
     texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
 }
@@ -78,8 +96,14 @@ void api_invalidate(uint64_t, uint64_t) {}
 // done, the core kept)
 int api_invalidate_quick(uint64_t, uint64_t) { return 1; }
 int api_guest_imported(uint64_t lo, uint64_t hi) { return inplace_covers(lo, hi) ? 1 : 0; }
-void api_event_signal(uint64_t gpu, uint32_t value) { event_signal(gpu, value); }
-void api_submit_q(const uint64_t* handles, int n, uint64_t queue) { submit(handles, n, queue); }
+void api_event_signal(uint64_t gpu, uint32_t value) {
+    mkwvk::FpsRender fr;
+    event_signal(gpu, value);
+}
+void api_submit_q(const uint64_t* handles, int n, uint64_t queue) {
+    mkwvk::FpsRender fr;
+    submit(handles, n, queue);
+}
 uint64_t api_fence_q(uint64_t queue) { return fence_of(queue); }
 int api_option(int id) {
     // (the camera jitter's scene size and sequence while XeSS draws, as the Vulkan back end's jitter_option; none otherwise)

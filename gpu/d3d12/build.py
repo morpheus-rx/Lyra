@@ -11,8 +11,9 @@ and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures)
 (nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp; and SPIRV-Cross's HLSL back end
 (third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. And the Insert menu whole, as the
 Vulkan back end builds it (nx2/build.py): gpu/vk/vk_menu.cpp, its model and modules with their hooks, its translations, the
-bug report and the gameplay upscale's route, with this folder's files that answer what it asks (d3d_menu.cpp, d3d_options.cpp)
-and draw it (d3d_ui.cpp), in DIR/obj/menu (the Vulkan and VMA headers from the CPM packages, for the types its headers name:
+bug report, the gameplay upscale's route and the FPS counter's measurements (vk_fps.cpp), with this folder's files that
+answer what it asks (d3d_menu.cpp, d3d_options.cpp) and draw it (d3d_ui.cpp), in DIR/obj/menu (the Vulkan and VMA
+headers from the CPM packages, for the types its headers name:
 nothing of Vulkan's is called); Dear ImGui's core (third_party/imgui) in DIR/obj/imgui; zstd's decoder (third_party/zstd: the
 game's own menu font, read from the player's files) in DIR/obj/zstd; the bundled fonts (nx2/ui_fonts.py), the logo's header
 (nx2/logo_rgba.py) and the version (nx2/version.py, vk_version.cpp alone) in DIR/obj/gen. The back end's own objects go to
@@ -124,7 +125,7 @@ LIBS = ["-ld3d12", "-ldxgi", "-ldxguid", "-luser32", "-lole32"]
 # (built with the menu, not with the back end's own flags: they include its headers, and the Vulkan types they name)
 MENU_OWN = ("d3d_menu.cpp", "d3d_options.cpp", "d3d_ui.cpp")
 # (the Insert menu's files of gpu/vk beside its modules: as the Vulkan back end builds them, less Vulkan)
-MENU_VK = ("vk_menu.cpp", "vk_menu_i18n.cpp", "menu_model.cpp", "vk_bug_report.cpp", "upscale_route.cpp")
+MENU_VK = ("vk_menu.cpp", "vk_menu_i18n.cpp", "menu_model.cpp", "vk_bug_report.cpp", "upscale_route.cpp", "vk_fps.cpp")
 # (Dear ImGui's core: no backend of its own, d3d_ui.cpp draws its lists. As nx2/build.py builds it: no shell, no Win32
 # clipboard or IME, no demo windows or debug tools)
 IMGUI_SOURCES = ("imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp")

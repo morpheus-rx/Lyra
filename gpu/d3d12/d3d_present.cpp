@@ -7,6 +7,7 @@
 #include "d3d_xefg.h"
 #include "d3d_xell.h"
 
+#include "../vk/vk_fps.h"     // (the FPS counter's Breakdown: the present's waits)
 #include "../vk/vk_paths.h"   // (log_path: the game folder's logs/)
 #include "../vk/vk_present_rect.h"
 
@@ -403,7 +404,12 @@ void present(const nvn_tex* t, const int crop[4]) {
     xell_present_begins();   // (XeLL: the frame's simulation ends, its submission starts)
     // (at most two frames queued: the swapchain's latency. Not with XeLL's latency reduction on, which paces the frames: Intel
     // asks for no other pacing beside it)
-    if (waitable && !xell_paces()) WaitForSingleObjectEx(waitable, 1000, TRUE);
+    if (waitable && !xell_paces()) {
+        // (the FPS counter's Breakdown: the frames before on the GPU, as the Vulkan back end's frame fence; Present(0, 0): no
+        // vsync to wait for here)
+        mkwvk::FpsWait fw(mkwvk::fps_stats::kGpuWait);
+        WaitForSingleObjectEx(waitable, 1000, TRUE);
+    }
     {
         std::unique_lock<std::mutex> lk(replay_mu);
         ReplayPin pin;      // (the frame's last replays and the present on the replay's core, as the Vulkan back end's)
@@ -477,7 +483,11 @@ void present(const nvn_tex* t, const int crop[4]) {
             // takes no half-float picture)
             xefg_present(xell_frame(), picture && sw_format != DXGI_FORMAT_R16G16B16A16_FLOAT);
             xell_present_starts();
-            const HRESULT hr = swap->Present(0, 0);
+            HRESULT hr;
+            {
+                mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);   // (the FPS counter's Breakdown: the present itself)
+                hr = swap->Present(0, 0);
+            }
             xell_present_ends();
             xefg_presented();
             if (hr != DXGI_STATUS_OCCLUDED) device_ok(hr, "IDXGISwapChain::Present");
@@ -522,7 +532,10 @@ void present(const nvn_tex* t, const int crop[4]) {
             logf("d3d12: the first picture: %ux%u, DXGI format %d", r.w, r.h, (int)src->format);
         }
     }
-    xell_sleep();   // (XeLL: until it wants the next frame begun; then that frame's simulation starts)
+    {
+        mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);   // (the FPS counter's Breakdown: the pacing, as Reflex's sleep)
+        xell_sleep();   // (XeLL: until it wants the next frame begun; then that frame's simulation starts)
+    }
     if (host->wide_menus) host->wide_menus(0xF);   // (the HUD's layout for the picture's shape: the host's default mask)
 }
 

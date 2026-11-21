@@ -307,12 +307,13 @@ def wiring():
     temporal = TEMPORAL.read_text(encoding="utf-8")
     problems = []
     body = block(present, "void present(const nvn_tex* t, const int crop[4]) {", where=PRESENT)
-    problems += in_order(body, ["xell_present_begins();", "if (waitable && !xell_paces()) WaitForSingleObjectEx(waitable",
+    problems += in_order(body, ["xell_present_begins();", "if (waitable && !xell_paces()) {", "WaitForSingleObjectEx(waitable",
                                 "std::unique_lock<std::mutex> lk(replay_mu);", "const uint64_t gpu = cmd_flush();",
                                 "pipes_remade(number);", "xell_submitted();", "xefg_present(xell_frame(),",
                                 "xell_present_starts();",
                                 "swap->Present(0, 0);", "xell_present_ends();", "xefg_presented();",
-                                "retire_add(value, gpu, std::move(after));", "\n    }\n    xell_sleep();"], "present()")
+                                "retire_add(value, gpu, std::move(after));",
+                                "\n    }\n    {\n        mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);", "xell_sleep();"], "present()")
     start = block(present, "bool present_start(void* hwnd) {", where=PRESENT)
     problems += in_order(start, ["xefg_start();", "xell_start(", "swap_make("], "present_start")
     make = block(present, "bool swap_make(UINT w, UINT h) {", where=PRESENT)
