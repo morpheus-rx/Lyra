@@ -154,10 +154,11 @@ c8ca78b8, whose renderer is `main`'s from before the threads' rewrite, #1763: pa
 replay `RX_VK_PARALLEL` still there). RTX 4060 (driver 610.88), i7-9700, Windows 11; Kokiri Forest with the camera
 turning, the scene at 3414x960 in a 2560x720 window, the render thread on, 30 s a run, the arms interleaved. The card was
 at its temperature limit (88 to 90 °C, 1,930 to 2,200 MHz; the driver counted it 85 to 90 % busy); runs that found it
-cooler (2,470 to 2,640 MHz) ran 59.8 to 61.9 frames a second, the default's and a changed one alike, so only runs at
-the same clock are compared. The run notes do not record the frame cap, the present mode or each run's clock beyond
-these ranges. The change itself (one hook in the frame wait in `vk_replay.cpp`, and a switch) was taken out again and
-is in no tree.
+cooler (2,470 to 2,640 MHz) ran 59.8 to 61.9 frames a second, the default's and a changed one alike, and are left out.
+The runs below are the ones in that throttled band; the run notes give only the band, not each run's clock, so the
+arms were neither at one clock nor matched in clock, and each comparison keeps whatever the clock varied within the
+band. The notes do not record the frame cap or the present mode either. The change itself (one hook in the frame wait
+in `vk_replay.cpp`, and a switch) was taken out again and is in no tree.
 
 On that branch the frame wait's fence was logged as the value just before the present's (fence 14, the last present
 15), not the present's own; this was seen on the old branch and is not checked against `main`. A wait for it was
@@ -190,10 +191,12 @@ gaps, which take in the uploads that ran in them, and the window's copy has no t
 with nothing to do was not split. The driver's 85 to 90 % busy is a separate reading: the gaps alone would put the card
 at about 79 to 83 % busy, so the two are not reconciled here.
 
-Frames a second, where a row had more than one run at the same clock: the frame wait a frame early (4 runs, 50.8 to
-54.3), with `RX_VK_PRESENTS_AHEAD=2` (3 runs, 53.4 to 54.9) and with the two late ranges (2 runs, 53.9 and 54.6)
-showed no clear gain over the default's 53.9 to 55.1 (4 runs). The rows with one run (`RX_VK_READBACK_LATE=newest`,
-answered 1 to 5 submissions early) did not gain in that run, which is all they show. Frame pacing was not measured.
+Frames a second, where a row had more than one run in that band: the frame wait a frame early (4 runs, 50.8 to 54.3),
+with `RX_VK_PRESENTS_AHEAD=2` (3 runs, 53.4 to 54.9) and with the two late ranges (2 runs, 53.9 and 54.6) showed no
+clear gain over the default's 53.9 to 55.1 (4 runs). That holds only as far as the clock's variation within the band
+allows: each run's clock was not recorded, so a difference of the size that variation can make would not show here.
+The rows with one run (`RX_VK_READBACK_LATE=newest`, answered 1 to 5 submissions early) did not gain in that run,
+which is all they show. Frame pacing was not measured.
 The last `RX_VK_READBACK_LATE` row reads the game's GPU results a frame late.
 
 The part size and the parallel replay, the other two ways tried to fill that wait, same PC and scene:
