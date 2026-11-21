@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <utility>
+#include <optional>
 #include <vector>
 using VmaAllocation = void*;
 struct { VkDevice device{}; VkQueue queue{}; std::mutex present_mu; } dev;
@@ -56,9 +57,9 @@ struct { std::vector<VkCommandBufferSubmitInfo> cbs; uint64_t signal = 0, rec = 
 uint64_t reflex_frame() { return 0; }   // (vk_reflex.cpp: no Reflex here)
 const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; }   // (vk_reflex.cpp: no tag without Reflex)
 std::chrono::steady_clock::time_point pend_since;
-int st_flushes = 0, st_reason[2]{};
+int st_flushes = 0, st_reason[3]{};
 int64_t st_batched_cbs = 0;
-enum { FR_OTHER, FR_CAP }; int flush_reason = FR_OTHER;
+enum { FR_OTHER, FR_CAP, FR_REFLEX }; int flush_reason = FR_OTHER;
 bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
@@ -86,6 +87,17 @@ void rec_close() {}   // (RX_VK_READBACK_EARLY: the recording finished, for the 
 bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }   // (vk_memory.cpp: no sparse mirror binds here)
 uint64_t oldest_unfinished() { return oldest; }
 #define PROF(x) ((void)0)
+// (RX_VK_SUBMIT_WORKER, gpu/vk/vk_replay.cpp: no submit thread here, every flush made by its caller: tests/test_submit_worker.py runs it)
+thread_local bool t_submit_worker = false;
+bool submit_worker_on() { return false; }
+bool submit_worker_kick() { return false; }
+bool reflex_split_wanted(uint64_t) { return false; }
+constexpr int PROF_QSUBMIT = 0;
+struct ProfScope { explicit ProfScope(int) {} };
+int64_t prof_now() { return 0; }
+std::atomic<int64_t> sw_submit_ns{0}, sw_submits{0};
+int64_t sw_reason_ns[3];
+[[noreturn]] void replay_fatal(const char*) { need(false, "the renderer stopped"); std::abort(); }
 VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
 struct Queued { std::vector<uintptr_t> uses; uint64_t signal = 0; };
 std::deque<Queued> queued;

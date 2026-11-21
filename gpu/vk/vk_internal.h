@@ -41,6 +41,7 @@ void new_refused();                       // (vk_main.cpp: the renderer's new_ha
 void new_refuse_test(int64_t presents);   // (vk_main.cpp: HOS_TEST_ALLOC_REFUSE's allocation, at the replay's present)
 void queue_flush_locked();   // (vk_replay.cpp, RX_VK_BATCH: held submits out; dev.present_mu held)
 void queue_flush();          // (the same, taking dev.present_mu)
+bool submit_worker_stop();   // (vk_replay.cpp, RX_VK_SUBMIT_WORKER: the close's stop of the submit thread, 2 s at most)
 bool replay_flush_upload(VkCommandBuffer cur);   // (vk_replay.cpp: submits, waits on and re-begins the recording's upload command buffer)
 // (longshot) held submits out, then vkDeviceWaitIdle with the present queue's lock taken too (dev.present_mu held): the device's
 // every queue is synchronized by the host around it

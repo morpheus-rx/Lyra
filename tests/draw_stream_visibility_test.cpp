@@ -98,7 +98,10 @@ uint64_t reflex_frame() { return 0; }   // (vk_reflex.cpp: no Reflex here)
 const void* reflex_submit_id(const void* next, uint64_t = ~0ull) { return next; }   // (vk_reflex.cpp: no tag without Reflex)
 uint64_t batch_next=0;std::chrono::steady_clock::time_point pend_since;
 bool batch=false;bool batch_on() { return batch; }
-int flush_reason=0;constexpr int FR_CAP=1,FR_OTHER=0;bool batch_gpu_idle() { return false; }
+int flush_reason=0;constexpr int FR_CAP=1,FR_OTHER=0,FR_REFLEX=2;bool batch_gpu_idle() { return false; }
+// (RX_VK_SUBMIT_WORKER, gpu/vk/vk_replay.cpp: no submit thread here: tests/test_submit_worker.py runs it)
+bool submit_worker_kick() { return false; }
+bool reflex_split_wanted(uint64_t) { return false; }
 // (RX_VK_SLOT_BY_TIMELINE, gpu/vk/vk_replay.cpp: on, as it ships. A slot is free again by its recording's number where there is a
 // recordings' timeline (none here: by its fence, as before))
 bool slot_by_timeline_on() { return true; }

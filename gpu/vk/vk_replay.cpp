@@ -22,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <optional>
 #include <exception>
 #include <thread>
 #include <string>
@@ -185,7 +186,8 @@ VkSemaphore batch_tl = VK_NULL_HANDLE;
 uint64_t batch_next = 0, batch_flushed = 0;
 struct { std::vector<VkCommandBufferSubmitInfo> cbs; uint64_t signal = 0; bool any_signal = false; uint64_t rec = 0; uint64_t reflex = 0; } pend;   // (rec: the recordings' timeline value the held ones reach; reflex: the game frame of the first, vk_reflex.h)
 int64_t st_flushes, st_batched_cbs;
-enum { FR_OTHER, FR_POLL, FR_WAIT, FR_SLOT, FR_PRESENT, FR_CAP, FR_VALUE, FR_COUNT };
+// (FR_WORKER: the submit worker's, RX_VK_SUBMIT_WORKER; FR_REFLEX: a held batch sent before a submit of the next game frame)
+enum { FR_OTHER, FR_POLL, FR_WAIT, FR_SLOT, FR_PRESENT, FR_CAP, FR_VALUE, FR_WORKER, FR_REFLEX, FR_COUNT };
 int64_t st_reason[FR_COUNT];
 int flush_reason = FR_OTHER;
 std::chrono::steady_clock::time_point pend_since;
@@ -378,6 +380,102 @@ bool batch_gpu_idle() {
     uint64_t done = 0;
     return vkGetSemaphoreCounterValue(dev.device, batch_tl, &done) == VK_SUCCESS && done >= batch_flushed;
 }
+// ---- (longshot, RX_VK_SUBMIT_WORKER) the submit worker: on unless =0; decided once, at the replay's start ----
+// Where submits are neither batched (RX_VK_BATCH) nor the recorder thread's (RX_VK_RECORDER=thread: its own part_submit sends each
+// part, main's form of the same hand-off), a recording's vkQueueSubmit2 is not made by the thread that replays it: the submit is
+// held as a batched one is (batch_on), and a thread of its own, mkw_vk submit, sends what is held at once (submit_worker_main),
+// while the replay goes on with the next part. Sampled on the branch it comes from (i7-9700, Kokiri Forest), submit_recording
+// was 3.1 % of a core on the replaying threads; what moving it saves is not measured in play yet.
+// The order on the queue is the held submits' own: a held submit is appended to `pend` under dev.present_mu; every other
+// submission, sparse bind, present and idle wait of the back end is made under dev.present_mu after queue_flush_locked(), and the
+// worker itself only sends what is held, under that lock. So held submits reach the queue in the order they were held, and before
+// anything a thread puts on it after them. Nothing waits on the worker: every wait for a value, a fence, a recording or a slot
+// sends what is held first (queue_flush_for, pend_held), as with RX_VK_BATCH; the worker only makes that sooner.
+// Started at the replay's start, before anything can be held: a thread that cannot be started leaves every submit to the thread
+// that replays it, with nothing held. Never with RADV (its batching is the device policy's; on GCN direct submits are kept: an
+// RX 580 ran Kokiri Forest at 24 fps direct and 20 batched), RX_VK_BATCH set, the recorder thread, RX_VK_GPU_TIMELINE (its
+// submit time is taken where the replay submits, not where the worker does), RX_VK_BENCH (its vkDeviceWaitIdle is made with no
+// lock), or without the batches' timeline. The close stops it (submit_worker_stop); what is held after that goes as RX_VK_BATCH's
+// does, at the next wait, present or flush (the close's own)
+struct SubmitWorker {
+    std::mutex mu;   // (taken with dev.present_mu held, by the kick; never the other way round)
+    std::condition_variable cv, done_cv;
+    std::thread th;
+    bool stop = false, exited = false;   // (mu)
+};
+// (for the process's lifetime, never destroyed, as the recorder (vk_recorder.h g_rec): Windows ends the thread at ExitProcess,
+// possibly in its wait on mu, before a DLL's global destructors run; no destructor touches its mutex or its thread)
+SubmitWorker& submit_worker = *new SubmitWorker;
+std::atomic<bool> submit_worker_started{false};   // (set once, by submit_worker_start at the replay's start)
+thread_local bool t_submit_worker = false;
+// (its own time in vkQueueSubmit2 and its submits: PROF_QSUBMIT is the replaying thread's phase, a plain counter the stats lines
+// and the menu read with no lock against another thread's writes)
+std::atomic<int64_t> sw_submit_ns{0}, sw_submits{0};
+int64_t sw_reason_ns[FR_COUNT];   // (each flush reason's time from the oldest held submit to its vkQueueSubmit2; dev.present_mu)
+bool submit_worker_on() { return submit_worker_started.load(std::memory_order_acquire); }
+/// RX_VK_SUBMIT_WORKER, read once (submit_worker_start: the replay's start, one thread): on unless set off
+bool submit_worker_switch() {
+    static const bool v = env_on_or("RX_VK_SUBMIT_WORKER", 1);
+    return v;
+}
+void submit_worker_main() {
+    t_submit_worker = true;
+    SetThreadDescription(GetCurrentThread(), L"mkw_vk submit");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);   // (as the recorder thread: the GPU waits for what it sends)
+    SubmitWorker& w = submit_worker;
+    std::unique_lock lk(w.mu);
+    for (;;) {
+        w.cv.wait(lk, [&] { return w.stop || pend_held.load(std::memory_order_acquire); });
+        if (w.stop) break;
+        lk.unlock();
+        {
+            std::lock_guard qk(dev.present_mu);
+            if (!pend.cbs.empty()) flush_reason = FR_WORKER, queue_flush_locked();   // (empty: a wait, a present or the cap sent it)
+        }
+        lk.lock();
+    }
+    w.exited = true;
+    w.done_cv.notify_all();
+}
+/// A submit is held (dev.present_mu held by the caller, pend_held raised): the worker sends it. False: no worker (off, or
+/// stopped), and the caller goes on as RX_VK_BATCH does
+bool submit_worker_kick() {
+    if (!submit_worker_on()) return false;
+    {
+        std::lock_guard lk(submit_worker.mu);   // (the worker asleep, or yet to look at pend_held again: no wake-up lost)
+        if (submit_worker.stop) return false;
+    }
+    submit_worker.cv.notify_one();
+    return true;
+}
+/// (NVIDIA Reflex) A batch is one game frame's: a submit of another frame sends what is held first, so a delayed worker never
+/// tags the next frame's commands with the first one's frame (reflex_submit_id takes the batch's first). dev.present_mu held
+bool reflex_split_wanted(uint64_t frame) { return submit_worker_on() && !pend.cbs.empty() && pend.reflex != frame; }
+/// (replay_start, once, after the batches' timeline is made and before any submit)
+void submit_worker_start() {
+    if (!submit_worker_switch()) return;
+    const char* off = dev.facts.radv()                       ? "RADV"
+                      : dev.policy.set(Sw::batch_submits)    ? "RX_VK_BATCH set"
+                      : dev.policy.batch_submits             ? "batched submits"
+                      : rec::mode() == rec::THREAD           ? "the recorder thread"
+                      : gtl_on()                             ? "RX_VK_GPU_TIMELINE"
+                      : getenv("RX_VK_BENCH")                ? "RX_VK_BENCH"
+                      : batch_tl == VK_NULL_HANDLE           ? "no batches' timeline"
+                                                             : nullptr;
+    if (off) {
+        logf("vk: the submit thread (RX_VK_SUBMIT_WORKER) is off with %s: the thread that replays makes its submits", off);
+        return;
+    }
+    try {
+        submit_worker.th = std::thread(submit_worker_main);
+    } catch (const std::system_error&) {
+        logf("vk: the submit thread (RX_VK_SUBMIT_WORKER) could not be started: the thread that replays makes its submits");
+        return;
+    }
+    submit_worker_started.store(true, std::memory_order_release);
+    logf("vk: a recording's queue submit is made by the submit thread, mkw_vk submit (RX_VK_SUBMIT_WORKER=0: by the thread "
+         "that replays it)");
+}
 bool batch_on() {
     static const bool on = [] {
         // (device_policy.h batch_submits: RADV, and (k10) not on GCN 1-4, where an RX 580 ran Kokiri Forest at 24 fps without
@@ -387,9 +485,26 @@ bool batch_on() {
              !dev.policy.set(Sw::batch_submits) && dev.facts.radv() ? dev.facts.radv_gcn() ? ", off on GCN" : ", on with RADV" : "");
         return v;
     }();
-    return on && batch_tl != VK_NULL_HANDLE;
+    return (on || submit_worker_on()) && batch_tl != VK_NULL_HANDLE;   // (RX_VK_SUBMIT_WORKER: held for the worker)
 }
 } // namespace
+/// (the close, mkwvk_close_asked) The worker told to stop and joined once it has, 2 s at most (it may be in a driver submit: then
+/// left to the process's end). True: stopped
+bool submit_worker_stop() {
+    if (!submit_worker_on()) return true;
+    SubmitWorker& w = submit_worker;
+    std::unique_lock lk(w.mu);
+    if (!w.th.joinable()) return true;
+    w.stop = true;
+    w.cv.notify_one();
+    if (!w.done_cv.wait_for(lk, std::chrono::seconds(2), [&] { return w.exited; })) {
+        logf("vk: the submit thread did not stop within 2 s: it is left to the process's end");
+        return false;
+    }
+    lk.unlock();
+    w.th.join();
+    return true;
+}
 void queue_flush_locked() {   // (dev.present_mu held)
     if (pend.cbs.empty()) return;
     VkSemaphoreSubmitInfo sig[3]{{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO},
@@ -410,14 +525,30 @@ void queue_flush_locked() {   // (dev.present_mu held)
     si.pCommandBufferInfos = pend.cbs.data();
     si.signalSemaphoreInfoCount = n;
     si.pSignalSemaphoreInfos = sig;
-    PROF(PROF_QSUBMIT);
+    // (RX_VK_SUBMIT_WORKER: the worker's submit timed apart, sw_submit_ns, not as PROF_QSUBMIT: above)
+    const bool on_worker = t_submit_worker;
+    std::optional<ProfScope> prof;
+    if (!on_worker) prof.emplace(PROF_QSUBMIT);
+    const int64_t w0 = on_worker ? prof_now() : 0;
     si.pNext = reflex_submit_id(nullptr, pend.reflex);   // (NVIDIA Reflex: the game frame of the batch's first command buffer)
     VkSemaphoreSubmitInfo sparse_wait;   // (longshot: after the sparse mirrors' binds, RX_VK_MIRROR_SPARSE)
     if (memory_sparse_wait(&sparse_wait)) si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &sparse_wait;
+    if (submit_worker_on())   // (RX_VK_SUBMIT_WORKER: how long the oldest held submit waited for its vkQueueSubmit2, by reason)
+        sw_reason_ns[flush_reason] += (int64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - pend_since).count();
     const VkResult res = vkQueueSubmit2(dev.queue, 1, &si, VK_NULL_HANDLE);
+    if (on_worker) sw_submit_ns.fetch_add(prof_now() - w0, std::memory_order_relaxed), sw_submits.fetch_add(1, std::memory_order_relaxed);
     static int failures;
     if (res != VK_SUCCESS && failures++ < 8) logf("vk: batched submit %llu failed (%d)", (unsigned long long)batch_next, (int)res);
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
+    if (res != VK_SUCCESS && submit_worker_on()) {
+        // (RX_VK_SUBMIT_WORKER: nothing of the batch was sent, none of its signals will come, and a slot, a readback or a fence
+        // waiting for them would wait for good: the renderer stops instead. RX_VK_BATCH's own batches go on as before)
+        char why[200];
+        std::snprintf(why, sizeof why, "the held submits of batch %llu could not be sent (%d): what waits for them would wait for good",
+                      (unsigned long long)batch_next, (int)res);
+        replay_fatal(why);
+    }
     if (res == VK_SUCCESS && pend.any_signal) note_timeline_sent(pend.signal);
     batch_flushed = batch_next;
     st_flushes++, st_batched_cbs += (int64_t)pend.cbs.size();
@@ -452,13 +583,17 @@ uint64_t queue_flush_for(int why, uint64_t settle_ns = UINT64_MAX) {
                                                           std::chrono::steady_clock::now() - t0).count();
     if (!pend_held.load(std::memory_order_acquire)) return spent;   // (nothing held: nothing to send, the mutex not taken)
     rec::Settled settled;   // (the parts waited for above: the lock waits for none)
+    // (RX_VK_SUBMIT_WORKER: a wait with a finite budget, a poll's 0 included, never waits for the queue's lock: a busy queue is
+    // left to the worker, which sends what is held; a flush made here is taken from the budget with the parts' wait)
+    const bool budget = settle_ns != UINT64_MAX && submit_worker_on();
     std::unique_lock lk(dev.present_mu, std::defer_lock);
-    if (met) lk.lock();
+    if (met && !budget) lk.lock();
     else if (!lk.try_lock()) return spent;
     if (pend.cbs.empty()) return spent;
     flush_reason = why;
     queue_flush_locked();
-    return spent;
+    return budget ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()
+                  : spent;
 }
 /// (what is left of a wait's time once spent of it is gone)
 uint64_t time_left(uint64_t timeout_ns, uint64_t spent) { return timeout_ns == UINT64_MAX ? timeout_ns : spent < timeout_ns ? timeout_ns - spent : 0; }
@@ -470,6 +605,14 @@ void queue_flush_poll() {
     static const int64_t us = getenv("RX_VK_BATCH_POLL_US") ? atoll(getenv("RX_VK_BATCH_POLL_US")) : 2000;
     if (!pend_held.load(std::memory_order_acquire)) return;   // (nothing held: nothing to send, the mutex not taken)
     rec::Settled settled;   // (RX_VK_RECORDER_PARTS: a poll sends what is held, and waits for no part the recorder has yet to hold)
+    if (submit_worker_on()) {   // (RX_VK_SUBMIT_WORKER: never waits for the queue's lock; a busy queue is left to the worker)
+        std::unique_lock lk(dev.present_mu, std::try_to_lock);
+        if (!lk.owns_lock() || pend.cbs.empty()) return;
+        if (us > 0 && std::chrono::steady_clock::now() - pend_since < std::chrono::microseconds(us)) return;
+        flush_reason = FR_POLL;
+        queue_flush_locked();
+        return;
+    }
     std::lock_guard lk(dev.present_mu);
     if (pend.cbs.empty()) return;
     if (us > 0 && std::chrono::steady_clock::now() - pend_since < std::chrono::microseconds(us)) return;
@@ -1178,8 +1321,11 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
     if (batch_on()) {
         // (NVIDIA Reflex: the batch is tagged with the game frame its first command buffer belongs to, read here. A batch that
         // spans two game frames counts as the first's; one begun before the frame's sleep returned (reflex_frame() 0) goes
-        // untagged. Batching is on by default only with RADV, so on NVIDIA this matters only with RX_VK_BATCH=1)
-        if (pend.cbs.empty()) batch_next++, pend_since = std::chrono::steady_clock::now(), pend.reflex = reflex_frame();
+        // untagged. Batching is on by default only with RADV, so on NVIDIA this matters only with RX_VK_BATCH=1; with the submit
+        // worker (RX_VK_SUBMIT_WORKER) a batch held for another frame goes first: reflex_split_wanted)
+        const uint64_t frame = reflex_frame();
+        if (reflex_split_wanted(frame)) flush_reason = FR_REFLEX, queue_flush_locked();
+        if (pend.cbs.empty()) batch_next++, pend_since = std::chrono::steady_clock::now(), pend.reflex = frame;
         for (uint32_t i = 0; i < n; i++) pend.cbs.push_back(cb[i]);
         pend_held.store(true, std::memory_order_release);
         if (seq) map_recording();   // (held, and said so: now it may be found and waited for)
@@ -1191,6 +1337,7 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
         // (RX_VK_BATCH_MAX=<command buffers>: held at most this many, default 32)
         static const size_t cap = getenv("RX_VK_BATCH_MAX") ? (size_t)std::max(1, atoi(getenv("RX_VK_BATCH_MAX"))) : 32;
         if (pend.cbs.size() >= cap) flush_reason = FR_CAP, queue_flush_locked();
+        if (!pend.cbs.empty() && submit_worker_kick()) return;   // (RX_VK_SUBMIT_WORKER: sent by the worker, now)
         if (!pend.cbs.empty() && batch_gpu_idle()) flush_reason = FR_OTHER, queue_flush_locked();   // (the GPU idle: batch_gpu_idle)
         return;
     }
@@ -6666,6 +6813,23 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
              (long long)(st_reason[FR_SLOT] - r0[FR_SLOT]), (long long)(st_reason[FR_PRESENT] - r0[FR_PRESENT]),
              (long long)(st_reason[FR_CAP] - r0[FR_CAP]), (long long)(st_reason[FR_VALUE] - r0[FR_VALUE]),
              (long long)(st_reason[FR_OTHER] - r0[FR_OTHER]));
+        if (submit_worker_on()) {   // (RX_VK_SUBMIT_WORKER: its own submits, and each reason's flushes with how long the oldest
+                                    // held submit waited for its vkQueueSubmit2: the driver time moved against the delay added)
+            static int64_t sw_ns0, sw_n0, rn0[FR_COUNT];
+            static const char* const names[] = {"other", "poll", "wait", "slot", "present", "cap", "value", "worker", "reflex"};
+            static_assert(sizeof names / sizeof names[0] == (size_t)FR_COUNT, "a name for each flush reason");
+            char line[512];
+            int k = 0;
+            for (int i = 0; i < FR_COUNT && k < 440; i++)
+                if (const int64_t c = st_reason[i] - r0[i])
+                    k += std::snprintf(line + k, sizeof line - k, " %s %lld (%.0f us)", names[i], (long long)c,
+                                       (double)(sw_reason_ns[i] - rn0[i]) / 1e3 / (double)c);
+            const int64_t ns = sw_submit_ns.load(std::memory_order_relaxed), sn = sw_submits.load(std::memory_order_relaxed);
+            logf("vk: submit thread: %lld submits, %.2f ms in vkQueueSubmit2, over 120 presents; flushes by reason, with the mean "
+                 "time from held to submitted:%s", (long long)(sn - sw_n0), (double)(ns - sw_ns0) / 1e6, k ? line : " none");
+            sw_ns0 = ns, sw_n0 = sn;
+            std::memcpy(rn0, sw_reason_ns, sizeof rn0);
+        }
         st_flushes0 = st_flushes, st_cbs0 = st_batched_cbs;
         std::memcpy(r0, st_reason, sizeof r0);
     }
@@ -8193,6 +8357,7 @@ bool replay_start() {
     tsi.pNext = &ti;
     if (vkCreateSemaphore(dev.device, &tsi, nullptr, &timeline) != VK_SUCCESS) return false;
     if (vkCreateSemaphore(dev.device, &tsi, nullptr, &batch_tl) != VK_SUCCESS) batch_tl = VK_NULL_HANDLE;
+    submit_worker_start();   // (RX_VK_SUBMIT_WORKER: its thread before anything can be held)
     if (vkCreateSemaphore(dev.device, &tsi, nullptr, &rec_timeline) != VK_SUCCESS) rec_timeline = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pi.queueFamilyIndex = dev.queue_family;
