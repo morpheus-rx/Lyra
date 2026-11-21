@@ -355,6 +355,9 @@ WIRED = {
     # (read at each stop of a queue at a wait (send_at_stop): whether the open list goes to the GPU then or later, nothing kept
     # between two stops; either way the queue's work goes in order: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_NO_SEND_AT_STOP": "gpu/d3d12/d3d_replay.cpp",
+    # (read at each outermost ReplayPin (pin_on): the processors the replaying thread runs on while it replays, its own put
+    # back at its end either way; nothing else is kept: tests/test_d3d12_replay_pin.py flips it between pins)
+    "RX_D3D12_REPLAY_PIN": "gpu/d3d12/d3d_replay.cpp",
     "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
     # (read at each CPU signal that lets a stopped queue go on (signal_thread): whether its thread or the watcher replays it;
     # one left to the watcher is replayed before anything else the replay does, whatever the switch says by then, and the

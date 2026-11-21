@@ -88,8 +88,11 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([profiling.md](dev/reference/profiling.md#switches)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's
-  submitting threads (the game's main thread at the save). A locked instruction draws more samples than its time: the lock
-  `ub_read` took had a tenth of the replay thread's samples, and taking it out saved 3 % of its time.
+  submitting threads and on the back end's watcher (the work a CPU signal lets go on: a frame's main pass at the save);
+  the back end's threads are named `mkw_vk d3d12 <what>` (the watcher, retire, worker, prepare), so the sampler takes
+  them as it takes the Vulkan back end's, and `perf.py renderer` reads them. A locked instruction draws more samples
+  than its time: the lock `ub_read` took had a tenth of the replay thread's samples, and taking it out saved 3 % of its
+  time.
 
 ### 2.2 What a frame draws
 

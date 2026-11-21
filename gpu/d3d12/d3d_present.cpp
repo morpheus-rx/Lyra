@@ -398,6 +398,7 @@ void present(const nvn_tex* t, const int crop[4]) {
     if (waitable && !xell_paces()) WaitForSingleObjectEx(waitable, 1000, TRUE);
     {
         std::unique_lock<std::mutex> lk(replay_mu);
+        ReplayPin pin;      // (the frame's last replays and the present on the replay's core, as the Vulkan back end's)
         present_hold(lk);   // (as the Vulkan back end: a queue stopped at a wait is waited for, then goes on at a present)
         const uint64_t value = push_value();
         present_anchor();

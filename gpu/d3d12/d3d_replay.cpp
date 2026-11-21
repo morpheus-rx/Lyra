@@ -26,6 +26,39 @@ namespace d3d {
 
 std::mutex replay_mu;
 
+// doc: docs/d3d12.md#6-sync
+// The replay on the core the host keeps from the game's threads (MkwVkHost.reserved_cpus, host/hos_thread.c: the last core of
+// the fastest kind; none with HOS_RESERVE_CORE=0 or under 8 logical processors), whichever thread replays (a submitting
+// thread of the game's, the watcher, the presenting thread, a fence wait's drain), and back to that thread's own processors
+// after: the Vulkan back end's ReplayPin (vk_replay.cpp). Unpinned, the replay ran where the system found room, beside the
+// game's threads and on a hybrid CPU's efficiency cores. RX_D3D12_REPLAY_PIN=0: unpinned (HOS_AB at each outermost pin)
+namespace {
+thread_local int pin_depth = 0;
+thread_local DWORD_PTR pin_prev = 0;   // (the thread's processors before the pin: 0 when it was not pinned)
+uint64_t pin_mask() {
+    static const uint64_t m = [] {
+        const uint64_t r = host->reserved_cpus ? host->reserved_cpus() : 0;
+        if (r) logf("d3d12: the replay runs on logical processors %#llx while it replays (RX_D3D12_REPLAY_PIN)", (unsigned long long)r);
+        return r;
+    }();
+    return m;
+}
+bool pin_on() {
+    static const bool on = env_int("RX_D3D12_REPLAY_PIN", 1) != 0;
+    const bool ab = host->version >= 36 && host->ab_value;
+    return ab ? host->ab_value("RX_D3D12_REPLAY_PIN", on) != 0 : on;
+}
+}  // namespace
+ReplayPin::ReplayPin() {
+    if (pin_depth++) return;   // (the outermost one: a present's drain of a stopped queue inside its own)
+    const uint64_t m = pin_mask();
+    if (m && pin_on()) pin_prev = SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)m);
+}
+ReplayPin::~ReplayPin() {
+    if (--pin_depth) return;
+    if (pin_prev) SetThreadAffinityMask(GetCurrentThread(), pin_prev), pin_prev = 0;
+}
+
 namespace {
 
 // A memory operation of the GPU's timeline, done on the CPU once the GPU passed the work before it
@@ -718,6 +751,7 @@ void send_at_stop() {
 }
 
 bool run(Queue& q, bool force) {
+    ReplayPin pin;
     struct Timed {
         int64_t t0 = work_clock(), c0 = diag_clock();
         ~Timed() {
@@ -880,6 +914,7 @@ void apply(const Retire& r) {
 }
 
 void retirer() {
+    thread_named(L"retire");
     for (;;) {
         std::unique_ptr<Retire> r;
         {
@@ -902,6 +937,7 @@ void retirer() {
 // The watcher: the replay a CPU signal left here (RX_D3D12_SIGNAL_THREAD) as soon as it is left, and every millisecond while a
 // queue is parked, the queues stopped too long (settle, overdue)
 void watcher() {
+    thread_named(L"watcher");
     std::unique_lock<std::mutex> lk(replay_mu);
     for (;;) {
         catch_up(true);

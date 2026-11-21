@@ -108,6 +108,10 @@ struct Host {
 struct State {};
 struct Attachment {};
 std::mutex replay_mu;
+struct ReplayPin {   // (the replay's core: tests/test_d3d12_replay_pin.py)
+    ReplayPin() {}
+    ~ReplayPin() {}
+};
 int64_t work_clock() { return 0; }
 void work_ran(int64_t) {}
 void work_report() {}

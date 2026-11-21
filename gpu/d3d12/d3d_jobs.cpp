@@ -48,6 +48,7 @@ void run_here(Job& j) {
 }
 
 void worker() {
+    thread_named(L"worker");
     // (below the game's threads: a wait for a job a worker runs is the rare case, the game's frames are not)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {

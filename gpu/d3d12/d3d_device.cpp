@@ -46,6 +46,9 @@ int env_int(const char* name, int otherwise) {
     const char* e = getenv(name);
     return e && *e ? atoi(e) : otherwise;
 }
+void thread_named(const wchar_t* what) {
+    SetThreadDescription(GetCurrentThread(), (std::wstring(L"mkw_vk d3d12 ") + what).c_str());
+}
 std::string narrow(const wchar_t* text) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, text, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 1) return {};

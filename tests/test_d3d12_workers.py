@@ -72,6 +72,7 @@ inline int env_int(const char* name, int otherwise) {
     const char* v = getenv(name);
     return v && *v ? atoi(v) : otherwise;
 }
+inline void thread_named(const wchar_t*) {}   // (the worker's name for the host's sampler: d3d_device.cpp)
 enum Work { kWorkWaitPipeline };
 inline void work_add(Work, int64_t, int64_t = 0) {}
 inline int64_t work_clock() {
