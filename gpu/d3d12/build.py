@@ -42,6 +42,18 @@ DXC_HEADERS = os.path.join(ROOT, "third_party", "dxc-api", "inc")
 # (Intel's MIT XeSS headers, for their types: d3d_xess.cpp loads the player's libxess.dll at run time, nothing of Intel's is
 # linked)
 XESS_HEADERS = os.path.join(ROOT, "third_party", "xess", "inc")
+# (Intel's XeSS Frame Generation headers, which carry Intel's proprietary notice and are never in the repository: in the folder
+# scripts/fetch.py xefg fetches them into, LONGSHOT_XEFG_SDK (dev.py's builds set it when the development folder's sdk/xefg
+# has them). With them on the include path d3d_xefg.cpp is the frame generation (__has_include), without them it says there
+# is none. Its libraries are loaded at run time, as XeSS's)
+XEFG_HEADER = os.path.join("inc", "xess_fg", "xefg_swapchain_d3d12.h")
+
+
+def xefg_headers():
+    """The XeSS-FG headers' include folder (LONGSHOT_XEFG_SDK's inc/), or None when they are not there"""
+    sdk = os.environ.get("LONGSHOT_XEFG_SDK", "")
+    return os.path.join(sdk, "inc") if sdk and os.path.isfile(os.path.join(sdk, XEFG_HEADER)) else None
+
 # (what Eden's code takes for granted, which newer C++ libraries bring in by themselves: nx2/build.py's vflags, issue 48)
 FORCED = ["-include", "algorithm", "-include", "cstdio", "-include", "cstdlib", "-include", "cstring", "-include", "functional",
           "-include", "string", "-include", "vector"]
@@ -73,6 +85,7 @@ def own_flags(spirv_headers):
     the translator's stamp"""
     return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS,
                      "-isystem", SPIRV_CROSS, "-isystem", DXC_HEADERS, "-isystem", XESS_HEADERS] + \
+        (["-isystem", xefg_headers()] if xefg_headers() else []) + \
         [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
         "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
         "-DLONGSHOT_D3D12_SHADER_STAMP=0x%sull" % shader_stamp(),
@@ -173,7 +186,8 @@ def own_headers(spirv_headers):
     out.append(os.path.join(VK, "shaders", "movie_upscale_comp_spv.h"))   # (d3d_draw.cpp's upscale stand-in)
     out += [os.path.join(VK, "shaders", f) for f in ("dlss_prep_comp_spv.h", "dlss_out_comp_spv.h")]   # (d3d_temporal.cpp's)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
-    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS, XESS_HEADERS) + translator_headers(spirv_headers)
+    xefg = [d for d in [xefg_headers()] if d]
+    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS, XESS_HEADERS, *xefg) + translator_headers(spirv_headers)
 
 
 def flags_stamp(path, flags):

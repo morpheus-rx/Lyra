@@ -31,6 +31,8 @@ The environment:
     tools.rs). A variable you set yourself wins (RX_CPM=<a CPM cache> ...)
   - DLSS: when LONGSHOT_NGX_SDK is unset, the development folder's sdk/ngx-<linux|windows> (scripts/fetch.py dlss); with
     an SDK, the builds have DLSS (--upscaler dlss)
+  - XeSS Frame Generation (Windows, the Direct3D 12 back end): when LONGSHOT_XEFG_SDK is unset, the development folder's
+    sdk/xefg when it has the headers (scripts/fetch.py xefg)
   - the development folder's config/dev_build.json: "env" (variables for every build), "game", "fsr" (always FSR 4). The
     game: LONGSHOT_DEV_GAME, else "game", else the newest .nup in ~/Games (Windows also ~/Games/Longshot), a folder or
     two down; a .nup or a dump folder with romfs/ and exefs/
@@ -227,6 +229,10 @@ def environment(quiet=False, tree=ROOT):
         env["LONGSHOT_NGX_SDK"] = ngx
     elif "LONGSHOT_NGX_SDK" not in env and not quiet:
         common.say(WHO, "no NVIDIA DLSS in this build: python -I scripts/fetch.py dlss puts its SDK in %s" % ngx, err=True)
+    xefg = common.dev_path("sdk/xefg")
+    if common.WINDOWS and "LONGSHOT_XEFG_SDK" not in env and \
+            os.path.isfile(os.path.join(xefg, "inc", "xess_fg", "xefg_swapchain_d3d12.h")):
+        env["LONGSHOT_XEFG_SDK"] = xefg   # (gpu/d3d12/build.py: the frame generation built with Intel's headers)
     for k, v in (c.get("env") or {}).items():
         if k not in os.environ:
             env[k] = str(v)

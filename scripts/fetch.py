@@ -27,15 +27,24 @@ is accepted (its flag, or a typed yes when asked; nothing is downloaded without 
         (default sdk/xess in the development folder), from the commit third_party/xess's headers come from
         (third_party/xess/PROVENANCE.md), with LICENSE-INTEL-XESS-SDK.txt and THIRD-PARTY-INTEL-XESS-SDK.txt. Windows only:
         Intel publishes no XeSS library for Linux
-    fsr and xess --game: the files copied into <game folder> too, where the game looks after RX_VK_FSR_DIR / RX_VK_XESS_DIR
-        and beside the executable (longshot-builder's --upscaler fsr4 / xess do the same for the folder they build). A
-        player's own DLL there that is not the pinned one is left alone.
+    python -I scripts/fetch.py xefg [--accept-intel-license] [--game <game folder>] [<folder>]
+        Intel's XeSS Frame Generation and Xe Low Latency libraries (libxess_fg.dll 1.3.1.78, libxell.dll 1.3.2.10), for the
+        Direct3D 12 back end's frame generation and latency reduction (gpu/d3d12/d3d_xefg.cpp, d3d_xell.cpp), into <folder>
+        (default sdk/xefg in the development folder), from the same commit as xess, with Intel's license files; and XeSS
+        Frame Generation's API headers (inc/xess_fg/), which carry Intel's proprietary notice: a build reads them there
+        (LONGSHOT_XEFG_SDK, which dev.py's builds set to that folder when the headers are in it) and builds the frame
+        generation only with them. They never go into the repository, nor --game's folder. XeLL's own headers are MIT and in
+        third_party/xess. Windows only
+    fsr, xess and xefg --game: the libraries copied into <game folder> too, where the game looks after RX_VK_FSR_DIR /
+        RX_VK_XESS_DIR and beside the executable (longshot-builder's --upscaler fsr4 / xess do the same for the folder they
+        build; xefg's libraries it does not fetch). A player's own DLL there that is not the pinned one is left alone.
 
 The vendors' files are theirs, under their own licenses, fetched beside them. AMD's and Intel's ask for no acceptance step;
-one is asked all the same, as for NVIDIA's: one rule for all three, and nobody gets the files without having seen the terms.
-Players' builds fetch the same files themselves: longshot-builder (builder/crates/build-driver/src/runtimes.rs, --upscaler and
---accept-licenses), with the same pins, which tests/test_ngx_sdk.py keeps the same as these. This is the developers' and
-CI's way to the files (an SDK folder for LONGSHOT_NGX_SDK, CI's DLSS link check). The tests load it as a module.
+one is asked all the same, as for NVIDIA's: one rule for all of them, and nobody gets the files without having seen the
+terms. Players' builds fetch the same files themselves: longshot-builder (builder/crates/build-driver/src/runtimes.rs,
+--upscaler and --accept-licenses), with the same pins, which tests/test_ngx_sdk.py keeps the same as these. This is the
+developers' and CI's way to the files (an SDK folder for LONGSHOT_NGX_SDK, CI's DLSS link check). The tests load it as a
+module.
 """
 import argparse
 import importlib.util
@@ -315,9 +324,55 @@ License (saved as LICENSE-INTEL-XESS-SDK.txt beside them):
          "THIRD-PARTY-INTEL-XESS-SDK.txt"),
     ])
 
-SDKS = {"dlss": DLSS, "fsr": FSR, "xess": XESS}
+
+
+class BuildRuntime(Runtime):
+    """A runtime (files: copied into a game folder by --game) and the headers a build reads (headers: fetched into the folder
+    beside the runtime's files, never copied into a game folder)"""
+
+    def __init__(self, headers, **kw):
+        Runtime.__init__(self, **kw)
+        self.headers = headers    # [(path in the vendor's repository, its SHA-256, its path here)]
+
+    def fetch(self, folder, opener=None, say=print):
+        self.download(self.files + self.headers, folder, opener, say)
+
+    def complete(self, folder):
+        return all(os.path.isfile(os.path.join(folder, *n.split("/"))) and sha256(os.path.join(folder, *n.split("/"))) == d
+                   for _, d, n in self.files + self.headers)
+
+
+XEFG = BuildRuntime(
+    tag="xefg-sdk", vendor="Intel", flag="--accept-intel-license", repo="intel/xess", commit=XESS_COMMIT,
+    license_path="LICENSE.txt", default="xefg", release="XeSS-FG 1.3.1.78 and XeLL 1.3.2.10",
+    # (Intel's license grants using and redistributing the libraries unmodified, in binary form, with its notice kept and no
+    # reverse engineering. The XeSS-FG headers carry Intel's proprietary notice: used here to build, never redistributed)
+    notice="""Intel XeSS Frame Generation and Xe Low Latency: this downloads Intel's XeSS-FG and XeLL libraries for Windows
+(libxess_fg.dll 1.3.1.78, 22 MB; libxell.dll 1.3.2.10) and XeSS-FG's API headers from github.com/intel/xess. Intel's
+files are Intel's, not Longshot's: the libraries signed by Intel and under the Intel Simplified Software License (saved as
+LICENSE-INTEL-XESS-SDK.txt beside them), the headers under the notice at their head. A build reads the headers where they
+are; they never go into the repository or a game folder:
+  %s""",
+    files=[
+        ("bin/libxess_fg.dll", "ec5e0c65e075570c6ede72618bb666d0be0c2e10b2ea9762c0fe8cb8e375ab27", "libxess_fg.dll"),
+        ("bin/libxell.dll", "d2030dcd694fda8f2ec7e044b13e6db8f0b56d4ba9113a5efad334e3f3ded8c7", "libxell.dll"),
+        ("LICENSE.txt", "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df", "LICENSE-INTEL-XESS-SDK.txt"),
+        ("third-party-programs.txt", "e8d8899dbfc4de0e8ca25560be9358e03c1405d7c956d20a1838c3c709b9b51c",
+         "THIRD-PARTY-INTEL-XESS-SDK.txt"),
+    ],
+    headers=[
+        ("inc/xess_fg/xefg_swapchain.h", "39f20fc1eef0b5d3fd41e25a2c5c04734d1a2cbdcf3f3da1c86cefef181ce976",
+         "inc/xess_fg/xefg_swapchain.h"),
+        ("inc/xess_fg/xefg_swapchain_d3d12.h", "1aa9a1c31214aaefb2c4ca4fd3bce29a166c8384148466d69f679ea554cf2dbc",
+         "inc/xess_fg/xefg_swapchain_d3d12.h"),
+        ("inc/xess_fg/xefg_swapchain_debug.h", "3600f2698fc747810948deb6fe568f105a8f40c003c73b6940262ae311f33aeb",
+         "inc/xess_fg/xefg_swapchain_debug.h"),
+    ])
+
+SDKS = {"dlss": DLSS, "fsr": FSR, "xess": XESS, "xefg": XEFG}
 ABOUT = {"dlss": "NVIDIA's DLSS SDK, for a build with NVIDIA DLSS (LONGSHOT_NGX_SDK)",
-         "fsr": "AMD's FSR 4 runtime for Vulkan (Windows)", "xess": "Intel's XeSS library (Windows)"}
+         "fsr": "AMD's FSR 4 runtime for Vulkan (Windows)", "xess": "Intel's XeSS library (Windows)",
+         "xefg": "Intel's XeSS Frame Generation and XeLL libraries, and XeSS-FG's headers (Windows, Direct3D 12)"}
 
 
 def say(line, err=False):
@@ -365,7 +420,10 @@ def main(argv=None):
             say("ngx-sdk: DLSS Frame Generation's in %s" % os.path.join(target, sdk.runtime_name(a.platform, "framegen")))
         say("ngx-sdk: build with --ngx-sdk %s (dev.py: LONGSHOT_NGX_SDK)" % folder)
     else:
-        say("%s: %s's %s in %s" % (sdk.tag, sdk.vendor, "FSR runtime" if sdk is FSR else "XeSS library", folder))
+        say("%s: %s's %s in %s" % (sdk.tag, sdk.vendor, {FSR: "FSR runtime", XESS: "XeSS library"}.get(
+            sdk, "XeSS Frame Generation and XeLL libraries and XeSS-FG's headers"), folder))
+        if sdk is XEFG:
+            say("xefg-sdk: dev.py's builds find the headers there (else build with LONGSHOT_XEFG_SDK=%s)" % folder)
         if a.game:
             say("%s: copied into %s" % (sdk.tag, sdk.install(folder, a.game, say=say)))
     return 0

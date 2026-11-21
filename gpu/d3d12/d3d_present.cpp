@@ -3,6 +3,8 @@
 // picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
 // with the first shaders (M2).
 #include "d3d_draw.h"
+#include "d3d_xefg.h"
+#include "d3d_xell.h"
 
 #include "../vk/vk_paths.h"   // (log_path: the game folder's logs/)
 #include "../vk/vk_present_rect.h"
@@ -91,8 +93,10 @@ FrameTrace frame_trace_open() {
     return t;
 }
 
-UINT swap_flags() {
-    return DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (dev.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+// (XeSS Frame Generation's proxy swapchain without the frame latency waitable object: it paces the frames itself, through XeLL)
+UINT swap_flags(bool proxy) {
+    return (proxy ? 0 : DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) |
+           (dev.tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
 }
 
 bool buffers_get() {
@@ -115,7 +119,14 @@ bool swap_make(UINT w, UINT h) {
     d.Scaling = DXGI_SCALING_STRETCH;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    d.Flags = swap_flags();
+    d.Flags = swap_flags(true);
+    if (xefg_swap_make(window, d, swap.put())) {   // (RX_D3D12_XEFG: XeSS-FG's swapchain in its place, d3d_xefg.cpp)
+        dev.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+        waitable = nullptr;
+        sw_w = w, sw_h = h;
+        return buffers_get();
+    }
+    d.Flags = swap_flags(false);
     Ref<IDXGISwapChain1> s1;
     if (!device_ok(dev.factory->CreateSwapChainForHwnd(dev.queue.get(), window, &d, nullptr, nullptr, s1.put()),
                    "CreateSwapChainForHwnd") ||
@@ -132,7 +143,8 @@ bool swap_make(UINT w, UINT h) {
 bool swap_resize(UINT w, UINT h, DXGI_FORMAT f) {
     gpu_wait(cmd_flush());
     for (auto& b : buffers) b.reset();
-    if (!device_ok(swap->ResizeBuffers(kBuffers, w, h, f, swap_flags()), "IDXGISwapChain::ResizeBuffers")) return false;
+    if (!device_ok(swap->ResizeBuffers(kBuffers, w, h, f, swap_flags(xefg_proxy())), "IDXGISwapChain::ResizeBuffers"))
+        return false;
     sw_w = w, sw_h = h, sw_format = f;
     logf("d3d12: the swapchain's buffers are %ux%u now (DXGI format %d)", w, h, (int)f);
     return buffers_get();
@@ -365,6 +377,11 @@ bool present_start(void* hwnd) {
         logf("d3d12: no window: the presents are made, and only shots show them");
         return true;
     }
+    // (XeSS Frame Generation, which starts XeLL for itself, then XeLL as RX_D3D12_XELL asks: before the swapchain, which
+    // XeSS-FG makes)
+    xefg_start();
+    const int xell = env_int("RX_D3D12_XELL", 0);
+    xell_start(xell == 1 ? XellMode::kReduce : xell == 2 ? XellMode::kMarkers : XellMode::kOff);
     RECT rc{};
     GetClientRect(window, &rc);
     std::lock_guard<std::mutex> lk(replay_mu);
@@ -375,7 +392,10 @@ void present_resize(int, int) {}   // (DXGI stretches the buffers to the window:
 
 void present(const nvn_tex* t, const int crop[4]) {
     static FrameTrace trace = frame_trace_open();   // (RX_VK_FRAME_TRACE: replay_mu)
-    if (waitable) WaitForSingleObjectEx(waitable, 1000, TRUE);   // (at most two frames queued: the swapchain's latency)
+    xell_present_begins();   // (XeLL: the frame's simulation ends, its submission starts)
+    // (at most two frames queued: the swapchain's latency. Not with XeLL's latency reduction on, which paces the frames: Intel
+    // asks for no other pacing beside it)
+    if (waitable && !xell_paces()) WaitForSingleObjectEx(waitable, 1000, TRUE);
     {
         std::unique_lock<std::mutex> lk(replay_mu);
         present_hold(lk);   // (as the Vulkan back end: a queue stopped at a wait is waited for, then goes on at a present)
@@ -432,8 +452,15 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         const uint64_t gpu = cmd_flush();
         pipes_remade(number);   // (here, with no list open: what drew with the pipelines put out of use ends at or before gpu)
+        xell_submitted();   // (XeLL: the frame's last list sent)
         if (swap && !dev.lost) {
+            // (XeSS-FG: on for a frame whose gameplay upscale gave its depth and motion, its present id XeLL's frame. It
+            // takes no half-float picture)
+            xefg_present(xell_frame(), picture && sw_format != DXGI_FORMAT_R16G16B16A16_FLOAT);
+            xell_present_starts();
             const HRESULT hr = swap->Present(0, 0);
+            xell_present_ends();
+            xefg_presented();
             if (hr != DXGI_STATUS_OCCLUDED) device_ok(hr, "IDXGISwapChain::Present");
         }
         debug_messages();
@@ -476,6 +503,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             logf("d3d12: the first picture: %ux%u, DXGI format %d", r.w, r.h, (int)src->format);
         }
     }
+    xell_sleep();   // (XeLL: until it wants the next frame begun; then that frame's simulation starts)
     if (host->wide_menus) host->wide_menus(0xF);   // (the HUD's layout for the picture's shape: the host's default mask)
 }
 

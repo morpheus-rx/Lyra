@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "d3d_options.h"
+#include "d3d_xefg.h"
 #include "d3d_xess.h"
 #include "../vk/dlss_checks.h"
 #include "../vk/dlss_math.h"
@@ -362,6 +363,17 @@ bool temporal_upscale(uint64_t program, const nvn_tex& in, const nvn_view* in_vi
     }
     to(s.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, b);
     flush_barriers(l, b);
+    if (xefg_proxy()) {   // (XeSS Frame Generation: the frame's depth and motion, as they are until the present: d3d_xefg.cpp)
+        XefgFrame g;
+        g.depth = s.depth.res.get(), g.motion = s.motion.res.get(), g.state = s.depth.state;
+        g.render_w = rw, g.render_h = rh;
+        std::memcpy(g.projection, k.cam.projection, sizeof g.projection);
+        std::memcpy(g.view_projection, k.cam.current, sizeof g.view_projection);
+        g.clip_jitter[0] = k.cam.jitter[0], g.clip_jitter[1] = k.cam.jitter[1];
+        g.jitter[0] = jitter[0], g.jitter[1] = jitter[1];
+        g.reset = reset;
+        if (s.motion.state == g.state) xefg_tag(g);
+    }
     if (!s.told_camera && k.cam.near_z > 0.0f) {
         s.told_camera = true;
         logf("d3d12: Intel XeSS: the scene's camera: near %.3f, far %.1f, vertical field of view %.1f degrees", k.cam.near_z,
