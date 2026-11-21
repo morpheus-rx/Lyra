@@ -534,10 +534,24 @@ int main() {
     reset(); auto failed_capture = pending(); emit(); submit(); available = false; mem_completed = 30;
     reap();
     CHECK(word(failed_capture->cpu) == 7 && invalidations == 0 && late_pages.size() == 1);
-    // The reaper gives back a repair whose own part's submit failed: copied from guest memory, never invalidated.
-    reset(); failed_capture = pending(); emit(); submit(); fail_part(100); mem_completed = 30;
-    reap();
-    CHECK(word(failed_capture->cpu) == 55 && invalidations == 0 && late_pages.empty() && whole_waits == 1 && guarded_copies == 1);
+    // A repair whose own part's submit failed never runs, and one whose page the CPU cannot be shown has nothing proven to
+    // give: the reaper publishes neither its slot nor a copy of guest memory (no texture shadow), and lets it pin nothing.
+    // Its record stays while its capture holds the page, each read of the page failing without asking for its part again.
+    for (bool invisible : {false, true}) {
+        reset(); failed_capture = pending(); emit(); submit();
+        if (invisible) {
+            complete_part(100);
+            invalidate_fail = true;
+        } else {
+            fail_part(100);
+        }
+        mem_completed = 30; tex_merged.push_back({4096, 8192});
+        reap();
+        CHECK(word(failed_capture->cpu) == 7 && invalidations == 0 && whole_waits == 0 && guarded_copies == 0);
+        CHECK(!shadow.count(1) && late_pages.size() == 1 && !late_fix_buffer_pending(cap_bufs.at(1).buffer));
+        const size_t asked = exact_waits.size();
+        CHECK(unread() && texture_unread() && exact_waits.size() == asked && !shadow.count(1) && word(failed_capture->cpu) == 7);
+    }
     // Nor does a later logical signal past a failed repair's value make the replay's read or a texture upload take the
     // unrepaired capture as repaired, or guest memory instead: neither is read, and nothing is published.
     for (bool texture : {false, true}) {
@@ -609,9 +623,10 @@ int main() {
     CHECK(dispatches == 2 && late_fixes.empty() && late_pages.at(1).fix_part == 101);
     submit(101); mem_rec_part = 102;
     CHECK(read() == 42 && word(capture->cpu) == 42 && exact_waits.back() == 101 && mem_completed == 9);
-    // Capture retirement stays bounded after a recording submit failure. The reaper gives back an unread repair on the oldest
-    // capture whose part's submit failed; one whose part is still pending pins only its own capture, and the later ones past
-    // the count and byte limits keep retiring.
+    // Capture retirement stays bounded after a recording submit failure. An unread repair on the oldest capture whose part's
+    // submit failed pins nothing: that capture retires with the rest, its slot never rewritten, and its record goes with it.
+    // One whose part is still pending pins only its own capture, and the later ones past the count and byte limits keep
+    // retiring.
     for (bool failed : {true, false}) {
         reset(); auto oldest = pending(); emit(); submit();
         if (failed) fail_part(100);
@@ -626,7 +641,7 @@ int main() {
             retire(mem_completed);
             CHECK(cap_bufs.size() <= kKeep && cap_bytes <= kCapBytesMax);
         }
-        CHECK(failed ? late_pages.empty() && word(oldest->cpu) == 55 && !oldest->alive
+        CHECK(failed ? late_pages.empty() && word(oldest->cpu) == 7 && !oldest->alive
                      : late_pages.size() == 1 && word(oldest->cpu) == 7 && cap_bufs.count(1) && oldest->alive);
     }
     std::puts("PASS: capture prefix repair, immutable exact-part CPU/texture reads (failed, never guest memory, when not shown "
