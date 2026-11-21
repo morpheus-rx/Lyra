@@ -356,6 +356,10 @@ WIRED = {
     # between two stops; either way the queue's work goes in order: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_NO_SEND_AT_STOP": "gpu/d3d12/d3d_replay.cpp",
     "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
+    # (read at each CPU signal that lets a stopped queue go on (signal_thread): whether its thread or the watcher replays it;
+    # one left to the watcher is replayed before anything else the replay does, whatever the switch says by then, and the
+    # registrations kept meanwhile are made after it: tests/test_d3d12_resume_collects.py runs both)
+    "RX_D3D12_SIGNAL_THREAD": "gpu/d3d12/d3d_replay.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",
     # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the

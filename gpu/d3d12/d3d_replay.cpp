@@ -94,6 +94,19 @@ std::mutex done_mu;
 std::condition_variable done_cv;                 // (done_mu) completed moved
 std::condition_variable_any watch_cv;            // (replay_mu) a queue parked: the watcher looks every millisecond
 int64_t stop_sends, stop_drawn;                  // (replay_mu) open lists sent as a queue stopped at a wait, and their draws
+bool signal_left;   // (replay_mu) a CPU signal left the replay it lets go on to the watcher (RX_D3D12_SIGNAL_THREAD): not done yet
+int64_t signals_left, signals_caught;   // (replay_mu) such signals, and those whose replay a game's thread did first (catch_up)
+// A texture or sampler registration made while a CPU signal's replay is left to the watcher: made once that replay is done
+struct Held {
+    int id;
+    bool sampler, has_view;
+    nvn_tex t;
+    nvn_view v;
+    nvn_samp_par p;
+};
+std::mutex held_mu;
+bool holding;              // (held_mu) the registrations made now wait in held
+std::vector<Held> held;    // (held_mu) in the order they came
 
 template <class T>
 const T* payload(const nvn_op_hdr* h) {
@@ -792,10 +805,38 @@ void settle() {
     }
 }
 
+// doc: docs/d3d12.md#6-sync
+// (RX_D3D12_SIGNAL_THREAD=1, HOS_AB at each signal) whether the CPU's signal leaves the replay it lets go on to the watcher
+bool signal_thread() {
+    static const bool on = env_on("RX_D3D12_SIGNAL_THREAD");
+    const bool ab = host->version >= 36 && host->ab_value;
+    return ab ? host->ab_value("RX_D3D12_SIGNAL_THREAD", on) != 0 : on;
+}
+
+// doc: docs/d3d12.md#6-sync
+// (replay_mu) the replay a CPU signal left to the watcher (RX_D3D12_SIGNAL_THREAD), done now, before anything else the replay
+// does: a submit, a present, a fence wait's drain or the next signal comes after it, in the order the game's threads made
+// them. Then the registrations made since the signal are made, in the order they came: that replay looked textures and
+// samplers up as they were registered at the signal, as when the signal's thread replayed it
+void catch_up(bool watcher = false) {
+    if (!signal_left) return;
+    signal_left = false;
+    if (!watcher) signals_caught++;
+    if (parked_count > 0) settle();
+    std::lock_guard<std::mutex> g(held_mu);
+    for (const Held& h : held) {
+        if (h.sampler) register_sampler(h.id, &h.p);
+        else register_texture(h.id, &h.t, h.has_view ? &h.v : nullptr);
+    }
+    held.clear();
+    holding = false;
+}
+
 // (replay_mu) every parked queue on, as the Vulkan back end's drain: those whose waits hold first; when all of them wait, the
 // one with the oldest submit goes past its wait, and again, until none is parked (upto: none stopped in a submit up to that
 // fence value)
 void drain(uint64_t upto = UINT64_MAX) {
+    catch_up();
     for (;;) {
         settle();
         Queue* oldest = nullptr;
@@ -853,15 +894,18 @@ void retirer() {
     }
 }
 
+// The watcher: the replay a CPU signal left here (RX_D3D12_SIGNAL_THREAD) as soon as it is left, and every millisecond while a
+// queue is parked, the queues stopped too long (settle, overdue)
 void watcher() {
     std::unique_lock<std::mutex> lk(replay_mu);
     for (;;) {
+        catch_up(true);
         if (parked_count <= 0) {
             watch_cv.wait(lk);
             continue;
         }
         watch_cv.wait_for(lk, std::chrono::milliseconds(1));
-        settle();
+        if (!signal_left) settle();
     }
 }
 
@@ -901,12 +945,18 @@ void force_parked() {
 void present_hold(std::unique_lock<std::mutex>& lk) {
     static const int hold_ms = getenv("RX_D3D12_HOLD_MS") ? std::max(0, atoi(getenv("RX_D3D12_HOLD_MS"))) : 50;
     static int64_t presents = 0;
-    if (++presents % 300 == 0)
+    catch_up();
+    if (++presents % 300 == 0) {
         logf("d3d12: waits for an event gone past without their signal: %lld at presents, %lld in fence waits that needed "
              "the stopped work, %lld stopped too long; queues held on past 50 ms while a thread waited for the GPU: %lld "
              "(%lld of them made to go at the bound)",
              (long long)forced_by[why_present].load(), (long long)forced_by[why_wait].load(),
              (long long)forced_by[why_time].load(), (long long)held_for_gpu.load(), (long long)held_for_gpu_forced.load());
+        if (signals_left)
+            logf("d3d12: CPU signals whose replay went to the watcher (RX_D3D12_SIGNAL_THREAD): %lld so far, %lld of them "
+                 "replayed first by a thread of the game's",
+                 (long long)signals_left, (long long)signals_caught);
+    }
     if (parked_count > 0 && hold_ms > 0) {
         const auto t0 = std::chrono::steady_clock::now();
         const bool went = unparked_cv.wait_for(lk, std::chrono::milliseconds(hold_ms), [] { return parked_count <= 0; });
@@ -937,6 +987,7 @@ bool target_bound(const Target* t) {
 
 void submit(const uint64_t* handles, int n, uint64_t queue) {
     std::lock_guard<std::mutex> lk(replay_mu);
+    catch_up();                 // (a CPU signal's replay left to the watcher: before this submit's, as the game made them)
     memory_collect_written();   // (what the CPU wrote before this submit: the textures its draws sample are uploaded again)
     Queue& q = queues[queue];
     auto r = std::make_unique<Retire>();
@@ -1041,10 +1092,45 @@ int wait_for(uint64_t fence, uint64_t timeout_ns) {
 
 void finish() { wait_for(pushed.load(), UINT64_MAX); }
 
+// doc: docs/d3d12.md#6-sync
+// The game's CPU signals an event: the queues stopped at a wait for it go on. RX_D3D12_SIGNAL_THREAD=1 leaves that replay to the
+// watcher, and the signal's thread goes on at once (OoT's main thread replayed a frame's main pass here, 7.4 ms a frame in
+// the market); the registrations made meanwhile wait for it (catch_up)
 void event_signal(uint64_t gpu, uint32_t value) {
     std::lock_guard<std::mutex> lk(replay_mu);
+    catch_up();            // (an earlier signal's replay first)
     events[gpu] = value;   // (the host wrote the memory already)
-    if (parked_count > 0) settle();
+    if (parked_count <= 0) return;
+    if (!signal_thread()) return settle();
+    signal_left = true;
+    signals_left++;
+    {
+        std::lock_guard<std::mutex> g(held_mu);
+        holding = true;
+    }
+    watch_cv.notify_all();
+}
+
+// doc: docs/d3d12.md#6-sync
+// The game's texture and sampler registrations: made at once, or, while a CPU signal's replay is left to the watcher
+// (RX_D3D12_SIGNAL_THREAD), kept until it is done (catch_up). A kept one is copied now, checked as register_texture checks it
+void texture_registration(int id, const nvn_tex* t, const nvn_view* v) {
+    std::lock_guard<std::mutex> g(held_mu);
+    if (!holding) return register_texture(id, t, v);
+    if (!(t = (const nvn_tex*)descriptor_ok(t, sizeof(nvn_tex)))) return;
+    v = (const nvn_view*)descriptor_ok(v, sizeof(nvn_view));   // (a bad view only loses the view)
+    Held h{};
+    h.id = id, h.t = *t, h.has_view = v != nullptr;
+    if (v) h.v = *v;
+    held.push_back(h);
+}
+void sampler_registration(int id, const nvn_samp_par* p) {
+    std::lock_guard<std::mutex> g(held_mu);
+    if (!holding) return register_sampler(id, p);
+    if (!(p = (const nvn_samp_par*)descriptor_ok(p, sizeof(nvn_samp_par)))) return;
+    Held h{};
+    h.id = id, h.sampler = true, h.p = *p;
+    held.push_back(h);
 }
 
 }  // namespace d3d

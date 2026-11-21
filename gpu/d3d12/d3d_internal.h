@@ -480,6 +480,9 @@ uint64_t replayed_now();
 int wait_for(uint64_t fence, uint64_t timeout_ns);
 void finish();
 void event_signal(uint64_t gpu, uint32_t value);
+// The game's registrations, made at once or kept while a CPU signal's replay is left to the watcher (RX_D3D12_SIGNAL_THREAD)
+void texture_registration(int id, const nvn_tex* t, const nvn_view* v);
+void sampler_registration(int id, const nvn_samp_par* p);
 
 /// Where the replay's time goes: what a game thread waits for while its submit is replayed. Each kind is timed where it is done
 /// (amount: its bytes, when it has some); the replay's runs as a whole in run(). Every 5 s that had new programs or pipelines, or

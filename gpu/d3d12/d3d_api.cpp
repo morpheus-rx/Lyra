@@ -47,8 +47,8 @@ int api_wait(uint64_t fence, uint64_t timeout_ns) { return wait_for(fence, timeo
 void api_wait_writebacks_reading(const void*, uint64_t) {}   // (nothing the GPU drew is written back yet)
 void api_finish() { finish(); }
 void api_present(const nvn_tex* t, const int crop[4]) { present(t, crop); }
-void api_register_texture(int id, const nvn_tex* t, const nvn_view* v) { register_texture(id, t, v); }
-void api_register_sampler(int id, const nvn_samp_par* p) { register_sampler(id, p); }
+void api_register_texture(int id, const nvn_tex* t, const nvn_view* v) { texture_registration(id, t, v); }
+void api_register_sampler(int id, const nvn_samp_par* p) { sampler_registration(id, p); }
 void api_set_texture_pool_size(int) {}
 void api_texture_released(const nvn_tex*) {}
 void api_program_released(const nvn_prog* p) { program_released(p); }

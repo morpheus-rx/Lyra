@@ -135,7 +135,8 @@ Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gi
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
 switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM` and `RX_D3D12_MIRRORS` take part: each is
 read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value.
-`RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`). With
+`RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and
+`RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). With
 `RX_D3D12_GPU_TIMES` (§2.1), periods of 20 s put most of its reports inside one side.
 
 `scripts/dev.py ab` cannot drive this back end yet: it skips the title screen with the options file's Skip title screen
