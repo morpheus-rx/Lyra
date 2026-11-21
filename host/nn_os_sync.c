@@ -898,7 +898,14 @@ static void event_clear(Obj *e) {
 
 /* HOS_WAKE_LAT=1 (diagnostic): for event and message queue waits by thread, every 5 s: how many found it ready at once,
    after spinning, or after sleeping, and for the sleepers the time from the signal to running again (a hand-off's
-   cost on the frame's chain of threads) */
+   cost on the frame's chain of threads). What it counts:
+   - only waits that completed (got the event or a message): a wait that times out counts nothing, however often it slept;
+   - "after sleeping" (and the latency) is the thread's event and message queue waits together;
+   - "of them more than once" is event waits only: one that woke to a clear event (a signal another waiter took first,
+     or a wake with no signal for it) and slept again; a queue receive that sleeps again is a plain sleeper;
+   - a row is logged only for a thread with more than 100 sleepers in the 5 s.
+   Rows are by the thread's id with a copy of its name, taken at its first note of the 5 s: the thread may end (and its
+   HosThread be freed and reused) before the report */
 static int wake_lat_on(void) {
     static _Thread_local int on = -1;
     if (on < 0) on = env_on("HOS_WAKE_LAT");
@@ -906,14 +913,15 @@ static int wake_lat_on(void) {
 }
 static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 2 slept, 3 slept more than once */
     static SRWLOCK lk = SRWLOCK_INIT;
-    static struct { const char *thread; int64_t n[4], lat, max; } tab[32];
+    static struct { uint64_t id; char thread[48]; int64_t n[4], lat, max; } tab[32];   /* (id 0: a free row) */
     static int64_t last;
-    const char *thread = hos_thread_name(hos_self());
+    HosThread *self = hos_self();
+    const uint64_t id = hos_thread_id(self);
     AcquireSRWLockExclusive(&lk);
     int i = 0;
-    while (i < 32 && tab[i].thread && tab[i].thread != thread) i++;
+    while (i < 32 && tab[i].id && tab[i].id != id) i++;
     if (i < 32) {
-        tab[i].thread = thread;
+        if (!tab[i].id) tab[i].id = id, hos_thread_name_copy(self, tab[i].thread, sizeof tab[i].thread);
         tab[i].n[how]++;
         if (how == 3) tab[i].n[2]++, how = 2;   /* (also a sleeper) */
         if (how == 2) {
@@ -924,7 +932,7 @@ static void wake_lat_note(int how, int64_t lat_ns) {   /* how: 0 ready, 1 spun, 
     const int64_t now = hos_now_ns();
     if (now - last > 5000000000LL) {
         last = now;
-        for (int k = 0; k < 32 && tab[k].thread; k++)
+        for (int k = 0; k < 32 && tab[k].id; k++)
             if (tab[k].n[2] > 100)
                 hos_log("wake: %s: %lld ready, %lld after spinning, %lld after sleeping, %lld of them more than once (signal "
                         "to running %.1f us average, %.0f us longest)", tab[k].thread, (long long)tab[k].n[0],
@@ -950,7 +958,9 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
 #endif
     if (chain) hos_chain_note(HOS_CHAIN_WAIT, e->key, 0);
     spin_until_set(e, &e->signaled);
-    int got = event_peek(e), slept = 0, naps = 0;   /* (naps: HOS_WAKE_LAT's "more than once", a wake that found the event clear) */
+    /* naps: the sleeps this wait returned from, saturated at 2 (HOS_WAKE_LAT: 1 slept, 2 woke to a clear event and slept
+       again); bounded, as an untimed wait can lose an auto-clear signal to another waiter without end */
+    int got = event_peek(e), naps = 0;
     int64_t signaled_at = 0;
     if (!got) {
         AcquireSRWLockExclusive(&e->lk);
@@ -961,13 +971,13 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
             } else {
                 hos_cv_sleep(&e->cv, &e->lk, INFINITE);
             }
-            slept = 1, naps++;
+            naps += naps < 2;
         }
-        if (got && slept && wake_lat_on()) signaled_at = __atomic_load_n(&e->sig_ns, __ATOMIC_RELAXED);
+        if (got && naps && wake_lat_on()) signaled_at = __atomic_load_n(&e->sig_ns, __ATOMIC_RELAXED);
         __atomic_sub_fetch(&e->mwait, 1, __ATOMIC_SEQ_CST);
         ReleaseSRWLockExclusive(&e->lk);
     }
-    if (got && wake_lat_on()) wake_lat_note(naps > 1 ? 3 : slept ? 2 : 1, slept ? hos_now_ns() - signaled_at : 0);
+    if (got && wake_lat_on()) wake_lat_note(naps > 1 ? 3 : naps ? 2 : 1, naps ? hos_now_ns() - signaled_at : 0);
     if (chain) hos_chain_note(HOS_CHAIN_WOKE, e->key, 0);
     return got;
 }

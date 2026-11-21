@@ -98,6 +98,14 @@ Ctx *hos_ctx(void) { return cur ? (cur->run_ctx ? cur->run_ctx : &cur->ctx) : NU
 uint64_t hos_thread_guest(HosThread *t) { return t->guest_tt; }
 uint64_t hos_thread_id(HosThread *t) { return t->id; }
 const char *hos_thread_name(HosThread *t) { return t->name; }
+/* A rename (hos_thread_set_name, the guest's SetThreadName, from any thread) writes the name under name_lock; a copy taken
+   under it is whole, for a record that outlives the call (HOS_WAKE_LAT's rows) */
+static SRWLOCK name_lock = SRWLOCK_INIT;
+void hos_thread_name_copy(HosThread *t, char *out, size_t n) {
+    AcquireSRWLockShared(&name_lock);
+    snprintf(out, n, "%s", t->name);
+    ReleaseSRWLockShared(&name_lock);
+}
 uint64_t *hos_tls_slots(HosThread *t) { return t->tls_slots; }
 /* The core a thread runs on. Most of TOTK's threads have no ideal core (-2, "use default") and a one-core affinity
    mask, so the mask decides; the engine keys per-core resources (its command memory arenas, for one) on
@@ -734,7 +742,9 @@ int64_t hos_spin_ns(void) {
 }
 
 void hos_thread_set_name(HosThread *t, const char *name) {
+    AcquireSRWLockExclusive(&name_lock);
     snprintf(t->name, sizeof t->name, "%s", name);
+    ReleaseSRWLockExclusive(&name_lock);
     __atomic_store_n(&t->serial, serial_name(t->name), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
 #ifdef TRACY_ENABLE
     if (t == cur) HT_THREAD_NAME(t->name);   /* (another thread's: Tracy shows the system's name, set below) */
