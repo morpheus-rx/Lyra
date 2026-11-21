@@ -404,7 +404,8 @@ ID3D12RootSignature* make_root(bool compute, bool mesh = false) {
             r.NumDescriptors = UINT_MAX;   // (unbounded: each draw's table is as long as its program needs)
             r.BaseShaderRegister = 0;
             r.RegisterSpace = kClassSpace[c];
-            // (written per draw, and only the registers the program reads: none of them static)
+            // (written per draw, and only the registers the program reads: none of them static. The constant buffers' data
+            // left static, root signature 1.1's default, measured the same: docs/d3d12.md section 4)
             r.Flags = c == 3 ? D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                              : D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE;
             r.OffsetInDescriptorsFromTableStart = 0;
