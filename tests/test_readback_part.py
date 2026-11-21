@@ -20,11 +20,12 @@ meanwhile. The statements are cut from the source and run against stand-ins for 
     with no mirror, a mirror's pages no capture holds): vk_memory.cpp notes each such read;
   - a range RX_VK_READBACK_LATE names (readback_late.h: its writer is the newest submission, or its size) is read without
     its wait, and every other range waits as before.
-  - a capture repair's exact part wait (vk_recording_part_wait, vk_memory.cpp's late_fix_cpu_read and late_fix_reap):
-    no part, a part never put where waiters find it (waited for 250 ms at most), a failed submit of a recording (even
-    after a later signal), timeouts and failed waits never count as done; it does not depend on RX_VK_PER_QUEUE_FENCES;
-    a zero-time ask neither waits nor flushes; a held part is flushed before the wait; the capture repairs are sealed
-    before submit_recording puts a part anywhere the GPU or a waiter gets it.
+  - a capture repair's exact part state (vk_recording_part_state, vk_memory.cpp's late_fix_cpu_read and late_fix_reap):
+    no part, a part never put where waiters find it (waited for 250 ms at most), timeouts and failed waits are pending,
+    never done; a recording whose submit failed is failed (even after a later signal), and a part whose own recording
+    ran is done after another one's failure; it does not depend on RX_VK_PER_QUEUE_FENCES; a zero-time ask neither waits
+    nor flushes; a held part is flushed before the wait; the capture repairs are sealed before submit_recording puts a
+    part anywhere the GPU or a waiter gets it; every failed submit (a held batch: each recording it held) is noted.
 
 python -I -B tests/test_readback_part.py [--cxx g++]
 """
@@ -109,6 +110,8 @@ struct VkSemaphoreWaitInfo {
     const uint64_t* pValues = nullptr;
 };
 static std::atomic<bool> rec_parts_failed{false};
+/* FAILED */
+enum class RecPart { done, failed, pending };
 static int vkGetSemaphoreCounterValue(int, VkSemaphore, uint64_t* value) {
     *value = recording_done;
     return counter_status;
@@ -122,7 +125,7 @@ static void queue_flush_for(int) {
     flushes++;
     if (held_recording) {
         held_recording = false;
-        if (fail_held) rec_parts_failed = true;
+        if (fail_held) rec_seqs_failed(1, 1);   // (the held recording, seq 1: its batch's submit failed)
     }
 }
 namespace fps_stats { constexpr int kGpuWait = 0; }
@@ -280,15 +283,15 @@ int main() {
     {
         const int before_waits = semaphore_waits, before_flushes = flushes;
         check(vk_recording_parts_available(), "an actual recordings' timeline provides exact completion");
-        check(!vk_recording_part_wait(0, 0) && !vk_recording_part_wait(99, 0) &&
+        check(vk_recording_part_state(0, 0) == RecPart::pending && vk_recording_part_state(99, 0) == RecPart::pending &&
               semaphore_waits == before_waits && flushes == before_flushes,
-              "zero and unknown capture parts fail immediately without a wait or flush");
+              "zero and unknown capture parts are not shown done, without a wait or flush");
         rec_timeline = 0;
-        check(!vk_recording_parts_available() && !vk_recording_part_wait(1, 0),
+        check(!vk_recording_parts_available() && vk_recording_part_state(1, 0) == RecPart::pending,
               "without a real recording semaphore exact capture waits are unavailable");
         rec_timeline = 1;
         part_rec[0x100] = 0;
-        check(!vk_recording_part_wait(0x100, 0), "a part without a signal sequence cannot claim completion");
+        check(vk_recording_part_state(0x100, 0) == RecPart::pending, "a part without a signal sequence cannot claim completion");
         part_rec.erase(0x100);
         {   // (a part is sealed before it is put where the waiters find it, with RX_VK_BATCH once held: waited for)
             Recording g{15, 8};
@@ -297,53 +300,56 @@ int main() {
                 note(g, 8);
             });
             recording_done = 8;
-            check(vk_recording_part_wait(8, 41), "a sealed part mapped while its reader waits is found, then its recording");
+            check(vk_recording_part_state(8, 41) == RecPart::done, "a sealed part mapped while its reader waits is found, then its recording");
             replay.join();
             recording_done = 0;
         }
         {
             const auto t1 = std::chrono::steady_clock::now();
-            check(!vk_recording_part_wait(9, 41), "a part that never comes is not complete");
+            check(vk_recording_part_state(9, 41) == RecPart::pending, "a part that never comes is not complete");
             const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
             check(waited >= 200 && waited < 2000, "after 250 ms");
             const auto t2 = std::chrono::steady_clock::now();
-            check(!vk_recording_part_wait(5, 41) && std::chrono::steady_clock::now() - t2 < std::chrono::milliseconds(200),
+            check(vk_recording_part_state(5, 41) == RecPart::pending && std::chrono::steady_clock::now() - t2 < std::chrono::milliseconds(200),
                   "a part the map no longer has, with a newer one in: not complete, and not waited for");
         }
         held_recording = true;
-        check(!vk_recording_part_wait(1, 0) && held_recording &&
+        check(vk_recording_part_state(1, 0) == RecPart::pending && held_recording &&
               semaphore_waits == before_waits && flushes == before_flushes,
               "an incomplete zero-time reaper probe neither flushes nor waits under the memory lock");
         held_recording = false;
         per_queue_off = true;
-        check(vk_recording_parts_available() && vk_recording_part_wait(1, 37) && waited_seq == 1 && wait_timeout == 37,
+        check(vk_recording_parts_available() && vk_recording_part_state(1, 37) == RecPart::done && waited_seq == 1 && wait_timeout == 37,
               "immutable captures can wait exactly despite guest per-queue policy, using the caller's timeout");
         per_queue_off = false;
         wait_status = VK_TIMEOUT;
         int ok = 1;
         check(wait_recorded_part(1, 19, &ok) && !ok,
               "a mapped/attempted guest part wait is not successful completion");
-        check(!vk_recording_part_wait(1, 19), "a mapped capture part whose wait times out is not complete");
+        check(vk_recording_part_state(1, 19) == RecPart::pending, "a mapped capture part whose wait times out is not complete");
         wait_status = VK_ERROR_DEVICE_LOST;
-        check(!vk_recording_part_wait(1, 19), "a failed Vulkan wait never publishes repaired capture bytes");
+        check(vk_recording_part_state(1, 19) == RecPart::pending, "a failed Vulkan wait never publishes repaired capture bytes");
         counter_status = VK_ERROR_DEVICE_LOST, wait_status = VK_SUCCESS;
-        check(vk_recording_part_wait(1, 19), "a failed progress query still permits a successful checked semaphore wait");
+        check(vk_recording_part_state(1, 19) == RecPart::done, "a failed progress query still permits a successful checked semaphore wait");
         counter_status = VK_SUCCESS, recording_done = 1, waited_seq = 0;
         const int cached_waits = semaphore_waits, cached_flushes = flushes;
-        check(vk_recording_part_wait(1, 0) && waited_seq == 0 &&
+        check(vk_recording_part_state(1, 0) == RecPart::done && waited_seq == 0 &&
               semaphore_waits == cached_waits && flushes == cached_flushes,
               "a proven completed prefix needs neither another Vulkan wait nor a held-batch flush");
         check(done_value == 11 && value_rec[10] == 3, "exact prefix completion does not complete or remap its logical submission");
         recording_done = 0, held_recording = true;
-        check(vk_recording_part_wait(1, 23) && !held_recording && wait_timeout == 23,
+        check(vk_recording_part_state(1, 23) == RecPart::done && !held_recording && wait_timeout == 23,
               "an exact capture wait flushes a held recording before waiting");
         held_recording = fail_held = true;
-        check(!vk_recording_part_wait(1, UINT64_MAX) && !held_recording,
-              "a held-submit failure fails closed: a later wait's success does not prove the failed recording ran");
+        check(vk_recording_part_state(1, UINT64_MAX) == RecPart::failed && !held_recording,
+              "a held submit that fails: its part failed and never runs, though the wait after it succeeds");
         recording_done = 100;
-        check(!vk_recording_parts_available() && !vk_recording_part_wait(1, 0),
+        check(!vk_recording_parts_available() && vk_recording_part_state(1, 0) == RecPart::failed,
               "a later higher signal cannot turn a failed recording into capture completion");
+        check(vk_recording_part_state(3, 0) == RecPart::done,
+              "a part whose own recording ran is done after another recording's submit failed");
         rec_parts_failed = false, fail_held = false, recording_done = 0;
+        rec_failed.clear();
         (void)wait_rec_result;
     }
     // a part after the range's own reads guest memory in place (a pool with no mirror, a mirror's pages from no capture):
@@ -438,18 +444,24 @@ def main():
     for publish in ("map_recording();", "return post_part_submit(", "pend.cbs.push_back(cb[i]);", "vkQueueSubmit2("):
         assert seal < body.index(publish), "submit_recording seals a part's capture repairs after " + publish
     part = block(replay, "void part_submit(const PartSubmit& s) {")
-    failed = part.index("if (res != VK_SUCCESS && s.seq) rec_parts_failed.store(true")
+    failed = part.index("if (res != VK_SUCCESS && s.seq) rec_seqs_failed(s.seq, s.seq);")
     assert failed < part.index("if (s.seq) note_seq_sent(s.seq);"), "part_submit says a failed submit after its waiters go on"
-    assert "if (res != VK_SUCCESS && pend.rec) rec_parts_failed.store(true" in block(replay, "void queue_flush_locked() {"), \
-        "a failed batched submit of recordings no longer fails capture repairs' exact completion"
-    assert "if (res != VK_SUCCESS && seq) rec_parts_failed.store(true" in body, \
-        "a failed submit of a recording no longer fails capture repairs' exact completion"
+    assert "if (res != VK_SUCCESS && pend.rec) rec_seqs_failed(pend.rec_lo, pend.rec);" in block(replay, "void queue_flush_locked() {"), \
+        "a failed batched submit no longer fails every recording it held"
+    assert "if (res != VK_SUCCESS && seq) rec_seqs_failed(seq, seq);" in body, \
+        "a failed submit of a recording is no longer noted as failed"
+    for held in (body, part):
+        assert "pend.rec_lo = pend.rec_lo ? std::min(pend.rec_lo," in held, \
+            "a held recording is not counted in its batch's first: a failed batch would not fail it"
+    failed_seqs = (between(replay, "std::vector<std::pair<uint64_t, uint64_t>> rec_failed;", ";") + "\n" +
+                   block(replay, "void rec_seqs_failed(uint64_t first, uint64_t last) {") + "\n" +
+                   block(replay, "bool rec_seq_failed(uint64_t seq) {"))
     # Match the definition, not the forward declaration used by vk_timeline_wait.
     waits = block(replay, "bool wait_recorded(uint64_t f, uint64_t timeout_ns, int* ok) {") + "\n" + block(
         replay, "bool wait_recorded_part(uint64_t part, uint64_t timeout_ns, int* ok) {")
     recording_wait = block(replay, "static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok) {")
     capture_exact = block(replay, "bool vk_recording_parts_available() {") + "\n" + block(
-        replay, "bool vk_recording_part_wait(uint64_t part, uint64_t timeout_ns) {")
+        replay, "RecPart vk_recording_part_state(uint64_t part, uint64_t timeout_ns) {")
     inv = replay[replay.index("void invalidate(uint64_t gpu, uint64_t size) {"):]
     lookup = "const uint64_t v = memory_writeback_value(host->gpu_guest(gpu), size, nullptr, &part, &whole);"
     after = inv[inv.index(lookup):]
@@ -502,6 +514,7 @@ def main():
         "a CPU signal must be counted after it is in the pending list (schedule's count comes before its tests)"
     fixture = (FIXTURE.replace("/* PAGES */", pages).replace("/* BOOKKEEPING */", bookkeeping).replace("/* WAITS */", waits)
                .replace("/* RECORDING_WAIT */", recording_wait).replace("/* CAPTURE_EXACT */", capture_exact)
+               .replace("/* FAILED */", failed_seqs)
                .replace("/* CHOICE */", choice).replace("/* COUNTERS */", counters)
                .replace("/* SCHEDULE */", block(replay, "void schedule() {"))
                .replace("/* SETTLE */", block(replay, "bool sync_settle_met() {"))

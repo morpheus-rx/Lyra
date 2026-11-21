@@ -470,12 +470,14 @@ bool memory_gpu_writes_any();
 bool uniform_snapshot_on();
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
-/// (vk_replay.cpp) A capture repair's recording part (Recording::part) done on the GPU: exact completion for capture bytes that
-/// are immutable once that part is sealed (memory_recording_submitted), not a guest-memory wait. False when it cannot be
-/// shown: no recordings' timeline, a failed submit of a recording, the part not known, or the wait ran out; timeout_ns 0
-/// asks without waiting or flushing
+/// (vk_replay.cpp) A capture repair's recording part (Recording::part) on the GPU: exact completion for capture bytes that are
+/// immutable once that part is sealed (memory_recording_submitted), not a guest-memory wait. done: its recording ran. failed:
+/// its submit failed, so it never runs (a later signal of the timeline passes its number). pending: not shown either way (no
+/// recordings' timeline, the part not known, the wait ran out or failed). timeout_ns 0 asks without waiting or flushing.
+/// vk_recording_parts_available: no submit of a recording has failed (new repairs are made only then)
 bool vk_recording_parts_available();
-bool vk_recording_part_wait(uint64_t part, uint64_t timeout_ns);
+enum class RecPart { done, failed, pending };
+RecPart vk_recording_part_state(uint64_t part, uint64_t timeout_ns);
 /// A future submission completion covering images retired during replay; zero: no safe value.
 uint64_t vk_retirement_value();
 void vk_timeline_wait(uint64_t v);

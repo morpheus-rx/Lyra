@@ -266,14 +266,16 @@ void complete_part(uint64_t part) {
         it = submitted.erase(it);
     }
 }
-bool vk_recording_part_wait(uint64_t part, uint64_t timeout) {
+enum class RecPart { done, failed, pending };
+RecPart vk_recording_part_state(uint64_t part, uint64_t timeout) {
     exact_waits.push_back(part);
-    if (!available || wait_timeout || (!submitted.count(part) && !completed_parts.count(part))) return false;
+    if (failed_parts.count(part)) return RecPart::failed;
+    if (wait_timeout || (!submitted.count(part) && !completed_parts.count(part))) return RecPart::pending;
     if (!completed_parts.count(part)) {
-        if (!timeout) return false;
+        if (!timeout) return RecPart::pending;
         complete_part(part);
     }
-    return true;
+    return RecPart::done;
 }
 void vk_timeline_wait(uint64_t) {
     whole_waits++;
@@ -508,7 +510,7 @@ int main() {
     std::vector<uint8_t> range(8192);
     CHECK(memory_read_as_submitted(4096, range.data(), range.size()));
     CHECK(!exact_waits.empty() && exact_waits.back() == 100 && whole_waits == 0 && guarded_copies == 0);
-    // Logical completion alone is not sufficient after a failed recording submit, even during reaping.
+    // Logical completion alone is not sufficient after a failed submit of another recording, even during reaping.
     reset(); auto failed_capture = pending(); emit(); submit(); available = false; mem_completed = 30;
     reap();
     CHECK(word(failed_capture->cpu) == 7 && invalidations == 0 && late_pages.size() == 1);
@@ -516,8 +518,8 @@ int main() {
     reset(); failed_capture = pending(); emit(); submit(); fail_part(100); mem_completed = 30;
     reap();
     CHECK(word(failed_capture->cpu) == 55 && invalidations == 0 && late_pages.empty() && whole_waits == 1 && guarded_copies == 1);
-    // Nor for a consumer: a later logical signal past the failed repair's value does not make the replay's read or a texture
-    // upload take the unrepaired capture as repaired; what either gets is guest memory after the page's write-backs.
+    // Nor does a later logical signal past a failed repair's value make the replay's read or a texture upload take the
+    // unrepaired capture as repaired: what either gets is guest memory after the page's write-backs.
     for (bool texture : {false, true}) {
         reset(); (void)pending(); emit(); submit(); fail_part(100); mem_completed = 30;
         uint32_t value = 0;
