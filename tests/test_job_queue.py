@@ -20,8 +20,10 @@ environment a job gets.
   status names it), one under a job or preparing shaders is not, one whose memory can't be read counts as nobody's;
   a build outside the queue is a python running nx2/build.py or make_game.py, backslashes or not. Checked on a made-up
   process table on any OS (the Windows code, its process reads stood in for), and on Windows with real processes.
-- A timed run on the GPU notes how hot the cards got and how many of its samples had one slowed for heat, read in the
-  queue's own process (NVIDIA's management library; nothing without it): it starts no process while the run measures.
+- A timed run on the GPU notes how hot the cards got and how many of its samples had one slowed for heat, read by a
+  worker process run() starts beside the command (NVIDIA's management library; nothing without it). The sampling loop
+  inside that worker starts no process; the worker is optional to the run (a worker that cannot start, a stop that
+  fails, one that will not end: the command runs to its end or is ended, the ticket is removed, the history says so).
 
 python -I -B tests/test_job_queue.py
 """
@@ -407,10 +409,10 @@ class GpuHeat(unittest.TestCase):
         self.assertEqual(n.record(), dict(q.Noise().record(), gpu_temp_max=88, gpu_samples=2, gpu_slowed_for_heat=1))
 
     def test_watch_starts_no_process(self):
-        # (the cards are read in this process until the run ends, so nothing is started beside a timed run; without the
-        # library nothing is read, and nothing waits)
+        # (the sampling loop, as the worker process runs it, reads the cards until it is stopped and starts no process
+        # of its own; without the library nothing is read, and nothing waits)
         n, stop = q.Noise(), threading.Event()
-        started = AssertionError("a process was started while a timed run measures")
+        started = AssertionError("the sampling loop started a process")
         lib = self.library()
         with mock.patch.object(ctypes, "CDLL", return_value=lib), \
                 mock.patch.object(q, "GPU_HEAT_EVERY", 0.05), \

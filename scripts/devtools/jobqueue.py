@@ -594,8 +594,10 @@ def gpu_heat(samples):
 
 
 def _watch_heat(noise, stop):
-    """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise. The first reading
-    is GPU_HEAT_EVERY seconds in: a shorter run has none, and its history line no GPU fields"""
+    """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise (in the heat worker's
+    process: _HeatWatcher). The first reading is GPU_HEAT_EVERY seconds after the worker has started and NVML has
+    initialised, and each wait begins after the reading before it, so the interval from the run's start is approximate:
+    a run shorter than that has none, and its history line no GPU fields"""
     reader = nvml_reader()
     if reader:
         read, shutdown = reader
@@ -647,6 +649,10 @@ class _HeatStop:
 
 
 class _HeatWatcher:
+    """The heat worker: a process of its own (spawned after the timed command starts) that loads NVIDIA's library and
+    runs _watch_heat, so a driver call that hangs or crashes is not in the queue's runner. Starting it can fail (run()
+    goes on without readings); stop() ends it and takes its last complete aggregate"""
+
     def __init__(self):
         ctx = multiprocessing.get_context("spawn")
         self.shared = ctx.Array("q", 9, lock=False)
@@ -661,33 +667,49 @@ class _HeatWatcher:
             receiver.close()
 
     def stop(self, noise):
+        """Asks the worker to stop, then terminates and kills it if it does not, once (a later call does nothing), and
+        never raises for a worker that will not end. Its last complete aggregate goes into noise; a worker that did not
+        end by itself with status 0 is named in gpu_monitor ("failed (exit code N)", "terminated", "killed", or "not
+        stopped": alive after the kill, in a driver call it cannot leave), so readings it left cannot pass for a whole
+        run's. A worker not stopped is not waited for here: the run's history is written and its ticket removed; the
+        runner's own exit (Python joins its child processes) waits until that call returns and the kill ends it"""
         if self.process is None:
             return
-        process = self.process
+        process, self.process = self.process, None
         try:
             self.control.send_bytes(b"stop")
         except (BrokenPipeError, OSError):
             pass
+        how = None
         process.join(1)
         if process.is_alive():
+            how = "terminated"
             process.terminate()
             process.join(1)
         if process.is_alive():
+            how = "killed"
             process.kill()
             process.join(1)
         if process.is_alive():
-            raise RuntimeError("GPU heat worker did not stop")
+            how = "not stopped"
+        elif how is None and process.exitcode:
+            how = "failed (exit code %s)" % process.exitcode
         start = 1 + 4 * self.shared[0]
         count, slowed, temp, incomplete = self.shared[start:start + 4]
+        rec = {}
         if count:
-            noise.heat_record = {"gpu_samples": count, "gpu_slowed_for_heat": slowed}
+            rec = {"gpu_samples": count, "gpu_slowed_for_heat": slowed}
             if temp >= 0:
-                noise.heat_record["gpu_temp_max"] = temp
+                rec["gpu_temp_max"] = temp
             if incomplete:
-                noise.heat_record["gpu_incomplete_samples"] = incomplete
+                rec["gpu_incomplete_samples"] = incomplete
+        if how:
+            rec["gpu_monitor"] = how
+        if rec:
+            noise.heat_record = rec
         self.control.close()
-        self.process = None
-        process.close()
+        if how != "not stopped":
+            process.close()
 
 
 def say(text):
@@ -802,7 +824,11 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
         with common.Lock(lock):
             write_ticket(qdir, me)
         if gpu and cpu == "quiet":
-            heat = _HeatWatcher()
+            try:
+                heat = _HeatWatcher()
+            except Exception as e:   # (at a process limit, say: the command runs on, without GPU readings)
+                noise.heat_record = {"gpu_monitor": "not started"}
+                say("%s: the GPU heat worker did not start (%s): this run has no GPU readings" % (name, e))
         if timing_cpus and not common.WINDOWS:
             watchers.append(threading.Thread(target=_keep_apart, args=(s, qdir, me, child.pid, cpu, timing_cpus, other_cpus, noise, stop),
                                              daemon=True))
@@ -825,28 +851,33 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
             if rec["noise"].get("gpu_slowed_for_heat"):
                 say("%s: an NVIDIA adapter on the host reported thermal slowdown while it measured (%s): "
                     "check the numbers" % (name, json.dumps(rec["noise"])))
+            if rec["noise"].get("gpu_monitor", "not started") != "not started":
+                say("%s: the GPU heat worker did not run to the run's end (%s): its readings, if any, cover part of it"
+                    % (name, rec["noise"]["gpu_monitor"]))
         history_append(s, rec)
         return rc
     finally:
-        stop.set()
-        if heat is not None:
-            heat.stop(noise)
-        for watcher in watchers:
-            if watcher.ident is not None:
-                watcher.join()
-        ended = child is None or child.poll() is not None
-        if not ended:
-            child.terminate()
+        try:   # (the worker's and the watchers' end first; the command and the ticket whatever they do)
+            stop.set()
+            if heat is not None:
+                heat.stop(noise)
+            for watcher in watchers:
+                if watcher.ident is not None:
+                    watcher.join()
+        finally:
+            ended = child is None or child.poll() is not None
+            if not ended:
+                child.terminate()
+                try:
+                    child.wait(10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+            if job is not None:
+                procs.win_job_release(job, keep_running=ended)
             try:
-                child.wait(10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-        if job is not None:
-            procs.win_job_release(job, keep_running=ended)
-        try:
-            os.remove(os.path.join(qdir, "%d.json" % me["pid"]))
-        except OSError:
-            pass
+                os.remove(os.path.join(qdir, "%d.json" % me["pid"]))
+            except OSError:
+                pass
 
 
 def _keep_apart(s, qdir, me, child, cpu, timing_cpus, other_cpus, noise, stop):
