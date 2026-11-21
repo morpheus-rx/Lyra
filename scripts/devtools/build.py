@@ -419,7 +419,8 @@ def cmd_vk(a):
 def cmd_d3d12(a):
     """(Windows) the Direct3D 12 back end alone (gpu/d3d12/build.py): longshot_d3d12.dll, which host/rx_backend.c
     starts in place of the Vulkan back end with RX_D3D12=1 (docs/d3d12.md), compiled with as many compilers at once as
-    `dev.py vk`. --copy-to: into that game folder's bin/ (the folder itself when it has none)"""
+    `dev.py vk`. --copy-to: into that game folder's bin/ (the folder itself when it has none), with its linker map
+    (longshot_d3d12.map, for scripts/perf.py --maps)"""
     if not common.WINDOWS:
         die("the Direct3D 12 back end is Windows only")
     work = os.path.join(own_dir(), "d3d12-work")
@@ -437,6 +438,8 @@ def cmd_d3d12(a):
         dst = os.path.join(bin_dir if os.path.isdir(bin_dir) else a.copy_to, "longshot_d3d12.dll")
         shutil.copyfile(dll, dst + ".new")
         os.replace(dst + ".new", dst)
+        if os.path.isfile(dll[:-4] + ".map"):   # (the profilers' names for its frames)
+            shutil.copyfile(dll[:-4] + ".map", dst[:-4] + ".map")
         say("copied to %s: its game must come from the same main (MKWVK_API_VERSION), and RX_D3D12=1 starts it" % dst)
     return 0
 

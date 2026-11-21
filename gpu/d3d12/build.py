@@ -12,7 +12,8 @@ and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures)
 (third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. The back end's own objects go to
 DIR/obj. An
 object is compiled again when its source, a header it may include or its flags are newer than it: a change to this script
-that leaves the translator's flags alone does not compile its 165 files again.
+that leaves the translator's flags alone does not compile its 165 files again. The linker's map goes beside the DLL
+(longshot_d3d12.map), for the profilers (scripts/perf.py --maps), as longshot_vk.map does for the Vulkan back end.
 """
 import argparse
 import concurrent.futures
@@ -219,8 +220,10 @@ def main():
     rsp = os.path.join(obj_dir, "objects.rsp")
     with open(rsp, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs) + "\n")
-    r = subprocess.run([cxx] + LINK + ["-o", dll + ".new", "@" + rsp] + LIBS, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace")
+    # (the map through lld's MinGW driver, as nx2/build.py links the Vulkan back end: -Xlinker keeps a comma in the path whole)
+    link_map = ["-Xlinker", "-Xlink=/map:" + os.path.join(a.out, DLL[:-4] + ".map")]
+    r = subprocess.run([cxx] + LINK + ["-o", dll + ".new"] + link_map + ["@" + rsp] + LIBS, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     if r.returncode:
         print((r.stdout + r.stderr).strip()[-4000:], flush=True)
         print("build.py: %s did not link" % DLL, flush=True)

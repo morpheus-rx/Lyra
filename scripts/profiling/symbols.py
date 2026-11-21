@@ -1,8 +1,9 @@
 """Naming the samplers' frames (module+offset, leaf first) from a build's symbols, and telling a waiting sample from a running one.
 
-A Windows build's symbols are its linker maps (longshot.map, longshot_vk.map; lld-link's format), a Linux build's are the
-binaries' own (longshot, longshot_vk.so; binutils' nm). A folder of either is the "maps" every subcommand of
-scripts/perf.py takes (--maps; by default RX_MAPS, else build-linux/dev-work/build: `dev.py game`'s work folder).
+A Windows build's symbols are its linker maps (longshot.map, longshot_vk.map, and longshot_d3d12.map for the Direct3D 12
+back end; lld-link's format), a Linux build's are the binaries' own (longshot, longshot_vk.so; binutils' nm). A folder of
+either is the "maps" every subcommand of scripts/perf.py takes (--maps; by default RX_MAPS, else
+build-linux/dev-work/build: `dev.py game`'s work folder).
 """
 import bisect, glob, os, re, shutil, subprocess
 
@@ -12,8 +13,10 @@ BUILD = os.path.join(ROOT, "build-windows" if os.name == "nt" else "build-linux"
 # The modules whose frames are Longshot's own code (the game and the runtime, the renderer): Windows, then Linux
 GAME_MODS = ("longshot.exe", "longshot")
 VK_MODS = ("longshot_vk.dll", "longshot_vk.so")
-RUN_MODS = GAME_MODS + VK_MODS
-OURS = ("longshot:", "longshot_vk:", "longshot.exe:", "longshot_vk.dll:")   # (a frame of ours, named)
+D3D12_MODS = ("longshot_d3d12.dll",)   # (the Direct3D 12 back end, docs/d3d12.md: Windows only)
+RUN_MODS = GAME_MODS + VK_MODS + D3D12_MODS
+OURS = ("longshot:", "longshot_vk:", "longshot_d3d12:", "longshot.exe:", "longshot_vk.dll:",
+        "longshot_d3d12.dll:")   # (a frame of ours, named)
 # A sample whose leaf is outside Longshot is a wait only when a wait is on its stack: libc's memcpy and the driver's own
 # vkCmd* work are CPU time of the thread. These names (as the samples are named: Longshot's frames, leaf first) wait.
 WAIT_FRAMES = ("SleepConditionVariableSRW", "WaitForSingleObject", "hos_cv_sleep", "condition_variable::wait",
@@ -136,7 +139,7 @@ def load_symbols(folder=None):
     of the Windows build, the binaries of the Linux one"""
     folder = folder or os.environ.get("RX_MAPS", BUILD)
     maps = {}
-    for mod in ("longshot_vk.dll", "longshot.exe"):
+    for mod in ("longshot_vk.dll", "longshot_d3d12.dll", "longshot.exe"):
         mp = os.path.join(folder, mod[:-4] + ".map")
         if os.path.exists(mp):
             maps[mod] = load_map(mp, 0x180000000 if mod.endswith(".dll") else 0x140000000)
