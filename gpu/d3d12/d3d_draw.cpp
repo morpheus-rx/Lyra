@@ -211,7 +211,7 @@ std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeli
 int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
 
 /// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
-/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY and RX_D3D12_UPLOAD_VRAM. A list's draws all see
+/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIRRORS. A list's draws all see
 /// one value, so what it keeps for its later draws (BankCache, CbufCopy: nothing past the list) is made under one. The
 /// environment's values with no A/B, in its warm-up and on side 0, and from a host older than version 36
 struct ListSwitches {
@@ -219,10 +219,12 @@ struct ListSwitches {
     bool whole_cbufs = false;
     int send_every = 128;
     bool upload_vram = false;
+    bool mirrors = false;   // (RX_D3D12_MIRRORS: where its reads go, mirror_read)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
     static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 128;
+    static const bool mirror = env_on("RX_D3D12_MIRRORS");
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -230,9 +232,15 @@ const ListSwitches& list_switches() {
         w.whole_cbufs = ab ? host->ab_value("RX_D3D12_WHOLE_CBUFS", whole) != 0 : whole;
         w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
         w.upload_vram = ab ? host->ab_value("RX_D3D12_UPLOAD_VRAM", vram) != 0 : vram;
+        w.mirrors = ab ? host->ab_value("RX_D3D12_MIRRORS", mirror) != 0 : mirror;
     }
     return w;
 }
+
+// (the VRAM mirrors: below)
+bool mirrors_wanted();
+void mirror_mark(uint64_t lo, uint64_t hi);   // (guest memory GPU work writes: reads over it stay in place)
+void mirrors_collected(uint32_t before);      // (the CPU's writes a collection found, copied in)
 
 /// Whether setup makes the upload ring in VRAM, RX_D3D12_UPLOAD_VRAM's: the switch on, or HOS_AB flipping it (its text starts
 /// with the switch's name, host/hos_ab.c ab_parse), whichever side wants it
@@ -1533,6 +1541,9 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
     bool dirty = false;
     for (const LiveRange& r : out) dirty |= r.dirty;
     if (dirty) {
+        if (mirrors_wanted())   // (the VRAM mirrors: what goes back is GPU work's)
+            for (const LiveRange& r : out)
+                if (r.dirty) mirror_mark(r.lo, r.hi);
         diag_aside("the bounce: copies back to the pools");
         for (const LiveRange& r : out)
             if (r.dirty) back_census(l, r);
@@ -2048,6 +2059,19 @@ bool inplace_range(const State& s, const Stage& st, const Shader::StorageBufferD
 /// only: taken for one view in storage_view, its range could be over part of a view the program took before, which would then
 /// be bound to the pool while the copy is that memory
 void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {
+    if (mirrors_wanted()) {   // (the VRAM mirrors: what the program writes, marked before any of its views reads a mirror)
+        const auto mark = [&](const Stage& st) {
+            for (const auto& d : st.info.storage_buffers_descriptors) {
+                if (!d.is_written && !st.info.stores_global_memory) continue;   // (as storage_view: what it may store through)
+                for (uint32_t k = 0; k < std::min(std::max(1u, d.count), 64u); k++) {
+                    uint64_t lo = 0, hi = 0;
+                    if (inplace_range(s, st, d, k, &lo, &hi)) mirror_mark(lo, hi);
+                }
+            }
+        };
+        for (const Stage& st : p.stages) mark(st);
+        for (const Stage& st : p.mesh_cs) mark(st);
+    }
     const bool takes = !all && !homes.m.empty() && homes_on();
     if (live.v.empty() && !takes) return;
     ID3D12GraphicsCommandList* l = cmd();
@@ -2111,6 +2135,355 @@ bool inplace_timed() { return (inplace_tally.n & 15) == 0; }
 void inplace_count(int64_t ns, int64_t bytes) {   // (ns < 0: not timed)
     inplace_tally.n++, inplace_tally.bytes += bytes;
     if (ns >= 0) inplace_tally.ns += 16 * ns, inplace_tally.longest = std::max(inplace_tally.longest, ns);
+}
+
+// doc: docs/d3d12.md#52-vram-mirrors
+// ---------------------------------------------------------------- VRAM mirrors (RX_D3D12_MIRRORS)
+// A copy in VRAM of each pool opened in place whose memory a draw's indices or vertices, or a storage buffer no stage writes,
+// read: those reads then stay on the card instead of crossing PCIe. In the GPU upload heap (resizable BAR), so the CPU keeps
+// them in step itself: a mirror is filled from guest memory as it is made (mirrors_make, at a present), and the pages the CPU
+// wrote are copied in as each submit's writes are collected (mirrors_collected), before that submit's work is recorded. No
+// copy, barrier or command list of the GPU's. GPU work still writes the pools in place, and they stay what the CPU reads; the
+// pages it writes are marked as its work is recorded (mirror_mark: a storage buffer a stage may store through, a live copy
+// going back), and a read over a marked page stays in place, so no read takes a mirror older than its pool. The open list's
+// switch (list_switches: HOS_AB may flip it) says where its reads go; the mirrors are made and kept in step whenever either
+// side wants them (mirrors_wanted). A pool the game frees leaves its buffer opened in place (never closed), and its mirror is
+// given up within 8 presents (mirrors_make): no collection looks at those pages any more, and the game puts other data
+// there. A pool made again at the same start, no larger, takes the same buffer, and its first read wants a new mirror
+struct Mirror {
+    Ref<ID3D12Resource> buf;   // (null: none now)
+    uint8_t* cpu = nullptr;    // (buf, mapped)
+    uint64_t lo = 0, hi = 0;   // (the guest range its pool's buffer holds, from the buffer's start)
+    uint64_t marks = 0;        // (marks_gen when `marked` was found)
+    bool marked = false;       // (GPU work writes a page of it)
+    bool wanted = true;        // (a read asked for it while it had none: made at a present with room for it)
+    bool refused = false;      // (refused for room, counted once: made once there is room)
+    bool failed = false;       // (the device did not make it: never asked again)
+    std::vector<uint64_t> sums;   // (RX_D3D12_MIRROR_AUDIT: each page's sum as the CPU last wrote it in)
+    std::vector<uint8_t> read;    // (RX_D3D12_MIRROR_AUDIT: the pages a read took the mirror for)
+};
+std::unordered_map<ID3D12Resource*, Mirror> mirrors;   // (replay_mu) a pool's buffer -> its mirror
+std::map<uint64_t, uint64_t> gpu_pages;   // (replay_mu) the guest memory GPU work writes, in 4 KB pages: disjoint, lo -> hi
+uint64_t marks_gen = 1;                   // (replay_mu) moved on each time gpu_pages grows
+struct {
+    int64_t made = 0, refused = 0, synced = 0, geo = 0, ssbo = 0, kept = 0, dropped = 0;   // (since mirrors_line's last line)
+} mst;   // (replay_mu)
+
+/// RX_D3D12_MIRROR_AUDIT=1 (a check, mirrors_audit)
+bool mirror_audit_on() {
+    static const bool on = env_on("RX_D3D12_MIRROR_AUDIT");
+    return on;
+}
+
+/// (the audit) A sum of n bytes (a page, 4096), 8 at a time: a page that changed has another
+uint64_t page_sum(const uint8_t* p, uint64_t n = 4096) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t i = 0; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull, h ^= h >> 29;
+    }
+    for (uint64_t i = n & ~7ull; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+    return h;
+}
+
+/// [a, b) of guest memory into mirror m. With the audit, a page at a time through a buffer of its own, whose sum is the
+/// page's as the mirror got it (the game may write the page meanwhile: the next collection finds that write)
+void mirror_fill(Mirror& m, uint64_t a, uint64_t b) {
+    const uint8_t* const g = host->guest_base();
+    if (!mirror_audit_on() || m.sums.empty()) {
+        std::memcpy(m.cpu + (a - m.lo), g + a, b - a);
+        return;
+    }
+    alignas(64) static uint8_t page[4096];
+    for (uint64_t p = a; p < b;) {
+        const uint64_t q = std::min(b, (p & ~0xFFFull) + 4096), i = (p - m.lo) >> 12;
+        std::memcpy(page, g + p, q - p);
+        std::memcpy(m.cpu + (p - m.lo), page, q - p);
+        if (p == (p & ~0xFFFull) && q - p == 4096 && i < m.sums.size()) m.sums[i] = page_sum(page);
+        else if (i < m.sums.size()) m.sums[i] = 0;   // (part of a page: summed whole at the audit's look)
+        p = q;
+    }
+}
+
+/// Whether the mirrors are made and kept: RX_D3D12_MIRRORS on, or HOS_AB flipping it (whichever side wants them)
+bool mirrors_wanted() {
+    static const bool v = [] {
+        const char* ab = getenv("HOS_AB");
+        const bool w = env_on("RX_D3D12_MIRRORS") || (ab && !strncmp(ab, "RX_D3D12_MIRRORS=", 17));
+        if (w)
+            logf("d3d12: RX_D3D12_MIRRORS: the pools a draw's geometry or a read-only storage buffer reads get a copy in VRAM, in "
+                 "the GPU upload heap, kept in step by the CPU; the pages GPU work writes are read in place");
+        return w;
+    }();
+    return v;
+}
+
+/// The pages of [lo, hi) marked as GPU work's: a read over one of them stays in place from now on
+void mirror_mark(uint64_t lo, uint64_t hi) {
+    if (!mirrors_wanted() || lo >= hi) return;
+    lo &= ~0xFFFull, hi = (hi + 0xFFF) & ~0xFFFull;
+    auto it = gpu_pages.upper_bound(lo);
+    if (it != gpu_pages.begin()) {
+        const auto before = std::prev(it);
+        if (before->second >= hi) return;   // (marked already)
+        if (before->second >= lo) it = before;   // (one that reaches lo: merged with it)
+    }
+    while (it != gpu_pages.end() && it->first <= hi) {
+        lo = std::min(lo, it->first), hi = std::max(hi, it->second);
+        it = gpu_pages.erase(it);
+    }
+    gpu_pages.emplace(lo, hi);
+    marks_gen++;
+}
+
+/// Whether GPU work writes any page of [lo, hi)
+bool gpu_wrote(uint64_t lo, uint64_t hi) {
+    const auto it = gpu_pages.upper_bound(lo);
+    if (it != gpu_pages.begin() && std::prev(it)->second > lo) return true;
+    return it != gpu_pages.end() && it->first < hi;
+}
+
+/// Where a read of [lo, hi) of the pool whose buffer is `pool` (the guest range [plo, phi) from its start) goes: the pool's
+/// mirror when the open list takes mirrors, the pool has one and GPU work writes no page of the range (counted in *n), else
+/// the pool. A pool with none wants one, made at the next present (only the pools these reads reach are mirrored: the pools
+/// opened in place are thousands, 7 GB)
+ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t plo, uint64_t phi, uint64_t lo, uint64_t hi, int64_t* n) {
+    auto [it, fresh] = mirrors.try_emplace(pool);
+    Mirror& m = it->second;
+    if (fresh) m.lo = plo, m.hi = phi;
+    if (!m.buf) return m.wanted = true, pool;
+    if (!list_switches().mirrors) return pool;
+    if (m.marks != marks_gen) m.marked = gpu_wrote(m.lo, m.hi), m.marks = marks_gen;
+    if (m.marked && gpu_wrote(lo, hi)) return mst.kept++, pool;
+    if (!m.read.empty() && hi > lo && lo >= m.lo)   // (the audit: the pages read through it)
+        for (uint64_t p = (lo - m.lo) >> 12, e = std::min<uint64_t>(((hi - 1 - m.lo) >> 12) + 1, m.read.size()); p < e; p++)
+            m.read[p] = 1;
+    return (*n)++, m.buf.get();
+}
+
+/// (memory_collect_written, through homes_collected: replay_mu) the pages the CPU wrote that this collection found, copied
+/// into the mirrors over them
+void mirrors_collected(uint32_t before) {
+    if (!mirrors_wanted() || mirrors.empty()) return;
+    static std::vector<std::pair<uint64_t, uint64_t>> runs;
+    for (auto& [pool, m] : mirrors) {
+        if (!m.cpu) continue;
+        runs.clear();
+        memory_written_runs(m.lo, m.hi - m.lo, before, &runs);
+        for (const auto& [a, b] : runs) mirror_fill(m, a, b), mst.synced += (int64_t)(b - a);
+    }
+}
+
+/// (RX_D3D12_MIRROR_AUDIT=1, a check) Both sides of each mirror against the sums its pages had as the CPU wrote them in
+/// (mirror_fill), at each present:
+///   - guest memory, 4 MB of it (but the pages GPU work writes): a page that differs is looked at again after the CPU's writes
+///     were next collected, and when it still differs and no collection found it written, the mirrors missed a write;
+///   - the mirrors themselves, 64 KB of them (read back across PCIe: slow): a page that differs from its sum changed since the
+///     CPU wrote it, so GPU work wrote the mirror.
+/// The first 40 of each are logged, with whether a read took the mirror there
+void mirrors_audit() {
+    if (!mirror_audit_on() || mirrors.empty()) return;
+    struct Suspect {
+        Mirror* m;      // (a node of mirrors: never erased, so it stays)
+        uint64_t page;
+        uint32_t gen;   // (memory_generation when it differed)
+    };
+    static std::vector<Suspect> suspects;
+    static uint64_t at = 0, back_at = 0;   // (where the last looks ended: guest addresses)
+    static int64_t pages = 0, differed = 0, missed = 0, missed_read = 0, outside = 0, outside_read = 0, sampled = 0,
+                   changed = 0, changed_read = 0, dropped = 0, frames = 0;
+    static int told_missed = 0, told_changed = 0;
+    const uint8_t* const g = host->guest_base();
+    alignas(64) static uint8_t back[4096];
+    const auto known = [](const Mirror& m, uint64_t p) {   // (a page summed as part of one has no sum)
+        const uint64_t i = (p - m.lo) >> 12;
+        return i < m.sums.size() && m.sums[i] != 0;
+    };
+    const auto bytes = [](const Mirror& m, uint64_t p) { return std::min<uint64_t>(4096, m.hi - p); };
+    const auto tell = [&](const char* what, const Mirror& m, uint64_t p, const char* whose) {   // (back holds the mirror's page)
+        const uint64_t i = (p - m.lo) >> 12, n = bytes(m, p);
+        uint64_t first = n, count = 0;
+        bool zero = true;
+        for (uint64_t b = 0; b < n; b++) {
+            if (back[b] != g[p + b]) count++, first = std::min(first, b);
+            zero = zero && !g[p + b];
+        }
+        uint64_t mw = 0, gw = 0;
+        if (first < n) std::memcpy(&mw, back + (first & ~7ull), 8), std::memcpy(&gw, g + p + (first & ~7ull), 8);
+        logf("d3d12: RX_D3D12_MIRROR_AUDIT: %s: page %llu of a mirror of %.1f MB (page %#llx): %s; %s; %s; %s; guest page %s; "
+             "%llu bytes differ from the mirror's, the first at %#llx (mirror %016llx, guest memory %016llx)",
+             what, (unsigned long long)i, (double)(m.hi - m.lo) / 1048576.0, (unsigned long long)p, whose,
+             pool_start(p) ? "in a pool now" : "in no pool now (the game freed it)",
+             i < m.read.size() && m.read[i] ? "read through the mirror" : "not read through it",
+             gpu_wrote(p, p + 4096) ? "marked GPU work's" : "not marked", zero ? "zero" : "not zero", (unsigned long long)count,
+             (unsigned long long)first, (unsigned long long)mw, (unsigned long long)gw);
+    };
+    // (guest memory: the suspects of earlier looks, which a collection since may have found written)
+    std::vector<Suspect> still;
+    for (const Suspect& s : suspects) {
+        Mirror& m = *s.m;
+        if (!known(m, s.page) || gpu_wrote(s.page, s.page + 4096) ||
+            m.sums[(s.page - m.lo) >> 12] == page_sum(g + s.page, bytes(m, s.page)))
+            continue;
+        if (memory_written_since(s.page, 4096, s.gen)) {   // (collected since, and differs again: written again)
+            still.push_back({s.m, s.page, memory_generation()});
+            continue;
+        }
+        if (memory_generation() == s.gen) {   // (no collection since: looked at again later)
+            still.push_back(s);
+            continue;
+        }
+        const uint64_t i = (s.page - m.lo) >> 12;
+        if (!pool_start(s.page)) {   // (outside the game's pools now: not GPU memory, and no read of a pool reaches it)
+            outside++, outside_read += m.read[i], m.sums[i] = 0;
+            continue;
+        }
+        missed++;
+        missed_read += m.read[i];
+        if (told_missed < 40) {
+            told_missed++;
+            std::memcpy(back, m.cpu + (s.page - m.lo), bytes(m, s.page));   // (across PCIe: 40 pages in all)
+            tell("missed", m, s.page, "guest memory changed with no write found");
+        }
+        m.sums[i] = 0;   // (counted once: looked at again once the CPU's next write of it is copied in)
+    }
+    suspects.swap(still);
+    if (suspects.size() > 2048) dropped += (int64_t)suspects.size() - 2048, suspects.resize(2048);
+    std::vector<Mirror*> order;   // (the mirrors in the order of their guest addresses)
+    for (auto& [pool, m] : mirrors)
+        if (m.cpu && !m.sums.empty()) order.push_back(&m);
+    if (order.empty()) return;
+    std::sort(order.begin(), order.end(), [](const Mirror* a, const Mirror* b) { return a->lo < b->lo; });
+    // (the next pages from *cursor on, round again from the first mirror past the last: look(m, p) for each)
+    const auto walk = [&](uint64_t* cursor, uint64_t left, const auto& look) {
+        for (int round = 0; round < 2 && left; round++) {
+            for (Mirror* m : order) {
+                if (m->hi <= *cursor) continue;
+                for (uint64_t p = std::max(*cursor, m->lo); p < m->hi && left; p += 4096, left--) {
+                    *cursor = p + 4096;
+                    look(*m, p);
+                }
+                if (!left) break;
+            }
+            if (left) *cursor = 0;
+        }
+    };
+    walk(&at, 1024, [&](Mirror& m, uint64_t p) {   // (guest memory: 4 MB)
+        pages++;
+        if (!known(m, p) || gpu_wrote(p, p + 4096) || m.sums[(p - m.lo) >> 12] == page_sum(g + p, bytes(m, p))) return;
+        differed++;
+        suspects.push_back({&m, p, memory_generation()});
+    });
+    walk(&back_at, 16, [&](Mirror& m, uint64_t p) {   // (the mirrors: 64 KB, read back across PCIe)
+        if (!known(m, p)) return;
+        sampled++;
+        std::memcpy(back, m.cpu + (p - m.lo), bytes(m, p));
+        if (page_sum(back, bytes(m, p)) == m.sums[(p - m.lo) >> 12]) return;
+        changed++;
+        changed_read += m.read[(p - m.lo) >> 12];
+        if (told_changed < 40) told_changed++, tell("changed", m, p, "the mirror changed since the CPU wrote it (GPU work wrote it)");
+    });
+    if (++frames % 600 == 0)
+        logf("d3d12: RX_D3D12_MIRROR_AUDIT: guest memory: %lld pages compared, %lld differed as they were looked at, %lld missed "
+             "writes (%lld in pages read through a mirror), %lld suspects dropped unchecked; %lld more outside the game's pools now "
+             "(%lld of them read through a mirror before); the "
+             "mirrors: %lld pages read back, %lld changed since the CPU wrote them (%lld in pages read through them)",
+             (long long)pages, (long long)differed, (long long)missed, (long long)missed_read, (long long)dropped,
+             (long long)outside, (long long)outside_read, (long long)sampled, (long long)changed, (long long)changed_read);
+}
+
+/// (a present: replay_mu) The mirrors of pools the game freed given up, then the mirrors wanted since made, 128 MB of them at
+/// most a present (the rest at the next), each filled from guest memory as the CPU has it (the pages GPU work writes are read
+/// in place); RX_D3D12_MIRROR_MB of them held at once, and none where the card has no GPU upload heaps. Then the audit's
+/// look, and mirrors_line's every 600 presents
+void mirrors_make() {
+    if (!mirrors_wanted() || !ready || dev.lost || mirrors.empty()) return;
+    static const uint64_t cap = (uint64_t)std::max(0, env_int("RX_D3D12_MIRROR_MB", 1536)) << 20;
+    static const bool heap = [] {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS16 o{};
+        const bool v = SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o, sizeof o)) &&
+                       o.GPUUploadHeapSupported;
+        if (!v) logf("d3d12: RX_D3D12_MIRRORS: this card has no GPU upload heaps (resizable BAR off?): no mirrors, reads in place");
+        return v;
+    }();
+    uint8_t* const g = host->guest_base();
+    if (!heap || !g) return;
+    static int64_t made_all = 0, refused_all = 0, dropped_all = 0;
+    static uint64_t held = 0;   // (the bytes of the mirrors there are)
+    // (given up: the buffer released once the GPU passed the open list, which may read it: the open list's timeline value)
+    static std::vector<std::pair<uint64_t, ID3D12Resource*>> dying;
+    // (looked for every 8 presents when the game's pools changed: a lookup a mirror, of hundreds, under replay_mu. A mirror
+    // kept a little longer is no harm: no read takes it, and a pool made again at its start finds it in step once its
+    // pages' marks are collected again)
+    static uint32_t maps_seen = 0;
+    static uint64_t presents = 0;
+    if (const uint32_t maps = host->maps_generation(); ++presents % 8 == 0 && (!maps || maps != maps_seen)) {
+        maps_seen = maps;
+        for (auto& [pool, m] : mirrors) {
+            if ((!m.buf && !m.wanted) || inplace_current(pool, m.lo, m.hi)) continue;
+            m.wanted = false;   // (wanted again by the first read of a pool made again over the same buffer)
+            if (!m.buf) continue;   // (one refused for room: not made for a pool the game freed)
+            dying.push_back({dev.signaled + 1, m.buf.p});
+            m.buf.p = nullptr, m.cpu = nullptr;
+            m.sums.clear(), m.read.clear();
+            held -= m.hi - m.lo, dropped_all++, mst.dropped += (int64_t)(m.hi - m.lo);
+        }
+    }
+    if (!dying.empty()) {
+        const uint64_t done = dev.fence->GetCompletedValue();
+        size_t kept = 0;
+        for (const auto& d : dying)
+            if (d.first > done) dying[kept++] = d;
+            else d.second->Release();
+        dying.resize(kept);
+    }
+    uint64_t now = 0;
+    for (auto& [pool, m] : mirrors) {
+        if (m.buf || !m.wanted || m.failed) continue;
+        const uint64_t n = m.hi - m.lo;
+        if (held + n > cap) {   // (refused for room: its reads stay in place until there is room)
+            if (!m.refused) m.refused = true, refused_all++, mst.refused++;
+            continue;
+        }
+        if (now >= (128ull << 20)) break;
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = n;
+        rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        void* p = nullptr;
+        const D3D12_RANGE none{0, 0};
+        if (FAILED(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                    IID_PPV_ARGS(m.buf.put()))) ||
+            FAILED(m.buf->Map(0, &none, &p))) {
+            m.buf.reset();
+            m.failed = true, refused_all++, mst.refused++;
+            continue;
+        }
+        m.cpu = static_cast<uint8_t*>(p), m.refused = false;
+        if (mirror_audit_on()) m.sums.assign((n + 4095) >> 12, 0), m.read.assign((n + 4095) >> 12, 0);
+        mirror_fill(m, m.lo, m.hi);
+        name_object(m.buf.get(), "the VRAM mirror of pool %#llx-%#llx", (unsigned long long)m.lo, (unsigned long long)m.hi);
+        made_all += (int64_t)n, held += n, now += n, mst.made += (int64_t)n;
+    }
+    mirrors_audit();
+    static int64_t frames;
+    if (++frames % 600 == 0) {
+        uint64_t marked = 0;
+        for (const auto& [lo, hi] : gpu_pages) marked += hi - lo;
+        logf("d3d12: VRAM mirrors: %.1f MB held (%.1f MB made in all, %lld given up as the game freed their pools, %lld refused); "
+             "the last 600 presents: %.1f MB made, %.1f MB given up, %.1f MB the CPU wrote copied in; reads there: %lld draws' "
+             "geometry, %lld storage buffers; %lld reads in place over pages GPU work writes (%.1f MB of such pages, %zu ranges)",
+             (double)held / 1048576.0, (double)made_all / 1048576.0, (long long)dropped_all, (long long)refused_all,
+             (double)mst.made / 1048576.0, (double)mst.dropped / 1048576.0, (double)mst.synced / 1048576.0, (long long)mst.geo,
+             (long long)mst.ssbo, (long long)mst.kept, (double)marked / 1048576.0, gpu_pages.size());
+        mst = {};
+    }
 }
 
 /// A storage buffer's raw UAV at `at` (element k of descriptor d): of the guest memory its address and size in the stage's banks
@@ -2202,11 +2575,23 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                     homes.drop(h->lo);   // (made for a copy that did not go live)
                 }
             }
+            // (the VRAM mirrors: a view the stage may store through is marked, and only another may take a mirror. A stage that
+            // stores global memory may store through any storage buffer it binds, whatever the descriptor says: the global memory
+            // functions take the first that holds the address (spirv_emit_context.cpp), and the task and mesh stages' table at
+            // c0+0x880 is unwritten in their descriptors (translate_program.cpp AddGlobalTables))
+            bool mirrored = false;
+            const bool stored = d.is_written || st.info.stores_global_memory;
+            if (mirrors_wanted() && stored) mirror_mark(base, end);
+            if (mirrors_wanted() && viewed == in && !stored)
+                if (ID3D12Resource* m = mirror_read(in, base - offset, base + avail, base, end, &mst.ssbo); m != in) {
+                    viewed = m, mirrored = true;
+                    if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
             if (traced(base, end))
                 home_trace("a %s's view %#llx+%#llx%s: %s", bounce_here ? "dispatch" : "draw", (unsigned long long)base,
                            (unsigned long long)(end - base), d.is_written ? " (written)" : "",
                            copied ? (viewed == home_buf.get() ? "copied into a new home" : "copied into the bounce ring")
-                                  : viewed != in ? "in a live copy" : "in place");
+                                  : mirrored ? "in its pool's VRAM mirror" : viewed != in ? "in a live copy" : "in place");
             dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
             // (the pool too when bounced: the stage's other views of it)
             if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2215,7 +2600,10 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 char b[140];
                 snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx%s in place%s%s;", d.cbuf_index, off, (unsigned long long)addr,
                          (unsigned long long)size, bare ? " (bare)" : "", d.is_written ? " written" : "",
-                         copied ? ", bounced through VRAM" : viewed != in ? ", in a live copy in VRAM" : "");
+                         copied      ? ", bounced through VRAM"
+                         : mirrored  ? ", in its pool's VRAM mirror"
+                         : viewed != in ? ", in a live copy in VRAM"
+                                        : "");
                 *dlog += b;
             }
             return true;
@@ -2915,6 +3303,7 @@ bool geometry_in_place(const State& s, const DrawArgs& a, uint32_t streams, uint
         uint64_t at = 0, avail = 0;
         ID3D12Resource* r = inplace_buffer(addr, &at, &avail);
         if (!r || avail < bytes || live_over(addr, addr + bytes)) return false;
+        if (mirrors_wanted()) r = mirror_read(r, addr - at, addr + avail, addr, addr + bytes, &mst.geo);   // (the VRAM mirrors)
         *va = r->GetGPUVirtualAddress() + at;
         pools->add(r);
         return true;
@@ -3443,6 +3832,7 @@ void draws_list_closing(ID3D12GraphicsCommandList* l) {
 }
 
 void draws_frame_end() {
+    mirrors_make();   // (the VRAM mirrors wanted since; the audit)
     home_frame++;
     homes.stale(home_frame, 120);
     if (home_check_on()) home_check_frame();
@@ -3474,6 +3864,7 @@ void homes_note(const char* what) {
 }
 
 void homes_collected(uint32_t before) {
+    mirrors_collected(before);   // (the VRAM mirrors)
     if (home_check_on())   // (the CPU's writes this collection found in a live copy: the copy goes back whole over them)
         for (const LiveRange& r : live.v) {
             std::vector<std::pair<uint64_t, uint64_t>> runs;

@@ -101,6 +101,12 @@ std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
 uint64_t flushes = 5;
 bool env_on(const char*) { return copy_geometry; }
 void logf(const char*, ...) {}
+// (the VRAM mirrors, RX_D3D12_MIRRORS: off here, every read in its pool; tests/test_d3d12_mirrors.py has them)
+bool mirrors_wanted() { return false; }
+struct {
+    int64_t geo = 0;
+} mst;
+ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t, uint64_t, uint64_t, uint64_t, int64_t*) { return pool; }
 static std::vector<uint8_t> ring(8u << 20);
 static uint64_t ring_at = 0;
 uint8_t* upload_take(uint64_t n, uint64_t align, D3D12_GPU_VIRTUAL_ADDRESS* va) {

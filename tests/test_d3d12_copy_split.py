@@ -78,6 +78,8 @@ void diag_aside_end() {}
 void buffer_use(ID3D12GraphicsCommandList*, ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 bool traced(uint64_t, uint64_t) { return false; }
 void home_trace(const char*, ...) {}
+bool mirrors_wanted() { return false; }   // (the VRAM mirrors, RX_D3D12_MIRRORS: off here; tests/test_d3d12_mirrors.py has them)
+void mirror_mark(uint64_t, uint64_t) {}
 // (the homes' comparison on the GPU, its shadows and RX_D3D12_BACK_CENSUS: none here, each copy goes back whole)
 void back_census(ID3D12GraphicsCommandList*, const LiveRange&) {}
 void back_diffs(ID3D12GraphicsCommandList*, const std::vector<LiveRange>&, std::vector<uint8_t>&) {}

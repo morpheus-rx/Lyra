@@ -36,9 +36,11 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 ### 2.1 Time
 
 - **`RX_D3D12_GPU_TIMES=<presents>`:** timestamps at each pass's edges (19.2 MHz on the B580). Every that many presents
-  the log gives the GPU time a frame took in its command lists and in its passes, and the longest passes by their
-  targets. On the walk route: 19.0 ms a frame in about 550 passes at 42.7 fps after the save, 26.9 ms in about 1050
-  passes at 31.5 fps further on, 18.8 ms at 46.3 fps after that. The GPU is busy 81 to 87 % of each frame. The timers
+  the log gives the GPU time a frame took in its command lists and in its passes, and the 14 longest passes by their
+  targets: a pass that falls below them is not in that report, so a comparison of two reports' lists reads it as gone
+  (the 1600x1600 depth passes in the market at 0.13 ms a frame, for one). On the walk route: 19.0 ms a frame in about
+  550 passes at 42.7 fps after the save, 26.9 ms in about 1050 passes at 31.5 fps further on, 18.8 ms at 46.3 fps after
+  that. The GPU is busy 81 to 87 % of each frame. The timers
   cost about 2 % (43, 32.5 and 46 fps without them). The bounce's copies ([d3d12.md](d3d12.md) §5) are passes of their
   own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`. In Castle Town's market, 23.4 ms a
   frame in about 588 passes at 21 fps: the GPU is busy half of each frame, and the replay's CPU holds the rest
@@ -118,15 +120,18 @@ log names the mode, or says a value is not one.
 
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
-switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY` and `RX_D3D12_UPLOAD_VRAM` take part: each is read once a command
-list (`list_switches`), so what a list keeps for its later draws is made under one value.
+switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM` and `RX_D3D12_MIRRORS` take part: each is
+read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value. With
+`RX_D3D12_GPU_TIMES` (§2.1), periods of 20 s put most of its reports inside one side.
 
 `scripts/dev.py ab` cannot drive this back end yet: it skips the title screen with the options file's Skip title screen
 row, which reaches the game through a back end's option hook, and this one has none (`rx_option`, `host/rx_backend.c`), so
 its run waits at the title. Start the run yourself with `HOS_AB=<switch>=<value>,3,<warm-up s>` and `RX_VK_FRAME_TRACE=1`,
 press through the title, and give the trace to `python -I scripts/perf.py ab logs/longshot_frames.csv`. In the market
 (2026-11-20) `RX_D3D12_WHOLE_CBUFS=1` came out +1.16 % in frame time (95 % interval +0.65 to +1.64 %), the replay thread
-15.46 ms a frame against 14.78 without it.
+15.46 ms a frame against 14.78 without it. `RX_D3D12_SEND_EVERY=32` (2026-11-21) came out +6.4 % (+5.7 to +7.3 %): 107
+command lists a frame against 37, the GPU 24.4 ms a frame against 23.3, so 128 stays. `RX_D3D12_MIRRORS=1` came out
+−4.8 % (−5.3 to −4.4 %; [d3d12.md](d3d12.md) §5.2).
 
 ## 3. The debug layer and GPU-based validation
 

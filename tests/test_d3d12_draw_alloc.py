@@ -155,6 +155,7 @@ constexpr int kCbv = 0, kSrv = 1, kUav = 2;
 namespace Shader {
 struct StorageBufferDescriptor {
     uint32_t cbuf_index = 0, cbuf_offset = 0, count = 1;
+    bool is_written = false;
 };
 struct Info {
     std::vector<StorageBufferDescriptor> storage_buffers_descriptors;
@@ -185,6 +186,8 @@ struct {
     Home* holding(uint64_t, uint64_t) { return nullptr; }
 } homes;
 bool homes_on() { return false; }
+bool mirrors_wanted() { return false; }   // (the VRAM mirrors, RX_D3D12_MIRRORS: off here; tests/test_d3d12_mirrors.py has them)
+void mirror_mark(uint64_t, uint64_t) {}
 uint64_t take_view[2];
 void home_take(ID3D12GraphicsCommandList*, Home&) {}
 int backs_all = 0;
@@ -212,11 +215,11 @@ int main() {
         Program p;
         Stage vs, fs;
         vs.info.uses_global_memory = true;
-        vs.info.storage_buffers_descriptors = {{0, 0x10000, 1}, {0, 0x20000, 1}};
+        vs.info.storage_buffers_descriptors = {{0, 0x10000, 1, false}, {0, 0x20000, 1, false}};
         vs.ssbo_reg = {0, 1};
         vs.count[kUav] = 2;
         fs.nvn_stage = 4;
-        fs.info.storage_buffers_descriptors = {{0, 0x30000, 1}};
+        fs.info.storage_buffers_descriptors = {{0, 0x30000, 1, false}};
         fs.ssbo_reg = {0};
         fs.count[kUav] = 1;
         p.stages = {vs, fs};

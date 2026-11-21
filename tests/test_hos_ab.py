@@ -349,7 +349,9 @@ WIRED = {
     "HOS_OS_YIELD": "host/hos_thread.c",
     # (the Direct3D 12 back end's, through MkwVkHost.ab_value: read once a command list (list_switches), so what a list keeps
     # for its later draws is made under one value, and nothing is kept past the list: tests/test_d3d12_ab_switches.py, and
-    # tests/test_d3d12_cbufs.py's copies flipped between lists; RX_D3D12_UPLOAD_VRAM's ring in VRAM made when HOS_AB names it)
+    # tests/test_d3d12_cbufs.py's copies flipped between lists; RX_D3D12_UPLOAD_VRAM's ring in VRAM made when HOS_AB names it,
+    # RX_D3D12_MIRRORS' mirrors made and kept in step on both sides: tests/test_d3d12_mirrors.py)
+    "RX_D3D12_MIRRORS": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",

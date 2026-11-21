@@ -400,6 +400,9 @@ void ub_read(uint64_t gpu, void* out, size_t n);
 /// in COMMON between command lists (a buffer's state decays there) and is promoted at its first use in one.
 /// RX_D3D12_NO_INPLACE=1: none
 ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail);
+/// (replay_mu) Whether buf, a buffer inplace_buffer gave for guest memory [lo, hi), is still the one of a pool the game has: a
+/// pool freed leaves its buffer (never closed), and a pool made again at the same start, no larger, takes it again
+bool inplace_current(ID3D12Resource* buf, uint64_t lo, uint64_t hi);
 /// (replay_mu) the game's pools in the page table's windows opened in place, those that came since the last call: the page table
 /// reaches them all
 void pools_open_all();

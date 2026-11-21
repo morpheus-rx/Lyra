@@ -458,6 +458,23 @@ ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail) 
     return o->buf.get();
 }
 
+bool inplace_current(ID3D12Resource* buf, uint64_t lo, uint64_t hi) {
+    pools_refresh();
+    static std::vector<Pool> in;   // (replay_mu) the game's pools that start in [lo, hi): a buffer starts at its pool's start
+    in.clear();                    // rounded down to 64 KB
+    {
+        std::shared_lock lk(pools_mu);
+        for (auto it = std::lower_bound(pools.begin(), pools.end(), lo, [](const Pool& p, uint64_t a) { return p.lo < a; });
+             it != pools.end() && it->lo < hi; ++it)
+            in.push_back(*it);
+    }
+    std::shared_lock lk(opened_mu);
+    for (const Pool& p : in)   // (as inplace_buffer finds a pool's buffer)
+        if (const auto it = opened.find(p.lo); it != opened.end() && it->second->buf.get() == buf && it->second->hi >= p.hi)
+            return true;
+    return false;
+}
+
 void pools_open_all() {
     static const bool off = env_on("RX_D3D12_NO_INPLACE");
     static uint32_t done = 0;

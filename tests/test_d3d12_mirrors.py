@@ -1,0 +1,554 @@
+"""The Direct3D 12 back end's VRAM mirrors (gpu/d3d12/d3d_draw.cpp, RX_D3D12_MIRRORS; docs/d3d12.md section 5.2): a copy in
+the GPU upload heap of each pool opened in place that a draw's geometry or a read-only storage buffer reads, which the CPU
+fills as it is made and into which it copies the pages it wrote as each submit's writes are collected; GPU work still writes
+the pools in place, and a read over a page it writes stays there.
+
+The mirrors' code (Mirror, mirrors_wanted, mirror_mark, gpu_wrote, mirror_read, mirrors_collected, mirrors_audit,
+mirrors_make) is cut out of the source with the real write tracking (gpu/d3d12/d3d_memory.cpp: the pages' generations,
+memory_collect_written, memory_written_since, memory_written_runs) and env_on and env_int (gpu/d3d12/d3d_device.cpp), over the
+real MkwVkHost (gpu/vk/vk_api.h), a stand-in host whose write watch hands back the pages the model's CPU wrote, and a
+stand-in device that makes buffers in system memory, with a timeline the GPU passes 64 submits late. A model then runs
+3000 submits over four pools: the CPU writes between submits (and some after a submit's collection, before the present),
+each submit's collection, GPU work writing a few buffers (marked as recorded, then written in place) and reads at random,
+lists that take mirrors or not, a present every few submits. The game frees the second pool at submit 1200 and makes it
+again at the same start at 2000 (inplace_current: the same buffer): meanwhile its memory holds other data, which no
+collection sees, and no read reaches it. It checks:
+  - every read that takes a mirror finds there the bytes its pool has, and only in a list that takes mirrors; thousands do;
+  - the freed pool's mirror is given up, its buffer released only once the GPU passed every list that read it, and made
+    again when the pool is back;
+  - with no GPU upload heaps, no mirror is made and every read stays in place;
+  - RX_D3D12_MIRROR_MB caps the mirrors held at once, a pool refused for room is read in place, and the room of a mirror
+    given up goes to the pools refused before;
+  - RX_D3D12_MIRROR_AUDIT=1 logs a write the collections missed (bytes changed under a mirror with no page marked written)
+    and nothing in a run with none, the CPU's writes not yet collected at a present and the freed pool's included; and
+    says whose it was:
+    guest memory changed with no write found, or the mirror changed since the CPU wrote it (GPU work wrote it).
+And the wiring is read from the source: each collection copies into the mirrors (homes_collected), each present makes them
+(draws_frame_end), a draw's geometry and a read-only storage buffer ask mirror_read, a storage buffer a stage may store
+through (written, or any of a stage that stores global memory) is marked before its view and only another may take a mirror,
+a program's such storage buffers are marked before any of its views (live_prepare), and a live copy going back is marked
+(live_back).
+Then broken variants must fail: the CPU's writes never copied in, a collection read from the wrong generation, GPU work's
+pages never marked, a mark short of its last page, a wider mark stopped by a narrower one, gpu_wrote blind to a mark that
+starts inside the read or to the one the read starts in, a mirror's marks looked at once only, a read redirected whatever
+the list's switch, a mirror filled from the wrong place, mirrors made without GPU upload heaps, the cap ignored, an audit
+that never logs, one that never reads the mirrors back, a freed pool's mirror kept, one released while the GPU may read it,
+its room never given back, and a pool made again never mirrored again.
+
+    python -I -B tests/test_d3d12_mirrors.py [--cxx clang++] [-v]
+"""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
+from srccut import between, block   # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}"]
+
+ROOT = Path(__file__).resolve().parents[1]
+DRAW = ROOT / "gpu" / "d3d12" / "d3d_draw.cpp"
+MEMORY = ROOT / "gpu" / "d3d12" / "d3d_memory.cpp"
+DEVICE = ROOT / "gpu" / "d3d12" / "d3d_device.cpp"
+
+HARNESS = r"""
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "vk_api.h"
+
+// ---- the D3D12 of mirrors_make: a device that makes buffers in system memory
+typedef long HRESULT;
+#define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
+#define FAILED(hr) ((HRESULT)(hr) < 0)
+#define IID_PPV_ARGS(pp) 0, reinterpret_cast<void**>(pp)
+typedef unsigned UINT;
+enum D3D12_FEATURE { D3D12_FEATURE_D3D12_OPTIONS16 = 43 };
+struct D3D12_FEATURE_DATA_D3D12_OPTIONS16 {
+    int DynamicDepthBiasSupported = 0, GPUUploadHeapSupported = 0;
+};
+enum D3D12_HEAP_TYPE { D3D12_HEAP_TYPE_DEFAULT = 1, D3D12_HEAP_TYPE_GPU_UPLOAD = 5 };
+struct D3D12_HEAP_PROPERTIES {
+    D3D12_HEAP_TYPE Type;
+};
+enum D3D12_RESOURCE_DIMENSION { D3D12_RESOURCE_DIMENSION_UNKNOWN = 0, D3D12_RESOURCE_DIMENSION_BUFFER = 1 };
+enum D3D12_TEXTURE_LAYOUT { D3D12_TEXTURE_LAYOUT_UNKNOWN = 0, D3D12_TEXTURE_LAYOUT_ROW_MAJOR = 1 };
+enum D3D12_RESOURCE_FLAGS { D3D12_RESOURCE_FLAG_NONE = 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS = 4 };
+struct DXGI_SAMPLE_DESC {
+    UINT Count, Quality;
+};
+struct D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DIMENSION Dimension;
+    uint64_t Alignment, Width;
+    UINT Height;
+    uint16_t DepthOrArraySize, MipLevels;
+    int Format;
+    DXGI_SAMPLE_DESC SampleDesc;
+    D3D12_TEXTURE_LAYOUT Layout;
+    D3D12_RESOURCE_FLAGS Flags;
+};
+enum D3D12_HEAP_FLAGS { D3D12_HEAP_FLAG_NONE = 0 };
+enum D3D12_RESOURCE_STATES { D3D12_RESOURCE_STATE_COMMON = 0 };
+struct D3D12_RANGE {
+    size_t Begin, End;
+};
+struct ID3D12Resource;
+void released(ID3D12Resource* r);   // (the model's: a mirror's buffer released)
+struct ID3D12Resource {
+    std::vector<uint8_t> bytes;   // (a mirror's memory)
+    uint64_t lo = 0, hi = 0;      // (a pool's guest range)
+    HRESULT Map(UINT, const D3D12_RANGE*, void** p) {
+        *p = bytes.data();
+        return 0;
+    }
+    void Release() {
+        released(this);
+        delete this;
+    }
+};
+template <class T>
+struct Ref {
+    T* p = nullptr;
+    Ref() = default;
+    Ref(const Ref&) = delete;
+    Ref& operator=(const Ref&) = delete;
+    ~Ref() { reset(); }
+    T* get() const { return p; }
+    T* operator->() const { return p; }
+    explicit operator bool() const { return p != nullptr; }
+    T** put() {
+        reset();
+        return &p;
+    }
+    void reset() {
+        delete p;
+        p = nullptr;
+    }
+};
+struct FakeDevice {
+    bool heaps = true;
+    HRESULT CheckFeatureSupport(D3D12_FEATURE, void* data, UINT) {
+        static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS16*>(data)->GPUUploadHeapSupported = heaps;
+        return 0;
+    }
+    HRESULT CreateCommittedResource(const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC* rd,
+                                    D3D12_RESOURCE_STATES, const void*, int, void** out) {
+        if (hp->Type != D3D12_HEAP_TYPE_GPU_UPLOAD || rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) return -1;
+        ID3D12Resource* r = new ID3D12Resource;
+        r->bytes.assign(rd->Width, 0xCD);   // (what a mirror holds before it is filled)
+        *out = r;
+        return 0;
+    }
+};
+
+struct FakeFence {
+    uint64_t done = 0;   // (the timeline value the GPU passed)
+    uint64_t GetCompletedValue() const { return done; }
+};
+
+namespace d3d {   // (as the source has them: logf is not math.h's)
+FakeDevice fake;
+FakeFence fence;
+struct {
+    FakeDevice* dev = &fake;
+    FakeFence* fence = &d3d::fence;
+    uint64_t signaled = 0;   // (the last value signaled: one a submit)
+    bool lost = false;
+} dev;
+bool ready = true;
+std::vector<std::string> logged;
+void logf(const char* f, ...) {
+    char b[1024];
+    va_list a;
+    va_start(a, f);
+    vsnprintf(b, sizeof b, f, a);
+    va_end(a);
+    logged.push_back(b);
+}
+template <class... A>
+void name_object(ID3D12Resource*, const char*, A...) {}
+@env@
+struct ListSwitches {
+    bool mirrors = false;
+};
+ListSwitches open_list;   // (the open list's switches)
+const ListSwitches& list_switches() { return open_list; }
+
+// ---- guest memory and the host's write watch
+constexpr uint64_t kGuestBytes = 8u << 20;
+std::vector<uint8_t> guest(kGuestBytes);
+std::set<uint32_t> watched;   // (the pages the CPU wrote since the watch was last read)
+MkwVkHost host_table{};
+const MkwVkHost* host = &host_table;
+uint8_t* host_guest_base(void) { return guest.data(); }
+int64_t host_collect_written(uint32_t** pages) {
+    *pages = static_cast<uint32_t*>(malloc(sizeof(uint32_t) * (watched.size() + 1)));
+    int64_t n = 0;
+    for (uint32_t p : watched) (*pages)[n++] = p;
+    watched.clear();
+    return n;
+}
+void host_free_pages(uint32_t* pages) { free(pages); }
+uint32_t maps_gen = 1;   // (the host's: moved on as the game makes or frees a pool)
+uint32_t host_maps_generation(void) { return maps_gen; }
+
+// ---- the game's pools: their buffers opened in place, and whether the game has each now
+ID3D12Resource pools[4];
+bool alive[4] = {true, true, true, true};
+bool inplace_current(ID3D12Resource* buf, uint64_t, uint64_t) { return buf < pools || buf >= pools + 4 || alive[buf - pools]; }
+uint64_t pool_start(uint64_t gpu) {
+    for (int i = 0; i < 4; i++)
+        if (alive[i] && gpu >= pools[i].lo && gpu < pools[i].hi) return pools[i].lo;
+    return 0;
+}
+std::map<const ID3D12Resource*, uint64_t> last_read;   // (a mirror's buffer: the timeline value of the last list that read it)
+int64_t releases = 0, early = 0;
+void note_released(ID3D12Resource* r) {
+    releases++;
+    if (const auto it = last_read.find(r); it != last_read.end() && fence.done < it->second) early++;
+    last_read.erase(r);
+}
+
+void mirrors_collected(uint32_t before);
+void homes_collected(uint32_t before) { mirrors_collected(before); }   // (its first line, as the source's: checked there)
+namespace {
+@tracking@
+}  // namespace
+@collect@
+@generation@
+@since@
+@runs@
+
+// ---- the mirrors, as the source has them
+@mirrors@
+}  // namespace d3d
+using namespace d3d;
+void released(ID3D12Resource* r) { d3d::note_released(r); }
+
+static int bad = 0;
+static void check(bool ok, const char* what, long long a = 0, long long b = 0) {
+    if (!ok && bad++ < 20) std::printf("FAIL: %s (%lld, %lld)\n", what, a, b);
+}
+
+int main(int argc, char** argv) {
+    // argv: GPU upload heaps (0 or 1); the run: model, cap, audit-clean, audit-miss, audit-gpu
+    fake.heaps = atoi(argv[1]) != 0;
+    const std::string run = argv[2];
+    host_table.guest_base = host_guest_base;
+    host_table.collect_written = host_collect_written;
+    host_table.free_pages = host_free_pages;
+    host_table.maps_generation = host_maps_generation;
+    // four pools, 64 KB aligned; a page of the third the model's CPU and GPU never write: the audit's missed write goes there
+    const uint64_t ranges[4][2] = {{0x100000, 0x180000}, {0x200000, 0x300000}, {0x300000, 0x340000}, {0x400000, 0x800000}};
+    for (int i = 0; i < 4; i++) pools[i].lo = ranges[i][0], pools[i].hi = ranges[i][1];
+    const uint64_t quiet = 0x338000;   // (a page of pool 2)
+    // the buffers GPU work writes, as the game's few: some each submit
+    const uint64_t gpu_buffers[5][2] = {{0x110000, 0x110400}, {0x2ff000, 0x300000}, {0x301234, 0x305678}, {0x400000, 0x480000},
+                                        {0x7fff00, 0x800000}};
+    std::mt19937_64 rng(2111202601);
+    for (uint64_t i = 0; i < kGuestBytes; i++) guest[i] = (uint8_t)rng();
+    std::set<uint32_t> pending;   // (the pages the CPU wrote in the freed pool: their marks wait for a collection over them)
+    const auto pick = [&](int& which, uint64_t& lo, uint64_t& hi, uint64_t most) {
+        which = (int)(rng() % 4);
+        const ID3D12Resource& p = pools[which];
+        const uint64_t n = 4 + rng() % most;
+        lo = p.lo + rng() % (p.hi - p.lo - n);
+        hi = lo + n;
+    };
+    const auto cpu_write = [&](bool watch) {
+        int w;
+        uint64_t lo, hi;
+        pick(w, lo, hi, rng() % 4 ? 300 : 9000);
+        if (lo < quiet + 4096 && quiet < hi) return;
+        for (uint64_t a = lo; a < hi; a++) guest[a] = (uint8_t)rng();
+        if (watch)
+            for (uint64_t p = lo >> 12; p <= (hi - 1) >> 12; p++) (alive[w] ? watched : pending).insert((uint32_t)p);
+    };
+    int64_t reads = 0, taken = 0, gpu_writes = 0;
+    bool missed_made = false;
+    if (run == "cap") {   // (the second pool mirrored first: the whole room, which the others get once it is given up)
+        int64_t n = 0;
+        mirror_read(&pools[1], pools[1].lo, pools[1].hi, pools[1].lo, pools[1].lo + 16, &n);
+        mirrors_make();
+    }
+    for (int submit = 0; submit < 3000; submit++) {
+        if (submit == 1200) alive[1] = false, maps_gen++;   // (the game frees the second pool)
+        if (submit == 2000) {   // (and makes it again at the same start: the marks of what it wrote there meanwhile, collected)
+            alive[1] = true, maps_gen++;
+            watched.insert(pending.begin(), pending.end());
+            pending.clear();
+        }
+        if (submit == 1999) {
+            const auto it = mirrors.find(&pools[1]);
+            check(it != mirrors.end() && !it->second.buf.get(), "the freed pool's mirror kept");
+            if (run == "cap")
+                for (int i : {0, 2}) {
+                    const auto o = mirrors.find(&pools[i]);
+                    check(o != mirrors.end() && o->second.buf.get(), "the room of a mirror given up not given to a pool refused before",
+                          i);
+                }
+        }
+        for (int i = (int)(rng() % 4); i > 0; i--) cpu_write(true);
+        memory_collect_written();   // (the submit's start)
+        open_list.mirrors = rng() % 5 != 0;
+        for (int op = (int)(rng() % 24); op > 0; op--) {
+            if (rng() % 6 == 0) {   // (GPU work: marked as it is recorded, then written in place)
+                const uint64_t* b = gpu_buffers[rng() % 5];
+                if (b == gpu_buffers[2] && submit < 1000) continue;   // (one that GPU work starts writing late: a mirror marked after it was read)
+                uint64_t lo = b[0] + rng() % 64, hi = std::max(lo + 4, b[1] - rng() % 64);
+                if (rng() % 64 == 0) {   // (now and then somewhere else, over or past what is marked)
+                    int w;
+                    pick(w, lo, hi, 6000);
+                    if ((lo < quiet + 4096 && quiet < hi) || !alive[w]) continue;
+                }
+                if (!alive[1] && lo < pools[1].hi && pools[1].lo < hi) continue;   // (no GPU work in the freed pool)
+                mirror_mark(lo, hi);
+                for (uint64_t a = lo; a < hi; a++) guest[a] = (uint8_t)rng();
+                gpu_writes++;
+                continue;
+            }
+            int w;
+            uint64_t lo, hi;
+            pick(w, lo, hi, rng() % 3 ? 2048 : 65536);
+            if (!alive[w]) continue;   // (no read reaches a freed pool)
+            int64_t n = 0;
+            ID3D12Resource* r = mirror_read(&pools[w], pools[w].lo, pools[w].hi, lo, hi, &n);
+            reads++;
+            if (r == &pools[w]) {
+                check(n == 0, "a read in place counted as taking a mirror", (long long)lo);
+                continue;
+            }
+            taken++;
+            last_read[r] = dev.signaled + 1;   // (the open list's value)
+            check(n == 1, "a read that took a mirror not counted", (long long)lo);
+            check(open_list.mirrors, "a read took a mirror in a list that takes none", (long long)lo);
+            check(r->bytes.size() == pools[w].hi - pools[w].lo, "a mirror of another size than its pool",
+                  (long long)r->bytes.size());
+            if (missed_made && lo < quiet + 4096 && quiet < hi) continue;   // (the write no one saw: the audit's)
+            if (r->bytes.size() == pools[w].hi - pools[w].lo)
+                check(!std::memcmp(r->bytes.data() + (lo - pools[w].lo), guest.data() + lo, hi - lo),
+                      "a read took a mirror that differs from its pool", (long long)lo, (long long)(hi - lo));
+        }
+        if (rng() % 3 == 0) cpu_write(true);   // (written after the collection: collected at the next submit)
+        if (run == "audit-miss" && submit == 1500 && !missed_made) {   // (a write the watch never saw)
+            guest[quiet + 100] ^= 0x5A;
+            missed_made = true;
+        }
+        if (run == "audit-gpu" && submit >= 1500 && !missed_made)   // (GPU work writing the mirror, not its pool)
+            if (const auto it = mirrors.find(&pools[2]); it != mirrors.end() && it->second.cpu) {
+                it->second.cpu[quiet - it->second.lo + 100] ^= 0x5A;
+                missed_made = true;
+            }
+        dev.signaled++;   // (the submit's list sent: the GPU passes it 64 submits later, after the 8 presents a freed
+        fence.done = dev.signaled > 64 ? dev.signaled - 64 : 0;   // pool's mirror may wait to be given up)
+        if (submit % 5 == 4) mirrors_make();   // (a present)
+    }
+    int64_t made = 0;
+    for (const auto& [pool, m] : mirrors)
+        if (m.buf.get()) made += (int64_t)(m.hi - m.lo);
+    const auto logs = [&](const char* text) {
+        int64_t n = 0;
+        for (const std::string& l : logged) n += l.find(text) != std::string::npos;
+        return n;
+    };
+    const int64_t misses = logs("RX_D3D12_MIRROR_AUDIT: missed:");
+    const int64_t by_guest = logs("guest memory changed with no write found"), by_gpu = logs("the mirror changed since the CPU");
+    if (!fake.heaps) {
+        check(taken == 0 && made == 0, "mirrors made with no GPU upload heaps", (long long)taken, (long long)made);
+    } else if (run == "cap") {   // (RX_D3D12_MIRROR_MB=1)
+        check(made <= (1 << 20), "more mirrors held than RX_D3D12_MIRROR_MB lets", (long long)made);
+        check(taken > 1000, "too few reads took a mirror under the cap", (long long)taken);
+        const auto it = mirrors.find(&pools[3]);
+        check(it == mirrors.end() || !it->second.buf.get(), "a pool larger than the cap mirrored");
+    } else {
+        check(taken > 10000, "too few reads took a mirror", (long long)taken, (long long)reads);
+        check(made == 0x80000 + 0x100000 + 0x40000 + 0x400000, "not every pool read mirrored", (long long)made);
+    }
+    if (run == "audit-clean")
+        check(misses == 0 && by_gpu == 0, "the audit found a missed write or a changed mirror in a run with none", (long long)misses,
+              (long long)by_gpu);
+    if (run == "audit-miss")
+        check(misses >= 1 && by_guest == misses && !by_gpu, "the audit missed the write the watch never saw, or took it for GPU work's",
+              (long long)misses, (long long)by_guest);
+    if (run == "audit-gpu")
+        check(missed_made && by_gpu >= 1 && misses == 0, "the audit missed GPU work's write into a mirror, or took it for a missed "
+              "write of guest memory's", (long long)misses, (long long)by_gpu);
+    check(gpu_writes > 1000, "too few GPU writes", (long long)gpu_writes);
+    if (fake.heaps) check(releases >= 1, "no mirror given up", (long long)releases);
+    check(early == 0, "a mirror given up released while the GPU may still read it", (long long)early);
+    if (bad) return 1;
+    std::printf("ok: %lld reads, %lld from mirrors, %lld GPU writes, %lld bytes of mirrors\n", (long long)reads, (long long)taken,
+                (long long)gpu_writes, (long long)made);
+    return 0;
+}
+"""
+
+RUNS = [   # (GPU upload heaps, the run, the environment)
+    (1, "model", {"RX_D3D12_MIRRORS": "1"}),
+    (1, "model", {"HOS_AB": "RX_D3D12_MIRRORS=1,3,240"}),
+    (0, "model", {"RX_D3D12_MIRRORS": "1"}),
+    (1, "cap", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_MB": "1"}),
+    (1, "audit-clean", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+    (1, "audit-miss", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+    (1, "audit-gpu", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+]
+
+BROKEN = [
+    ("the CPU's writes never copied in", "mirror_fill(m, a, b), mst.synced += (int64_t)(b - a);",
+     "(void)a, mst.synced += (int64_t)(b - a);"),
+    ("a collection read from the wrong generation", "memory_written_runs(m.lo, m.hi - m.lo, before, &runs);",
+     "memory_written_runs(m.lo, m.hi - m.lo, before + 1, &runs);"),
+    ("GPU work's pages never marked", "if (!mirrors_wanted() || lo >= hi) return;\n    lo &= ~0xFFFull",
+     "return;\n    lo &= ~0xFFFull"),
+    ("a mark short of its last page", "hi = (hi + 0xFFF) & ~0xFFFull;", "hi = hi & ~0xFFFull;"),
+    ("a wider mark stopped by a narrower one", "if (before->second >= hi) return;", "if (before->second >= lo) return;"),
+    ("gpu_wrote blind to a mark that starts inside the read", "return it != gpu_pages.end() && it->first < hi;", "return false;"),
+    ("gpu_wrote blind to the mark the read starts in",
+     "if (it != gpu_pages.begin() && std::prev(it)->second > lo) return true;\n", ""),
+    ("a mirror's marks looked at once only", "if (m.marks != marks_gen) m.marked", "if (m.marks == 0) m.marked"),
+    ("a read redirected whatever the list's switch", "    if (!list_switches().mirrors) return pool;\n", ""),
+    ("a mirror filled from the wrong place", "std::memcpy(m.cpu + (a - m.lo), g + a, b - a);",
+     "std::memcpy(m.cpu + (a - m.lo), g + a + 16, b - a - 16);"),
+    ("mirrors made without GPU upload heaps", "if (!heap || !g) return;", "if ((!heap && false) || !g) return;"),
+    ("the cap ignored", "if (held + n > cap) {", "if (held + n > cap && false) {"),
+    ("an audit that never logs", "if (told_missed < 40) {", "if (told_missed < 0) {"),
+    ("an audit that never reads the mirrors back", "if (page_sum(back, bytes(m, p)) == m.sums[(p - m.lo) >> 12]) return;",
+     "if ((void)back, true) return;"),
+    ("a freed pool's mirror kept", "if ((!m.buf && !m.wanted) || inplace_current(pool, m.lo, m.hi)) continue;",
+     "if ((!m.buf && !m.wanted) || true) continue;"),
+    ("a mirror given up released while the GPU may read it", "if (d.first > done) dying[kept++] = d;",
+     "if ((void)done, false) dying[kept++] = d;"),
+    ("the room of a mirror given up never back", "held -= m.hi - m.lo, dropped_all++", "dropped_all++"),
+    ("a pool made again never mirrored again", "if (!m.buf) return m.wanted = true, pool;", "if (!m.buf) return pool;"),
+]
+
+# the wiring, read from the source: (where, what must be there, why)
+WIRING = [
+    ("void homes_collected(uint32_t before) {", "    mirrors_collected(before);", "each collection copies into the mirrors"),
+    ("void draws_frame_end() {", "    mirrors_make();", "each present makes the mirrors wanted"),
+    ("bool geometry_in_place(", "if (mirrors_wanted()) r = mirror_read(r, addr - at, addr + avail, addr, addr + bytes, &mst.geo);",
+     "a draw's indices and vertices ask mirror_read for their own range"),
+    ("bool storage_view(", "const bool stored = d.is_written || st.info.stores_global_memory;",
+     "a stage that stores global memory may store through any storage buffer it binds"),
+    ("bool storage_view(", "if (mirrors_wanted() && viewed == in && !stored)\n"
+     "                if (ID3D12Resource* m = mirror_read(in, base - offset, base + avail, base, end, &mst.ssbo); m != in) {",
+     "only a storage buffer in place no stage may store through asks mirror_read"),
+    ("void live_prepare(", "if (!d.is_written && !st.info.stores_global_memory) continue;",
+     "a program's storage buffers it may store through are marked, a stage that stores global memory's all of them"),
+    ("void live_prepare(", "if (inplace_range(s, st, d, k, &lo, &hi)) mirror_mark(lo, hi);",
+     "a program's written storage buffers are marked before its views"),
+    ("void live_back(", "if (r.dirty) mirror_mark(r.lo, r.hi);", "a live copy going back is marked"),
+]
+
+
+def run(command, env=None):
+    r = subprocess.run(command, capture_output=True, text=True, timeout=600, env=env)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def build(cxx, folder, cuts, name):
+    text = HARNESS
+    for key, value in cuts.items():
+        text = text.replace("@%s@" % key, value)
+    (folder / (name + ".cpp")).write_text(text, encoding="utf-8")
+    exe = folder / (name + ".exe")
+    rc, out = run([cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
+                   "-Wno-missing-field-initializers", "-I", str(ROOT / "gpu" / "vk"), str(folder / (name + ".cpp")),
+                   "-o", str(exe)] + (["-static"] if os.name == "nt" else []))   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
+    return exe, (None if rc == 0 else out)
+
+
+def check(cxx, folder, cuts, name):
+    """What is wrong with the mirrors built from these cuts (none: they do what the docstring says)"""
+    exe, error = build(cxx, folder, cuts, name)
+    if error:
+        return ["it does not build:\n" + error[:3000]]
+    problems = []
+    for heaps, what, env in RUNS:
+        e = {k: v for k, v in os.environ.items() if not k.startswith("RX_D3D12_") and k != "HOS_AB"}
+        e.update(env)
+        rc, out = run([str(exe), str(heaps), what], env=e)
+        if rc:
+            problems.append("%s, %s, %s: %s" % (what, env, "GPU upload heaps" if heaps else "no GPU upload heaps", out[:800]))
+    return problems
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--cxx", default=os.environ.get("CXX", "c++"))
+    p.add_argument("-v", "--verbose", action="store_true", help="each broken variant's first failure")
+    args = p.parse_args()
+    draw = DRAW.read_text(encoding="utf-8")
+    memory = MEMORY.read_text(encoding="utf-8")
+    device = DEVICE.read_text(encoding="utf-8")
+    failed = []
+    for where, what, why in WIRING:
+        body = block(draw, where)
+        if what not in body:
+            failed.append("the wiring: %s (%r is not in %s)" % (why, what.strip()[:100], where))
+    view = block(draw, "bool storage_view(")
+    mark, ask = view.find("if (mirrors_wanted() && stored) mirror_mark(base, end);"), view.find("mirror_read(")
+    if mark < 0 or ask < 0 or mark > ask:
+        failed.append("the wiring: a storage buffer a stage may store through is marked before a view may take a mirror")
+    prepare = block(draw, "void live_prepare(")
+    if prepare.find("mirror_mark(lo, hi)") < 0 or prepare.find("mirror_mark(lo, hi)") > prepare.find("const bool takes"):
+        failed.append("the wiring: live_prepare marks the program's written storage buffers first")
+    mirrors = between(draw, "struct Mirror {", "/// Whether the mirrors are made and kept") + "\n".join(
+        block(draw, m) for m in ("bool mirrors_wanted() {", "void mirror_mark(uint64_t lo, uint64_t hi) {",
+                                 "bool gpu_wrote(uint64_t lo, uint64_t hi) {", "ID3D12Resource* mirror_read(",
+                                 "void mirrors_collected(uint32_t before) {", "void mirrors_audit() {", "void mirrors_make() {"))
+    cuts = {
+        "env": block(device, "bool env_on(const char* name) {") + "\n" + block(device, "int env_int(const char* name, int otherwise) {"),
+        "tracking": between(memory, "constexpr uint64_t kPageShift = 12", "}  // namespace"),
+        "collect": block(memory, "void memory_collect_written() {"),
+        "generation": block(memory, "uint32_t memory_generation() {"),
+        "since": block(memory, "bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen) {"),
+        "runs": block(memory, "void memory_written_runs(uint64_t guest, uint64_t size, uint32_t gen,"),
+        "mirrors": mirrors,
+    }
+    with tempfile.TemporaryDirectory(prefix="d3d12-mirrors-") as temporary:
+        folder = Path(temporary)
+        problems = check(args.cxx, folder, cuts, "mirrors")
+        failed += ["the mirrors: " + x for x in problems]
+        if not problems:
+            for i, (what, old, new) in enumerate(BROKEN):
+                if cuts["mirrors"].count(old) != 1:
+                    failed.append("the broken variant %r no longer applies (%r is not in the source once): update the test"
+                                  % (what, old))
+                    continue
+                found = check(args.cxx, folder, dict(cuts, mirrors=cuts["mirrors"].replace(old, new)), "broken%d" % i)
+                if not found:
+                    failed.append("a broken variant passes: " + what)
+                elif found[0].startswith("it does not build"):   # (a variant must fail by what it does)
+                    failed.append("the broken variant %r does not build: update the test\n%s" % (what, found[0]))
+                elif args.verbose:
+                    print("%s: %s" % (what, found[0].splitlines()[0][:200]))
+    for f in failed:
+        print("FAIL: " + f)
+    if failed:
+        return 1
+    print("PASS: every read from a VRAM mirror finds its pool's bytes over CPU writes, collections, GPU writes and a pool freed "
+          "and made again; a freed pool's mirror given up once the GPU passed it, its room back; none without GPU upload heaps; "
+          "the cap holds; the audit finds a missed write and nothing else; the wiring is in the source; %d broken variants fail"
+          % len(BROKEN))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
