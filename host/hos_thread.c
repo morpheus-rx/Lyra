@@ -37,10 +37,9 @@ struct HosThread {
     int priority, ideal_core;
     uint64_t core_mask;
     uint64_t tls_slots[HOS_TLS_SLOTS];
-    const char *name;   /* (a kept name, never written over: hos_thread_name, name_kept) */
-    HANDLE handle;
+    const struct KeptName *name;   /* (a kept name and its role, never written over: hos_thread_name, name_kept) */
+    HANDLE handle;   /* (stored by its start under os_names_lock: hos_thread_start) */
     int started;
-    int serial;   /* one of the frame's serial threads (hos_thread_serial), set with the name */
     /* the kernel side (hos_svc.c): this thread's Horizon handle and the event it blocks on */
     uint32_t kernel_handle;
     HANDLE wake;
@@ -54,7 +53,7 @@ struct HosThread {
        for it; and, as a grant ends its wait, the thread that let the core go, its priority, how long it had held it and how
        long before it let go it was asked (-1: never) */
     int64_t vc_held_at, vc_kick_at;
-    char vc_by[48];
+    const char *vc_by;   /* (a kept name: hos_thread_name; NULL: none) */
     int vc_by_prio;
     int64_t vc_by_held, vc_by_asked;
     /* (longshot) the frame trace (RX_VK_FRAME_TRACE, MkwVkHost thread_times): time waiting for a core and time blocked (from
@@ -100,26 +99,82 @@ uint64_t hos_thread_id(HosThread *t) { return t->id; }
 /* (longshot) A thread's name is never written over: a rename (hos_thread_set_name, the guest's SetThreadName, from any
    thread) publishes another name with one atomic store, and every name is kept for the rest of the run, one copy of
    each different name (games give their threads a few dozen). So a reader on any thread (logs, Tracy, the profiler,
-   HOS_CHAIN's file, the vcore lines) reads a whole name, the old one or the new, and the name it took stays as it was */
-typedef struct KeptName { struct KeptName *next; char s[48]; } KeptName;
-static KeptName *kept_names;
+   HOS_CHAIN's file, the vcore lines) reads a whole name, the old one or the new, and the name it took stays as it was.
+   A kept name holds its role (serial_name), so a thread's role is always its name's, whichever of two renames at once
+   is the last. A name is whole UTF-8 of at most 47 bytes. */
+static int serial_name(const char *name);
+typedef struct KeptName { struct KeptName *next; int serial; char s[48]; } KeptName;
+static KeptName *kept_names[256];   /* (by name_hash) */
+static int kept_count;
 static SRWLOCK kept_names_lock = SRWLOCK_INIT;
-static const char *name_kept(const char *name) {
-    char s[sizeof ((KeptName *)0)->s] = {0};
-    snprintf(s, sizeof s, "%s", name);
-    AcquireSRWLockExclusive(&kept_names_lock);
-    KeptName *k = kept_names;
+/* the UTF-8 character at p, n bytes there: its length; 0 when it is not a valid one (a byte none starts with, a wrong
+   continuation, an overlong form, a surrogate, past U+10FFFF); -1 when the n bytes begin a valid one that goes on */
+static int utf8_char(const unsigned char *p, int n) {
+    const unsigned c = p[0];
+    const int len = c < 0x80 ? 1 : c < 0xC2 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : c < 0xF5 ? 4 : 0;
+    for (int i = 1; i < len; i++) {
+        if (i == n) return -1;
+        const unsigned lo = i > 1 ? 0x80 : c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80;
+        const unsigned hi = i > 1 ? 0xBF : c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+        if (p[i] < lo || p[i] > hi) return 0;
+    }
+    return len;
+}
+static unsigned name_hash(const char *s) {
+    unsigned h = 2166136261u;   /* (FNV-1a) */
+    while (*s) h = (h ^ (unsigned char)*s++) * 16777619u;
+    return h % (sizeof kept_names / sizeof kept_names[0]);
+}
+static const KeptName *kept_find(unsigned h, const char *s) {
+    const KeptName *k = kept_names[h];
     while (k && strcmp(k->s, s)) k = k->next;
-    if (!k) {
-        k = (KeptName *)hos_xmalloc(sizeof *k, "native: thread names");
-        memcpy(k->s, s, sizeof s);
-        k->next = kept_names;
-        kept_names = k;
+    return k;
+}
+/* name, kept: its first 47 bytes at most, and not a byte after them read (a guest's name, from SetThreadName: nothing
+   says a long one ends where it can still be read), cut before a character they would cut; a byte that is no part of a
+   valid UTF-8 character is kept as '?' (the system's names are UTF-16: os_name) */
+static const KeptName *name_kept(const char *name) {
+    char raw[sizeof ((KeptName *)0)->s], s[sizeof raw] = {0};
+    int n = 0, len = 0;
+    while (n < (int)sizeof raw - 1 && (raw[n] = name[n])) n++;
+    for (int i = 0; i < n;) {
+        const int c = utf8_char((const unsigned char *)raw + i, n - i);
+        if (c < 0 && n == (int)sizeof raw - 1) break;   /* (a character the 47 bytes cut: the name ends before it) */
+        if (c <= 0) s[len++] = '?', i++;
+        else memcpy(s + len, raw + i, (size_t)c), len += c, i += c;
+    }
+    const unsigned h = name_hash(s);
+    AcquireSRWLockShared(&kept_names_lock);
+    const KeptName *k = kept_find(h, s);
+    ReleaseSRWLockShared(&kept_names_lock);
+    if (k) return k;
+    /* a new one: made without the lock (an allocation the system refuses is tried again for seconds), looked for again
+       under it before it goes in (another thread may have kept the same name meanwhile) */
+    KeptName *fresh = (KeptName *)hos_xmalloc(sizeof *fresh, "native: thread names");
+    memcpy(fresh->s, s, sizeof s);
+    fresh->serial = serial_name(fresh->s);
+    int count = 0;
+    AcquireSRWLockExclusive(&kept_names_lock);
+    if (!(k = kept_find(h, s))) {
+        fresh->next = kept_names[h];
+        kept_names[h] = fresh;
+        k = fresh, fresh = NULL, count = ++kept_count;
     }
     ReleaseSRWLockExclusive(&kept_names_lock);
-    return k->s;
+    free(fresh);
+    if (count >= 64 && !(count & (count - 1)))   /* (64, 128, ...: a game naming threads without end shows in the log) */
+        hos_log("threads: %d different thread names kept (%d bytes)", count, count * (int)sizeof *k);
+    return k;
 }
-const char *hos_thread_name(HosThread *t) { return __atomic_load_n(&t->name, __ATOMIC_ACQUIRE); }
+/* The system's name of a thread (its description, for profilers and HOS_SAMPLE; HOS_PIN / HOS_PRIO by name) is given at
+   its start and at each rename under this lock, with the handle stored and the name published under it: a start and
+   renames on any threads give the system the names in the order they were published, the last one last. */
+static SRWLOCK os_names_lock = SRWLOCK_INIT;
+static void os_name(HANDLE h, const char *name) {
+    wchar_t w[48];   /* (a kept name, whole UTF-8 of at most 47 bytes, is at most 47 UTF-16 units) */
+    if (MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 48) > 0) SetThreadDescription(h, w);
+}
+const char *hos_thread_name(HosThread *t) { return __atomic_load_n(&t->name, __ATOMIC_ACQUIRE)->s; }
 uint64_t *hos_tls_slots(HosThread *t) { return t->tls_slots; }
 /* The core a thread runs on. Most of TOTK's threads have no ideal core (-2, "use default") and a one-core affinity
    mask, so the mask decides; the engine keys per-core resources (its command memory arenas, for one) on
@@ -462,8 +517,10 @@ static void track(HosThread *t) {
 int hos_thread_handles(HANDLE *out, const char **names, int max) {
     int n = 0;
     AcquireSRWLockShared(&threads_lock);
-    for (int i = 0; i < nthreads && n < max; i++)
-        if (threads[i]->handle) { out[n] = threads[i]->handle; names[n] = hos_thread_name(threads[i]); n++; }
+    for (int i = 0; i < nthreads && n < max; i++) {
+        const HANDLE h = __atomic_load_n(&threads[i]->handle, __ATOMIC_ACQUIRE);   /* (its start stores it: hos_thread_start) */
+        if (h) { out[n] = h; names[n] = hos_thread_name(threads[i]); n++; }
+    }
     ReleaseSRWLockShared(&threads_lock);
     return n;
 }
@@ -571,7 +628,6 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     t->ideal_core = 0;
     t->started = 1;
     t->name = name_kept("MainThread");
-    __atomic_store_n(&t->serial, 1, __ATOMIC_RELAXED);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);   /* a real handle, for the profiler */
     SetThreadDescription(GetCurrentThread(), L"MainThread");   /* (HOS_SAMPLE finds threads by it) */
@@ -651,19 +707,18 @@ void hos_thread_start(HosThread *t) {
     if (t->started) return;
     t->started = 1;
     /* Host stack: lifted code nests a C call per guest call, so give it plenty. */
-    t->handle = CreateThread(NULL, 64 << 20, thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    const HANDLE h = CreateThread(NULL, 64 << 20, thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!h) hos_fatal(NULL, "CreateThread failed for %s", hos_thread_name(t));
+    AcquireSRWLockExclusive(&os_names_lock);   /* (a rename meanwhile, the new thread's own too, names it after this) */
+    __atomic_store_n(&t->handle, h, __ATOMIC_RELEASE);
     const char *name = hos_thread_name(t);
-    if (!t->handle) hos_fatal(NULL, "CreateThread failed for %s", name);
-    if (name[0]) {   /* (named before it started: the OS name too, for profilers and HOS_SAMPLE) */
-        wchar_t w[48];
-        MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 48);
-        SetThreadDescription(t->handle, w);
-    }
-    hos_thread_pin(t->handle, name);
-    pin_by_core(t);
+    if (name[0]) os_name(h, name);   /* (named before it started: the OS name too, for profilers and HOS_SAMPLE) */
+    hos_thread_pin(h, name);
 #ifdef __EMSCRIPTEN__
-    { void web_thread_named(HANDLE t, const char *name); web_thread_named(t->handle, name); }
+    { void web_thread_named(HANDLE t, const char *name); web_thread_named(h, name); }
 #endif
+    ReleaseSRWLockExclusive(&os_names_lock);
+    pin_by_core(t);
 }
 
 void hos_thread_join(HosThread *t) {
@@ -695,7 +750,8 @@ int hos_thread_times_of(const char *name, int64_t out[3]) {
         found = 1;
         out[0] = t->vc_wait_total, out[1] = t->blocked_total;
         FILETIME c, e, k, u;
-        if (t->handle && GetThreadTimes(t->handle, &c, &e, &k, &u))
+        const HANDLE h = __atomic_load_n(&t->handle, __ATOMIC_ACQUIRE);   /* (its start stores it: hos_thread_start) */
+        if (h && GetThreadTimes(h, &c, &e, &k, &u))
             out[2] = (int64_t)(((uint64_t)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((uint64_t)u.dwHighDateTime << 32 | u.dwLowDateTime)) * 100;
     }
     ReleaseSRWLockShared(&threads_lock);
@@ -715,9 +771,9 @@ void hos_thread_destroy(HosThread *t) {
 /* The frame's serial threads: OoT's game thread (sead::MainThread, the boot thread's MainThread before the game names
    it) and its Presentation Thread. A frame waits on each in turn, so a wait of theirs that ends late ends the frame late;
    the host keeps their short waits short (sleep_ns's pollers, the spin before a wait sleeps: hos_spin_ns). By name, as
-   the game names them: kept in the thread's record when it is named, not read from the name while it may change. */
+   the game names them: kept with the name (name_kept), so a thread's role is always the one of the name it has. */
 static int serial_name(const char *name) { return strstr(name, "MainThread") || !strcmp(name, "Presentation Thread"); }
-int hos_thread_serial(const HosThread *t) { return t && __atomic_load_n(&t->serial, __ATOMIC_RELAXED); }
+int hos_thread_serial(const HosThread *t) { return t && __atomic_load_n(&t->name, __ATOMIC_ACQUIRE)->serial; }
 
 /* The processors this process may run on (its affinity mask, as the game starts with it): Windows with one processor
    group; 0 = not known (more than one group, or elsewhere). Up to SHORT_SLEEP_TIMER_THREADS of them, the host keeps the
@@ -759,18 +815,17 @@ int64_t hos_spin_ns(void) {
 }
 
 void hos_thread_set_name(HosThread *t, const char *name) {
-    const char *kept = name_kept(name);
-    __atomic_store_n(&t->name, kept, __ATOMIC_RELEASE);   /* (release: a reader that loads it reads the whole name) */
-    __atomic_store_n(&t->serial, serial_name(kept), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
+    const KeptName *k = name_kept(name);
+    AcquireSRWLockExclusive(&os_names_lock);   /* (published and given to the system in turn with a start and other renames) */
+    __atomic_store_n(&t->name, k, __ATOMIC_RELEASE);   /* (release: a reader that loads it reads the whole name, and its role) */
 #ifdef TRACY_ENABLE
-    if (t == cur) HT_THREAD_NAME(kept);   /* (another thread's: Tracy shows the system's name, set below) */
+    if (t == cur) HT_THREAD_NAME(k->s);   /* (another thread's: Tracy shows the system's name, set below) */
 #endif
     if (t->handle) {
-        wchar_t w[48];
-        MultiByteToWideChar(CP_UTF8, 0, kept, -1, w, 48);
-        SetThreadDescription(t->handle, w);
-        hos_thread_pin(t->handle, kept);
+        os_name(t->handle, k->s);
+        hos_thread_pin(t->handle, k->s);
     }
+    ReleaseSRWLockExclusive(&os_names_lock);
 }
 
 /* HOS_PIN=<name part>=<hex mask>,...[,*=<hex mask>] (experiment): host CPU affinity by thread name (game threads as
@@ -1410,7 +1465,13 @@ HLE(_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE) {
 
 HLE(_ZN2nn2os13SetThreadNameEPNS0_10ThreadTypeEPKc) {
     HosThread *t = thread_arg(c, ARG(0));
-    hos_thread_set_name(t, ARG(1) ? (const char *)GP(ARG(1)) : "");
+    /* (name_kept reads 47 bytes at most: a name whose 47 bytes are not all in the guest window is not read) */
+    const char *name = ARG(1) ? (const char *)hos_guest_range(ARG(1), 47) : "";
+    if (!name) {
+        hos_log("SetThreadName: the name at %#llx is outside guest memory: not renamed", (unsigned long long)ARG(1));
+        return;
+    }
+    hos_thread_set_name(t, name);
     if (hos_trace) hos_log("SetThreadName %s", hos_thread_name(t));
 }
 
@@ -1981,7 +2042,7 @@ static void vc_grant(int c, HosThread *by) {
     vc_dequeue(best);
     if (by) {   /* (the long-wait line's cause: vc_long_wait) */
         const int64_t now = hos_now_ns();
-        strncpy(best->vc_by, hos_thread_name(by), sizeof best->vc_by);   /* (a name is at most 47 characters) */
+        best->vc_by = hos_thread_name(by);   /* (a kept name: it lasts, and a rename after this leaves it as it was) */
         best->vc_by_prio = by->priority;
         best->vc_by_held = by->vc_held_at ? now - by->vc_held_at : -1;
         best->vc_by_asked = by->vc_kick_at ? now - by->vc_kick_at : -1;
@@ -2026,10 +2087,10 @@ static void vc_long_wait(HosThread *t, int64_t waited, int how, unsigned m) {
     logged += log;
     const int64_t now = hos_now_ns();
     char by[160] = "", who[320] = "";
-    if (how == 0 && t->vc_by[0])
+    if (how == 0 && t->vc_by)
         snprintf(by, sizeof by, "given by %.47s (priority %d), which held it %.1f ms and %s", t->vc_by, t->vc_by_prio,
                  t->vc_by_held / 1e6, t->vc_by_asked < 0 ? "was never asked" : "");
-    if (how == 0 && t->vc_by[0] && t->vc_by_asked >= 0) {
+    if (how == 0 && t->vc_by && t->vc_by_asked >= 0) {
         const size_t l = strlen(by);
         snprintf(by + l, sizeof by - l, "let it go %.1f ms after it was asked", t->vc_by_asked / 1e6);
     }
@@ -2071,7 +2132,7 @@ static void vc_acquire(HosThread *t) {
 #endif
     HOS_CHAIN(HOS_CHAIN_WAIT, vc_chain_key(t));
     t->vc_since = t0;
-    t->vc_by[0] = 0;
+    t->vc_by = NULL;
     int how = 1;   /* (vc_long_wait: 0 a grant, 1 found free, 2 an escape) */
     t->vc_queued = 1;
     if (vc_nq < 1024) {
@@ -2143,7 +2204,7 @@ static void vc_acquire(HosThread *t) {
     const int64_t waited = hos_now_ns() - t0;
 #ifdef TRACY_ENABLE
     HT_ZONE_TEXTF(tz, "%s%.47s, priority %d", how == 0 ? "given by " : how == 1 ? "found free" : "ran without one",
-                  how == 0 ? t->vc_by : "", t->priority);
+                  how == 0 && t->vc_by ? t->vc_by : "", t->priority);
     HT_ZONE_END(tz);
 #endif
     HOS_CHAIN(HOS_CHAIN_WOKE, vc_chain_key(t));

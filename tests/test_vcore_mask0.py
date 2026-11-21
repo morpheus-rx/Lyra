@@ -115,7 +115,16 @@ static void alias_helper(void) {
 static void *hos_guest_range(uint64_t a, uint64_t n) { (void)a, (void)n; return NULL; }
 @STRUCT@
 static HosThread *cur;
-static const char *hos_thread_name(HosThread *t) { return t->name; }
+struct KeptName { char s[48]; };   /* (the host's kept names, name_kept: here the harness's own, one a name) */
+static const KeptName *keep(const char *name) {
+    static KeptName kept[16];
+    static int n;
+    for (int i = 0; i < n; i++)
+        if (!strcmp(kept[i].s, name)) return &kept[i];
+    snprintf(kept[n].s, sizeof kept[n].s, "%s", name);
+    return &kept[n++];
+}
+static const char *hos_thread_name(HosThread *t) { return t->name->s; }
 @CORE@
 static int hos_thread_wrapper_mask(HosThread *t, uint32_t *out) {
     (void)t;
@@ -128,7 +137,7 @@ static int bad;
 static void check(int ok, const char *what) { if (!ok) { printf("FAIL: %s\n", what); bad = 1; } }
 static void thread(HosThread *t, const char *name, int prio, uint64_t mask) {
     memset(t, 0, sizeof *t);
-    t->name = name;   /* (a kept name in the host: one that lasts) */
+    t->name = keep(name);
     t->priority = prio, t->core_mask = mask, t->ideal_core = -2;
 }
 int main(void) {

@@ -48,7 +48,9 @@ FIXTURE = r'''#define _CRT_SECURE_NO_WARNINGS
 #include <stdlib.h>
 #include <string.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); exit(1); } } while (0)
-typedef struct HosThread { int serial; } HosThread;
+typedef struct KeptName { int serial; } KeptName;   /* (a kept name's role, as name_kept gives it) */
+typedef struct HosThread { const KeptName *name; } HosThread;
+static const KeptName serial_kept = {1}, other_kept = {0};
 static HosThread me;
 static HosThread *hos_self(void) { return &me; }
 static int threads;   /* (the processors: argv[3]) */
@@ -68,9 +70,9 @@ int main(int argc, char **argv) {
     CHECK(!serial_name("ModuleSystemWorker1") && !serial_name("BaseProcExecutor0") && !serial_name("Presentation"));
     CHECK(!hos_thread_serial(NULL));
     for (int i = 0; i < 2; i++) {   /* (read once: the same answer again) */
-        me.serial = 1;
+        me.name = &serial_kept;
         CHECK(hos_spin_ns() == serial_ns);
-        me.serial = 0;
+        me.name = &other_kept;
         CHECK(hos_spin_ns() == other_ns);
     }
     return 0;
@@ -96,8 +98,8 @@ def main():
     check(LIMIT in src, "host/hos_thread.c no longer has '%s'" % LIMIT)
     parts = {"@NAMES@": block(src, NAMES), "@SERIAL@": block(src, SERIAL), "@SPIN@": block(src, SPIN), "@LIMIT@": LIMIT}
     check("const int threads = process_threads();" in src, "sleep_ns no longer counts the processors with process_threads")
-    # (wired: a thread's flag follows its name, and every spin asks hos_spin_ns)
-    check("__atomic_store_n(&t->serial, serial_name(kept), __ATOMIC_RELAXED);" in src, "hos_thread_set_name no longer sets the thread's serial flag")
+    # (wired: a kept name holds its role, and every spin asks hos_spin_ns)
+    check("fresh->serial = serial_name(fresh->s);" in src, "name_kept no longer keeps a name's role (the serial flag) with it")
     sync = (ROOT / "host" / "nn_os_sync.c").read_text(encoding="utf-8")
     svc = (ROOT / "host" / "hos_svc.c").read_text(encoding="utf-8")
     check(sync.count("hos_now_ns() + hos_spin_ns()") == 2 and "if (hos_spin_ns() <= 0) return 0;" in sync,
