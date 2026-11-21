@@ -8,10 +8,12 @@ The source checks run everywhere. Where the compiler targets Windows the helpers
 and on Windows they are also run, each case in a fresh process:
 - authored functions (assembly with their own unwind data, never executed): every stop of the AVX return suffix gives the
   caller; the stops the suffix does not cover (the body, a register-indirect jump in it, the add before the pops, the ret,
-  an ordinary pop-ret epilogue, a lea rsp through r12 with its SIB byte) go to RtlVirtualUnwind and are right too; a ret
-  imm16 after the vzeroupper is not taken for a plain ret; a version 3 record and a chain into unmapped unwind data end the
-  walk; a read of a no-access page inside the stack's range ends the walk instead of faulting; a stack pointer at the top of
-  the address space is not on the stack;
+  an ordinary pop-ret epilogue, a lea rsp through r12 with its SIB byte) go to RtlVirtualUnwind and are right too; every
+  stop of an ordinary frame-pointer epilogue (lea rsp, [r12 + 0x58]; pop r12; pop rbp; ret, no vzeroupper) gives the
+  caller, on the stack and through the samplers' copy (copy_step), though r12 then lies below the stack pointer or already
+  holds the caller's value; a ret imm16 after the vzeroupper is not taken for a plain ret; a version 3 record and a chain
+  into unmapped unwind data end the walk; a read of a no-access page inside the stack's range ends the walk instead of
+  faulting; a stack pointer at the top of the address space is not on the stack;
 - a compiler-made AVX frame (clang's own vzeroupper epilogue) stepped one instruction at a time (the trap flag), every step
   unwound to its caller, when the CPU and OS have AVX (probed first; else that case is skipped and says so);
 - the samplers' sample of a thread that adds and removes vectored handlers without pause (so it often holds the lock of
@@ -166,6 +168,22 @@ __asm__(
     "retq\n"
     ".seh_endproc\n"
 
+    ".globl epi_fp, epi_fp_lea, epi_fp_pop, epi_fp_pop1, epi_fp_ret\n"
+    ".def epi_fp; .scl 2; .type 32; .endef\n"
+    ".seh_proc epi_fp\n"
+    "epi_fp:\n"
+    "pushq %rbp\n.seh_pushreg %rbp\n"
+    "pushq %r12\n.seh_pushreg %r12\n"
+    "subq $0x58, %rsp\n.seh_stackalloc 0x58\n"
+    "leaq (%rsp), %r12\n.seh_setframe %r12, 0\n"
+    ".seh_endprologue\n"
+    "nop\n"
+    "epi_fp_lea: leaq 0x58(%r12), %rsp\n"
+    "epi_fp_pop: popq %r12\n"
+    "epi_fp_pop1: popq %rbp\n"
+    "epi_fp_ret: retq\n"
+    ".seh_endproc\n"
+
     /* (by hand: a version 3 record, and a chained record whose parent's unwind data is far outside the image) */
     ".globl odd_v3, odd_chain\n"
     "odd_v3: nop\nnop\nnop\nretq\n"
@@ -190,8 +208,8 @@ __asm__(
     ".rva bad_loop\n.rva bad_loop_end\n.rva odd_chain_info\n"
     ".text\n");
 extern const char epi_avx_body[], epi_avx_jmp[], epi_avx_add[], epi_avx_pop[], epi_avx_pop1[], epi_avx_pop2[],
-    epi_avx_vz[], epi_avx_ret[], epi_r16_pop[], epi_plain_pop[], epi_plain_ret[], epi_lea_lea[], epi_lea_pop[], odd_v3[],
-    odd_chain[];
+    epi_avx_vz[], epi_avx_ret[], epi_r16_pop[], epi_plain_pop[], epi_plain_ret[], epi_lea_lea[], epi_lea_pop[], epi_fp_lea[],
+    epi_fp_pop[], epi_fp_pop1[], epi_fp_ret[], odd_v3[], odd_chain[];
 void bad_loop(void);
 void spin_vectored(void);
 '''
@@ -225,6 +243,14 @@ static void caller(const CONTEXT *c, int got, uint64_t rsp, const char *what) {
              (unsigned long long)c->Rip, (unsigned long long)c->Rsp, (unsigned long long)rsp,
              (unsigned long long)c->Rbx, (unsigned long long)c->Rsi, (unsigned long long)c->R12);
     check(got == 1 && c->Rip == RET && c->Rsp == rsp && c->Rbx == 0x1111 && c->Rsi == 0x2222 && c->R12 == 0x3333, m);
+}
+/* the samplers' step on a copy: the stack from c->Rsp to s.hi copied as sample_stack takes it, then copy_step on it */
+static BYTE snap[PAGES * PAGE];
+static int snapshot_step(CONTEXT *c) {
+    const uint64_t n = s.hi - c->Rsp;
+    memcpy(snap, (const void *)(uintptr_t)c->Rsp, n);
+    const StackRange r = {(uint64_t)(uintptr_t)snap, (uint64_t)(uintptr_t)snap + n};
+    return copy_step(c, c->Rsp, r);
 }
 
 static int authored(const char *name) {
@@ -286,6 +312,27 @@ static int authored(const char *name) {
         got = unwind_step(&c, s);
         caller(&c, got, top, "pop r12 after the lea");
         check(c.Rbp == 0xbbbb, "pop r12 after the lea: rbp not restored");
+    } else if (!strcmp(name, "fp_epilogue")) {
+        /* (lea rsp, [r12 + 0x58]; pop r12; pop rbp; ret: an ordinary epilogue, which Windows knows. At its pops and its ret
+           it reads only their slots and the return address: r12, below the stack pointer after the lea or already the
+           caller's, is not read. At the lea it takes the SIB byte (0x24) for the displacement and the 0x58 after it for a pop
+           rax, a wrong epilogue. On the stack and in the samplers' copy, whose registers below its start stay as they are) */
+        const uint64_t f = top - 24 - 0x58;
+        const char *pcs[] = {epi_fp_lea, epi_fp_pop, epi_fp_pop1, epi_fp_ret};
+        const char *what[] = {"lea rsp, [r12 + 0x58]", "pop r12 after the lea", "pop rbp", "the ret"};
+        const uint64_t rsps[] = {f, top - 24, top - 16, top - 8};
+        for (int copied = 0; copied < 2; copied++)
+            for (int i = 0; i < 4; i++) {
+                char m[80];
+                put(top - 24, 0x3333), put(top - 16, 0xbbbb), put(top - 8, RET);
+                c = at(pcs[i], rsps[i]);
+                c.Rbx = 0x1111, c.Rsi = 0x2222, c.R12 = i < 2 ? f : 0x3333;
+                if (i == 3) c.Rbp = 0xbbbb;
+                got = copied ? snapshot_step(&c) : unwind_step(&c, s);
+                snprintf(m, sizeof m, "%s (%s)", what[i], copied ? "the samplers' copy" : "the stack");
+                caller(&c, got, top, m);
+                check(c.Rbp == 0xbbbb, "an ordinary frame-pointer epilogue: rbp not restored");
+            }
     } else if (!strcmp(name, "version3") || !strcmp(name, "bad_chain")) {
         const int v3 = !strcmp(name, "version3");
         DWORD64 image = 0;
@@ -513,8 +560,8 @@ int main(int argc, char **argv) {
 }
 '''
 
-CASES = ("avx_suffix", "avx_native", "plain_return", "ret_imm16", "lea_sib", "version3", "bad_chain", "no_access_suffix",
-         "no_access_body", "wrap", "avx_steps", "sampler_lock", "suspended_walk_control")
+CASES = ("avx_suffix", "avx_native", "plain_return", "ret_imm16", "lea_sib", "fp_epilogue", "version3", "bad_chain",
+         "no_access_suffix", "no_access_body", "wrap", "avx_steps", "sampler_lock", "suspended_walk_control")
 
 
 def helpers(src):
