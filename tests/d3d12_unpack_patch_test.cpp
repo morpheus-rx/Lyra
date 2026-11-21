@@ -3,7 +3,7 @@
 // GPU or Direct3D: the decodes the patch writes are run by a small evaluator of the instructions they use, for every value
 // each field holds, against Vulkan's rule for A2B10G10R10_SNORM_PACK32.
 //
-//     d3d12_unpack_patch_test [patched.spv]   (the patched module written there, for spirv-val)
+//     d3d12_unpack_patch_test [patched.spv [patched_literals.spv]]   (the patched modules written there, for spirv-val)
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +23,7 @@ void check(bool ok, const std::string& what) {
 }
 
 enum : uint32_t {
+    OpExtInstImport = 11, OpExtInst = 12, OpSelectionMerge = 247, OpBranch = 249, OpSwitch = 251,
     OpMemoryModel = 14, OpEntryPoint = 15, OpCapability = 17, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21,
     OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpTypeFunction = 33, OpConstant = 43, OpFunction = 54,
     OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62,
@@ -42,21 +43,27 @@ struct Ids {
     uint32_t chain[4], comp[4];   // (main's loads of in_attr1's components, by constant indices)
     uint32_t chain_dyn, dyn, param;   // (the indexed load's function: its access chain, its load, the index it takes)
     uint32_t chain2, x2;              // (in_attr2.x, a float attribute left as it is)
+    uint32_t ext = 0;                 // (literals: the extended instruction whose number is in_attr1's id)
 };
 
 // A vertex stage as Eden writes one: in_attr1 (location 1) and in_attr2 (location 2), float vec4 inputs; out_attr1 (location 1,
 // an output at the location asked for) and the position. main loads in_attr1's components by constant indices, one more through
-// a function that takes the index (Eden's indexed attribute load), and in_attr2.x. whole: main also loads all of in_attr1 at once
-std::vector<uint32_t> stage(Ids& d, bool whole = false) {
+// a function that takes the index (Eden's indexed attribute load), and in_attr2.x. whole: main also loads all of in_attr1 at once.
+// literals: main also has instructions with literal operands that equal in_attr1's id or an access chain's, as Eden's can: a
+// GLSL.std.450 instruction whose number is in_attr1's id (Sqrt is 31, and an attribute's variable can be id 31), and a switch
+// whose cases are those two ids
+std::vector<uint32_t> stage(Ids& d, bool whole = false, bool literals = false) {
     uint32_t next = 1;
     auto id = [&] { return next++; };
     const uint32_t t_void = id(), t_main = id(), t_bool = id(), t_float = id(), t_vec4 = id(), t_uint = id(), t_uvec4 = id(),
                    t_int = id(), p_in_f = id(), p_in_v = id(), p_out_v = id(), p_out_f = id(), t_get = id();
     const uint32_t c[4] = {id(), id(), id(), id()};
     const uint32_t in1 = id(), in2 = id(), out1 = id(), pos = id(), main_fn = id(), get_fn = id();
+    const uint32_t glsl = literals ? id() : 0;
     d.t_float = t_float, d.t_uint = t_uint, d.p_out_v = p_out_v, d.in1 = in1, d.in2 = in2, d.out1 = out1;
     std::vector<uint32_t> w = {0x07230203u, 0x00010600u, 0, 0, 0};
     op(w, OpCapability, {1});        // (Shader)
+    if (literals) op(w, OpExtInstImport, {glsl, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0});   // ("GLSL.std.450")
     op(w, OpMemoryModel, {0, 1});    // (Logical GLSL450)
     op(w, OpEntryPoint, {0, main_fn, 0x6E69616Du, 0, in1, in2, out1, pos});   // (Vertex "main")
     op(w, OpDecorate, {in1, 30, 1});   // (Location)
@@ -105,6 +112,16 @@ std::vector<uint32_t> stage(Ids& d, bool whole = false) {
         op(w, OpLoad, {t_vec4, position, in1});
     }
     op(w, OpStore, {pos, position});
+    if (literals) {
+        const uint32_t merge = id(), match = id();
+        d.ext = id();
+        op(w, OpExtInst, {t_float, d.ext, glsl, in1, d.comp[0]});   // (instruction number in1: Atan, 18, as the ids fall)
+        op(w, OpSelectionMerge, {merge, 0});
+        op(w, OpSwitch, {c[0], merge, in1, match, d.chain[0], match});
+        op(w, OpLabel, {match});
+        op(w, OpBranch, {merge});
+        op(w, OpLabel, {merge});
+    }
     op(w, OpReturn, {});
     op(w, OpFunctionEnd, {});
 
@@ -226,7 +243,7 @@ void declared_in_order(const std::vector<uint32_t>& w, const std::vector<Inst>& 
     for (const Inst& in : ins)
         for (uint32_t k = 0; k < in.n; k++)
             if (in.op != OpConstant && in.op != OpEntryPoint && in.op != OpDecorate && in.op != OpMemoryModel &&
-                in.op != OpCapability && in.op != OpTypeInt && in.op != OpTypeFloat && in.op != OpTypeVector &&
+                in.op != OpCapability && in.op != OpExtInstImport && in.op != OpTypeInt && in.op != OpTypeFloat && in.op != OpTypeVector &&
                 in.op != OpTypePointer && in.op != OpFunction && in.op != OpVariable)
                 check(in.a[k] < w[3], "operand " + std::to_string(in.a[k]) + " under the bound " + std::to_string(w[3]));
 }
@@ -293,6 +310,41 @@ int main(int argc, char** argv) {
     if (argc > 1) {
         if (FILE* f = std::fopen(argv[1], "wb")) std::fwrite(w.data(), 4, w.size(), f), std::fclose(f);
         else check(false, std::string("write ") + argv[1]);
+    }
+
+    // literal operands are not reads of the attribute, though one equals its id or an access chain's: patched as any other,
+    // the literals left as they were
+    Ids l{};
+    std::vector<uint32_t> lit = stage(l, false, true);
+    check(l.in1 >= 13 && l.in1 <= 24, "the test's in_attr1 id names a GLSL.std.450 instruction of one float (Sin to Atanh)");
+    why.clear();
+    check(unpack_patch(lit, 1u << 1, why),
+          "a stage with literals equal to in_attr1's id and an access chain's is patched (" + why + ")");
+    const std::vector<Inst> lins = parse(lit);
+    declared_in_order(lit, lins);
+    for (uint32_t k = 0; k < 4; k++) {
+        const Inst* load = load_of(lins, l.chain[k]);
+        int wrong = 0;
+        const int bits = k < 3 ? 10 : 2;
+        for (uint32_t raw = 0; load && raw < (1u << bits); raw++) {
+            float f = 0;
+            if (!run(lins, load->a[1], raw, l.comp[k], {}, &f) || as_bits(f) != as_bits(reference(raw, bits))) wrong++;
+        }
+        check(load && load->a[0] == l.t_uint && wrong == 0,
+              "with those literals, in_attr1[" + std::to_string(k) + "] is loaded unsigned and decodes every field");
+    }
+    const Inst* ext = nullptr;
+    const Inst* sw = nullptr;
+    for (const Inst& in : lins) {
+        if (in.op == OpExtInst && in.n == 5 && in.a[1] == l.ext) ext = &in;
+        if (in.op == OpSwitch) sw = &in;
+    }
+    check(ext && ext->a[3] == l.in1 && ext->a[4] == l.comp[0],
+          "the extended instruction keeps its number, and reads in_attr1.x decoded");
+    check(sw && sw->n == 6 && sw->a[2] == l.in1 && sw->a[4] == l.chain[0], "the switch keeps its cases");
+    if (argc > 2) {
+        if (FILE* f = std::fopen(argv[2], "wb")) std::fwrite(lit.data(), 4, lit.size(), f), std::fclose(f);
+        else check(false, std::string("write ") + argv[2]);
     }
 
     // a stage that loads the whole attribute: refused, left as it was

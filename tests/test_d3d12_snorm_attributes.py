@@ -9,8 +9,11 @@ and the vertex stage's loads decode them (gpu/d3d12/d3d_shader.cpp unpack_patch,
 tests/d3d12_unpack_patch_test.cpp runs the patch, cut out of its source, on vertex stages made as Eden makes them: each
 decode it writes, for every value a field holds, against Vulkan's A2B10G10R10_SNORM_PACK32 rule (the Vulkan back end's
 format for them), by constant and by dynamic index; a stage that reads the attribute some other way is refused and left as
-it was. spirv-val checks the patched module when it is on PATH or given. The wiring is read from the sources: the format,
-the constant row for an attribute without a buffer, the program key and the call.
+it was. A literal operand that equals the attribute's id or an access chain's (an extended instruction's number, a
+switch's case) is no read of it: such a stage is patched as any other. Refused, a stage read the attribute as zeros, and
+lit surfaces drew black (branches in Kokiri Forest, where GLSL.std.450's Sqrt, instruction 31, met an attribute of id 31).
+spirv-val checks the patched modules when it is on PATH or given. The wiring is read from the sources: the format, the
+constant row for an attribute without a buffer, the program key and the call.
 
     python -I -B tests/test_d3d12_snorm_attributes.py [--cxx clang++] [--spirv-val spirv-val]
 """
@@ -79,11 +82,13 @@ def main():
         (folder / "d3d12_unpack_patch.inc").write_text(patch + "\n", encoding="utf-8")
         exe = folder / "d3d12_unpack_patch_test.exe"
         spv = folder / "patched.spv"
+        spv_literals = folder / "patched_literals.spv"
         steps = [[args.cxx, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + str(folder),
                   str(ROOT / "tests" / "d3d12_unpack_patch_test.cpp"), "-o", str(exe)] + (["-static"] if os.name == "nt" else []),
-                 [str(exe), str(spv)]]   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
+                 [str(exe), str(spv), str(spv_literals)]]   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
         if args.spirv_val:
             steps.append([args.spirv_val, "--target-env", "spv1.6", str(spv)])
+            steps.append([args.spirv_val, "--target-env", "spv1.6", str(spv_literals)])
         for command in steps:
             result = subprocess.run(command, creationflags=flags, capture_output=True, text=True, encoding="utf-8",
                                     errors="replace", timeout=120)
