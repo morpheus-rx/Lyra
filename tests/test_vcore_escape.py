@@ -13,6 +13,11 @@ it goes before every other waiter at the next release of its core and asks the h
 holder's priority, so its wait ends in a grant. The same fixture with HOS_VCORE_STARVE_US=0 (the old rule) escapes after
 2 s in both cases. Before the starved time nothing changes: the better waiter still gets the core first.
 
+A wait that ends in a grant and lasts HOS_VCORE_LOG_MS (50 ms) is logged with the thread that let the core go
+(vc_grant's vc_by): the line names it as it was named when it let go, though it is renamed before the line is written.
+
+Each case runs with no HOS_ switch of the caller's (the old rule's case sets HOS_VCORE_STARVE_US=0 itself).
+
 python -I -B tests/test_vcore_escape.py [--cxx clang++]
 """
 import argparse
@@ -60,8 +65,17 @@ static int64_t hos_now_ns(void) { return now_ns; }
 static volatile int hos_fps_timing;   /* (host/hos_thread.c: the FPS counter's Breakdown off, so no frame-trace times) */
 enum { HOS_CHAIN_WAIT = 1, HOS_CHAIN_WOKE, HOS_CHAIN_SIGNAL, HOS_CHAIN_SLEEP, HOS_CHAIN_AWAKE, HOS_CHAIN_PRESENT };
 #define HOS_CHAIN(kind, key) ((void)(kind), (void)(key))   /* (HOS_CHAIN off: host/hos.h) */
-static int escapes_logged, hos_fps_timing;
-static void hos_log(const char *fmt, ...) { if (strstr(fmt, "ran without a core")) escapes_logged++; }
+static int escapes_logged;
+static char long_wait_line[512];   /* (the last long wait's line: vc_long_wait) */
+static void hos_log(const char *fmt, ...) {
+    if (strstr(fmt, "ran without a core")) escapes_logged++;
+    if (strstr(fmt, "for a core: ")) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(long_wait_line, sizeof long_wait_line, fmt, ap);
+        va_end(ap);
+    }
+}
 /* (host/profiling.c: the profiling mode off, so a long wait is no event) */
 static const char *hos_profiling_dir(void) { return 0; }
 static void hos_profiling_event(const char *fmt, ...) { (void)fmt; }
@@ -96,6 +110,28 @@ static void thread(HosThread *t, const char *name, int prio, uint64_t mask) {
     memset(t, 0, sizeof *t);
     t->name = name;   /* (a kept name in the host: one that lasts) */
     t->priority = prio, t->core_mask = mask, t->ideal_core = -2;
+}
+/* a wait that ends in a grant after 100 ms (over HOS_VCORE_LOG_MS) is logged with the thread that let the core go, as
+   it was named when it let go: it is renamed at once after (SetThreadName may name any thread), before the waiter
+   writes the line */
+static HosThread giver, taker;
+static void let_go_then_renamed(void) {
+    if (sleeps != 100) return;
+    vc_release(&giver);
+    giver.name = "renamed after";
+}
+static void given_by(void) {
+    memset(vc_owner, 0, sizeof vc_owner), vc_nq = 0, sleeps = 0, long_wait_line[0] = 0;
+    thread(&giver, "giver", 16, 2), thread(&taker, "taker", 16, 2);
+    cur = &giver; hos_vcore_back();
+    cur = &taker; on_sleep = let_go_then_renamed;
+    hos_vcore_back();
+    on_sleep = NULL;
+    check(taker.vc_held == 2 && strstr(long_wait_line, "taker (priority 16) waited ") &&
+          strstr(long_wait_line, "for a core: given by giver (priority 16)"),
+          "a grant's long wait names the thread that let the core go, as it was named then");
+    if (bad) printf("  the line: %s\n", long_wait_line);
+    cur = &taker; hos_vcore_away();
 }
 /* the holders of both cores never give them up while t waits: t escapes; then one holder blocks */
 static void escape(HosThread *t, HosThread *h0, HosThread *h1) {
@@ -174,6 +210,7 @@ int main(int argc, char **argv) {
         if (!bad) puts("ok");
         return bad;
     }
+    given_by();   /* (first: vc_long_wait logs 200 lines at most) */
     HosThread h0, h1, t, u;
     thread(&h0, "holder0", 16, 1), thread(&h1, "holder1", 16, 2), thread(&t, "waiter", 16, 3);
 
@@ -265,13 +302,15 @@ def main():
         exe = folder / ("fixture.exe" if os.name == "nt" else "fixture")
         subprocess.run([compiler, "-std=c++17", "-O1", "-w", "-include", ENV_ON_H, str(folder / "fixture.cpp"), "-o", str(exe)], check=True,
                        timeout=120)
-        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_")}   # (no switch of the caller's)
+        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30, env=env)
         print(result.stdout, end="")
         old = subprocess.run([str(exe), "old"], capture_output=True, text=True, timeout=30,
-                             env={**os.environ, "HOS_VCORE_STARVE_US": "0"})
+                             env={**env, "HOS_VCORE_STARVE_US": "0"})
         print(old.stdout, end="")
         if result.returncode or "ok" not in result.stdout:
-            raise SystemExit("a starved thread escapes, or an escaped thread does not take a core again (issues 262, 1929)")
+            raise SystemExit("a starved thread escapes, an escaped thread does not take a core again (issues 262, 1929), "
+                             "or a long wait names another thread than the one that let the core go")
         if old.returncode or "ok" not in old.stdout:
             raise SystemExit("with HOS_VCORE_STARVE_US=0 the fixture no longer shows the old escape (issue 262)")
 

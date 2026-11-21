@@ -10,6 +10,8 @@ are stubs, and the SRW locks are real. The checks are:
   store: the store holds the slot lock, so the free waits for it;
 - a raw nonzero mask with no bit inside the virtual cores stays pinned.
 
+The fixture runs with no HOS_ switch of the caller's.
+
 python -I -B tests/test_vcore_mask0.py [--cxx clang++]
 """
 import argparse
@@ -22,6 +24,8 @@ import tempfile
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
+# (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
+ENV_ON_H = str(ROOT / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 
 def block(source, marker):
@@ -254,9 +258,10 @@ def main():
         (folder / "fixture.cpp").write_text(fixture, encoding="utf-8")
         exe = folder / ("fixture.exe" if os.name == "nt" else "fixture")
         flags = ["-pthread"] if os.name != "nt" else []
-        subprocess.run([compiler, "-std=c++17", "-O1", "-w", *flags, str(folder / "fixture.cpp"), "-o", str(exe)],
-                       check=True, timeout=120)
-        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+        subprocess.run([compiler, "-std=c++17", "-O1", "-w", *flags, "-include", ENV_ON_H, str(folder / "fixture.cpp"),
+                        "-o", str(exe)], check=True, timeout=120)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_")}   # (no switch of the caller's)
+        result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30, env=env)
         print(result.stdout, end="")
         if result.returncode or "ok" not in result.stdout:
             raise SystemExit("the virtual-core mask/TLS checks failed")
