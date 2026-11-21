@@ -277,14 +277,31 @@ void recording_wait(Recording& r) {
     r.submitted = false;
 }
 
-// (longshot) the timeline as any thread last read it here: it only goes up. For the host's question how far the replay is
-// (get_replayed, RX_VK_REPLAYED_CACHE)
+// (longshot) RX_VK_REPLAYED_CACHE (a kill switch, on unless set off): read once, by replay_start before the timeline is made
+// and the renderer is given to the host (replayed_cache_on), so no thread reads it before it is set
+std::atomic<bool> replayed_cache{false};
+// (longshot) the timeline as any thread last read it here, from a read that succeeded: it only goes up. Kept only while
+// RX_VK_REPLAYED_CACHE is on, for the host's question how far the replay is (get_replayed)
 std::atomic<uint64_t> completed_seen{0};
+/// RX_VK_REPLAYED_CACHE read and logged (replay_start: once, at the renderer's start, before the host can ask)
+bool replayed_cache_on() {
+    const bool on = env_on_or("RX_VK_REPLAYED_CACHE", 1);
+    replayed_cache.store(on, std::memory_order_relaxed);
+    logf("vk: the host's question how far the replay is answered from the timeline as last read: %s (RX_VK_REPLAYED_CACHE=0: "
+         "the driver asked at every call)", on ? "on" : "off");
+    return on;
+}
 uint64_t completed() {
     uint64_t v = 0;
-    vkGetSemaphoreCounterValue(dev.device, timeline, &v);
-    uint64_t was = completed_seen.load(std::memory_order_relaxed);
-    while (v > was && !completed_seen.compare_exchange_weak(was, v, std::memory_order_relaxed)) {}
+    const VkResult res = vkGetSemaphoreCounterValue(dev.device, timeline, &v);
+    if (res != VK_SUCCESS) {   // (a failed read establishes nothing, whatever the driver wrote: nothing is taken as done)
+        if (res == VK_ERROR_DEVICE_LOST) device_lost();
+        return 0;
+    }
+    if (replayed_cache.load(std::memory_order_relaxed)) {
+        uint64_t was = completed_seen.load(std::memory_order_relaxed);
+        while (v > was && !completed_seen.compare_exchange_weak(was, v, std::memory_order_relaxed)) {}
+    }
     return v;
 }
 // ---- (test) RX_VK_BATCH=1: the replay's submits held and sent as one vkQueueSubmit2 ----
@@ -3051,26 +3068,18 @@ void submit_job(std::vector<uint64_t>& handles, uint64_t value, uint64_t queue) 
     schedule();   // (what it signalled may let the stopped ones on)
     burst_end();
 }
-/// RX_VK_REPLAYED_CACHE (on unless =0; read once): see get_replayed
-bool replayed_cache_on() {
-    static const bool v = [] {
-        const bool on = env_on_or("RX_VK_REPLAYED_CACHE", 1);
-        logf("vk: the host's question how far the replay is answered from the timeline as last read: %s (RX_VK_REPLAYED_CACHE=0: "
-             "the driver asked at every call)", on ? "on" : "off");
-        return on;
-    }();
-    return v;
-}
 uint64_t get_replayed() {
     queue_flush_poll();
     const uint64_t hold = replayed_hold.load();
     // (longshot, RX_VK_REPLAYED_CACHE) The host asks this under its recordings' lock, held exclusively (host/nvn_native.c
     // free_dead_copies, at every nvnCommandBufferAddControlMemory: 117 a frame in a CPU profile of Hyrule Field), to let go
     // of the copies the GPU is past, and each answer was a call into the driver there. It is answered from the timeline as
-    // it was last read (completed(): at every recording begun, every submit's memory work, every wait), and read here at
-    // every 64th call so that it moves when nothing replays. A lower answer only keeps a copy until a later call. Not while
-    // the bench holds it. The saving is not measured yet. RX_VK_REPLAYED_CACHE=0: the driver asked at every call, as before
-    if (!hold && replayed_cache_on()) {
+    // it was last read successfully (completed(): at every recording begun, every submit's memory work, every wait), and
+    // read here at the first call and every 64th after (calls the bench holds read the driver and are not counted), so that
+    // it moves when nothing replays. A lower answer keeps a copy the GPU is past until a later answer passes it: up to 63
+    // calls when nothing else reads the timeline, however long they take to come, and the copies kept meanwhile go
+    // together. The saving is not measured yet. RX_VK_REPLAYED_CACHE=0: the driver asked at every call, as before
+    if (!hold && replayed_cache.load(std::memory_order_relaxed)) {
         static std::atomic<uint32_t> asked{0};
         if (asked.fetch_add(1, std::memory_order_relaxed) & 63) return completed_seen.load(std::memory_order_relaxed);
     }
@@ -8056,6 +8065,7 @@ bool replay_flush_upload(VkCommandBuffer cur) {
 bool replay_start() {
     menu_init();
     if (!memory_init() || !vma_init(instance_proc())) return false;
+    replayed_cache_on();   // (once, before the timeline and the host's first question: see get_replayed)
     VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo tsi{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};

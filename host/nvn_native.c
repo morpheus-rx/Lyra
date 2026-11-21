@@ -1564,13 +1564,19 @@ static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; b
 /* (longshot) The least `after` of the dead copies (UINT64_MAX: none): every AddControlMemory went through all of them under the
    exclusive lock, though none could go before the replay passed that one */
 static uint64_t dead_first = UINT64_MAX;
+/* (longshot) For the log's report every 50,000 recordings (what RX_VK_REPLAYED_CACHE costs: copies the GPU is past kept
+   longer and let go together): the bytes of the dead copies waiting for the replay and their peak since the last report,
+   and the passes that let copies go with the time they took under copy_lock (all with copy_lock held exclusively) */
+static uint64_t dead_bytes, dead_peak, free_passes, free_ns, free_max_ns;
 static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
+    const int64_t t0 = hos_now_ns();
     uint64_t first = UINT64_MAX;
     for (size_t i = 0; i < ndead;) {
         if (dead[i].after <= done) {
             InterlockedAdd64(&copy_bytes, -(LONG64)dead[i].p->bytes);
+            dead_bytes -= dead[i].p->bytes;
             pool_put(dead[i].p, (unsigned)dead[i].p->cls);
             dead[i] = dead[--ndead];
         } else {
@@ -1579,6 +1585,9 @@ static void free_dead_copies(void) {   /* (copy_lock held) */
         }
     }
     dead_first = first;
+    const uint64_t took = (uint64_t)(hos_now_ns() - t0);
+    free_passes++, free_ns += took;
+    if (took > free_max_ns) free_max_ns = took;
 }
 static void dead_copy_add(copy_prefix *p, uint64_t after) {   /* (copy_lock held) */
     if (ndead == cap_dead) {
@@ -1589,6 +1598,8 @@ static void dead_copy_add(copy_prefix *p, uint64_t after) {   /* (copy_lock held
     dead[ndead].after = after;
     ndead++;
     if (after < dead_first) dead_first = after;
+    dead_bytes += p->bytes;
+    if (dead_bytes > dead_peak) dead_peak = dead_bytes;
 }
 static void release_copies(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !rec_buckets) return;
@@ -1771,6 +1782,9 @@ NV(nvnCommandBufferEndRecording) {
     const size_t swept = recording % SWEEP_EVERY == 0 ? sweep_overwritten_copies() : 0;
     const int report = recording % 50000 == 0;
     const size_t live_copies = (report || swept) ? ncopies : 0;
+    /* (the dead copies and their passes since the last report, taken under the lock and started again) */
+    const uint64_t waiting = dead_bytes, peak = dead_peak, passes = free_passes, pass_ns = free_ns, pass_max = free_max_ns;
+    if (report) dead_peak = dead_bytes, free_passes = free_ns = free_max_ns = 0;
     ReleaseSRWLockExclusive(&copy_lock);
     if (report || swept) {
         /* stderr can block for hundreds of milliseconds. Other recorders and guests pinned to
@@ -1778,11 +1792,13 @@ NV(nvnCommandBufferEndRecording) {
         const int away = hos_vcore_away();
         if (swept)
             hos_log_at(HOS_LOG_DEBUG, "nvn: %zu copies of recordings whose control memory was reused let go (%zu live)", swept, live_copies);
-        if (report)
+        if (report)   /* (and, since the last report, the copies let go and waiting for the replay, and the passes that let them go) */
             hos_log("nvn: %llu recordings made, %zu live copies (%.1f MB), %zu texture copies; %lld command buffers' segments "
-                    "(%.1f MB)", (unsigned long long)recording, live_copies, __atomic_load_n(&copy_bytes, __ATOMIC_RELAXED) / 1048576.0,
-                    __atomic_load_n(&npins, __ATOMIC_RELAXED), (long long)__atomic_load_n(&seg_count, __ATOMIC_RELAXED),
-                    __atomic_load_n(&seg_bytes, __ATOMIC_RELAXED) / 1048576.0);
+                    "(%.1f MB); let go and waiting for the replay %.1f MB (peak %.1f MB), %llu passes let them go in %.2f ms "
+                    "under the copies' lock (longest %.3f ms)", (unsigned long long)recording, live_copies,
+                    __atomic_load_n(&copy_bytes, __ATOMIC_RELAXED) / 1048576.0, __atomic_load_n(&npins, __ATOMIC_RELAXED),
+                    (long long)__atomic_load_n(&seg_count, __ATOMIC_RELAXED), __atomic_load_n(&seg_bytes, __ATOMIC_RELAXED) / 1048576.0,
+                    waiting / 1048576.0, peak / 1048576.0, (unsigned long long)passes, pass_ns / 1e6, pass_max / 1e6);
         if (away) hos_vcore_back();
     }
     if (watch_draw_cmd && watch_draw_cmd == (void *)o && nwatch_handles < 16) {

@@ -74,6 +74,7 @@ int pooled = 0;
 void pool_put(void*, unsigned) { pooled++; }
 void* hos_xrealloc(void* p, size_t n, const char*) { void* q = std::realloc(p, n); CHECK(q); return q; }
 uint64_t rx_nvn_replayed() { return get_replayed(); }
+int64_t hos_now_ns() { static int64_t t; return t += 1000; }   // (each read 1 us after the last)
 static volatile LONG64 copy_bytes = 4096;
 /* HOST */
 
@@ -150,6 +151,8 @@ static int reclaim_case() {
     CHECK(pooled == 0 && ndead == 1 && copy_bytes == 4096 && driver_reads == 1);
     free_dead_copies();   // (the 64th: read again, 12)
     CHECK(pooled == 1 && ndead == 0 && copy_bytes == 0 && driver_reads == 2);
+    // (the report's figures: the bytes waiting, their peak, one pass that let a copy go and its time)
+    CHECK(dead_bytes == 0 && dead_peak == 4096 && free_passes == 1 && free_ns == 1000 && free_max_ns == 1000);
     std::printf("PASS: a copy the GPU is past stays while the answer is the one last read and goes at the next read\n");
     return 0;
 }
@@ -179,7 +182,8 @@ int main(int argc, char** argv) {
 CASES = ((None, 1), ("", 0), ("0", 0), ("1", 1), ("2", 1), ("off", 0), ("no", 0))
 HOST_DECLS = ("typedef struct { uint64_t magic, bytes, cls; } copy_prefix;",
               "typedef struct { copy_prefix *p; uint64_t after; } dead_copy;",
-              "static dead_copy *dead;", "static size_t ndead, cap_dead;", "static uint64_t dead_first = UINT64_MAX;")
+              "static dead_copy *dead;", "static size_t ndead, cap_dead;", "static uint64_t dead_first = UINT64_MAX;",
+              "static uint64_t dead_bytes, dead_peak, free_passes, free_ns, free_max_ns;")
 
 
 def compiler(given):

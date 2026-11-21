@@ -27,6 +27,7 @@ enum { REC_BUCKETS = 1, SWEEP_EVERY = 1024 };
 static unsigned rec_shift;
 static size_t ncopies, npins;
 static long long copy_bytes, seg_count, seg_bytes;
+static uint64_t dead_bytes, dead_peak, free_passes, free_ns, free_max_ns;   /* (the dead copies' figures the report logs) */
 static int copy_lock, core, away_calls, back_calls, debug_sweep;
 static unsigned rec_bucket(uint64_t ctl) { (void)ctl; return 0; }
 static void live_handle_add(uint64_t h) { (void)h; }
