@@ -1388,6 +1388,9 @@ static cmd_rec *cmd_host(nvn_cmd *o) {
     return cmd_adopt(o);
 }
 static volatile LONG64 seg_bytes, seg_count;   /* (the command buffers' segments, for the recordings' log line) */
+/* (longshot) The segments grown with records in them and the bytes those growths copied, and the calls of several recordings
+   given their room at once (inline_recordings): for the recordings' log line, to compare HOS_NVN_CALL_RESERVE off and on */
+static volatile LONG64 seg_grows, seg_grow_bytes, calls_reserved;
 static void cmd_release(nvn_cmd *o) {   /* the object's slot and recording buffer back */
     cmd_rec *r = cmd_slot(o->slot);
     if (!r || r->owner != h2g(o)) {
@@ -1433,9 +1436,14 @@ NV(nvnCommandBufferSetControlMemoryCallbackEnabled) {}
 NV(nvnCommandBufferSetDebugLabel) {}
 
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { nvn_op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
+/* (longshot) The largest segment: a growth past it, or a call whose recordings come to more, stops with the NVN diagnostic
+   instead of wrapping a size or doubling the capacity through zero. A power of two, as the capacities are */
+#define CMD_SEG_MAX ((size_t)1 << 32)
 static void cmd_reserve_rec(cmd_rec *o, size_t need) {
     if (o->seg && need + OP_RESERVE <= (size_t)(o->end - o->cur)) return;
     const size_t used = o->seg ? (size_t)(o->cur - o->seg) : 0;
+    if (need > CMD_SEG_MAX - OP_RESERVE - used)
+        die("a recording segment of more than %zu bytes asked for (%zu in use, %zu more)", CMD_SEG_MAX, used, need);
     size_t cap = o->seg ? (size_t)(o->end - o->seg) : 0;
     if (!cap) cap = 64 << 10;
     while (used + need + OP_RESERVE > cap) cap *= 2;
@@ -1443,6 +1451,8 @@ static void cmd_reserve_rec(cmd_rec *o, size_t need) {
     uint8_t *b = (uint8_t *)pool_get(cap, &cls, "native NVN: recording buffer");
     if (o->seg) {
         memcpy(b, o->seg, used);
+        InterlockedIncrement64(&seg_grows);
+        InterlockedAdd64(&seg_grow_bytes, (LONG64)used);
         InterlockedAdd64(&seg_bytes, -(LONG64)(o->end - o->seg));
         pool_put(o->seg, pool_off() ? POOL_MAX + 1 : pool_class((size_t)(o->end - o->seg)));
     } else {
@@ -1564,9 +1574,16 @@ static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; b
 /* (longshot) The least `after` of the dead copies (UINT64_MAX: none): every AddControlMemory went through all of them under the
    exclusive lock, though none could go before the replay passed that one */
 static uint64_t dead_first = UINT64_MAX;
+/* (longshot) The calls of several recordings copying now (inline_recordings, HOS_NVN_CALL_RESERVE): such a call checks its
+   handles, makes its room, then copies them, and a copy it checked may be released meanwhile. A released copy is freed only
+   while none is copying; the next AddControlMemory or sweep frees what this one left. The seq_cst fences on both sides: either
+   the call's check sees the release (the handle is not live), or this sees the call */
+static int calls_copying;
 static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&calls_copying, __ATOMIC_RELAXED)) return;
     uint64_t first = UINT64_MAX;
     for (size_t i = 0; i < ndead;) {
         if (dead[i].after <= done) {
@@ -1718,14 +1735,22 @@ static void guest_chain(Ctx *c, char *b, size_t cap) {
     for (int k = 1; k < 12 && fp && fp < 0x8000000000ull && !(fp & 7) && n < (int)cap; k++)
         n += snprintf(b + n, cap - n, " < %llx", (unsigned long long)G64(fp + 8)), fp = G64(fp);
 }
-/* (HOS_NVN_WATCH_DRAW: watch_draw below) */
+/* (HOS_NVN_WATCH_DRAW: watch_draw below. Recording threads set and read these at once: the draw's command buffer is taken by
+   one EndRecording (a compare-exchange), which takes a slot (nwatch_handles, the slots taken; past 16 none) and stores the
+   handle in it; a call reads each slot once, atomically, and skips the empty ones) */
 static void *watch_draw_cmd;
 static uint64_t watch_handles[16];
 static int nwatch_handles;
+static int watching(void) { return __atomic_load_n(&nwatch_handles, __ATOMIC_RELAXED) != 0; }
+static int watch_draw_cmd_take(void *o) {
+    void *want = o;
+    return __atomic_load_n(&watch_draw_cmd, __ATOMIC_RELAXED) == want &&
+           __atomic_compare_exchange_n(&watch_draw_cmd, &want, NULL, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+}
 static void watch_handle_called(Ctx *c, uint64_t h, const char *how) {
     static volatile LONG logged;
-    for (int i = 0; i < nwatch_handles; i++) {
-        if (watch_handles[i] != h || InterlockedIncrement(&logged) > 60) continue;
+    for (int i = 0; i < 16; i++) {
+        if (!h || __atomic_load_n(&watch_handles[i], __ATOMIC_ACQUIRE) != h || InterlockedIncrement(&logged) > 60) continue;
         char b[400];
         guest_chain(c, b, sizeof b);
         hos_log("nvn: watched recording %llx %s at %.3f s from %s", (unsigned long long)h, how, hos_now_ns() * 1e-9, b);
@@ -1780,15 +1805,21 @@ NV(nvnCommandBufferEndRecording) {
             hos_log_at(HOS_LOG_DEBUG, "nvn: %zu copies of recordings whose control memory was reused let go (%zu live)", swept, live_copies);
         if (report)
             hos_log("nvn: %llu recordings made, %zu live copies (%.1f MB), %zu texture copies; %lld command buffers' segments "
-                    "(%.1f MB)", (unsigned long long)recording, live_copies, __atomic_load_n(&copy_bytes, __ATOMIC_RELAXED) / 1048576.0,
+                    "(%.1f MB), grown %lld times copying %.1f MB; %lld calls of several recordings given their room at once",
+                    (unsigned long long)recording, live_copies, __atomic_load_n(&copy_bytes, __ATOMIC_RELAXED) / 1048576.0,
                     __atomic_load_n(&npins, __ATOMIC_RELAXED), (long long)__atomic_load_n(&seg_count, __ATOMIC_RELAXED),
-                    __atomic_load_n(&seg_bytes, __ATOMIC_RELAXED) / 1048576.0);
+                    __atomic_load_n(&seg_bytes, __ATOMIC_RELAXED) / 1048576.0,
+                    (long long)__atomic_load_n(&seg_grows, __ATOMIC_RELAXED),
+                    __atomic_load_n(&seg_grow_bytes, __ATOMIC_RELAXED) / 1048576.0,
+                    (long long)__atomic_load_n(&calls_reserved, __ATOMIC_RELAXED));
         if (away) hos_vcore_back();
     }
-    if (watch_draw_cmd && watch_draw_cmd == (void *)o && nwatch_handles < 16) {
-        watch_handles[nwatch_handles++] = (uint64_t)(uintptr_t)copy;
-        watch_draw_cmd = NULL;
-        hos_log("nvn: watched draw's recording is %llx", (unsigned long long)(uintptr_t)copy);
+    if (watch_draw_cmd_take(o)) {   /* (the watched draw's command buffer: this EndRecording takes it, once) */
+        const int k = __atomic_fetch_add(&nwatch_handles, 1, __ATOMIC_RELAXED);
+        if (k < 16) {
+            __atomic_store_n(&watch_handles[k], (uint64_t)(uintptr_t)copy, __ATOMIC_RELEASE);
+            hos_log("nvn: watched draw's recording is %llx", (unsigned long long)(uintptr_t)copy);
+        }
     }
     RET((uint64_t)(uintptr_t)copy);
 }
@@ -1813,22 +1844,27 @@ static size_t called_size(uint64_t h) {
     const size_t total = (size_t)((const copy_prefix *)(uintptr_t)h - 1)->bytes - sizeof(copy_prefix);
     return total > 16 ? total - 16 : 0;   /* BEGIN, the records, END: the records in one copy */
 }
-/* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
-   caller is submitted): its n records (called_size, the handle checked) */
-static void inline_recording(nvn_cmd *o, uint64_t h, size_t n) {
+/* the n records of a checked handle (called_size) copied into the caller's segment, which has room for them */
+static void copy_records(nvn_cmd *o, cmd_rec *r, uint64_t h, size_t n) {
     if (!n) return;
-    cmd_rec *r = cmd_host(o);
-    cmd_reserve_rec(r, n);
     memcpy(r->cur, (const uint8_t *)(uintptr_t)h + 8, n);
     r->cur += n;
     o->cmd_used += n;
     o->hw_used += n;
     o->last_rec = 0;
 }
+/* a called recording is copied into the caller at the call (it is complete now; the game may retire it before the
+   caller is submitted): its n records (called_size, the handle checked) */
+static void inline_recording(nvn_cmd *o, uint64_t h, size_t n) {
+    if (!n) return;
+    cmd_rec *r = cmd_host(o);
+    cmd_reserve_rec(r, n);
+    copy_records(o, r, h, n);
+}
 /* (longshot) A call of several recordings checks them all and makes the caller's room for all of them first, then
    copies each: one at a time, each one that did not fit grew the segment by doubling, a copy of all it held at each
    step. The bytes recorded are the same (tests/test_nvn_call_reserve.py; a handle that is not live dies before any is
-   copied, which the game does not see). Not measured on its own. HOS_NVN_CALL_RESERVE=0: one at a time, as before */
+   copied, which the game does not see). Not measured. Off unless HOS_NVN_CALL_RESERVE is set on: one at a time, as before */
 static int call_reserve_on(void) {
     /* (read once, at the first call of several recordings. Threads recording at once can come first together: each
        reads the switch, and the first answer stored is the one every thread keeps; -1 until then) */
@@ -1836,34 +1872,59 @@ static int call_reserve_on(void) {
     int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
     if (on < 0) {
         int unread = -1;
-        on = env_on_or("HOS_NVN_CALL_RESERVE", 1);
+        on = env_on("HOS_NVN_CALL_RESERVE");
         if (!__atomic_compare_exchange_n(&v, &unread, on, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) on = unread;
     }
     return on;
 }
+#define CALL_AT_ONCE 64   /* (a call of more handles: one at a time) */
 static void inline_recordings(Ctx *c, nvn_cmd *o, const uint64_t *h, int n, const char *how) {
-    if (n > 1 && call_reserve_on()) {
-        size_t all = 0;
-        for (int i = 0; i < n; i++) check_handle(h[i]), all += called_size(h[i]);
-        if (all) cmd_reserve_rec(cmd_host(o), all);
+    if (n > 1 && n <= CALL_AT_ONCE && call_reserve_on()) {
+        /* the guest's array read once (what is checked is what is copied), and the handles checked kept from their check
+           to their copy (calls_copying: a copy released meanwhile is not freed) */
+        uint64_t hs[CALL_AT_ONCE];
+        size_t size[CALL_AT_ONCE], all = 0;
+        memcpy(hs, h, sizeof *hs * (size_t)n);
+        InterlockedIncrement64(&calls_reserved);
+        __atomic_fetch_add(&calls_copying, 1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (free_dead_copies' pair) */
         for (int i = 0; i < n; i++) {
-            if (nwatch_handles) watch_handle_called(c, h[i], how);
-            inline_recording(o, h[i], called_size(h[i]));
+            check_handle(hs[i]);
+            size[i] = called_size(hs[i]);
+            if (size[i] > CMD_SEG_MAX - all)
+                die("a call of %d recordings of more than %zu bytes (%zu, then %zu)", n, CMD_SEG_MAX, all, size[i]);
+            all += size[i];
         }
+        cmd_rec *r = cmd_host(o);
+        if (all) cmd_reserve_rec(r, all);
+        for (int i = 0; i < n; i++) {
+            if (watching()) watch_handle_called(c, hs[i], how);
+            copy_records(o, r, hs[i], size[i]);
+        }
+        __atomic_fetch_sub(&calls_copying, 1, __ATOMIC_RELEASE);
         return;
     }
     for (int i = 0; i < n; i++) {
-        if (nwatch_handles) watch_handle_called(c, h[i], how);
-        check_handle(h[i]);
-        inline_recording(o, h[i], called_size(h[i]));
+        const uint64_t hi = h[i];   /* (read once: checked and copied) */
+        if (watching()) watch_handle_called(c, hi, how);
+        check_handle(hi);
+        inline_recording(o, hi, called_size(hi));
     }
 }
+/* (longshot) A call's handles: n of them at x2. A count of 0 reads nothing; a negative count, or a count with no array, stops
+   with the NVN diagnostic; the array lies in the guest window (gw) */
+static const uint64_t *call_handles(Ctx *c, const char *what) {
+    const int n = I(1);
+    if (n < 0 || (n && !c->x[2]))
+        die("%s of %d handles at %#llx", what, n, (unsigned long long)c->x[2]);
+    return n ? (const uint64_t *)gw(c->x[2], 8ull * (uint32_t)n) : NULL;
+}
 NV(nvnCommandBufferCallCommands) {
-    const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
+    const uint64_t *h = call_handles(c, "CallCommands");
     inline_recordings(c, CB(P(0)), h, I(1), "called");
 }
 NV(nvnCommandBufferCopyCommands) {
-    const uint64_t *h = (const uint64_t *)PN(2, 8ull * (uint32_t)I(1));
+    const uint64_t *h = call_handles(c, "CopyCommands");
     inline_recordings(c, CB(P(0)), h, I(1), "copied");
 }
 

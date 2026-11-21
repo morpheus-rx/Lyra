@@ -16,7 +16,8 @@ malloc pool that counts the segments asked for and poisons a recording copy it i
   and 0 again, each in a process of its own with the variable set (or removed) in the child's environment.
 - first, for CallCommands and for CopyCommands: a call of one recording first (the switch is not read; the variable is
   then set), then a call of three 48 KiB recordings into a 64 KiB segment: two growths one at a time, one with the room
-  first; the caller's bytes are the records as written, its command memory counts as computed.
+  first; the caller's bytes are the records as written, its command memory counts as computed; the counts for the
+  recordings' log line (seg_grows, calls_reserved) agree.
 - bad: a later handle that is not live stops the call (not a live recording); with the switch on nothing of the call was
   copied, off the earlier ones were, as on main.
 - huge: a live handle claiming 2^63 bytes, alone, twice or after a small one: the call stops (more than ... bytes)
@@ -287,9 +288,14 @@ static void first(int api, int want) {
     begin(b);
     call_at(api, b, 1, ARR_AT);   /* (one handle: the switch is not read) */
     set_env("HOS_NVN_CALL_RESERVE", want ? "1" : "0");
-    const long long g0 = seg_gets;
+    const long long g0 = seg_gets, grows0 = seg_grows, reserved0 = calls_reserved;
     call_at(api, b, 3, ARR_AT + 8);
     const long long grew = seg_gets - g0;
+    if (seg_grows - grows0 != grew || calls_reserved - reserved0 != want) {   /* (the recordings' log line's counts) */
+        fprintf(stderr, "FAIL: %s: %lld growths and %lld calls given their room counted, %lld and %d expected\n",
+                api_name(api), (long long)(seg_grows - grows0), (long long)(calls_reserved - reserved0), grew, want);
+        exit(4);
+    }
     const uint64_t hb = end(b);
     same(api_name(api), hb, &e);
     if (b->cmd_used != 16 + e.n || b->hw_used != e.n) {
