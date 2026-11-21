@@ -19,13 +19,17 @@
 //    render size XeSS drew last: a frame the game's dynamic resolution drew larger has it past half a pixel at the sequence's
 //    edges, held at the half when a little past (kJitterSlack), else drawn by the stand-in
 // A new history (XeSS's reset) on the first frame, after a gap of more than two presents, when the motion cannot be made, and
-// when XeSS's context is made again. Anything missing on a frame leaves it to the stand-in, the reason logged when it changes
+// when XeSS's context is made again. Anything missing on a frame leaves it to the stand-in, the reason logged when it changes.
+// The Upscaler row switches it in the game (temporal_follow, at each gameplay upscale): chosen, XeSS draws from the next
+// frame once Intel's library is here (asked on a thread of its own the first time); left, its context and images go and
+// the stand-in draws (or, at the row's Off, a plain linear stretch: temporal_stretch)
 #include "d3d_temporal.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,11 +45,13 @@
 
 namespace d3d {
 
-bool temporal_on = false;
+std::atomic<bool> temporal_on{false};
 
 namespace {
 
-bool native = false;   // (temporal_start: XeSS's Native AA asked for)
+std::atomic<bool> native{false};   // (XeSS's Native AA asked for: temporal_start, then temporal_follow from the row)
+std::atomic<int> here{-1};         // (temporal_xess_here: -1 not asked, 0 being asked, 1 here, 2 not here)
+std::atomic<bool> retry{false};    // (temporal_retry: taken by temporal_follow)
 
 namespace sc = mkwvk::scene_camera;
 
@@ -217,18 +223,78 @@ int64_t presents_now() {
 
 }  // namespace
 
+namespace {
+
+/// The probe itself (temporal_probe's thread, or temporal_start's): Intel's library and a context, then the first frame's
+/// context made ahead. here is stored last, so a thread that reads it as 1 finds the context made ahead (xess_prepare takes it
+/// only once the chain is on, which takes here's 1 first)
+void probe_now() {
+    const bool ok = xess_probe();
+    if (ok) xess_prebuild();
+    here.store(ok ? 1 : 2);
+}
+
+}  // namespace
+
+void temporal_probe() {
+    int expected = -1;
+    if (!here.compare_exchange_strong(expected, 0)) return;
+    std::thread(probe_now).detach();
+}
+
+int temporal_xess_here() { return here.load(); }
+
+bool temporal_xess_runs() { return here.load() == 1 && !st().failed.load(std::memory_order_relaxed); }
+
+void temporal_retry() { retry.store(true); }
+
 void temporal_start() {
     if (!options_xess()) return;
-    if (!xess_probe()) {
-        logf("d3d12: Intel XeSS: asked for, not here: the gameplay upscale stays the stand-in");
+    int expected = -1;
+    if (here.compare_exchange_strong(expected, 0)) probe_now();   // (at the start: before the game's first frame needs it)
+    if (here.load() != 1) {   // (2: not here; 0: being asked elsewhere, temporal_follow turns it on once it is)
+        if (here.load() == 2) logf("d3d12: Intel XeSS: asked for, not here: the gameplay upscale stays the stand-in");
         return;
     }
-    xess_prebuild();
     native = options_xess_native();
     temporal_on = true;
     logf("d3d12: Intel XeSS draws OoT's gameplay upscale once it has the scene's camera and depth (%s)",
          native ? "its Native AA: the 3D at the output's size" : "Intel XeSS");
 }
+
+void temporal_follow() {
+    Chain& s = st();
+    if (retry.exchange(false) && s.failed.load()) {   // (the row changed: a failed XeSS tries again, as on Vulkan)
+        s.failed = false, s.reason = nullptr, s.repeats = 0;
+        logf("d3d12: Intel XeSS: tried again (the Upscaler row changed)");
+    }
+    const bool failed = s.failed.load();
+    const bool want = options_xess() && !failed;
+    if (want && !temporal_on) {
+        const int h = here.load();
+        if (h < 0) temporal_probe();   // (the row chose it before the menu asked: the next frames draw it once here)
+        if (h != 1) return;
+        native = options_xess_native();
+        s.last_frame = 0, s.scene.valid = false;   // (a new history, from the next frame's scene on)
+        temporal_on = true;
+        logf("d3d12: Intel XeSS draws OoT's gameplay upscale from the next frame (the Upscaler row: %s)",
+             native.load() ? "its Native AA" : "Intel XeSS");
+    } else if (!want && temporal_on) {
+        temporal_on = false;
+        s.last_frame = 0, s.scene.valid = false;
+        if (!failed) {   // (a failure let them go: stop)
+            for (Image* im : {&s.color, &s.depth, &s.motion, &s.output}) let_go(s, *im);
+            xess_tidy(true);
+            logf("d3d12: Intel XeSS: off (the Upscaler row): %s from now on",
+                 temporal_stretch() ? "a plain linear stretch" : "the upscale stand-in");
+        }
+    } else if (temporal_on) {
+        native = options_xess_native();   // (its Native AA in or out: xess_prepare makes its context again)
+    }
+    if (!temporal_on) release_retired(s), xess_tidy(false);   // (what was let go, released as the GPU passes it)
+}
+
+bool temporal_stretch() { return options_upscaler_off() && !temporal_on; }
 
 bool temporal_full_scale() { return temporal_on && native && !st().failed.load(std::memory_order_relaxed); }
 

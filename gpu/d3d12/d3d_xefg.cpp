@@ -8,8 +8,12 @@
 // says so when it is asked for. Intel's library is loaded at run time, its functions taken by name with the headers' types, as
 // XeSS's (d3d_xess.cpp): a PC without libxess_fg.dll runs as before.
 //
-// RX_D3D12_XEFG=1: one frame made between two of the game's (2x), =2 two, =3 three, as far as Intel's library makes on this
-// GPU. The inputs, as XeSS takes them: depth R32F 0 near to 1 far (no XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH); motion RG16F
+// The Insert menu's Frame generation row chooses it in the game: its swapchain is made at the start whenever Intel's library
+// is here (it stands in for the plain one from the first frame: no swapchain is made again later), and the row turns the
+// frame generation on and off and sets how many frames it makes at each present, Off none, Auto and 2x one, 3x two, 4x and
+// up three, as far as Intel's library makes on this GPU (options_framegen; the swapchain is made for the most it makes).
+// RX_D3D12_XEFG over the row: 1 one frame made between two of the game's (2x), =2 two, =3 three; =0 no XeSS-FG at all.
+// While the Insert menu is open its frames are the game's own, so the menu is not interpolated. The inputs, as XeSS takes them: depth R32F 0 near to 1 far (no XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH); motion RG16F
 // at the render size (XeSS-FG's low resolution motion vectors), in render pixels towards the frame before, the jitter not in it
 // (no _USE_NDC_VELOCITY nor _JITTERED_MV; the scale 1, 1); valid until the present (XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT: the
 // next frame's upscale writes them after it). The camera without its jitter: the projection made Direct3D's (depth 0 to 1, as
@@ -23,6 +27,7 @@
 #include <mutex>
 #include <utility>
 
+#include "d3d_options.h"
 #include "d3d_xell.h"
 #include "../vk/dlss_math.h"
 
@@ -38,8 +43,8 @@
 namespace d3d {
 
 namespace {
-/// The frames XeSS-FG is asked to make between two of the game's: RX_D3D12_XEFG (1 to 3), 0 when off
-int xefg_wanted() { return std::clamp(env_int("RX_D3D12_XEFG", 0), 0, 3); }
+/// The frames XeSS-FG is asked to make between two of the game's now: RX_D3D12_XEFG over the Frame generation row (0 to 3)
+int xefg_wanted() { return options_framegen(); }
 
 /// a = b^-1 for a 4x4 row major matrix, in doubles (a projection with its far plane in the thousands loses too much in floats,
 /// as vk_dlss.cpp's fg_inverse says); false when singular
@@ -118,11 +123,13 @@ struct Fg {
     decltype(&xefgSwapChainGetVersion) version = nullptr;
     decltype(&xefgSwapChainDestroy) destroy = nullptr;
     decltype(&xefgSwapChainSetLoggingCallback) logging = nullptr;   // (optional)
-    uint32_t frames = 1;         // (made between two of the game's: as initialised)
+    decltype(&xefgSwapChainSetNumInterpolatedFrames) set_count = nullptr;   // (optional: without it, frames alone)
+    uint32_t frames = 1;         // (made between two of the game's at the most: as initialised)
+    uint32_t count = 0;          // (made now: xefgSwapChainSetNumInterpolatedFrames's last, frames until it is called)
     bool enabled = false;        // (xefgSwapChainSetEnabled's last)
     uint32_t tagged = 0;         // (the frame whose inputs were given last)
     // (the log's counts since its last line)
-    uint64_t presents = 0, made = 0, off = 0, failed = 0, toggles = 0;
+    uint64_t presents = 0, made = 0, off = 0, failed = 0, toggles = 0;   // (off: asked for, none made)
     int last_failure = 0;
 };
 // (never destroyed: Longshot leaves through ExitProcess with the device alive, as d3d_xess.cpp's)
@@ -188,8 +195,12 @@ bool xefg_start() {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.started) return g.ok;
     g.started = true;
+    // (RX_D3D12_XEFG chooses for the run, its 0 none at all; else made whenever Intel's library is here, the row choosing in
+    // the game: a PC without Intel's file starts as before, with nothing logged)
+    const bool env = options_framegen_env();
     const int want = xefg_wanted();
-    if (!want) return false;
+    if (env && !want) return false;
+    if (!env && !intel_library_found(kLibrary)) return false;
     xell_start(XellMode::kReduce);   // (XeSS-FG paces through XeLL and does not run without it)
     void* xell = xell_context();
     if (!xell) {
@@ -213,6 +224,7 @@ bool xefg_start() {
     g.version = (decltype(g.version))get("xefgSwapChainGetVersion");
     g.destroy = (decltype(g.destroy))get("xefgSwapChainDestroy");
     g.logging = (decltype(g.logging))get("xefgSwapChainSetLoggingCallback");
+    g.set_count = (decltype(g.set_count))get("xefgSwapChainSetNumInterpolatedFrames");
     if (!g.create || !g.build || !g.init || !g.swapchain || !g.tag || !g.constants || !g.enable || !g.present_id || !g.status ||
         !g.latency || !g.properties || !g.version || !g.destroy) {
         logf("d3d12: Intel XeSS-FG: %s lacks XeSS-FG's Direct3D 12 entry points: off", kLibrary);
@@ -236,11 +248,15 @@ bool xefg_start() {
     xefg_swapchain_properties_t props{};
     uint32_t most = 1;
     if (g.properties(h, &props) >= 0 && props.maxSupportedInterpolations) most = props.maxSupportedInterpolations;
-    g.frames = std::min<uint32_t>((uint32_t)want, most);
+    // (made for the most this GPU makes, so the row can go up to it in the game; RX_D3D12_XEFG's own number for its run, or
+    // without Intel's call that sets how many, the row's number now)
+    g.frames = env || !g.set_count ? std::min<uint32_t>((uint32_t)std::max(want, 1), most) : most;
+    g.count = g.frames;
     // (its kernels compiled in the background while the game loads: the swapchain's initialisation waits for them)
     const xefg_swapchain_result_t b = g.build(h, nullptr, 0, kInitFlags);
-    logf("d3d12: Intel XeSS-FG: %u frame%s made between two of the game's (%u at the most on this GPU)%s", g.frames,
-         g.frames == 1 ? "" : "s", most, b < 0 ? "; its pipelines not built ahead" : "");
+    logf("d3d12: Intel XeSS-FG: up to %u frame%s made between two of the game's (%u at the most on this GPU), %s%s", g.frames,
+         g.frames == 1 ? "" : "s", most, env ? "as RX_D3D12_XEFG says" : "as the Frame generation row says, from the next frames",
+         b < 0 ? "; its pipelines not built ahead" : "");
     g.h = h, g.ok = true;
     return true;
 }
@@ -312,19 +328,36 @@ void xefg_present(uint32_t id, bool picture_ok) {
     Fg& g = fg();
     std::lock_guard<std::mutex> lk(g.mu);
     if (!g.proxy) return;
-    const bool on = id && g.tagged == id && picture_ok;
+    // (the row now: how many, and none while it is Off or the Insert menu is open, which is not to be interpolated)
+    const uint32_t want = std::min<uint32_t>((uint32_t)xefg_wanted(), g.frames);
+    const bool menu = options_menu_open();
+    const bool on = want && !menu && id && g.tagged == id && picture_ok;
+    if (on && g.set_count && want != g.count) {   // (Intel: it may build pipelines again, so only as the row changes)
+        const xefg_swapchain_result_t r = g.set_count(g.h, want);
+        logf("d3d12: Intel XeSS-FG: %u frame%s made between two of the game's from frame %u (the Frame generation row)%s", want,
+             want == 1 ? "" : "s", id, r < 0 ? ": refused" : "");
+        if (r >= 0) g.count = want;
+    }
     if (on != g.enabled) {
         const xefg_swapchain_result_t r = g.enable(g.h, on ? 1u : 0u);
         if (r >= 0) g.enabled = on, g.toggles++;
-        if (g.toggles <= 4 || r < 0)
+        if (g.toggles <= 4 || r < 0 || !want)
             logf("d3d12: Intel XeSS-FG: frame generation %s at frame %u%s%s", on ? "on" : "off", id,
                  on           ? ""
+                 : !want      ? " (the Frame generation row: Off)"
+                 : menu       ? " (the Insert menu is open)"
                  : picture_ok ? " (no gameplay upscale gave its depth and motion)"
                               : " (a picture format it does not take)",
                  r < 0 ? ": refused" : "");
     }
-    if (!on) g.off++;
+    if (!on && want) g.off++;
     if (id) g.present_id(g.h, id);
+}
+
+bool xefg_making() {
+    Fg& g = fg();
+    std::lock_guard<std::mutex> lk(g.mu);
+    return g.proxy && g.enabled;
 }
 
 void xefg_presented() {
@@ -333,14 +366,19 @@ void xefg_presented() {
     if (!g.proxy) return;
     xefg_swapchain_present_status_t s{};
     if (g.status(g.h, &s) >= 0) {
-        if (s.framesPresented > 1) g.made += s.framesPresented - 1;
+        if (s.framesPresented > 1) {
+            g.made += s.framesPresented - 1;
+            options_note_made_frames((int)s.framesPresented - 1);   // (the FPS counter's shown frames, beside the game's)
+        }
         if (s.isFrameGenEnabled && s.frameGenResult < 0) g.failed++, g.last_failure = (int)s.frameGenResult;
     }
     if (++g.presents % kReportEvery) return;
-    logf("d3d12: Intel XeSS-FG: over the game's last %d frames, %llu made between them; %llu with the frame generation off "
-         "(no gameplay upscale); %llu failed%s%s",
-         kReportEvery, (unsigned long long)g.made, (unsigned long long)g.off, (unsigned long long)g.failed,
-         g.failed ? ", the last: " : "", g.failed ? result_name(g.last_failure) : "");
+    if (g.made || g.off || g.failed)   // (nothing to say while the row is Off: no line every 600 frames for it)
+        logf("d3d12: Intel XeSS-FG: over the game's last %d frames, %llu made between them; %llu asked for with none made (the "
+             "Insert menu open, or no gameplay upscale's depth and motion: Intel XeSS on the Upscaler row gives them); %llu "
+             "failed%s%s",
+             kReportEvery, (unsigned long long)g.made, (unsigned long long)g.off, (unsigned long long)g.failed,
+             g.failed ? ", the last: " : "", g.failed ? result_name(g.last_failure) : "");
     g.made = g.off = g.failed = 0;
 }
 
@@ -350,7 +388,7 @@ bool xefg_built() { return false; }
 
 bool xefg_start() {
     static bool told;
-    if (xefg_wanted() && !told) {
+    if (xefg_wanted() && !told) {   // (asked for, by the switch or the row)
         told = true;
         logf("d3d12: Intel XeSS-FG: this build has none (Intel's XeSS-FG headers were not there: scripts/fetch.py xefg, then "
              "build again)");
@@ -363,6 +401,7 @@ bool xefg_proxy() { return false; }
 void xefg_tag(const XefgFrame&) {}
 void xefg_present(uint32_t, bool) {}
 void xefg_presented() {}
+bool xefg_making() { return false; }
 
 #endif
 

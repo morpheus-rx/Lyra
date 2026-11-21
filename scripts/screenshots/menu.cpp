@@ -81,6 +81,7 @@ bool antilag_available() { return false; }
 int temporal_mode() { return 0; }
 bool temporal_off() { return false; }
 FgMaker framegen_maker() { return static_cast<FgMaker>(0); }
+bool framegen_by_shown() { return true; }   // (the Vulkan back end's rows)
 namespace bug_report {
 State state() { return kIdle; }
 std::string shown() { return {}; }

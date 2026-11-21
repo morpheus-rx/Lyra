@@ -10,6 +10,9 @@ namespace d3d {
 /// its HMODULE, or null (who says whose in the log, as where it was looked for)
 void* intel_library(const char* file, const char* who);
 
+/// Whether one of Intel's libraries is where intel_library looks for it: nothing loaded, nothing logged
+bool intel_library_found(const char* file);
+
 /// What XeLL does this run (RX_D3D12_XELL; XeSS Frame Generation asks for kReduce, d3d_xefg.cpp)
 enum class XellMode { kOff, kReduce, kMarkers };
 

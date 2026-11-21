@@ -83,6 +83,7 @@ int set_id = -1, set_value = -1, setting_index = -1, setting_value = -1, scale =
 bool scale_auto = false;
 std::string setting_key;
 bool menu_is_open() { return true; }
+void menu_note_frame(bool, int) {}   // (the FPS counter's: XeSS-FG's made frames, d3d_options.cpp options_note_made_frames)
 bool resolution_auto() { return scale_auto; }
 int resolution_scale() { return scale; }
 void menu_option_set(int id, int value) { set_id = id, set_value = value; }

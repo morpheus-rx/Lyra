@@ -128,4 +128,23 @@ bool options_xess_native() {
     return env > 1 || (env < 0 && opts.dlss == mkwvk::upscaler_rows::XESS_AA);
 }
 
+bool options_upscaler_off() { return opts.dlss == mkwvk::upscaler_rows::OFF; }
+
+bool options_menu_open() { return mkwvk::menu_is_open(); }
+
+void options_note_made_frames(int n) {
+    if (n > 0) mkwvk::menu_note_frame(false, n);
+}
+
+bool options_framegen_env() {
+    static const char* const e = getenv("RX_D3D12_XEFG");
+    return e && *e;
+}
+
+int options_framegen() {
+    if (options_framegen_env()) return std::clamp(atoi(getenv("RX_D3D12_XEFG")), 0, 3);
+    const int v = opts.framegen;   // (0 Off, 1 Auto, 2 2x, 3 3x, ...: XeSS-FG makes a fixed number, Auto one)
+    return v <= 0 ? 0 : std::clamp(v - 1, 1, 3);
+}
+
 }  // namespace d3d

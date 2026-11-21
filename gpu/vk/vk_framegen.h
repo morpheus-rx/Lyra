@@ -32,9 +32,13 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
 /// (longshot) Who made the made frames of the sets shown lately (the last 64, about a second at 60): what the Insert menu's
 /// Frame generation by row and the FPS counter name. None: none made (Off, nothing to blend from, none for half a second).
 /// DlssPaused: DLSS FG chosen, and the sets were the game's frames alone, with no Upscaler picture to make frames from (the
-/// game's own menus, movies and loading screens: vk_dlss.cpp dlss_fg_holds)
-enum class FgMaker { None, BuiltIn, Dlss, Fsr3, DlssPaused };
+/// game's own menus, movies and loading screens: vk_dlss.cpp dlss_fg_holds). XeSS: Intel XeSS-FG, the Direct3D 12 back end's
+/// (gpu/d3d12/d3d_menu.cpp), never this one's
+enum class FgMaker { None, BuiltIn, Dlss, Fsr3, DlssPaused, XeSS };
 FgMaker framegen_maker();
+/// (longshot) Whether the Insert menu shows the Frame generation by row: this back end's engines to choose from (DLSS FG,
+/// Built-in FG, FSR 3.1 FG). The Direct3D 12 back end has Intel XeSS-FG alone, and no such row
+bool framegen_by_shown();
 /// The first frame the last framegen_record made (null when it made none), w x h, GENERAL; with RX_VK_SHOT_MADE=all, each
 /// call the next of its made frames in turn, its place in the set in index
 VkImage framegen_made_image(uint32_t* w, uint32_t* h, int* index = nullptr);

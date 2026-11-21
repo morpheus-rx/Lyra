@@ -11,6 +11,7 @@
 #include "d3d_options.h"
 #include "d3d_temporal.h"
 #include "d3d_ui.h"
+#include "d3d_xefg.h"
 #include "d3d_xess.h"
 
 #include "vk_antilag.h"
@@ -31,6 +32,7 @@
 #include "vk_xess.h"
 #include "auto_settings.h"
 #include "upscaler_rows.h"
+#include "xess_rules.h"
 
 #include <algorithm>
 #include <atomic>
@@ -207,7 +209,10 @@ bool antilag_available() { return false; }
 int framegen_capped(int framegen, int dlss_most) {   // (vk_framegen.cpp's rule)
     return framegen >= 2 && dlss_most > 0 ? std::min(framegen, dlss_most + 1) : framegen;
 }
-FgMaker framegen_maker() { return FgMaker::None; }
+// (Intel XeSS-FG, the Frame generation row's on this back end: d3d_xefg.cpp. Who makes the frames now, for the FPS counter
+// and the row's Auto; the Frame generation by row, whose engines are the Vulkan back end's, is not shown)
+FgMaker framegen_maker() { return d3d::xefg_making() ? FgMaker::XeSS : FgMaker::None; }
+bool framegen_by_shown() { return false; }
 bool output_preview_request(uint32_t, uint32_t) { return false; }   // (no trial of an output: it applies at the next start)
 int output_preview_seconds() { return 0; }
 bool output_preview_answer(bool) { return false; }
@@ -223,34 +228,32 @@ int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int
     return d3d::shot(path, -1, done, ctx);
 }
 
-// ---- Intel XeSS (d3d_xess.cpp, d3d_temporal.cpp): the Upscaler row's Intel XeSS and its Native AA ----
-namespace {
-std::atomic<int> xess_known{-1};   // (-1 not asked yet, else XessWhy)
-}  // namespace
+// ---- Intel XeSS (d3d_xess.cpp, d3d_temporal.cpp): the Upscaler row's Intel XeSS and its Native AA, switched in the game ----
 bool xess_built() { return true; }   // (Intel's library is loaded at run time: d3d_xess.cpp)
-/// Asked once, on a thread of its own (Intel's library loaded and a context made: not on the present's thread); XeSS already
-/// drawing is a yes at once
+/// Asked once, on a thread of its own (Intel's library loaded and a context made, not on the present's thread:
+/// d3d_temporal.cpp temporal_probe); asked at the start already when the row chose XeSS then; never with RX_VK_XESS=0
 void xess_probe() {
-    if (d3d::temporal_on) return xess_known.store(XESS_OK);
-    static std::once_flag once;
-    std::call_once(once, [] {
-        std::thread([] { xess_known.store(d3d::xess_probe() ? XESS_OK : XESS_NO_LIBRARY); }).detach();
-    });
+    if (xess_rules::env_mode(getenv("RX_VK_XESS")) != 0) d3d::temporal_probe();
 }
 XessWhy xess_why() {
-    if (d3d::temporal_on) return XESS_OK;
-    const int k = xess_known.load();
-    if (k < 0) xess_probe();
-    return k < 0 ? XESS_NO_LIBRARY : (XessWhy)k;
+    if (xess_rules::env_mode(getenv("RX_VK_XESS")) == 0) return XESS_ENV_OFF;   // (not even asked: RX_VK_XESS=0)
+    const int here = d3d::temporal_xess_here();
+    if (here < 0) d3d::temporal_probe();
+    return here == 1 ? XESS_OK : XESS_NO_LIBRARY;   // (being asked: not offered yet)
 }
-/// What draws the gameplay upscale now: XeSS (or its Native AA) when the chain is on (d3d_temporal.cpp, at the start: a change
-/// of the row applies at the next start), else the game's own network
+/// What the Upscaler row runs now, as the Vulkan back end's temporal_mode: XeSS or its Native AA when chosen (the row, or
+/// RX_VK_XESS over it), here and not failed for good this run; else the game's own. The chain follows it from the next
+/// gameplay upscale (d3d_temporal.cpp temporal_follow), so a change of the row is seen in the game at once
 int temporal_mode() {
-    if (!d3d::temporal_on) return upscaler_rows::GAME;
+    if (!d3d::options_xess() || !d3d::temporal_xess_runs()) return upscaler_rows::GAME;
     return d3d::options_xess_native() ? upscaler_rows::XESS_AA : upscaler_rows::XESS;
 }
-bool temporal_off() { return false; }
-void temporal_reset_failure() {}
+/// The row's Off with nothing running over it: the gameplay upscale a plain linear stretch (d3d_draw.cpp upscale_stub), as the
+/// Vulkan back end's
+bool temporal_off() { return opts.dlss == upscaler_rows::OFF && temporal_mode() == upscaler_rows::GAME; }
+/// (the Upscaler row, the Render resolution or the DLSS model changed: vk_menu.cpp set_row) A failed XeSS tried again, as on
+/// the Vulkan back end
+void temporal_reset_failure() { d3d::temporal_retry(); }
 
 }  // namespace mkwvk
 

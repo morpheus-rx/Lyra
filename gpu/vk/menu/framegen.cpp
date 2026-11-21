@@ -41,6 +41,7 @@ const char* tx_framegen(int v) {
         const FgMaker m = framegen_maker();
         if (m == FgMaker::Fsr3) return "Auto (FSR 3.1 FG)";
         if (m == FgMaker::BuiltIn) return "Auto (Built-in FG)";
+        if (m == FgMaker::XeSS) return "Auto (XeSS FG)";   // (the Direct3D 12 back end's: one made frame at Auto)
     }
     if (v <= 0) return "Off";
     if (v == 1) return "Auto";
@@ -268,6 +269,7 @@ MENU_MODULE(framegen) {
               .value = &opts.framegen_by,
               .lo = 0, .hi = 2,
               .preset_exempt = true,
+              .shown = MENU_HOOK([] { return framegen_by_shown(); }),   // (not on Direct3D 12: XeSS FG alone)
               .text = MENU_HOOK([](int v) { return std::string(tx_framegen_by(v)); }),
               .hint = MENU_HOOK(hn_framegen_by)})
         .row({.key = "frame_rate_cap",

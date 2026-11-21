@@ -29,5 +29,16 @@ bool options_xess();
 /// Its Native AA asked for: the row's Intel XeSS Native AA, or RX_VK_XESS=2 (and up) over the row (the render size then the
 /// output's: the anti-aliasing alone)
 bool options_xess_native();
+/// The Upscaler row's Off: no upscaler at all (d3d_temporal.cpp temporal_stretch, when XeSS does not draw over it)
+bool options_upscaler_off();
+/// The frames XeSS-FG makes between two of the game's (d3d_xefg.cpp): RX_D3D12_XEFG over the Frame generation row (0 to 3:
+/// an RX_D3D12_XEFG of 0 never); the row's Off none, Auto and 2x one, 3x two, 4x and up three. Read at each present
+int options_framegen();
+/// RX_D3D12_XEFG is set for this run: it chooses over the Frame generation row (its 0: no XeSS-FG at all)
+bool options_framegen_env();
+/// The Insert menu is open (the host's option 1): any thread
+bool options_menu_open();
+/// (the present's thread) n frames XeSS-FG made and showed at the last present, beside the game's: the FPS counter's
+void options_note_made_frames(int n);
 
 }  // namespace d3d

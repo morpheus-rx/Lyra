@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "d3d_internal.h"
 #include "../vk/vk_paths.h"
@@ -108,14 +109,29 @@ void log_reports(Xell& x) {
 
 }  // namespace
 
-void* intel_library(const char* file, const char* who) {
-    std::string exe_dir, game_dir, where;
+namespace {
+/// Where Intel's libraries are looked for, in order (xess_rules.h library_dirs: RX_VK_XESS_DIR, the executable's folder, the
+/// game folder)
+std::vector<std::string> intel_dirs() {
+    std::string exe_dir, game_dir;
     char exe[MAX_PATH];
     DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
     if (n && n < MAX_PATH) exe_dir = std::string(exe, n).substr(0, std::string(exe, n).find_last_of("\\/"));
     n = mkwvk::game_module_path(exe, MAX_PATH);
     if (n && n < MAX_PATH) game_dir = std::string(exe, n).substr(0, std::string(exe, n).find_last_of("\\/"));
-    for (const std::string& dir : mkwvk::xess_rules::library_dirs(getenv("RX_VK_XESS_DIR"), exe_dir, game_dir)) {
+    return mkwvk::xess_rules::library_dirs(getenv("RX_VK_XESS_DIR"), exe_dir, game_dir);
+}
+}  // namespace
+
+bool intel_library_found(const char* file) {
+    for (const std::string& dir : intel_dirs())
+        if (GetFileAttributesA((dir + "\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    return false;
+}
+
+void* intel_library(const char* file, const char* who) {
+    std::string where;
+    for (const std::string& dir : intel_dirs()) {
         where += (where.empty() ? "" : ", ") + dir;
         const std::string path = dir + "\\" + file;
         if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;

@@ -3,16 +3,46 @@
 // (d3d_xess.cpp) drawing OoT's gameplay upscale with them
 #pragma once
 
+#include <atomic>
+
 #include "d3d_internal.h"
 
 namespace d3d {
 
 /// (mkwvk_init, after the settings) XeSS asked for (d3d_options.cpp options_xess) and found here: the chain is on, and XeSS's
-/// pipelines are built in the background meanwhile. Logged either way
+/// pipelines are built in the background meanwhile. Logged either way. Not asked for: nothing (no library loaded at a start
+/// that does not use it); the Upscaler row can ask later (temporal_follow)
 void temporal_start();
 
-/// Whether the chain is on (temporal_start): read by every draw before it calls temporal_note_scene
-extern bool temporal_on;
+/// Whether the chain is on: XeSS draws the gameplay upscale (temporal_start, then temporal_follow as the Upscaler row
+/// changes). Read by every draw before it calls temporal_note_scene, and by the host's thread (the jitter) and the menu's
+extern std::atomic<bool> temporal_on;
+
+/// (any thread) Intel's library loaded and an XeSS context made on a thread of its own (xess_probe), and a context made
+/// ahead for the first frame (xess_prebuild), once a run: the menu asks when it shows the Upscaler row, the chain when the
+/// row chooses XeSS. Nothing when asked before
+void temporal_probe();
+
+/// (any thread) XeSS here, as far as is known: -1 not asked yet, 0 being asked (temporal_probe), 1 here, 2 not here
+int temporal_xess_here();
+
+/// (any thread) XeSS runs when asked for: here, and not failed for good this run (a failure the row's change takes back:
+/// temporal_retry)
+bool temporal_xess_runs();
+
+/// (any thread: the menu's, as the Upscaler row or the Render resolution changes) A failed XeSS tried again at the next
+/// gameplay upscale, as the Vulkan back end's temporal_reset_failure
+void temporal_retry();
+
+/// (replay_mu, each of the game's upscale passes that does not run here: d3d_draw.cpp upscale_stub) The chain follows the
+/// Upscaler row: on when XeSS is chosen and here (asked for first when it was not: temporal_probe), its history new; off when
+/// it is not, its context and images let go (their video memory given back once the GPU is past them); XeSS's Native AA
+/// as the row says. Logged as it changes
+void temporal_follow();
+
+/// The Upscaler row's Off with XeSS not drawing: no upscaler, the gameplay upscale a plain linear stretch of the 3D
+/// (d3d_draw.cpp upscale_stub; the Vulkan back end's temporal_off)
+bool temporal_stretch();
 
 /// XeSS's Native AA is on: the game draws its 3D at the output's size (the host's options 2 and 3, as the Vulkan back end's
 /// temporal_full_scale), XeSS anti-aliasing it alone

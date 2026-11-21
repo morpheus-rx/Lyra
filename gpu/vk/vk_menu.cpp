@@ -254,6 +254,7 @@ const char* framegen_maker_name() {
     case FgMaker::Fsr3: return "FSR 3.1 FG";
     case FgMaker::BuiltIn: return "Built-in FG";
     case FgMaker::DlssPaused: return "DLSS FG paused";
+    case FgMaker::XeSS: return "XeSS FG";   // (Intel XeSS-FG: the Direct3D 12 back end's)
     default: return nullptr;
     }
 }

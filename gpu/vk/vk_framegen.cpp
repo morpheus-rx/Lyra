@@ -1122,7 +1122,7 @@ void display_main() {
 // (longshot) The last sets' makers (framegen_maker): each framegen_record notes its set's on the replay thread; the menu's
 // thread reads the counts. A ring of kMakerSets, the counts of each maker in it
 constexpr int kMakerSets = 64;
-std::atomic<int> maker_count[5] = {kMakerSets, 0, 0, 0, 0};   // (by FgMaker)
+std::atomic<int> maker_count[6] = {kMakerSets, 0, 0, 0, 0, 0};   // (by FgMaker; XeSS is the Direct3D 12 back end's, never noted)
 uint8_t maker_ring[kMakerSets] = {};
 int maker_pos = 0;
 std::atomic<int64_t> maker_at{0};
@@ -1159,6 +1159,7 @@ FgMaker framegen_maker() {
     if (p > b && p > d && p > f) return FgMaker::DlssPaused;
     return d >= b && d >= f ? FgMaker::Dlss : f >= b ? FgMaker::Fsr3 : FgMaker::BuiltIn;
 }
+bool framegen_by_shown() { return true; }   // (DLSS FG, Built-in FG and FSR 3.1 FG to choose from: vk_framegen.h)
 
 // The Insert menu's Frame generation is off at 0. While it was ignored, every present still copied the frame and
 // reduced it to luma (framegen_record), then a second thread showed it. Open areas paid for that on a full GPU and

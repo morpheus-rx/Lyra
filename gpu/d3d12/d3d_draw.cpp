@@ -4633,6 +4633,7 @@ const Program* stub_program(Stub& stub) {
 
 bool upscale_stub(const State& s) {
     static const bool off = env_on("RX_D3D12_NO_UPSCALE_STUB");
+    temporal_follow();   // (the Upscaler row, as it is now: XeSS on or off from this pass on)
     if (off && !temporal_on) return false;   // (XeSS draws without the stand-in: below)
     uint32_t ntex_slots = 0, nimg_slots = 0;   // (the program's own slots: later ones hold other passes' bindings)
     cs_slot_counts(s, &ntex_slots, &nimg_slots);
@@ -4732,8 +4733,20 @@ bool upscale_stub(const State& s) {
     }
     l->SetPipelineState(stub.pso.get());
     const uint32_t w = std::max(1u, out.t.d.width), h = std::max(1u, out.t.d.height);
-    uint32_t push[kPushWords]{w, h, gameplay ? 2u : 0u};   // (pc.size; the gameplay one's pc.valid: FXAA, no history)
+    // (pc.size; the gameplay one's pc.valid: FXAA, no history; at the Upscaler row's Off none, a plain linear stretch, as the
+    // Vulkan back end's temporal_off draws it)
+    const bool stretch = gameplay && temporal_stretch();
+    uint32_t push[kPushWords]{w, h, gameplay && !stretch ? 2u : 0u};
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
+    if (gameplay) {   // (the row's choice between the two, as it changes)
+        static int drawn_as = -1;
+        if (drawn_as != (stretch ? 1 : 0)) {
+            if (drawn_as >= 0 || stretch)
+                logf("d3d12: the gameplay upscale: %s from now on (the Upscaler row)",
+                     stretch ? "a plain linear stretch (Off)" : "the stand-in's edge smoothing (the game's own)");
+            drawn_as = stretch ? 1 : 0;
+        }
+    }
     const uint32_t gx = (w + 7) / 8, gy = (h + 7) / 8;
     {
         dxil_spirv_compute_runtime_data rt{};

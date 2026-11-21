@@ -9,10 +9,11 @@ namespace d3d {
 /// LONGSHOT_XEFG_SDK); without them RX_D3D12_XEFG says so in the log and the swapchain is the plain one
 bool xefg_built();
 
-/// (present_start, the device made, before the swapchain) RX_D3D12_XEFG=1 (one frame made between two of the game's; =2 and
-/// =3 two and three, as far as Intel's library makes on this GPU): Intel's libxess_fg.dll loaded and its context made on this
-/// device, XeLL started for it (latency reduction: XeSS-FG paces the frames through XeLL, and does not run without it). false:
-/// no frame generation this run (the log says why). Once
+/// (present_start, the device made, before the swapchain) Intel's libxess_fg.dll beside the game (or RX_D3D12_XEFG=1: one
+/// frame made between two of the game's; =2 and =3 two and three, as far as Intel's library makes on this GPU; =0 none):
+/// loaded and its context made on this device, XeLL started for it (latency reduction: XeSS-FG paces the frames through
+/// XeLL, and does not run without it), for the most frames this GPU makes, the Frame generation row choosing at each present
+/// (xefg_present). false: no frame generation this run (the log says why; nothing when Intel's file is not there). Once
 bool xefg_start();
 
 /// (swap_make, replay_mu) The swapchain made through XeSS-FG's proxy for window, d as the plain one would be made (its flags
@@ -47,10 +48,16 @@ bool xefg_camera(const XefgFrame& f, float view_rows[16], float projection_rows[
 void xefg_tag(const XefgFrame& f);
 
 /// (present, replay_mu, before the swapchain's Present) The present's id given; the frame generation on for a frame whose inputs
-/// were given (and whose picture's format XeSS-FG takes: picture_ok), else off: the game's frame alone, as before it
+/// were given (and whose picture's format XeSS-FG takes: picture_ok) while the Frame generation row asks for frames and the
+/// Insert menu is closed, as many as the row says (Intel's library asked again only as that changes), else off: the game's
+/// frame alone, as before it
 void xefg_present(uint32_t id, bool picture_ok);
 
 /// (present, replay_mu, after the swapchain's Present) What the present did, counted; every 600 presents in the log
 void xefg_presented();
+
+/// (any thread: the menu's, for the FPS counter and the Frame generation row) XeSS-FG makes frames now: its swapchain made and
+/// its frame generation on at the last present
+bool xefg_making();
 
 }  // namespace d3d
