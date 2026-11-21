@@ -80,8 +80,11 @@ def wiring(fails):
     shader = (VK / "vk_shader.cpp").read_text(encoding="utf-8")
     stamp = shader[shader.index("uint64_t translator_stamp() {"):]
     stamp = stamp[:stamp.index("\n}\n")]
-    if '"RX_VK_MESH"' not in stamp:
-        fails.append("translator_stamp no longer takes the RX_VK_MESH switches: RX_VK_MESH_FB_LAYOUT would not key the program cache")
+    env_h = (VK / "translator_env.h").read_text(encoding="utf-8")
+    held = env_h[env_h.index("names[] = {"):]
+    if "translator_env::entries(_environ)" not in stamp or '"RX_VK_MESH_FB_LAYOUT"' not in held[:held.index("};")]:
+        fails.append("translator_stamp no longer takes RX_VK_MESH_FB_LAYOUT (translator_env.h's names): it would not key the "
+                     "program cache")
     for line in ("mrt.mesh_fallback_layout = fallback ? mesh_fallback_layout() : 0;",
                  "vrt.mesh_fallback_layout = mrt.mesh_fallback_layout;",
                  'mesh_rule::fb_layout(getenv("RX_VK_MESH_FB_LAYOUT"))'):

@@ -76,10 +76,15 @@ The rules (when, which default, when to remove) are in [standards](../standards.
 `tests/test_switch_table.py` fails on a name read without a row, a row nothing reads, and a removed name still read.
 
 **Switches the shader translator reads** are part of the program cache's stamp (`translator_stamp` in
-`gpu/vk/vk_shader.cpp`; `tests/test_program_stamp_knobs.py`), so changing one translates every program again. The stamp
-also covers the translator's sources (`nx2/translator_files.py`: `gpu/vk/{eden,sirit,compat}/`, `vk_shader.cpp`,
-`vk_bank.cpp`, `vk_state.h`). A code change there makes every player translate every program at their next start, so code
-the translator doesn't read belongs elsewhere.
+`gpu/vk/vk_shader.cpp`), so changing one translates every program again and prepares from cold. Which set switches the stamp
+holds is the list in `gpu/vk/translator_env.h`: families (names that begin with one: `EDEN_`, `RX_VK_MMA`...) and names one
+by one where a family would take switches that change no program (the translator's `RX_VK_MESH_*`). The stamp hashes them in
+name order, so the order they are set in changes nothing. `tests/test_program_stamp_knobs.py` checks the list against the
+translator's reads both ways: a new translator switch must be in it, and a draw or pipeline switch must not. A new
+translator switch goes in that list, which is no translator source: adding it moves no player's cache. The stamp also covers
+the translator's sources (`nx2/translator_files.py`: `gpu/vk/{eden,sirit,compat}/`, `vk_shader.cpp`, `vk_bank.cpp`,
+`vk_state.h`). A code change there makes every player translate every program at their next start, so code the translator
+doesn't read belongs elsewhere.
 
 ## The options file
 

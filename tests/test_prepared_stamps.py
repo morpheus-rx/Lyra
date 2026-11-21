@@ -171,8 +171,11 @@ int main(int argc, char** argv) {
     keys = block(shader, "std::vector<uint64_t> program_cache_keys(")
     if "fread(" in keys or "disk_records" not in keys or "shader_mu" not in keys:
         raise SystemExit("program_cache_keys: wanted the keys from the list of records and the variants in memory, no record read")
-    env = block(shader, "uint64_t translator_stamp(")
-    if '"RX_VK_GP"' in env or '"RX_VK_GP_"' not in env:
+    env = (ROOT / "gpu" / "vk" / "translator_env.h").read_text(encoding="utf-8")   # (the environment the stamp holds)
+    env = env[env.index("families[] = {"):]
+    env = env[:env.index("};")]
+    if "translator_env::entries(_environ)" not in block(shader, "uint64_t translator_stamp(") or '"RX_VK_GP"' in env or \
+            '"RX_VK_GP_"' not in env:
         raise SystemExit("the translator's stamp takes RX_VK_GPL: switching the libraries on throws the program cache away")
     print("PASS: two stamps in the prepared file; the driver's part is made from the program cache, on its own when it alone is stale")
 

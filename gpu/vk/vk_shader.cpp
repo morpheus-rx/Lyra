@@ -60,7 +60,7 @@
 #include "vk_draw.h"
 #include "vk_progcache.h"
 #include "vk_menu.h"
-#include "switches.h"   // (find_gone: a removed switch is none of the stamp's)
+#include "translator_env.h"   // (the environment the stamp holds)
 
 // (EvilOOT, RX_VK_PTR_DIAG) the pointer pass's counts for this thread's translations
 // (global_memory_to_storage_buffer_pass.cpp, declared by hand so no Eden header changes)
@@ -1468,23 +1468,9 @@ uint64_t translator_stamp() {
             add(no_caps, sizeof no_caps);
         }
     }
-    // (RX_VK_GP_, not RX_VK_GP: that took RX_VK_GPL with it, which changes no translation, and switching the stage libraries on
-    // threw the whole program cache away. What the libraries are good for is the prepare's second stamp, vk_draw.cpp warmed_stamp)
-    // (and every other switch the translation reads: the storage buffer pass's (RX_VK_ALL_GLOBAL_PROGS) and the miss log's
-    // buffer and block counters (RX_VK_MISS_LOG, RX_VK_BLOCK_PROBE): without them a switch did nothing for the programs
-    // already cached. tests/test_program_stamp_knobs.py checks the translator's switches against this list)
-    // (not a name that is no longer a switch (switches.def's GONE rows: nothing reads it), though it begins as a family
-    // here does: a run that still sets one keeps the cache of a run that does not)
-    for (char** e = _environ; e && *e; e++) {
-        const char* const eq = strchr(*e, '=');
-        if (eq && switches::find_gone(std::string(*e, (size_t)(eq - *e)).c_str())) continue;
-        // (RX_VK_GP_TABLE: what it does is graphics_table_loads, in the flags above; by its name too, setting it to the default
-        // prepared every shader again)
-        if (!strncmp(*e, "RX_VK_GP_TABLE=", 15)) continue;
-        for (const char* pre : {"RX_VK_MMA", "RX_VK_NATIVE", "RX_VK_NAN", "RX_VK_TASK_CAP", "RX_VK_NETWORK", "RX_VK_GP_", "RX_VK_FOLLOW", "RX_VK_NO_F16", "RX_VK_MESH", "RX_VK_NO_INVARIANT", "RX_VK_MARKERS",
-                                "RX_VK_ALL_GLOBAL_PROGS", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "EDEN_"})
-            if (!strncmp(*e, pre, strlen(pre))) add(*e, strlen(*e));
-    }
+    // (and every switch the translation reads that the run has set, in name order: which they are is translator_env.h's, a file
+    // of no translator stamp, so the list changes no player's cache. tests/test_program_stamp_knobs.py holds it to the reads)
+    for (const std::string& e : translator_env::entries(_environ)) add(e.data(), e.size());
     return h;
 }
 namespace {
