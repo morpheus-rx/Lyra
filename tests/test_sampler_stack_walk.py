@@ -13,7 +13,11 @@ and on Windows they are also run, each case in a fresh process:
   walk; a read of a no-access page inside the stack's range ends the walk instead of faulting; a stack pointer at the top of
   the address space is not on the stack;
 - a compiler-made AVX frame (clang's own vzeroupper epilogue) stepped one instruction at a time (the trap flag), every step
-  unwound to its caller, when the CPU and OS have AVX (probed first; else that case is skipped and says so).
+  unwound to its caller, when the CPU and OS have AVX (probed first; else that case is skipped and says so);
+- the samplers' sample of a thread that adds and removes vectored handlers without pause (so it often holds the lock of
+  their list when suspended), its stack running through a function whose unwind data is unreadable (so every walk faults):
+  400 samples must finish within 60 s and leave the thread running. A control case walks the same thread while it is
+  suspended, as the samplers did before, and says whether that hung (it is informative: it passes either way).
 
 The last line says whether the run cases ran (runtime) or only the source checks did (source only).
 
@@ -74,11 +78,20 @@ def sources():
     need("walk_init();" in commit and "hos_crash_record_unwinder(crash_step);" in commit,
          "the crash report's guard or the crash record's step is not set at startup")
     walks = (("static LONG WINAPI report_crash(", "const StackRange stack = own_stack();", "unwind_step(&ctx, stack)"),
-             ("static DWORD WINAPI sample_thread(void *p)", "thread_stack(th)", "unwind_step(&ctx, stack)"),
-             ("static DWORD WINAPI sample_all_thread(void *p)", "thread_stack(th[i])", "unwind_step(&ctx, stack)"))
+             ("static DWORD WINAPI sample_thread(void *p)", "", "sample_stack(th, pcs, 48, copy)"),
+             ("static DWORD WINAPI sample_all_thread(void *p)", "", "sample_stack(th[i], pcs, 16, copy)"))
     for marker, stack_of, call in walks:
         body = block(src, marker)
-        need(stack_of in body and call in body, "%s does not walk through unwind_step on its thread's stack" % marker)
+        need(stack_of in body and call in body, "%s does not walk through %s" % (marker, call.split("(")[0]))
+        need(marker == walks[0][0] or ("SuspendThread(" not in body and "unwind_step(" not in body),
+             "%s suspends or walks a thread itself" % marker)
+    # (a sampled thread is suspended only for its context and its stack's copy: nothing that can fault or take a lock)
+    sample = block(src, "static int sample_stack(")
+    held = sample[sample.index("SuspendThread("):sample.index("ResumeThread(")]
+    for call in ("unwind_step(", "copy_step(", "RtlLookupFunctionEntry(", "GetModuleHandle", "hos_log("):
+        need(call not in held, "sample_stack calls %s while the thread is suspended" % call)
+    need("ReadProcessMemory(" in held and "copy_step(" in sample[sample.index("ResumeThread("):],
+         "sample_stack does not copy the stack while suspended and walk the copy after the resume")
     record = (ROOT / "host/hos_crash_record.c").read_text(encoding="utf-8")
     need("RtlVirtualUnwind(" not in record and "unwind_frame(&ctx)" in block(record, "static void host_stack("),
          "the crash record unwinds without the guarded step")
@@ -159,6 +172,12 @@ __asm__(
     "odd_v3_end:\n"
     "odd_chain: nop\nnop\nnop\nretq\n"
     "odd_chain_end:\n"
+    /* (a thread's outermost frame of ours, its unwind data the same unreadable chain: every walk through it faults) */
+    ".globl bad_loop\n"
+    "bad_loop: subq $40, %rsp\n"
+    "call spin_vectored\n"
+    "int3\n"
+    "bad_loop_end:\n"
     ".section .xdata,\"dr\"\n"
     ".p2align 2\n"
     "odd_v3_info: .byte 3, 0, 0, 0, 0, 0, 0, 0\n"
@@ -168,10 +187,13 @@ __asm__(
     ".p2align 2\n"
     ".rva odd_v3\n.rva odd_v3_end\n.rva odd_v3_info\n"
     ".rva odd_chain\n.rva odd_chain_end\n.rva odd_chain_info\n"
+    ".rva bad_loop\n.rva bad_loop_end\n.rva odd_chain_info\n"
     ".text\n");
 extern const char epi_avx_body[], epi_avx_jmp[], epi_avx_add[], epi_avx_pop[], epi_avx_pop1[], epi_avx_pop2[],
     epi_avx_vz[], epi_avx_ret[], epi_r16_pop[], epi_plain_pop[], epi_plain_ret[], epi_lea_lea[], epi_lea_pop[], odd_v3[],
     odd_chain[];
+void bad_loop(void);
+void spin_vectored(void);
 '''
 
 DRIVER = r'''
@@ -398,10 +420,89 @@ static int stepped(void) {
     return (int)code;
 }
 
+/* (the samplers before #1951's second fix: the walk made while th is suspended) */
+static int walk_suspended(HANDLE th, uint64_t *pcs, int max) {
+    if (SuspendThread(th) == (DWORD)-1) return -1;
+    CONTEXT c;
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    int k = 0;
+    if (GetThreadContext(th, &c)) {
+        const StackRange st = thread_stack(th);
+        while (k < max && c.Rip) {
+            pcs[k++] = c.Rip;
+            if (k == max || !unwind_step(&c, st)) break;
+        }
+    }
+    ResumeThread(th);
+    return k;
+}
+static LONG CALLBACK pass_on(EXCEPTION_POINTERS *e) { (void)e; return EXCEPTION_CONTINUE_SEARCH; }
+static volatile LONG spins, sampled;
+void spin_vectored(void) {   /* (called by bad_loop: a vectored handler added and removed again and again) */
+    for (;;) {
+        PVOID h = AddVectoredExceptionHandler(0, pass_on);
+        if (h) RemoveVectoredExceptionHandler(h);
+        InterlockedIncrement(&spins);
+    }
+}
+static DWORD WINAPI spinner(void *p) { (void)p; bad_loop(); return 0; }
+static HANDLE spun;
+enum { LOCK_SAMPLES = 400 };
+static DWORD WINAPI lock_sampler(void *p) {
+    static BYTE copy[128 << 10];
+    for (int i = 0; i < LOCK_SAMPLES; i++) {
+        uint64_t pcs[48];
+        const int n = p ? walk_suspended(spun, pcs, 48) : SAMPLE(spun, pcs, 48, copy);
+        if (n < 1) return 2;
+        InterlockedIncrement(&sampled);
+        Sleep(0);
+    }
+    return 0;
+}
+static void say(const char *text) {   /* (no heap: the suspended thread may hold its lock) */
+    DWORD w;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, (DWORD)strlen(text), &w, NULL);
+}
+static int lock_case(int control) {
+    char m[200];
+    spun = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
+    if (!spun) { printf("FAIL: CreateThread: %lu\n", GetLastError()); return 1; }
+    Sleep(50);
+    HANDLE t = CreateThread(NULL, 0, lock_sampler, control ? (void *)1 : NULL, 0, NULL);
+    if (!t) { printf("FAIL: CreateThread: %lu\n", GetLastError()); return 1; }
+    const DWORD w = WaitForSingleObject(t, 60000);
+    if (w != WAIT_OBJECT_0) {
+        snprintf(m, sizeof m, control ? "control: the walk made with the thread suspended hung after %ld of %d samples\n"
+                                      : "FAIL: the sampler hung after %ld of %d samples, the thread left suspended\n",
+                 (long)sampled, LOCK_SAMPLES);
+        say(m);
+        TerminateProcess(GetCurrentProcess(), control ? 0 : 1);
+    }
+    DWORD code = 99;
+    const BOOL got = GetExitCodeThread(t, &code);
+    CloseHandle(t);
+    const LONG before = spins;
+    Sleep(200);
+    const LONG after = spins;
+    if (control) {
+        snprintf(m, sizeof m, "control: the walk made with the thread suspended did not hang in %d samples\n", LOCK_SAMPLES);
+        say(m);
+        return 0;
+    }
+    if (!got || code) { printf("FAIL: a sample of the spinning thread failed (%lu)\n", got ? code : GetLastError()); return 1; }
+    if (after == before) { printf("FAIL: the sampled thread does not run after the samples\n"); return 1; }
+    printf("%d samples of a thread adding and removing vectored handlers, each walk through unreadable unwind data\n",
+           LOCK_SAMPLES);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     WALK_INIT
     if (!strcmp(argv[1], "avx_steps")) return stepped();
+    if (!strcmp(argv[1], "sampler_lock") || !strcmp(argv[1], "suspended_walk_control"))
+        return lock_case(!strcmp(argv[1], "suspended_walk_control"));
     mem = VirtualAlloc(NULL, (PAGES + 4) * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     DWORD old;
     if (!mem || !VirtualProtect(mem + PAGES * PAGE, 4 * PAGE, PAGE_NOACCESS, &old)) return 3;
@@ -413,7 +514,7 @@ int main(int argc, char **argv) {
 '''
 
 CASES = ("avx_suffix", "avx_native", "plain_return", "ret_imm16", "lea_sib", "version3", "bad_chain", "no_access_suffix",
-         "no_access_body", "wrap", "avx_steps")
+         "no_access_body", "wrap", "avx_steps", "sampler_lock", "suspended_walk_control")
 
 
 def helpers(src):
@@ -442,20 +543,29 @@ def compiled(cc, src):
     with tempfile.TemporaryDirectory() as tmp:
         f = Path(tmp) / "walk.c"
         f.write_text(unit, encoding="utf-8")
-        r = subprocess.run([cc, "-fsyntax-only", "-std=gnu11", "-Wall", "-Werror", str(f)], capture_output=True, text=True)
+        r = subprocess.run([cc, "-fsyntax-only", "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(f)],
+                           capture_output=True, text=True)   # (the samplers' helpers are called from outside the cut)
         need(r.returncode == 0, "the helpers don't compile on their own:\n" + r.stderr)
         if os.name != "nt":
             print("skip the run: not Windows")
             return 0
         exe = Path(tmp) / "walk_cases.exe"
         run = Path(tmp) / "walk_cases.c"
-        run.write_text(helpers(src) + ASM + DRIVER + STEPS.replace("WALK_INIT", init), encoding="utf-8")
+        sample = "#define SAMPLE(th, pcs, max, copy) sample_stack(th, pcs, max, copy)\n" \
+            if "static int sample_stack(" in src else \
+            "#define SAMPLE(th, pcs, max, copy) ((void)(copy), walk_suspended(th, pcs, max))\n"   # (the samplers' walk before)
+        run.write_text(helpers(src) + ASM + DRIVER + sample + STEPS.replace("WALK_INIT", init), encoding="utf-8")
         r = subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Werror", "-Wno-unused-function", str(run), "-o", str(exe)],
                            capture_output=True, text=True)
         need(r.returncode == 0, "the walk's cases don't build:\n" + r.stderr)
         bad = []
         for case in CASES:
-            r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=180)
+            try:
+                r = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired:
+                bad.append("%s (no end in 180 s)" % case)
+                print("FAIL: %s: no end in 180 s" % case)
+                continue
             sys.stdout.write(r.stdout)
             if r.returncode == 77 and case == "avx_steps":
                 continue
