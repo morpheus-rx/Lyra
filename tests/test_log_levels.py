@@ -53,6 +53,7 @@ CODE = r"""
 %(hos_enum)s
 struct HosThread { const char* name; };
 HosThread* cur;
+const char* hos_thread_name(HosThread* t) { return t->name; }
 volatile int hos_control_on;
 void hos_control_log(const char*) {}
 std::string queued;

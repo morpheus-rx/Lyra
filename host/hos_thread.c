@@ -37,7 +37,7 @@ struct HosThread {
     int priority, ideal_core;
     uint64_t core_mask;
     uint64_t tls_slots[HOS_TLS_SLOTS];
-    char name[48];
+    const char *name;   /* (a kept name, never written over: hos_thread_name, name_kept) */
     HANDLE handle;
     int started;
     int serial;   /* one of the frame's serial threads (hos_thread_serial), set with the name */
@@ -97,7 +97,29 @@ HosThread *hos_self(void) { return cur; }
 Ctx *hos_ctx(void) { return cur ? (cur->run_ctx ? cur->run_ctx : &cur->ctx) : NULL; }
 uint64_t hos_thread_guest(HosThread *t) { return t->guest_tt; }
 uint64_t hos_thread_id(HosThread *t) { return t->id; }
-const char *hos_thread_name(HosThread *t) { return t->name; }
+/* (longshot) A thread's name is never written over: a rename (hos_thread_set_name, the guest's SetThreadName, from any
+   thread) publishes another name with one atomic store, and every name is kept for the rest of the run, one copy of
+   each different name (games give their threads a few dozen). So a reader on any thread (logs, Tracy, the profiler,
+   HOS_CHAIN's file, the vcore lines) reads a whole name, the old one or the new, and the name it took stays as it was */
+typedef struct KeptName { struct KeptName *next; char s[48]; } KeptName;
+static KeptName *kept_names;
+static SRWLOCK kept_names_lock = SRWLOCK_INIT;
+static const char *name_kept(const char *name) {
+    char s[sizeof ((KeptName *)0)->s] = {0};
+    snprintf(s, sizeof s, "%s", name);
+    AcquireSRWLockExclusive(&kept_names_lock);
+    KeptName *k = kept_names;
+    while (k && strcmp(k->s, s)) k = k->next;
+    if (!k) {
+        k = (KeptName *)hos_xmalloc(sizeof *k, "native: thread names");
+        memcpy(k->s, s, sizeof s);
+        k->next = kept_names;
+        kept_names = k;
+    }
+    ReleaseSRWLockExclusive(&kept_names_lock);
+    return k->s;
+}
+const char *hos_thread_name(HosThread *t) { return __atomic_load_n(&t->name, __ATOMIC_ACQUIRE); }
 uint64_t *hos_tls_slots(HosThread *t) { return t->tls_slots; }
 /* The core a thread runs on. Most of TOTK's threads have no ideal core (-2, "use default") and a one-core affinity
    mask, so the mask decides; the engine keys per-core resources (its command memory arenas, for one) on
@@ -359,7 +381,7 @@ static void hos_vlog(int level, const char *fmt, va_list ap) {
         hos_crash_record_fatal(NULL, "device lost");
     else if (!strncmp(buf, HOS_REPORT_FATAL_PREFIX, sizeof HOS_REPORT_FATAL_PREFIX - 1))
         hos_crash_record_fatal(NULL, strstr(buf, "VK_ERROR_DEVICE_LOST") ? "device lost" : "Vulkan fatal");
-    snprintf(raw, sizeof raw, "[hos %s] %s%s\n", cur ? cur->name : "host", log_level_tag(level), buf);
+    snprintf(raw, sizeof raw, "[hos %s] %s%s\n", cur ? hos_thread_name(cur) : "host", log_level_tag(level), buf);
     /* (longshot) the player's user name out before anything has the line: players send their log in (host/log_redact.h) */
     hos_log_redact(line, sizeof line, raw);
     extern volatile int hos_control_on;   /* (control.c: log lines for its subscribers) */
@@ -397,7 +419,7 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
     log_flush();
     char clean[2200];   /* (longshot) without the player's user name, as every other line (host/log_redact.h) */
     hos_log_redact(clean, sizeof clean, buf);
-    fprintf(stderr, "[hos %s] FATAL: %s", cur ? cur->name : "host", clean);
+    fprintf(stderr, "[hos %s] FATAL: %s", cur ? hos_thread_name(cur) : "host", clean);
     if (c) fprintf(stderr, " (lr %#llx sp %#llx)", (unsigned long long)c->x[30], (unsigned long long)c->x[31]);
     fprintf(stderr, "\n");
     fflush(stderr);
@@ -441,7 +463,7 @@ int hos_thread_handles(HANDLE *out, const char **names, int max) {
     int n = 0;
     AcquireSRWLockShared(&threads_lock);
     for (int i = 0; i < nthreads && n < max; i++)
-        if (threads[i]->handle) { out[n] = threads[i]->handle; names[n] = threads[i]->name; n++; }
+        if (threads[i]->handle) { out[n] = threads[i]->handle; names[n] = hos_thread_name(threads[i]); n++; }
     ReleaseSRWLockShared(&threads_lock);
     return n;
 }
@@ -464,7 +486,7 @@ void hos_thread_dump(void) {
             fp = next;
         }
         bt[n] = 0;
-        hos_log("thread %-24s lr %#llx sp %#llx x0 %#llx; frames%s", threads[i]->name, (unsigned long long)c->x[30],
+        hos_log("thread %-24s lr %#llx sp %#llx x0 %#llx; frames%s", hos_thread_name(threads[i]), (unsigned long long)c->x[30],
                 (unsigned long long)c->x[31], (unsigned long long)c->x[0], bt);
         if (hos_game_is_mkw() && c->x[30] == 0x825c6844ULL) continue;   /* (MKW's idle thread loop) */
         /* registers (current at the call out), with the text a register (or the word it points to) leads to */
@@ -479,7 +501,7 @@ void hos_thread_dump(void) {
                 if (k >= 6 && (p[k] == 0 || k == 48)) { s = v; break; }
                 v = G64(v);
             }
-            if (s) hos_log("thread %s:   x%d %#llx -> \"%.48s\"", threads[i]->name, r, (unsigned long long)c->x[r],
+            if (s) hos_log("thread %s:   x%d %#llx -> \"%.48s\"", hos_thread_name(threads[i]), r, (unsigned long long)c->x[r],
                            (const char *)GP(s));
         }
     }
@@ -491,7 +513,7 @@ int hos_thread_fp_report(char *out, int cap) {
     int len = 0;
     AcquireSRWLockShared(&threads_lock);
     for (int i = 0; i < nthreads && len < cap - 64; i++) {
-        const char *nm = threads[i]->name;
+        const char *nm = hos_thread_name(threads[i]);
         if (strstr(nm, "Main") || strstr(nm, "Worker") || strstr(nm, "Executor"))
             len += snprintf(out + len, cap - len, " %s fpcr %llx fpsr %llx;", nm,
                             (unsigned long long)threads[i]->ctx.fpcr, (unsigned long long)threads[i]->ctx.fpsr);
@@ -548,7 +570,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
     t->priority = 44;                              /* main thread priority in TOTK's NPDM range */
     t->ideal_core = 0;
     t->started = 1;
-    snprintf(t->name, sizeof t->name, "MainThread");
+    t->name = name_kept("MainThread");
     __atomic_store_n(&t->serial, 1, __ATOMIC_RELAXED);
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &t->handle, 0, FALSE,
                     DUPLICATE_SAME_ACCESS);   /* a real handle, for the profiler */
@@ -556,7 +578,7 @@ Ctx *hos_boot_main_thread(uint64_t stack_size) {
 #ifdef TRACY_ENABLE
     HT_THREAD_NAME("MainThread");
 #endif
-    hos_thread_pin(t->handle, t->name);
+    hos_thread_pin(t->handle, hos_thread_name(t));
     setup_guest(t);
     t->ctx.x[31] = (t->stack + stack_size) & ~15ULL;
     cur = t;
@@ -569,14 +591,14 @@ static DWORD WINAPI thread_main(void *p) {
     HosThread *t = (HosThread *)p;
     cur = t;
 #ifdef TRACY_ENABLE
-    HT_THREAD_NAME(t->name);   /* (the guest thread's whole name: the system's keeps 15 characters on Linux) */
+    HT_THREAD_NAME(hos_thread_name(t));   /* (the guest thread's whole name: the system's keeps 15 characters on Linux) */
 #endif
     Ctx *c = &t->ctx;
     c->x[0] = t->arg;
     c->x[30] = 0;
     c->x[31] = (t->stack + t->stack_size) & ~15ULL;
     A64Fn f = a64_lookup(t->entry);
-    if (!f) hos_fatal(c, "thread %s: entry %#llx is not a function", t->name, (unsigned long long)t->entry);
+    if (!f) hos_fatal(c, "thread %s: entry %#llx is not a function", hos_thread_name(t), (unsigned long long)t->entry);
     hos_vcore_back();   /* (virtual cores: before any guest code) */
     if (hos_trace) hos_log("thread start: entry %#llx arg %#llx", (unsigned long long)t->entry, (unsigned long long)t->arg);
     /* What the SDK's own thread entry does before the thread function (see build.py thread_hooks): nnmusl's start
@@ -588,7 +610,7 @@ static DWORD WINAPI thread_main(void *p) {
         a64_icall(c, hook);
         if (G64(t->tlr + 0x1F0)) c->tpidr_el0 = G64(t->tlr + 0x1F0);
         if (hos_trace || env_on("HOS_TLS_TRACE"))
-            hos_log("thread %s: TLS hook gave TP %#llx, DTV %#llx; ideal core %d mask %#llx priority %d", t->name,
+            hos_log("thread %s: TLS hook gave TP %#llx, DTV %#llx; ideal core %d mask %#llx priority %d", hos_thread_name(t),
                     (unsigned long long)c->tpidr_el0, (unsigned long long)G64(c->tpidr_el0 + 8), t->ideal_core,
                     (unsigned long long)t->core_mask, t->priority);
         c->x[31] = (t->stack + t->stack_size) & ~15ULL;
@@ -617,7 +639,9 @@ HosThread *hos_thread_create(uint64_t guest_tt, uint64_t entry, uint64_t arg, ui
     t->priority = priority;
     t->ideal_core = core;
     t->id = InterlockedIncrement64(&next_id);
-    snprintf(t->name, sizeof t->name, "Thread_%llx", (unsigned long long)entry);
+    char name[sizeof ((KeptName *)0)->s];
+    snprintf(name, sizeof name, "Thread_%llx", (unsigned long long)entry);
+    t->name = name_kept(name);
     setup_guest(t);   /* FPCR starts at 0, as the kernel does it; TOTK sets FZ itself (nnMain+0x474, thread entries) */
     track(t);
     return t;
@@ -628,16 +652,17 @@ void hos_thread_start(HosThread *t) {
     t->started = 1;
     /* Host stack: lifted code nests a C call per guest call, so give it plenty. */
     t->handle = CreateThread(NULL, 64 << 20, thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!t->handle) hos_fatal(NULL, "CreateThread failed for %s", t->name);
-    if (t->name[0]) {   /* (named before it started: the OS name too, for profilers and HOS_SAMPLE) */
+    const char *name = hos_thread_name(t);
+    if (!t->handle) hos_fatal(NULL, "CreateThread failed for %s", name);
+    if (name[0]) {   /* (named before it started: the OS name too, for profilers and HOS_SAMPLE) */
         wchar_t w[48];
-        MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, w, 48);
         SetThreadDescription(t->handle, w);
     }
-    hos_thread_pin(t->handle, t->name);
+    hos_thread_pin(t->handle, name);
     pin_by_core(t);
 #ifdef __EMSCRIPTEN__
-    { void web_thread_named(HANDLE t, const char *name); web_thread_named(t->handle, t->name); }
+    { void web_thread_named(HANDLE t, const char *name); web_thread_named(t->handle, name); }
 #endif
 }
 
@@ -645,13 +670,13 @@ void hos_thread_join(HosThread *t) {
     if (!t->handle) return;
 #ifdef TRACY_ENABLE
     HT_WAIT(tz, "thread join");
-    HT_ZONE_TEXTF(tz, "%s", t->name);
+    HT_ZONE_TEXTF(tz, "%s", hos_thread_name(t));
 #endif
     const int away = hos_vcore_away();
     /* (EvilOOT, 11-07: a freeze after Load, one thread joining another for good: a join of over 10 s says who joins whom, once) */
     if (WaitForSingleObject(t->handle, 10000) == WAIT_TIMEOUT) {
         HosThread *self = hos_self();
-        hos_log("thread %s: joining %s for 10 s", self ? hos_thread_name(self) : "?", t->name);
+        hos_log("thread %s: joining %s for 10 s", self ? hos_thread_name(self) : "?", hos_thread_name(t));
         WaitForSingleObject(t->handle, INFINITE);
     }
     if (away) hos_vcore_back();
@@ -666,7 +691,7 @@ int hos_thread_times_of(const char *name, int64_t out[3]) {
     AcquireSRWLockShared(&threads_lock);
     for (int i = 0; i < nthreads && !found; i++) {
         HosThread *t = threads[i];
-        if (strcmp(t->name, name)) continue;
+        if (strcmp(hos_thread_name(t), name)) continue;
         found = 1;
         out[0] = t->vc_wait_total, out[1] = t->blocked_total;
         FILETIME c, e, k, u;
@@ -734,16 +759,17 @@ int64_t hos_spin_ns(void) {
 }
 
 void hos_thread_set_name(HosThread *t, const char *name) {
-    snprintf(t->name, sizeof t->name, "%s", name);
-    __atomic_store_n(&t->serial, serial_name(t->name), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
+    const char *kept = name_kept(name);
+    __atomic_store_n(&t->name, kept, __ATOMIC_RELEASE);   /* (release: a reader that loads it reads the whole name) */
+    __atomic_store_n(&t->serial, serial_name(kept), __ATOMIC_RELAXED);   /* (atomic: SetThreadName may name another thread) */
 #ifdef TRACY_ENABLE
-    if (t == cur) HT_THREAD_NAME(t->name);   /* (another thread's: Tracy shows the system's name, set below) */
+    if (t == cur) HT_THREAD_NAME(kept);   /* (another thread's: Tracy shows the system's name, set below) */
 #endif
     if (t->handle) {
         wchar_t w[48];
-        MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);
+        MultiByteToWideChar(CP_UTF8, 0, kept, -1, w, 48);
         SetThreadDescription(t->handle, w);
-        hos_thread_pin(t->handle, t->name);
+        hos_thread_pin(t->handle, kept);
     }
 }
 
@@ -1385,7 +1411,7 @@ HLE(_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE) {
 HLE(_ZN2nn2os13SetThreadNameEPNS0_10ThreadTypeEPKc) {
     HosThread *t = thread_arg(c, ARG(0));
     hos_thread_set_name(t, ARG(1) ? (const char *)GP(ARG(1)) : "");
-    if (hos_trace) hos_log("SetThreadName %s", t->name);
+    if (hos_trace) hos_log("SetThreadName %s", hos_thread_name(t));
 }
 
 HLE(_ZN2nn2os16GetCurrentThreadEv) { RET(cur->guest_tt); }
@@ -1726,7 +1752,7 @@ static void fiber_switch(Ctx *from, HosFiber *to) {
         static volatile LONG told;
         if (hos_tracy_calls_open && InterlockedIncrement(&told) <= 5)
             hos_log("tracy: a fiber switch (to %s) with %d game call zones open on %s", to ? to->tracy_name : "the thread's own",
-                    hos_tracy_calls_open, t->name);
+                    hos_tracy_calls_open, hos_thread_name(t));
     }
     if (to) HT_FIBER_ENTER(to->tracy_name);
     else HT_FIBER_LEAVE();
@@ -1787,7 +1813,7 @@ void hos_thread_log_handles(void) {
        what; the web has no stack walk) */
     for (int i = 0; i < nthreads; i++)
         hos_log("kernel:   handle %#x = %s: lr %#llx x0 %#llx x19 %#llx x20 %#llx x21 %#llx x22 %#llx",
-                threads[i]->kernel_handle, threads[i]->name, (unsigned long long)threads[i]->ctx.x[30],
+                threads[i]->kernel_handle, hos_thread_name(threads[i]), (unsigned long long)threads[i]->ctx.x[30],
                 (unsigned long long)threads[i]->ctx.x[0], (unsigned long long)threads[i]->ctx.x[19],
                 (unsigned long long)threads[i]->ctx.x[20], (unsigned long long)threads[i]->ctx.x[21],
                 (unsigned long long)threads[i]->ctx.x[22]);
@@ -1955,7 +1981,7 @@ static void vc_grant(int c, HosThread *by) {
     vc_dequeue(best);
     if (by) {   /* (the long-wait line's cause: vc_long_wait) */
         const int64_t now = hos_now_ns();
-        memcpy(best->vc_by, by->name, sizeof best->vc_by);
+        strncpy(best->vc_by, hos_thread_name(by), sizeof best->vc_by);   /* (a name is at most 47 characters) */
         best->vc_by_prio = by->priority;
         best->vc_by_held = by->vc_held_at ? now - by->vc_held_at : -1;
         best->vc_by_asked = by->vc_kick_at ? now - by->vc_kick_at : -1;
@@ -2012,16 +2038,16 @@ static void vc_long_wait(HosThread *t, int64_t waited, int how, unsigned m) {
     for (int k = 0; k < vc_cores() && len < (int)sizeof who - 90; k++)
         if (m >> k & 1) {
             HosThread *h = vc_owner[k];
-            len += h && h != t ? snprintf(who + len, sizeof who - len, " core %d: %.40s (%d), %.1f ms%s;", k, h->name, h->priority,
+            len += h && h != t ? snprintf(who + len, sizeof who - len, " core %d: %.40s (%d), %.1f ms%s;", k, hos_thread_name(h), h->priority,
                                           h->vc_held_at ? (now - h->vc_held_at) / 1e6 : 0.0, h->vc_kick ? ", asked" : "")
                  : snprintf(who + len, sizeof who - len, " core %d: %s;", k, h ? "it" : "-");
         }
     if (log)
-        hos_log("vcores: %s (priority %d) waited %.1f ms for a core: %s; the cores it may use now:%s", t->name, t->priority,
+        hos_log("vcores: %s (priority %d) waited %.1f ms for a core: %s; the cores it may use now:%s", hos_thread_name(t), t->priority,
                 waited / 1e6, by, who);
     /* (HOS_PROFILE=1: at its time, and when the wait began, for scripts/perf.py report to put it in its frame) */
     hos_profiling_event("vcore_wait %.1f ms from %lld: %s (priority %d) waited for a core: %s; the cores it may use now:%s",
-                        waited / 1e6, (long long)(now - waited), t->name, t->priority, by, who);
+                        waited / 1e6, (long long)(now - waited), hos_thread_name(t), t->priority, by, who);
 }
 static void vc_acquire(HosThread *t) {
     static int64_t esc_better = -1, esc_eq, slice, starve;
@@ -2107,9 +2133,9 @@ static void vc_acquire(HosThread *t) {
                 for (int k = 0; k < vc_cores() && len < 200; k++)
                     if (m >> k & 1)
                         len += snprintf(who + len, sizeof who - len, " core %d: %s (%d)%s;", k,
-                                        vc_owner[k] ? vc_owner[k]->name : "-", vc_owner[k] ? vc_owner[k]->priority : 0,
+                                        vc_owner[k] ? hos_thread_name(vc_owner[k]) : "-", vc_owner[k] ? vc_owner[k]->priority : 0,
                                         vc_owner[k] && vc_owner[k]->vc_kick ? " asked" : "");
-                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", t->name, t->priority, waited / 1e6, who);
+                hos_log("vcores: %s (priority %d) ran without a core after %.1f ms:%s", hos_thread_name(t), t->priority, waited / 1e6, who);
             }
             break;
         }

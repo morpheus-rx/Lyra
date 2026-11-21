@@ -83,6 +83,7 @@ static void AcquireSRWLockExclusive(PSRWLOCK l) { (void)l; ++locks; }
 static void ReleaseSRWLockExclusive(PSRWLOCK l) { (void)l; }
 @STRUCT@
 static HosThread *cur;
+static const char *hos_thread_name(HosThread *t) { return t->name; }
 @CORE@
 static volatile int core_tls_slot = -1;
 static SRWLOCK tls_slot_lock = SRWLOCK_INIT;
@@ -93,7 +94,7 @@ static int bad;
 static void check(int ok, const char *what) { if (!ok) { printf("FAIL: %s\n", what); bad = 1; } }
 static void thread(HosThread *t, const char *name, int prio, uint64_t mask) {
     memset(t, 0, sizeof *t);
-    snprintf(t->name, sizeof t->name, "%s", name);
+    t->name = name;   /* (a kept name in the host: one that lasts) */
     t->priority = prio, t->core_mask = mask, t->ideal_core = -2;
 }
 /* the holders of both cores never give them up while t waits: t escapes; then one holder blocks */

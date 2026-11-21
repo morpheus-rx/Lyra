@@ -111,6 +111,7 @@ static void alias_helper(void) {
 static void *hos_guest_range(uint64_t a, uint64_t n) { (void)a, (void)n; return NULL; }
 @STRUCT@
 static HosThread *cur;
+static const char *hos_thread_name(HosThread *t) { return t->name; }
 @CORE@
 static int hos_thread_wrapper_mask(HosThread *t, uint32_t *out) {
     (void)t;
@@ -123,7 +124,7 @@ static int bad;
 static void check(int ok, const char *what) { if (!ok) { printf("FAIL: %s\n", what); bad = 1; } }
 static void thread(HosThread *t, const char *name, int prio, uint64_t mask) {
     memset(t, 0, sizeof *t);
-    snprintf(t->name, sizeof t->name, "%s", name);
+    t->name = name;   /* (a kept name in the host: one that lasts) */
     t->priority = prio, t->core_mask = mask, t->ideal_core = -2;
 }
 int main(void) {
