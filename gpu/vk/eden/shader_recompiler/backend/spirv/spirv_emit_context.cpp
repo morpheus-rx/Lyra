@@ -520,6 +520,60 @@ Id SubgroupCasLoop(EmitContext& ctx, Id cas_func, Id array_pointer) {
     return func;
 }
 
+// (longshot) A float add to a storage buffer word, the subgroup's adds summed first (profile.combine_f32_adds: the Direct3D
+// 12 back end, whose DXIL has no float atomic add, so each add is a compare-exchange loop, cas_func). When every active
+// invocation adds to the same word, the first of them runs the loop once with their sum, and each gets the word as the loop
+// found it plus the adds of the invocations before it in the subgroup (an exclusive scan): what the loops would have
+// returned run one after another in that order. Otherwise each runs the loop it would without (SubgroupCasLoop's where it
+// wraps cas_func: one invocation of the subgroup at a time). A word the whole subgroup adds to took an attempt of each
+// invocation's loop at least, every one an atomic round trip and all but one failing: one now. Summing first can overflow
+// where adding each to the stored value would not (main's note at EmitStorageAtomicAddF32): the game's adds are
+// luminance and counts, far from it.
+// Compute stages only, which have no helper invocations (a helper's add does nothing, so it may not be the one to add)
+Id CombinedF32Add(EmitContext& ctx, Id cas_func, Id array_pointer) {
+    const Id scope{ctx.Const(static_cast<u32>(spv::Scope::Subgroup))};
+    const Id func_type{ctx.TypeFunction(ctx.F32[1], ctx.U32[1], ctx.F32[1], array_pointer)};
+    const Id func{ctx.OpFunction(ctx.F32[1], spv::FunctionControlMask::MaskNone, func_type)};
+    const Id index{ctx.OpFunctionParameter(ctx.U32[1])};
+    const Id value{ctx.OpFunctionParameter(ctx.F32[1])};
+    const Id base{ctx.OpFunctionParameter(array_pointer)};
+    ctx.AddLabel();
+    const Id together_block{ctx.OpLabel()};
+    const Id first_block{ctx.OpLabel()};
+    const Id together_merge{ctx.OpLabel()};
+    const Id alone_block{ctx.OpLabel()};
+    const Id merge_block{ctx.OpLabel()};
+    // (each condition before its OpSelectionMerge, which must come right before the branch)
+    const Id same{ctx.OpGroupNonUniformAllEqual(ctx.U1, scope, index)};
+    ctx.OpSelectionMerge(merge_block, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(same, together_block, alone_block);
+
+    ctx.AddLabel(together_block);
+    const Id sum{ctx.OpGroupNonUniformFAdd(ctx.F32[1], scope, spv::GroupOperation::Reduce, value)};
+    const Id before{ctx.OpGroupNonUniformFAdd(ctx.F32[1], scope, spv::GroupOperation::ExclusiveScan, value)};
+    const Id elected{ctx.OpGroupNonUniformElect(ctx.U1, scope)};
+    ctx.OpSelectionMerge(together_merge, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(elected, first_block, together_merge);
+    ctx.AddLabel(first_block);
+    const Id found{ctx.OpFunctionCall(ctx.F32[1], cas_func, index, sum, base)};
+    ctx.OpBranch(together_merge);
+    ctx.AddLabel(together_merge);
+    // (the first invocation's word, which the elected one is: both the lowest active id)
+    const Id found_first{ctx.OpGroupNonUniformBroadcastFirst(
+        ctx.F32[1], scope, ctx.OpPhi(ctx.F32[1], found, first_block, ctx.f32_zero_value, together_block))};
+    const Id together{ctx.OpFAdd(ctx.F32[1], found_first, before)};
+    ctx.OpBranch(merge_block);
+
+    ctx.AddLabel(alone_block);
+    const Id alone{ctx.OpFunctionCall(ctx.F32[1], cas_func, index, value, base)};
+    ctx.OpBranch(merge_block);
+
+    ctx.AddLabel(merge_block);
+    ctx.OpReturnValue(ctx.OpPhi(ctx.F32[1], together, together_merge, alone, alone_block));
+    ctx.OpFunctionEnd();
+    return func;
+}
+
 template <typename Desc>
 std::string NameOf(Stage stage, const Desc& desc, std::string_view prefix) {
     if (desc.count > 1) {
@@ -2171,6 +2225,13 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
             profile.SupportsSubgroupStage(stage)) {
             AddCapability(spv::Capability::GroupNonUniform);
             f32_add_cas = SubgroupCasLoop(*this, f32_add_cas, storage_types.U32.array);
+        }
+        if (profile.combine_f32_adds && stage == Stage::Compute) {   // (longshot) the subgroup's adds summed first
+            AddCapability(spv::Capability::GroupNonUniform);
+            AddCapability(spv::Capability::GroupNonUniformVote);
+            AddCapability(spv::Capability::GroupNonUniformArithmetic);
+            AddCapability(spv::Capability::GroupNonUniformBallot);
+            f32_add_combined = CombinedF32Add(*this, f32_add_cas, storage_types.U32.array);
         }
     }
     if (info.uses_atomic_f16x2_add) {

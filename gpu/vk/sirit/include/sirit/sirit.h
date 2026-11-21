@@ -1319,6 +1319,10 @@ public:
     // in the group to all active invocations in the group.
     Id OpGroupNonUniformBroadcastFirst(Id result_type, Id scope, Id value);
 
+    /// (longshot) A floating point add group operation (Reduce, InclusiveScan or ExclusiveScan)
+    /// of Value over the active invocations in the group.
+    Id OpGroupNonUniformFAdd(Id result_type, Id scope, spv::GroupOperation operation, Id value);
+
     // Result is the Value of the invocation identified by the id Id.
     Id OpGroupNonUniformShuffle(Id result_type, Id scope, Id value, Id id);
 

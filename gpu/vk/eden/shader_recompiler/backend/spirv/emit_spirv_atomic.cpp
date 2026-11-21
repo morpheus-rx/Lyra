@@ -380,8 +380,10 @@ Id EmitStorageAtomicAddF32(EmitContext& ctx, const IR::Value& binding, const IR:
     }
     const Id ssbo{ctx.ssbos[binding.U32()].U32};
     const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
-    // Reducing operands first can overflow even when adding each to the stored value would not.
-    return ctx.OpFunctionCall(ctx.F32[1], ctx.f32_add_cas, base_index, value, ssbo);
+    // Reducing operands first can overflow even when adding each to the stored value would not. (longshot) The
+    // subgroup's adds to the word summed first all the same where the profile asks (CombinedF32Add: Direct3D 12)
+    const Id add{Sirit::ValidId(ctx.f32_add_combined) ? ctx.f32_add_combined : ctx.f32_add_cas};
+    return ctx.OpFunctionCall(ctx.F32[1], add, base_index, value, ssbo);
 }
 
 Id EmitStorageAtomicAddF16x2(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,

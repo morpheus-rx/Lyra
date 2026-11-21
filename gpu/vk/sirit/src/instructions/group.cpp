@@ -53,6 +53,12 @@ Id Module::OpGroupNonUniformBroadcastFirst(Id result_type, Id scope, Id value) {
                  << EndOp{};
 }
 
+Id Module::OpGroupNonUniformFAdd(Id result_type, Id scope, spv::GroupOperation operation, Id value) {
+    code->Reserve(6);
+    return *code << OpId{spv::Op::OpGroupNonUniformFAdd, result_type} << scope << operation << value
+                 << EndOp{};
+}
+
 Id Module::OpGroupNonUniformShuffle(Id result_type, Id scope, Id value, Id id) {
     code->Reserve(6);
     return *code << OpId{spv::Op::OpGroupNonUniformShuffle, result_type} << scope << value << id

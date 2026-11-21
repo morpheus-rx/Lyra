@@ -19,6 +19,16 @@ of the game's exposure, a milky white haze) (not Intel's other GPUs, older drive
 AMD's, Mesa's Intel driver or NVK); set, RX_VK_NATIVE_FADD by #2042's rule on any driver, so =on is on and =off, =false,
 =no and empty are off. Nothing runs on a GPU.
 
+Where the loop stays, a compute stage may sum its subgroup's adds first (the profile's combine_f32_adds, the Direct3D 12
+back end's: DXIL has no float atomic add; RX_D3D12_NO_WAVE_FADD=1 turns it off): CombinedF32Add runs the loop once for a
+word every active invocation adds to, with their sum (OpGroupNonUniformFAdd Reduce, the elected invocation), and gives
+each the word the loop found plus the adds before it (ExclusiveScan, OpGroupNonUniformBroadcastFirst); other invocations
+run their own loop. The fixture makes it asked and not, in a compute and a fragment stage, and with the device's float
+add: only the loop in a compute stage, asked, has the combined add's subgroup ops, and every module passes spirv-val. In any
+compute stage the loop is main's SubgroupCasLoop's (#2088: one elect around it, the fixture's profile having the subgroup's
+ops as the D3D12 profile has), and the combined add calls it. The D3D12 profile asks for the combined add unless switched
+off, its program cache's stamp holds the switch, and the Vulkan profile never asks.
+
     python -I -B tests/test_native_float_atomic_add.py --headers <SPIRV-Headers/include> [--cxx g++] [--spirv-val spirv-val]
 """
 import argparse
@@ -96,7 +106,9 @@ struct EmitContext : Sirit::Module {
     StorageTypes storage_types{};
     std::array<StorageDefinitions, 1> ssbos{};
     Id f32_add_cas{};
+    Id f32_add_combined{};
     bool native_f32_add{};
+    Id f32_zero_value{};
     Id Const(u32 value) { return Constant(U32[1], value); }
     Id Def(const IR::Value&) { return u32_zero_value; }
     void define_storage_buffers(const Info& info);
@@ -108,11 +120,13 @@ void EmitContext::define_storage_buffers(const Info& info) {
 }
 @@ATOMIC@@
 int main(int argc, char** argv) {
-    if (argc < 4) return 2;
+    if (argc < 6) return 2;
     EmitContext ctx{0x00010600};
     ctx.profile.supported_spirv = 0x00010600;
     ctx.profile.support_float32_atomic_add = argv[2][0] == '1';
     ctx.profile.support_descriptor_aliasing = argv[3][0] == '1';
+    ctx.profile.combine_f32_adds = argv[4][0] == '1';
+    ctx.stage = argv[5][0] == 'f' ? Stage::Fragment : Stage::Compute;
     ctx.AddCapability(spv::Capability::Shader);
     ctx.AddCapability(spv::Capability::VariablePointersStorageBuffer);   // (as DefineStorageBuffers for a program with a float add)
     ctx.AddExtension("SPV_KHR_storage_buffer_storage_class");
@@ -123,6 +137,7 @@ int main(int argc, char** argv) {
     ctx.F32[1] = ctx.TypeFloat(32);
     ctx.F32[2] = ctx.TypeVector(ctx.F32[1], 2);
     ctx.u32_zero_value = ctx.Constant(ctx.U32[1], 0u);
+    ctx.f32_zero_value = ctx.Constant(ctx.F32[1], 0.0f);
     std::vector<Id> interfaces;
     const auto view = [&](StorageTypeDefinition& def, Id StorageDefinitions::*member, Id element) {   // (as DefineSsbos)
         const Id array{ctx.TypeRuntimeArray(element)};
@@ -154,13 +169,18 @@ int main(int argc, char** argv) {
     if (!f) return 3;
     std::fwrite(code.data(), 4, code.size(), f);
     std::fclose(f);
-    std::printf("native %d\n", ctx.native_f32_add ? 1 : 0);
+    std::printf("native %d combined %d\n", ctx.native_f32_add ? 1 : 0, Sirit::ValidId(ctx.f32_add_combined) ? 1 : 0);
     return 0;
 }
 """
 
 OP_EXTENSION, OP_CAPABILITY, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_FADD = 10, 17, 230, 6035
 CAPABILITY_ATOMIC_FLOAT32_ADD = 6033
+OP_FUNCTION, OP_FUNCTION_CALL = 54, 57
+OP_ELECT, OP_ALL_EQUAL, OP_BROADCAST_FIRST, OP_GROUP_FADD = 333, 336, 338, 350
+GROUP_REDUCE, GROUP_EXCLUSIVE_SCAN = 0, 2
+CAPABILITY_GROUP_NON_UNIFORM = 61
+CAPABILITIES_COMBINED = {CAPABILITY_GROUP_NON_UNIFORM, 62, 63, 64}   # (GroupNonUniform, its Vote, Arithmetic and Ballot)
 
 
 def instructions(words):
@@ -233,6 +253,19 @@ def check_source():
     stamp = shader[shader.index("uint64_t translator_stamp() {"):]
     if "profile().support_float32_atomic_add" not in stamp[:stamp.index("return h;")]:
         raise SystemExit("FAIL: programs made with OpAtomicFAddEXT stay in the program cache for a GPU without it")
+    if "combine_f32_adds" in shader:
+        raise SystemExit("FAIL: the Vulkan back end asks for the subgroup's float adds summed (combine_f32_adds): its "
+                         "emission was to stay as it is")
+    d3d = (ROOT / "gpu" / "d3d12" / "d3d_shader.cpp").read_text(encoding="utf-8")
+    wave = cut(d3d, "bool wave_fadd() {", "d3d_shader.cpp")
+    if 'static const bool on = !env_on("RX_D3D12_NO_WAVE_FADD");' not in wave:
+        raise SystemExit("FAIL: wave_fadd: on unless RX_D3D12_NO_WAVE_FADD=1")
+    d3d_profile = cut(d3d, "const Shader::Profile& profile() {", "d3d_shader.cpp")
+    if "q.combine_f32_adds = wave_fadd();" not in d3d_profile or "q.support_float32_atomic_add = false;" not in d3d_profile:
+        raise SystemExit("FAIL: the D3D12 profile does not take the loop with the subgroup's adds summed (wave_fadd)")
+    d3d_stamp = cut(d3d, "uint64_t translator_stamp() {", "d3d_shader.cpp")
+    if "(uint64_t)wave_fadd()," not in d3d_stamp:
+        raise SystemExit("FAIL: the D3D12 program cache keeps programs made with one RX_D3D12_NO_WAVE_FADD for the other")
 
 
 # RX_VK_NATIVE_FADD's value (None: unset), the driver (VkDriverId: the Vulkan specification's numbers), the GPU (PCI
@@ -335,6 +368,47 @@ def check_switch(cxx, tmp, vulkan_headers):
           "RX_VK_NATIVE_FADD by the switches' rule on any driver" % len(SWITCH_CASES))
 
 
+def check_combined(name, ops, combined, exchanges, wrapped):
+    """The subgroup's ops in a module, against whether its float add is CombinedF32Add's and whether main's SubgroupCasLoop
+    wraps the loop (#2088: a compute stage's, one elect around the loop)"""
+    group = {opcode: sum(op == opcode for op, _ in ops) for opcode in (OP_ELECT, OP_ALL_EQUAL, OP_BROADCAST_FIRST, OP_GROUP_FADD)}
+    capabilities = {operands[0] for op, operands in ops if op == OP_CAPABILITY}
+    if not combined:
+        want = {OP_ELECT: int(wrapped), OP_ALL_EQUAL: 0, OP_BROADCAST_FIRST: 0, OP_GROUP_FADD: 0}
+        want_capabilities = {CAPABILITY_GROUP_NON_UNIFORM} if wrapped else set()
+        if group != want or capabilities & CAPABILITIES_COMBINED != want_capabilities:
+            raise SystemExit("FAIL: %s: subgroup ops %s, capabilities %s, where no add is combined (want %s, %s)" % (
+                name, group, sorted(capabilities & CAPABILITIES_COMBINED), want, sorted(want_capabilities)))
+        return
+    elects = 1 + int(wrapped)
+    if group != {OP_ELECT: elects, OP_ALL_EQUAL: 1, OP_BROADCAST_FIRST: 1, OP_GROUP_FADD: 2} or exchanges != 1:
+        raise SystemExit("FAIL: %s: subgroup ops %s and %d compare-exchanges (want %d elect, one all-equal and broadcast, "
+                         "two float adds, the loop's one exchange)" % (name, group, exchanges, elects))
+    # (OpGroupNonUniformFAdd: result type, result, scope, group operation, value)
+    operations = sorted(operands[3] for op, operands in ops if op == OP_GROUP_FADD)
+    if operations != [GROUP_REDUCE, GROUP_EXCLUSIVE_SCAN]:
+        raise SystemExit("FAIL: %s: the subgroup's float adds are group operations %s (want a reduce and an exclusive "
+                         "scan)" % (name, operations))
+    if not CAPABILITIES_COMBINED <= capabilities:
+        raise SystemExit("FAIL: %s: capabilities %s lack the subgroup's %s" % (name, sorted(capabilities),
+                                                                             sorted(CAPABILITIES_COMBINED)))
+    # (the functions in order: CasFunction's, the loop, SubgroupCasLoop's around it where it wraps, CombinedF32Add, main. The
+    # combined one calls the (wrapped) loop twice, with the subgroup's sum and with an invocation's own add, the wrapper the
+    # loop once, and main the combined one)
+    functions, calls = [], {}
+    for op, operands in ops:
+        if op == OP_FUNCTION:
+            functions.append(operands[1])
+        elif op == OP_FUNCTION_CALL:
+            calls.setdefault(functions[-1], []).append(operands[2])
+    loop, combined_add, main_id = functions[-3 - wrapped], functions[-2], functions[-1]
+    called = functions[-3] if wrapped else loop
+    if (calls.get(combined_add) != [called, called] or calls.get(main_id) != [combined_add] or
+            (wrapped and calls.get(called) != [loop])):
+        raise SystemExit("FAIL: %s: calls %s (want main to call the combined add, it the %s twice%s)" % (
+            name, calls, "wrapped loop" if wrapped else "loop", ", the wrapper the loop" if wrapped else ""))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--headers", type=Path, required=True)
@@ -355,7 +429,8 @@ def main():
                      cut(context, "Id CasTriesVariable(EmitContext& ctx)", "CasTriesVariable"),
                      cut(context, "Id CasLoopDone(EmitContext& ctx", "CasLoopDone"),
                      cut(context, "Id CasLoop(EmitContext& ctx", "CasLoop"),
-                     cut(context, "Id SubgroupCasLoop(EmitContext& ctx", "SubgroupCasLoop")])
+                     cut(context, "Id SubgroupCasLoop(EmitContext& ctx", "SubgroupCasLoop"),
+                     cut(context, "Id CombinedF32Add(EmitContext& ctx", "CombinedF32Add")])
     helpers = "\n".join(cut(atomic, marker, "emit_spirv_atomic.cpp") for marker in (
         "Id StorageIndex(EmitContext& ctx", "Id StoragePointer(EmitContext& ctx", "std::pair<Id, Id> AtomicArgs(EmitContext& ctx",
         "Id EmitStorageAtomicAddF32(EmitContext& ctx"))
@@ -375,11 +450,15 @@ def main():
         if r.returncode:
             print(r.stdout + r.stderr)
             raise SystemExit("FAIL: the fixture did not build")
-        for name, device_add, aliasing, native in (("native", 1, 1, True), ("loop", 0, 1, False),
-                                                   ("no aliasing", 1, 0, False)):
-            spv = tmp / ("%s.spv" % name.replace(" ", "_"))
-            r = subprocess.run([str(exe), str(spv), str(device_add), str(aliasing)], capture_output=True, text=True, timeout=30)
-            if r.returncode or r.stdout.split() != ["native", "1" if native else "0"]:
+        for name, device_add, aliasing, combine, stage, native, combined in (
+                ("native", 1, 1, 0, "c", True, False), ("loop", 0, 1, 0, "c", False, False),
+                ("no aliasing", 1, 0, 0, "c", False, False), ("loop combined", 0, 1, 1, "c", False, True),
+                ("loop combined asked, fragment", 0, 1, 1, "f", False, False),
+                ("native, combined asked", 1, 1, 1, "c", True, False)):
+            spv = tmp / ("%s.spv" % name.replace(" ", "_").replace(",", ""))
+            r = subprocess.run([str(exe), str(spv), str(device_add), str(aliasing), str(combine), stage], capture_output=True,
+                               text=True, timeout=30)
+            if r.returncode or r.stdout.split() != ["native", "1" if native else "0", "combined", "1" if combined else "0"]:
                 print(r.stdout + r.stderr)
                 raise SystemExit("FAIL: %s: the fixture stopped or decided otherwise" % name)
             data = spv.read_bytes()
@@ -400,8 +479,13 @@ def main():
             if r.returncode:
                 print(r.stdout + r.stderr)
                 raise SystemExit("FAIL: %s: spirv-val" % name)
-            print("%s: %d OpAtomicFAddEXT, %d compare-exchange, spirv-val ok" % (name, fadds, exchanges))
-    print("PASS: a float add is the GPU's own atomic where it has one, the loop elsewhere; the device and cache follow")
+            wrapped = stage == "c" and not native   # (main's SubgroupCasLoop around the loop: a compute stage's)
+            check_combined(name, ops, combined, exchanges, wrapped)
+            print("%s: %d OpAtomicFAddEXT, %d compare-exchange, %s, spirv-val ok" % (
+                name, fadds, exchanges, "the subgroup's sum first" if combined else
+                "the subgroup's invocations one at a time" if wrapped else "no subgroup op"))
+    print("PASS: a float add is the GPU's own atomic where it has one, the loop elsewhere (a compute stage's summed over "
+          "its subgroup first where the profile asks: Direct3D 12's); the device and cache follow")
 
 
 if __name__ == "__main__":
