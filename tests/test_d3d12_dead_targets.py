@@ -135,6 +135,9 @@ struct Device {
     IDXGIAdapter1* adapter = nullptr;
     bool lost = false;
 } dev;
+// (d3d_draw.cpp's mesh batches: none waiting here; target_free records one first, tests/test_d3d12_mesh_batch.py)
+bool mesh_batch_pending = false;
+void mesh_batch_emit() {}
 
 enum : int { NVN_TEXTURE_TARGET_1D, NVN_TEXTURE_TARGET_2D, NVN_TEXTURE_TARGET_3D, NVN_TEXTURE_TARGET_1D_ARRAY,
              NVN_TEXTURE_TARGET_2D_ARRAY, NVN_TEXTURE_TARGET_2D_MULTISAMPLE, NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY,

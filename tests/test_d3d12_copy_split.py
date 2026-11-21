@@ -103,6 +103,7 @@ struct {
 } samplers;
 uint64_t copied_at = ~0ull;
 int64_t st_splits = 0, st_splits_bare = 0;
+bool mesh_batch_pending = false;   // (d3d_draw.cpp's mesh batches: none here; tests/test_d3d12_mesh_batch.py has them)
 
 %(rule)s
 %(live_back)s

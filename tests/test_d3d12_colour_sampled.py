@@ -57,6 +57,9 @@ ROUTES = [
      "stage_tables(s, *as, &t[0])"),
 ]
 BIND = "bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);"
+# (mesh_one's draw that joins a mesh batch, RX_D3D12_MESH_BATCH: what bound_as leaves of its targets, kept to be bound as the
+# batch is recorded)
+KEPT = ("x.g = bound_as(tg, unbound, &own);", "bind_targets(nullptr, s, x.g, depth, unused, depth_read, &x.bind);")
 
 # (a source with no colour_note binds its targets as it did: the draw's order run here is then the base's)
 BASE_ROUTE = r"""
@@ -581,8 +584,16 @@ def routes_note(draw):
             print("FAIL: %s does not note its colour targets (colour_note) before its tables (%s), and bind what colour_taken "
                   "left (%s) after" % (name, tables, BIND))
             ok = False
-        if body.count("bind_targets(") != 1:
-            print("FAIL: %s binds its targets %d times (once, through bound_as)" % (name, body.count("bind_targets(")))
+        binds = 1
+        if name == "mesh_one" and KEPT[0] in body:
+            kept_as, kept = body.find(KEPT[0]), body.find(KEPT[1])
+            if not taken < kept_as < kept:
+                print("FAIL: mesh_one's draw joining a mesh batch does not keep what bound_as left of its targets (%s, then %s) "
+                      "after colour_taken" % KEPT)
+                ok = False
+            binds = 2
+        if body.count("bind_targets(") != binds:
+            print("FAIL: %s binds its targets %d times (%d, through bound_as)" % (name, body.count("bind_targets("), binds))
             ok = False
     return ok
 
@@ -603,6 +614,10 @@ def main():
     else:
         print("(no DrawColour in d3d_internal.h: the draw's order run as the source has it, its colour targets not noted)")
         colour, count = BASE_ROUTE, ""
+    bind_targets = block(draw, BIND_TARGETS)
+    if "struct BindKept {" in draw:   # (its second half, targets_set, and what a mesh batch's member keeps)
+        bind_targets = "\n".join([block(draw, "struct BindState {") + ";", block(draw, "struct BindKept {") + ";",
+                                  block(draw, "template <class S>\nvoid targets_set("), bind_targets])
     code = HARNESS
     for k, v in (("@@KEY@@", block(tex, "struct Key {")), ("@@KEY_HASH@@", block(tex, "struct KeyHash {")),
                  ("@@FOUND@@", between(tex, "struct TexFound {", "uint64_t tex_bytes = 0;")),
@@ -615,7 +630,7 @@ def main():
                  ("@@DRAW_TARGETS@@", block(draw, "struct DrawTargets {")),
                  ("@@BOUND@@", block(draw, "struct BoundTargets {") + " bound_targets;"),
                  ("@@COLOUR@@", colour), ("@@COUNT_FEEDBACK@@", count),
-                 ("@@TEXTURE_SRV@@", block(tex, TEXTURE_SRV)), ("@@BIND_TARGETS@@", block(draw, BIND_TARGETS))):
+                 ("@@TEXTURE_SRV@@", block(tex, TEXTURE_SRV)), ("@@BIND_TARGETS@@", bind_targets)):
         code = code.replace(k, v)
     static = ["-static"] if os.name == "nt" else []   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
     with tempfile.TemporaryDirectory(prefix="d3d12-colour-sampled-") as temporary:

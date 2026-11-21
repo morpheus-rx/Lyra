@@ -12,9 +12,11 @@ the heaps' slots each remembering the view made in it:
   - 20,000 draws over ten sets of targets (one with no colour target, two with no depth target, four that bind some of
     another's views), four sets of viewports, three scissors, three blend factors and three stencil references, each
     mostly the one before, with lists sent now and then, depth targets bound read-only now and then, and a target's
-    view given back and its slot taken by another view (d3d_device.cpp's heaps, cut): after each, the list holds the
-    views, viewports, scissors, blend factor and stencil reference the draw takes, and the viewports given back are the
-    draw's; the targets are bound no more often than they change.
+    view given back and its slot taken by another view (d3d_device.cpp's heaps, cut), and one draw in five a mesh batch's
+    member (bind_targets' keep: its targets' states asked for and nothing set on the list then, bound later by targets_set
+    from what was kept, the draw's state changed meanwhile): after each, the list holds the views, viewports, scissors,
+    blend factor and stencil reference the draw takes, and the viewports given back are the draw's; the targets are bound no
+    more often than they change.
 
     python -I -B tests/test_d3d12_bind_targets.py [--cxx clang++]
 """
@@ -321,7 +323,22 @@ void many() {   // (20,000 draws, each mostly the one before)
         if (fresh || set != last_set || reads != last_read || slot_events != last_events) need_bind++;
         fresh = false, last_set = set, last_read = reads, last_events = slot_events;
         D3D12_VIEWPORT given[16];
-        bind_targets(&list, s, x.g, x.depth, given, depth_read);
+        if (chance(20)) {   // (a mesh batch's member: its targets in their states and marked drawn now, bound later from what was kept)
+            const long calls = list.om_calls + list.vp_calls + list.sc_calls + list.bf_calls + list.sr_calls, ls = level_states;
+            BindKept k;
+            D3D12_VIEWPORT unused[16];
+            State gone = s;
+            bind_targets(nullptr, gone, x.g, x.depth, unused, depth_read, &k);
+            gone = state_of((vps + 1) %% 4, (scissor + 1) %% 3, (blend + 1) %% 3, (stencil + 1) %% 3);   // (moved on since)
+            CHECK(list.om_calls + list.vp_calls + list.sc_calls + list.bf_calls + list.sr_calls == calls,
+                  "20,000 draws, draw %%ld: its targets kept to be bound later, but something was set on the list", draw);
+            CHECK(level_states - ls == (long)x.g.nrt + (x.g.ds ? 1 : 0),
+                  "20,000 draws, draw %%ld: its targets kept to be bound later, %%ld of their states asked for now (%%ld)", draw,
+                  level_states - ls, (long)x.g.nrt + (x.g.ds ? 1 : 0));
+            targets_set(&list, k.s, x.g, k.dsv, given);   // (as mesh_batch_emit records the draw)
+        } else {
+            bind_targets(&list, s, x.g, x.depth, given, depth_read);
+        }
         holds_the_draw("20,000 draws", draw, s, x.g, x.depth, depth_read, given);
     }
     CHECK(list.om_calls - om0 <= need_bind, "20,000 draws: the targets bound %%ld times, %%ld draws took other targets than the one "
@@ -365,7 +382,9 @@ def main():
         "view_heap_release": block(device, "void ViewHeap::release(D3D12_CPU_DESCRIPTOR_HANDLE h) {"),
         "draw_targets": block(src, "struct DrawTargets {"),
         "bound": bound,
-        "bind_targets": block(src, "void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g,"),
+        "bind_targets": "\n".join([block(src, "struct BindState {") + ";", block(src, "struct BindKept {") + ";",
+                                   block(src, "template <class S>\nvoid targets_set("),
+                                   block(src, "void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g,")]),
     }
     static = ["-static"] if os.name == "nt" else []   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
     with tempfile.TemporaryDirectory(prefix="d3d12-bind-targets-") as temporary:

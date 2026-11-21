@@ -129,6 +129,7 @@ Slot* open_slot;
 }  // namespace
 
 ID3D12GraphicsCommandList* cmd() {
+    if (mesh_batch_pending) mesh_batch_emit();   // (first: what comes after its draws in the stream comes after them here)
     if (open_slot) return open_slot->list.get();
     if (dev.lost) return nullptr;
     const uint64_t done = dev.fence->GetCompletedValue();
@@ -167,9 +168,13 @@ ID3D12GraphicsCommandList* cmd() {
     return s->list.get();
 }
 
-ID3D12GraphicsCommandList* cmd_open() { return open_slot ? open_slot->list.get() : nullptr; }
+ID3D12GraphicsCommandList* cmd_open() {
+    if (mesh_batch_pending) mesh_batch_emit();   // (a batch waiting opens the list it is recorded on)
+    return open_slot ? open_slot->list.get() : nullptr;
+}
 
 uint64_t cmd_flush() {
+    if (mesh_batch_pending) mesh_batch_emit();   // (on the list sent: its views and copies are that list's)
     if (Slot* s = open_slot) {
         draws_list_closing(s->list.get());                    // (the bounce's live copies back to their pools)
         diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)

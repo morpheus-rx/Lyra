@@ -982,12 +982,13 @@ void diag_dispatch(const char* what, uint64_t key) {
     pass_begin(Pass::dispatches, k, b);
 }
 
-void diag_aside(const char* what) {
-    if (!pass_tracking || aside.on) return;
+bool diag_aside(const char* what) {
+    if (!pass_tracking || aside.on) return false;
     aside.on = true, aside.kind = now.kind, aside.key = now.key, aside.text = now.text;
     uint64_t k = 0x6a09e667f3bcc909ull;   // (a key of its own: no other pass has it)
     for (const char* c = what; *c; c++) k = (k ^ (uint8_t)*c) * 0x100000001b3ull;
     pass_begin(Pass::copies, k, what);
+    return true;
 }
 
 void diag_aside_end() {

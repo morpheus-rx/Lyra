@@ -802,7 +802,7 @@ def main():
     rule = "\n".join(block(draw_src, marker) for marker in (
         "bool stage_writes_memory(const Stage& st) {", "bool targets_persistent(const DrawTargets& g) {",
         "bool may_leave_out(const DrawTargets& g, const Program& p) {"))
-    rule += "\n" + between(draw_src, "enum class MeshRole {", "/// The targets in their states and bound")
+    rule += "\n" + between(draw_src, "enum class MeshRole {", "/// What bind_targets reads of a draw's state")
     pipes = "\n".join(block(draw_src, marker) for marker in (
         "bool pipe_made(const Pipe& pe) {", "void pipe_wait(const Pipe& pe) {",
         "bool compute_pipe_ready(const Pipe& pe, bool fresh, bool wait) {",

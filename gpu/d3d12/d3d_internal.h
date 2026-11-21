@@ -120,6 +120,10 @@ bool device_create();                   // (mkwvk_init) false when there is no u
 ID3D12GraphicsCommandList* cmd();       // the open command list (one is opened when none is); null once the device is lost
 ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none is open (none is opened)
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
+/// (replay_mu; d3d_draw.cpp, docs/d3d12.md section 7.2) Mesh draws waiting to be recorded together: cmd, cmd_open and cmd_flush
+/// record them first, so that nothing that comes after them in the stream comes before them on a list
+extern bool mesh_batch_pending;
+void mesh_batch_emit();
 /// (cmd_flush, replay_mu) the open list ends: the bounce's live copies go back to their pools on it (d3d_draw.cpp)
 void draws_list_closing(ID3D12GraphicsCommandList* l);
 void gpu_wait(uint64_t value);          // (any thread) until the GPU passed value
@@ -194,8 +198,8 @@ void diag_pass(Pass kind);              // (replay_mu) work of this kind follows
 /// (replay_mu) a dispatch of this program follows on the open list: its own pass, so that the GPU times split by program
 void diag_dispatch(const char* what, uint64_t key);
 /// (replay_mu) work of its own in the middle of a pass (the bounce's copies): its own pass, named `what` (all programs' summed),
-/// until diag_aside_end begins the interrupted pass again
-void diag_aside(const char* what);
+/// until diag_aside_end begins the interrupted pass again. false: none begun (no pass tracking, or an aside open already)
+bool diag_aside(const char* what);
 void diag_aside_end();
 /// (replay_mu) n barriers recorded, of a kind: counted for the replay's 5 s line (rings_line), to tell how many a frame takes
 enum BarrierKind { kBarrierBuffer, kBarrierGeoStorage, kBarrierTexture, kBarrierGameUav, kBarrierUav, kBarrierKinds };
@@ -309,8 +313,11 @@ struct DrawColour {
 };
 extern DrawColour draw_colour;
 void target_state(Target* t, D3D12_RESOURCE_STATES to);   // transition barriers on the open list: all its levels
-/// The same for `count` of its levels from `first` (all their layers): the others keep theirs
+/// The same for `count` of its levels from `first` (all their layers): the others keep theirs. Asks for the open list only when
+/// a level's state changes (a mesh batch waiting stays so)
 void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to);
+/// Whether target_level_state(t, level, 1, s) would change nothing (no target, no states kept, or the level in s)
+bool target_level_is(const Target* t, uint32_t level, D3D12_RESOURCE_STATES s);
 /// The levels a view of a texture of `levels` levels takes: its own range, within them, or all of them
 void view_levels(uint32_t levels, const nvn_view* v, uint32_t* first, uint32_t* count);
 size_t target_count();

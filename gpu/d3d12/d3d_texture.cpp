@@ -525,6 +525,8 @@ void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURC
     const uint32_t n = (uint32_t)st.size();
     first = std::min(first, n - 1);
     count = std::min(count, n - first);
+    // (none to change: no list asked for, so that a mesh batch waiting stays so; cmd records it before anything else)
+    if (std::all_of(st.begin() + first, st.begin() + first + count, [to](D3D12_RESOURCE_STATES s) { return s == to; })) return;
     ID3D12GraphicsCommandList* c = cmd();
     if (!c) return;
     // (all its levels asked while they agree: one barrier for the whole resource)
@@ -564,6 +566,11 @@ void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURC
 
 void target_state(Target* t, D3D12_RESOURCE_STATES to) {
     target_level_state(t, 0, ~0u, to);
+}
+
+bool target_level_is(const Target* t, uint32_t level, D3D12_RESOURCE_STATES s) {
+    if (!t || !t->res || t->level_states.empty()) return true;
+    return t->level_states[std::min<size_t>(level, t->level_states.size() - 1)] == s;
 }
 
 Target* target_for(const nvn_tex* t) {
@@ -1907,6 +1914,7 @@ constexpr uint64_t kSameStartUnused = 60;
 /// (replay_mu) A render target gone: its views given back and its resource pooled for the next target of its shape, or let go
 /// (the GPU is past its last use)
 void target_free(Target* y) {
+    if (mesh_batch_pending) mesh_batch_emit();   // (its members hold targets and their views: recorded while they are)
     ViewHeap& h = y->depth ? dsv_heap : rtv_heap;
     h.release(y->view);
     for (const auto& [k, v] : y->views) h.release(v);

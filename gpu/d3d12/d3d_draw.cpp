@@ -69,12 +69,14 @@ constexpr UINT kTables = 4;                       // per stage: CBV, SRV, UAV, s
 // (view heap slot 0: a null raw UAV. Mesa lowers a SPIR-V pointer to ResourceDescriptorHeap[address >> 32] read at its low 32
 // bits. Slots 1 and 2: the mesh draws' records and payload buffers, which their stages reach through pointers too. Slot 3: guest
 // memory's page table, whose pointer the push block holds: Eden's shaders follow a pointer no bound buffer holds through it. From
-// slot 4, the views its entries point into, of the pools opened in place (page_view). After them, RX_D3D12_BLOCKS's counts, and
-// the sets of three views the homes are compared through as they go back (back_diffs: kDiffSets, taken in turn)
+// slot 4, the views its entries point into, of the pools opened in place (page_view). After them, RX_D3D12_BLOCKS's counts,
+// the sets of three views the homes are compared through as they go back (back_diffs: kDiffSets, taken in turn), and a mesh
+// batch's: each slot's records, then the batch's payloads (RX_D3D12_MESH_BATCH, mesh_batch_emit)
 constexpr uint64_t kRecordsView = 1, kPayloadView = 2, kPagesView = 3, kPoolViews = 4, kPoolViewsMax = 8192;
 constexpr uint64_t kBlocksView = kPoolViews + kPoolViewsMax, kProbeView = kBlocksView + 1;
 constexpr uint64_t kDiffViews = kProbeView + 1, kDiffSets = 2048;
-constexpr uint64_t kReservedViews = kDiffViews + 3 * kDiffSets;
+constexpr uint64_t kBatchViews = kDiffViews + 3 * kDiffSets, kBatchSlots = 16;
+constexpr uint64_t kReservedViews = kBatchViews + kBatchSlots + 1;
 constexpr uint64_t kBlocksMax = 65536;   // (RX_D3D12_BLOCKS: the blocks counted, a word each, and the wave widths: kBlocksCounted)
 
 // (8 bytes at a time, each mixed in with MurmurHash3's two multiplies: the keys of the pipelines and the sampler tables, which
@@ -210,6 +212,10 @@ int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
+// (rings_line's window) mesh batches recorded, their members, why each ended (mesh_batch_emit); the mesh draws the fallback drew
+// on their own while batches were on, for a stage that writes memory or targets in other states
+enum BatchEnd { kEndOther, kEndTargets, kEndFull, kEndPayload, kBatchEnds };
+int64_t st_batches = 0, st_batched = 0, st_batch_ends[kBatchEnds]{}, st_alone_writes = 0, st_alone_states = 0;
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
 int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
 
@@ -272,23 +278,43 @@ std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
 /// after draw takes no transition
 constexpr D3D12_RESOURCE_STATES kGeometryRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
 
-void buffer_use(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+/// The transition r's use in state `to` takes on the open list, its state kept as made: false when it takes none (its state
+/// already, or its first use on the list, promoted from COMMON)
+bool buffer_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES to, D3D12_RESOURCE_BARRIER* out) {
     BufferUse& u = buffer_uses[r];
     if (u.list != flushes) u.list = flushes, u.state = D3D12_RESOURCE_STATE_COMMON;
-    if (u.state == to) return;
-    if (u.state != D3D12_RESOURCE_STATE_COMMON) {
-        const bool geo_storage = (u.state == kGeometryRead && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
-                                 (u.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to == kGeometryRead);
-        count_barriers(geo_storage ? kBarrierGeoStorage : kBarrierBuffer, 1);
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = r;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = u.state;
-        b.Transition.StateAfter = to;
-        l->ResourceBarrier(1, &b);
-    }
+    if (u.state == to) return false;
+    const D3D12_RESOURCE_STATES from = u.state;
     u.state = to;
+    if (from == D3D12_RESOURCE_STATE_COMMON) return false;
+    const bool geo_storage = (from == kGeometryRead && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
+                             (from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to == kGeometryRead);
+    count_barriers(geo_storage ? kBarrierGeoStorage : kBarrierBuffer, 1);
+    *out = D3D12_RESOURCE_BARRIER{};
+    out->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    out->Transition.pResource = r;
+    out->Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    out->Transition.StateBefore = from;
+    out->Transition.StateAfter = to;
+    return true;
+}
+
+void buffer_use(ID3D12GraphicsCommandList* l, ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+    D3D12_RESOURCE_BARRIER b;
+    if (buffer_transition(r, to, &b)) l->ResourceBarrier(1, &b);
+}
+
+/// buffer_use on the open list, asked for only when the use takes a transition: one that takes none leaves a mesh batch
+/// waiting (cmd records it first)
+void buffer_use_now(ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+    const BufferUse* u = nullptr;
+    if (const auto it = buffer_uses.find(r); it != buffer_uses.end() && it->second.list == flushes) u = &it->second;
+    if (!u || u->state == to || u->state == D3D12_RESOURCE_STATE_COMMON) {   // (none: kept as buffer_use keeps it)
+        D3D12_RESOURCE_BARRIER none;
+        buffer_transition(r, to, &none);
+        return;
+    }
+    if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, r, to);
 }
 
 void blocks_copy(ID3D12GraphicsCommandList* l, int half) {
@@ -1834,12 +1860,15 @@ void back_census_frame() {
 
 /// A home that is not live made a live copy (replay_mu; live_prepare), the pages the CPU wrote since its generation copied in.
 /// Its live copy, or null: a live copy over part of it (none: those over a home are made after it gives up the homes they
-/// overlap, by the storage buffers written in place there, and homes after the live copies over them went back)
+/// overlap, by the storage buffers written in place there, and homes after the live copies over them went back). l: the open
+/// list, or null: asked for here only when the take records something (a mesh batch waiting stays so otherwise: most takes
+/// copy nothing in, 83 % of the batches' ends at the save spot on 2026-11-21 before)
 LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {
     for (const LiveRange& r : live.v)
         if (r.lo < h.hi && h.lo < r.hi) return nullptr;
     std::vector<std::pair<uint64_t, uint64_t>> runs;
     memory_written_runs(h.lo, h.hi - h.lo, h.gen, &runs);
+    if ((!runs.empty() || home_check_on()) && !l && !(l = cmd())) return nullptr;
     if (!runs.empty()) {
         ID3D12Resource* pool = static_cast<ID3D12Resource*>(h.pool);
         diag_aside("the bounce: copies into VRAM");
@@ -2110,9 +2139,12 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
     }
     const bool takes = !all && !homes.m.empty() && homes_on();
     if (live.v.empty() && !takes) return;
-    ID3D12GraphicsCommandList* l = cmd();
-    if (!l) return;
-    if (all) return live_back_all(l);
+    if (all) {
+        if (ID3D12GraphicsCommandList* l = cmd()) live_back_all(l);
+        return;
+    }
+    // (the open list asked for only where a home goes live or a copy goes back: a mesh batch waiting stays so otherwise)
+    ID3D12GraphicsCommandList* l = nullptr;
     static std::vector<std::array<uint64_t, 3>> views;   // (lo, hi, its stage's number)
     static std::vector<uint8_t> global;                  // (each stage: global memory whose pointers reach the pools)
     views.clear(), global.clear();
@@ -2137,7 +2169,8 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
     if (takes)   // (the rules below send it back when they must)
         for (const auto& v : views)
             if (!live.holding(v[0], v[1]))
-                if (Home* h = homes.holding(v[0], v[1]); h && !h->live) take_view[0] = v[0], take_view[1] = v[1], home_take(l, *h);
+                if (Home* h = homes.holding(v[0], v[1]); h && !h->live)
+                    take_view[0] = v[0], take_view[1] = v[1], home_take(l, *h);   // (l null: it asks for the list when it copies)
     if (live.v.empty()) return;
     // (kept, as views and global: made for each draw while a copy was live, they were 4 allocations a draw)
     static std::vector<LiveRange> out;                       // (the copies sent back)
@@ -2152,7 +2185,7 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
             if (v[2] == g) held.push_back({v[0], v[1]});
         live.take_unheld(held, &out);
     }
-    live_back(l, out);
+    if (!out.empty() && (l || (l = cmd()))) live_back(l, out);
 }
 
 /// Indirect arguments at [addr, addr + n): from the live copy that holds them, when one does (live_prepare sent back any over
@@ -2553,7 +2586,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             if (watch_writes_here && d.is_written)
                 if (ID3D12GraphicsCommandList* l = cmd()) watch_write_before(l, in, offset, words * 4, addr, d.cbuf_index, off, bare);
             if (LiveRange* r = live.holding(base, end)) {   // (inside a live copy: the copy; a home went live in live_prepare)
-                if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, copy_buf(*r), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                buffer_use_now(copy_buf(*r), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
                 viewed = copy_buf(*r);
                 if (d.is_written) r->dirty = true;
@@ -2569,12 +2602,12 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                              r->dirty ? "written" : "not written", (unsigned long long)home_frame, (long long)seen);
                 }
             } else {
-                if (!live.v.empty())   // (over part of a live copy: live_prepare sent it back, unless the views changed since)
-                    if (ID3D12GraphicsCommandList* l = cmd()) {
-                        std::vector<LiveRange> out;
-                        live.take_over(base, end, &out);
-                        live_back(l, out);
-                    }
+                if (!live.v.empty()) {   // (over part of a live copy: live_prepare sent it back, unless the views changed since)
+                    std::vector<LiveRange> out;
+                    live.take_over(base, end, &out);
+                    if (!out.empty())
+                        if (ID3D12GraphicsCommandList* l = cmd()) live_back(l, out);
+                }
                 if (d.is_written && traced(base, end) && !homes.over(base, end).empty())
                     home_trace("a view %#llx+%#llx written in place gives up the homes over it", (unsigned long long)base,
                                (unsigned long long)(end - base));
@@ -2628,7 +2661,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             if (mirrors_wanted() && viewed == in && !stored)
                 if (ID3D12Resource* m = mirror_read(in, base - offset, base + avail, base, end, &mst.ssbo); m != in) {
                     viewed = m, mirrored = true;
-                    if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    buffer_use_now(m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
             if (traced(base, end))
                 home_trace("a %s's view %#llx+%#llx%s: %s", bounce_here ? "dispatch" : "draw", (unsigned long long)base,
@@ -2637,7 +2670,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                                   : mirrored ? "in its pool's VRAM mirror" : viewed != in ? "in a live copy" : "in place");
             dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
             // (the pool too when bounced: the stage's other views of it)
-            if (ID3D12GraphicsCommandList* l = cmd()) buffer_use(l, in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            buffer_use_now(in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             inplace_count(timed ? work_clock() - t0 : -1, (int64_t)words * 4);
             if (dlog) {
                 char b[140];
@@ -2841,7 +2874,8 @@ bool copy_split_due() {
         if (off) logf("d3d12: RX_D3D12_NO_COPY_SPLIT: a draw after a copy is recorded on the copy's command list");
         return !off;
     }();
-    return on && copied_at == flushes;
+    // (a mesh batch waiting: recorded first, its copies are the open list's then; the draw after them begins one of its own)
+    return on && (copied_at == flushes || mesh_batch_pending);
 }
 
 /// (take_all, before a draw's take) the open list sent when the draw is due to begin one of its own
@@ -3770,27 +3804,27 @@ bool mesh_list_held(uint64_t list) {
     return false;
 }
 
-// doc: docs/d3d12.md#82-a-depth-target-a-draw-samples
-/// The targets in their states and bound, and what D3D12 takes from the command list rather than the pipeline: the viewports and
-/// scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor, the stencil reference. Each is
-/// set on the list when it differs from what the list holds (bound_targets).
-/// depth_read: the draw samples its depth target (texture_srv left it in kDepthSampled): bound through its read-only view
-void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g, const Attachment& depth, D3D12_VIEWPORT vp[16],
-                  bool depth_read = false) {
-    // (only the levels drawn into: a chain of mips samples the level before the one it draws)
-    for (UINT i = 0; i < g.nrt; i++)
-        if (g.ct[i])
-            target_level_state(g.ct[i], g.ct_level[i], 1, D3D12_RESOURCE_STATE_RENDER_TARGET), g.ct[i]->drawn = true, g.ct[i]->e5 = false,
-                target_rendered(g.ct[i]);
-    D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth.view;
-    if (g.ds && depth_read) {   // (no read-only view made: writable, as before)
-        const D3D12_CPU_DESCRIPTOR_HANDLE ro = depth_view_read_only(depth);
-        if (ro.ptr) dsv = ro;
-        else depth_read = false;
-    }
-    if (g.ds)
-        target_level_state(g.ds, g.ds_level, 1, depth_read ? kDepthSampled : D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true,
-            target_rendered(g.ds);
+/// What bind_targets reads of a draw's state (State's fields of those names): a mesh batch's member keeps its own, its draw
+/// recorded later (mesh_batch_emit)
+struct BindState {
+    float viewport[16][4]{};
+    float depth_near = 0.0f, depth_far = 1.0f;
+    int32_t scissor[4]{};
+    uint32_t stencil_ref[2]{};
+    float blend_color[4]{};
+};
+/// A draw's targets bound later (bind_targets' keep): its depth view, and what it read of the state
+struct BindKept {
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+    BindState s;
+};
+
+/// (bind_targets' second half) The targets bound, depth through view dsv, and what D3D12 takes from the command list rather than
+/// the pipeline: the viewports and scissors (vp: the viewports, whose first one's size the runtime data takes), the blend factor,
+/// the stencil reference. Each is set on the list when it differs from what the list holds (bound_targets). s: the State, or a
+/// BindState kept
+template <class S>
+void targets_set(ID3D12GraphicsCommandList* l, const S& s, const DrawTargets& g, D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_VIEWPORT vp[16]) {
     BoundTargets& b = bound_targets;
     const bool fresh = b.list != flushes;                            // (a list opened since: none of it set on it)
     const uint64_t views = rtv_heap.changes + dsv_heap.changes;      // (after depth_view_read_only, which may make one)
@@ -3841,6 +3875,42 @@ void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTarget
         l->OMSetStencilRef(stencil);
         b.stencil = stencil;
     }
+}
+
+// doc: docs/d3d12.md#82-a-depth-target-a-draw-samples
+/// The targets in their states and bound (targets_set). depth_read: the draw samples its depth target (texture_srv left it in
+/// kDepthSampled): bound through its read-only view. keep: the targets put in their states and marked drawn now, bound later
+/// from what is kept there (a mesh batch's member, mesh_batch_emit); nothing is set on a list, and l may be null
+void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g, const Attachment& depth, D3D12_VIEWPORT vp[16],
+                  bool depth_read = false, BindKept* keep = nullptr) {
+    // (only the levels drawn into: a chain of mips samples the level before the one it draws)
+    for (UINT i = 0; i < g.nrt; i++)
+        if (g.ct[i])
+            target_level_state(g.ct[i], g.ct_level[i], 1, D3D12_RESOURCE_STATE_RENDER_TARGET), g.ct[i]->drawn = true, g.ct[i]->e5 = false,
+                target_rendered(g.ct[i]);
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth.view;
+    if (g.ds && depth_read) {   // (no read-only view made: writable, as before)
+        const D3D12_CPU_DESCRIPTOR_HANDLE ro = depth_view_read_only(depth);
+        if (ro.ptr) dsv = ro;
+        else depth_read = false;
+    }
+    if (g.ds)
+        target_level_state(g.ds, g.ds_level, 1, depth_read ? kDepthSampled : D3D12_RESOURCE_STATE_DEPTH_WRITE), g.ds->drawn = true,
+            target_rendered(g.ds);
+    if (keep) {
+        BindState& k = keep->s;
+        static_assert(sizeof k.viewport == sizeof s.viewport && sizeof k.scissor == sizeof s.scissor &&
+                          sizeof k.stencil_ref == sizeof s.stencil_ref && sizeof k.blend_color == sizeof s.blend_color,
+                      "BindState holds State's fields");
+        keep->dsv = dsv;
+        std::memcpy(k.viewport, s.viewport, sizeof k.viewport);
+        k.depth_near = s.depth_near, k.depth_far = s.depth_far;
+        std::memcpy(k.scissor, s.scissor, sizeof k.scissor);
+        std::memcpy(k.stencil_ref, s.stencil_ref, sizeof k.stencil_ref);
+        std::memcpy(k.blend_color, s.blend_color, sizeof k.blend_color);
+        return;
+    }
+    targets_set(l, s, g, dsv, vp);
 }
 
 /// RX_D3D12_SERIAL=1 (a diagnosis): a UAV barrier on everything after each draw and dispatch, so that each waits for the one
@@ -3987,6 +4057,18 @@ std::string rings_line() {
         snprintf(b, sizeof b, "; mesh draws %lld native, %lld by the fallback", (long long)st_mesh_native.exchange(0),
                  (long long)st_mesh_fallback.exchange(0));
         s += b;
+    }
+    if (st_batches || st_alone_writes || st_alone_states) {   // (RX_D3D12_MESH_BATCH: mesh_batch_emit's)
+        snprintf(b, sizeof b,
+                 "; mesh batches %lld of %lld draws (ended by other work %lld, other targets %lld, full %lld, the payloads %lld)",
+                 (long long)st_batches, (long long)st_batched, (long long)st_batch_ends[kEndOther],
+                 (long long)st_batch_ends[kEndTargets], (long long)st_batch_ends[kEndFull], (long long)st_batch_ends[kEndPayload]);
+        s += b;
+        snprintf(b, sizeof b, ", drawn alone %lld for a stage that writes memory, %lld for their targets' states",
+                 (long long)st_alone_writes, (long long)st_alone_states);
+        s += b;
+        st_batches = st_batched = st_alone_writes = st_alone_states = 0;
+        for (int64_t& n : st_batch_ends) n = 0;
     }
     if (st_colour_feedback) {   // (colour_taken's: what each read where it wrote is undefined)
         snprintf(b, sizeof b, "; draws that sample a colour target where they write it %lld", (long long)st_colour_feedback);
@@ -5376,6 +5458,178 @@ void compute_runtime(ID3D12GraphicsCommandList* l, uint32_t x, uint32_t y, uint3
     std::memcpy(words, &rt, sizeof rt);
     l->SetComputeRoot32BitConstants(1, kRuntimeWords, words, 0);
 }
+
+// doc: docs/d3d12.md#72-mesh-batches
+// ---------------------------------------------------------------- mesh batches (RX_D3D12_MESH_BATCH)
+// Mesh draws in a row of the stream, into the same targets, no stage of which writes memory, recorded by the fallback together
+// (mesh_batch_emit): their headers and indirect counts, their task stages, the mesh stages' dispatches the task stages counted,
+// the mesh stages, the draws' arguments, then the draws in the stream's order, one barrier between steps for them all. Drawn
+// one at a time, each draw's five steps wait for each other: ~30 µs a draw on the B580 when it draws nothing (2026-11-21, 73
+// mesh draws a frame at the save). Each member has records of its own (slot k's buffer, MESH_FALLBACK_RECORD_WORDS, as the
+// shaders bound them) and its part of the batch's payload buffer. The batch waits while nothing else is recorded: cmd, cmd_open,
+// cmd_flush and target_free record it first, so what comes after its draws in the stream comes after them on the list, and what
+// came before them came before. What a member takes as it joins (its views and tables, its pools' states) records nothing; a
+// take that records (a texture's upload, a transition, a live copy going back) records the batch before it.
+struct MeshMember {
+    const Program* p = nullptr;
+    ID3D12PipelineState* pso = nullptr;   // (its draw's)
+    ID3D12PipelineState* cs[2]{};         // (its task and mesh stages', or its mesh stage's)
+    D3D_PRIMITIVE_TOPOLOGY topology{};
+    Tables ct[2], gt[2];
+    uint32_t push[kPushWords]{};
+    bool indirect = false;
+    uint32_t groups = 0, task_groups = 0;   // (a direct draw's workgroups, and its task stage's)
+    ID3D12Resource* args = nullptr;         // (an indirect draw's {count, first}: where the GPU reads them)
+    uint64_t arg_off = 0;
+    DrawTargets g;                          // (as bound: bound_as's)
+    BindKept bind;
+    uint32_t slot = 0;                      // (its records: slot's buffer)
+    uint64_t count_at = 0, dispatch_at = 0, draw_at = 0;   // (its slots of the indirect ring, as recorded)
+};
+struct MeshBatch {
+    std::vector<MeshMember> m;
+    uint64_t payload_used = 0;    // (bytes of the payload buffer its members took)
+    BatchEnd end = kEndOther;     // (why mesh_batch_emit records it: other work, unless the next mesh draw's join says)
+} mesh_batch;
+Ref<ID3D12Resource> batch_records[kBatchSlots];   // (slot k's records: made when a batch first has k + 1 members)
+uint32_t batch_slots_made = 0;
+Ref<ID3D12Resource> batch_payload;
+uint64_t batch_payload_bytes = 0;
+
+/// RX_D3D12_MESH_BATCH=<n>: the mesh draws a batch holds at most (2 to kBatchSlots; 0 or 1: none batched), read once a list, so
+/// HOS_AB may flip it. None while a diagnosis wants each draw on its own: the draw log, RX_D3D12_MARKERS=2, RX_D3D12_SERIAL
+uint32_t mesh_batch_most() {
+    static const int env = env_int("RX_D3D12_MESH_BATCH", 0);
+    static const bool serial = env_on("RX_D3D12_SERIAL");
+    static uint64_t at = ~0ull;
+    static uint32_t n = 0;
+    if (at != flushes) {
+        at = flushes;
+        const bool ab = host->version >= 36 && host->ab_value;
+        n = (uint32_t)std::clamp(ab ? host->ab_value("RX_D3D12_MESH_BATCH", env) : env, 0, (int)kBatchSlots);
+    }
+    return n >= 2 && !dlog && markers < 2 && !serial ? n : 0;
+}
+
+/// Whether a program's mesh draws may be batched: no stage of it writes memory (what a member reads is then what it read in the
+/// stream's order: no member's stage writes it)
+bool mesh_batchable(const Program& p) {
+    for (const Stage& st : p.stages)
+        if (stage_writes_memory(st)) return false;
+    for (const Stage& st : p.mesh_cs)
+        if (stage_writes_memory(st)) return false;
+    return true;
+}
+
+/// The payload bytes a member's task stage writes (mesh_task: its map, then a payload a task workgroup that starts a slot;
+/// emit_spirv_mesh.cpp TaskEpilogue): a direct draw's task workgroups only; 0 with no task stage
+uint64_t member_payload(const Program& p, bool indirect, uint32_t task_groups) {
+    using namespace Shader::Backend::SPIRV;
+    if (!p.mesh_task) return 0;
+    const uint64_t threads = std::max<uint64_t>(p.mesh_task_threads, 1);
+    const uint64_t tasks = indirect ? (MESH_FALLBACK_CAPACITY + threads - 1) / threads : task_groups;
+    return ((uint64_t)MESH_FALLBACK_CAPACITY + tasks * p.mesh_payload_words) * 4;
+}
+
+/// Slot k's records (their view at kBatchViews + k): made the first time a batch has k + 1 members. null: the device made none
+ID3D12Resource* batch_slot(uint32_t k) {
+    using namespace Shader::Backend::SPIRV;
+    if (k >= kBatchSlots) return nullptr;
+    while (batch_slots_made <= k) {
+        const uint64_t bytes = (uint64_t)(MESH_FALLBACK_HEADER_WORDS + MESH_FALLBACK_RECORD_WORDS) * 4;
+        Ref<ID3D12Resource>& r = batch_records[batch_slots_made];
+        if (!make_buffer(r, bytes, D3D12_HEAP_TYPE_DEFAULT, "CreateCommittedResource (a mesh batch's records)")) return nullptr;
+        whole_view(r.get(), bytes, kBatchViews + batch_slots_made);
+        batch_slots_made++;
+        logf("d3d12: mesh batches: %u slots of records, %llu MB each", batch_slots_made, (unsigned long long)(bytes >> 20));
+    }
+    return batch_records[k].get();
+}
+
+/// The batch's payload buffer, `bytes` at least (its view at kBatchViews + kBatchSlots): made again larger when it is not, once
+/// the GPU is idle (the batch waiting recorded first, cmd_flush). Before a draw's take: that sends the open list
+bool batch_payload_ready(uint64_t bytes) {
+    if (batch_payload_bytes >= bytes) return true;
+    const uint64_t want = std::max<uint64_t>((bytes + (1ull << 20) - 1) & ~((1ull << 20) - 1), 64ull << 20);
+    if (batch_payload) {
+        const int64_t t0 = work_clock();
+        gpu_wait(cmd_flush());
+        work_add(kWorkRingWait, work_clock() - t0);
+    }
+    batch_payload_bytes = 0;
+    if (!make_buffer(batch_payload, want, D3D12_HEAP_TYPE_DEFAULT, "CreateCommittedResource (a mesh batch's payloads)")) return false;
+    batch_payload_bytes = want;
+    whole_view(batch_payload.get(), want, kBatchViews + kBatchSlots);
+    logf("d3d12: mesh batches: a %llu MB payload buffer", (unsigned long long)(want >> 20));
+    return true;
+}
+
+/// Whether a draw's targets are in the states binding them takes (bind_targets would record no transition): a member's draw
+/// is recorded later, after what its stages read went to theirs
+bool targets_ready(const DrawTargets& g, const Attachment& depth, bool depth_read) {
+    for (UINT i = 0; i < g.nrt && i < 8; i++)
+        if (g.ct[i] && !target_level_is(g.ct[i], g.ct_level[i], D3D12_RESOURCE_STATE_RENDER_TARGET)) return false;
+    if (!g.ds) return true;
+    const bool ro = depth_read && depth_view_read_only(depth).ptr;
+    return target_level_is(g.ds, g.ds_level, ro ? kDepthSampled : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+}
+
+/// A buffer's state on the open list as buffer_use keeps it (COMMON: none yet)
+D3D12_RESOURCE_STATES buffer_state(ID3D12Resource* r) {
+    const auto it = buffer_uses.find(r);
+    return it != buffer_uses.end() && it->second.list == flushes ? it->second.state : D3D12_RESOURCE_STATE_COMMON;
+}
+
+/// Transitions and UAV barriers gathered for one ResourceBarrier call, each transition kept as buffer_use keeps it
+struct Barriers {
+    std::vector<D3D12_RESOURCE_BARRIER> b;
+    void use(ID3D12Resource* r, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER x;
+        if (buffer_transition(r, to, &x)) b.push_back(x);
+    }
+    void uav(ID3D12Resource* r) {
+        count_barriers(kBarrierUav, 1);
+        D3D12_RESOURCE_BARRIER x{};
+        x.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        x.UAV.pResource = r;
+        b.push_back(x);
+    }
+    void send(ID3D12GraphicsCommandList* l) {
+        if (!b.empty()) l->ResourceBarrier((UINT)b.size(), b.data());
+        b.clear();
+    }
+};
+
+/// (mesh_one) A mesh draw joins the batch, its draw recorded later (mesh_batch_emit): the batch waiting is recorded first when
+/// the draw's targets are not its, it holds `most`, or the payload buffer has no room left for the draw's `payload` bytes. x: all
+/// but its slot and its records' and payload's pointers in its push block, set here. false: it did not join (no records for its
+/// slot), and is drawn on its own
+bool mesh_batch_join(MeshMember& x, uint32_t most, uint64_t payload) {
+    using namespace Shader::Backend::SPIRV;
+    MeshBatch& b = mesh_batch;
+    if (!b.m.empty()) {
+        const MeshMember& f = b.m.front();
+        const bool same = f.g.nrt == x.g.nrt && !std::memcmp(f.g.rtvh, x.g.rtvh, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE) * x.g.nrt) &&
+                          (f.g.ds != nullptr) == (x.g.ds != nullptr) && (!x.g.ds || f.bind.dsv.ptr == x.bind.dsv.ptr);
+        BatchEnd why = kBatchEnds;
+        if (!same) why = kEndTargets;
+        else if (b.m.size() >= most) why = kEndFull;
+        else if (payload && ((b.payload_used + 255) & ~255ull) + payload > batch_payload_bytes) why = kEndPayload;
+        if (why != kBatchEnds) b.end = why, mesh_batch_emit();
+    }
+    const uint32_t slot = (uint32_t)b.m.size();
+    if (!batch_slot(slot)) return false;
+    const uint64_t off = payload ? (b.payload_used + 255) & ~255ull : 0;
+    if (payload) b.payload_used = off + payload;
+    x.slot = slot;
+    uint8_t* w = reinterpret_cast<uint8_t*>(x.push);
+    const uint64_t pay = (kBatchViews + kBatchSlots) << 32 | off, rec = (kBatchViews + slot) << 32;
+    std::memcpy(w + MESH_FALLBACK_PAYLOAD_PUSH_OFFSET, &pay, 8);
+    std::memcpy(w + MESH_FALLBACK_RECORDS_PUSH_OFFSET, &rec, 8);
+    b.m.push_back(x);
+    mesh_batch_pending = true;
+    return true;
+}
 // ---------------------------------------------------------------- the native mesh shaders (docs/d3d12.md section 7)
 
 // (replay_mu) the native mesh draws' indirect command signature: the push block's first task workgroup, then DispatchMesh's
@@ -5595,6 +5849,147 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
 }
 }  // namespace
 
+bool mesh_batch_pending = false;
+
+// doc: docs/d3d12.md#72-mesh-batches
+void mesh_batch_emit() {
+    using namespace Shader::Backend::SPIRV;
+    if (!mesh_batch_pending) return;
+    mesh_batch_pending = false;   // (first: what is recorded below asks for the list)
+    MeshBatch& b = mesh_batch;
+    std::vector<MeshMember>& ms = b.m;
+    const BatchEnd why = b.end;
+    b.end = kEndOther;
+    ID3D12GraphicsCommandList* l = ms.empty() ? nullptr : cmd();
+    if (!l) {
+        ms.clear(), b.payload_used = 0;
+        return;
+    }
+    st_batches++, st_batched += (int64_t)ms.size(), st_batch_ends[why]++;
+    set_heaps(l);
+    const bool aside = diag_aside("the mesh fallback: its task and mesh stages");   // (RX_D3D12_GPU_TIMES: as one draw's)
+    ID3D12Resource* const payloads = batch_payload.get();
+    const auto records = [](const MeshMember& x) { return batch_records[x.slot].get(); };
+    bool counts = false, tasks = false;
+    for (const MeshMember& x : ms) counts |= x.indirect, tasks |= x.p->mesh_task;
+    Barriers br;
+    // 1. each header from its template (the transitions order it after the last batch's draw of that slot), and an indirect
+    // draw's {count, first} as a dispatch's {count, 1, 1}
+    for (const MeshMember& x : ms) {
+        br.use(records(x), D3D12_RESOURCE_STATE_COPY_DEST);
+        if (x.indirect) br.use(x.args, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    }
+    if (counts) br.use(indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    // (the payloads: the last batch's mesh stages on this list read where these task stages write)
+    if (tasks && buffer_state(payloads) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) br.uav(payloads);
+    br.send(l);
+    for (MeshMember& x : ms) {
+        l->CopyBufferRegion(records(x), 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);
+        if (!x.indirect) continue;
+        x.count_at = indirect_slot();
+        for (const uint64_t at : {x.count_at, x.count_at + 12}) {
+            l->CopyBufferRegion(indirect_args.get(), at, x.args, x.arg_off, 4);
+            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8);
+        }
+    }
+    list_copied();
+    for (const MeshMember& x : ms) {
+        br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (x.indirect) br.use(x.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);   // (as the pools' views take it)
+    }
+    if (counts) br.use(indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    if (tasks) br.use(payloads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    br.send(l);
+    if (compute_root_at != flushes) {
+        l->SetComputeRootSignature(root_compute.get());
+        compute_root_at = flushes;
+    }
+    if (tasks) {
+        // 2. the task stages: each thread that keeps a meshlet takes an index of its member's mesh dispatch in its header, and
+        // writes its slot there in its part of the payload buffer's map
+        for (const MeshMember& x : ms) {
+            if (!x.p->mesh_task) continue;
+            l->SetPipelineState(x.cs[0]);
+            set_stage_tables(l, true, 0, x.ct[0]);
+            l->SetComputeRoot32BitConstants(0, kPushWords, x.push, 0);
+            if (x.indirect) {
+                compute_runtime(l, 0, 0, 0);   // (the counts: the signature's)
+                l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), x.count_at, nullptr, 0);
+            } else {
+                compute_runtime(l, x.task_groups, 1, 1);
+                l->Dispatch(x.task_groups, 1, 1);
+            }
+        }
+        // 3. the mesh stages' dispatches, as the task stages counted them (after their payloads and maps: the UAV barrier)
+        br.uav(nullptr);
+        for (const MeshMember& x : ms)
+            if (x.p->mesh_task) br.use(records(x), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        br.use(indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        br.send(l);
+        for (MeshMember& x : ms) {
+            if (!x.p->mesh_task) continue;
+            x.dispatch_at = indirect_slot();
+            for (const uint64_t at : {x.dispatch_at, x.dispatch_at + 12})   // (the runtime data's counts, then the dispatch's)
+                l->CopyBufferRegion(indirect_args.get(), at, records(x), MESH_FALLBACK_DISPATCH_WORD * 4, 12);
+        }
+        list_copied();
+        br.use(indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        for (const MeshMember& x : ms)
+            if (x.p->mesh_task) br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        br.send(l);
+    }
+    // 4. the mesh stages: the workgroups each task stage started, or the draw's
+    for (const MeshMember& x : ms) {
+        l->SetPipelineState(x.cs[x.p->mesh_task ? 1 : 0]);
+        set_stage_tables(l, true, 0, x.ct[x.p->mesh_task ? 1 : 0]);
+        l->SetComputeRoot32BitConstants(0, kPushWords, x.push, 0);
+        if (x.p->mesh_task || x.indirect) {
+            compute_runtime(l, 0, 0, 0);
+            l->ExecuteIndirect(dispatch_signature.get(), 1, indirect_args.get(), x.p->mesh_task ? x.dispatch_at : x.count_at, nullptr,
+                               0);
+        } else {
+            compute_runtime(l, x.groups, 1, 1);
+            l->Dispatch(x.groups, 1, 1);
+        }
+    }
+    if (aside) diag_aside_end();
+    const bool drawn_aside = diag_aside("the mesh fallback: its draw");
+    // 5. the draws' arguments, out of each header once its mesh stage is done with it
+    for (const MeshMember& x : ms) br.use(records(x), D3D12_RESOURCE_STATE_COPY_SOURCE);
+    br.use(indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
+    br.send(l);
+    for (MeshMember& x : ms) {
+        x.draw_at = indirect_slot();
+        l->CopyBufferRegion(indirect_args.get(), x.draw_at, records(x), MESH_FALLBACK_DRAW_WORD * 4, 16);
+    }
+    list_copied();
+    br.use(indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    for (const MeshMember& x : ms) br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    br.send(l);
+    // 6. the draws, in the stream's order: the records taken, a vertex each
+    if (graphics_root_at != flushes) {
+        l->SetGraphicsRootSignature(root_graphics.get());
+        graphics_root_at = flushes;
+    }
+    for (const MeshMember& x : ms) {
+        l->SetPipelineState(x.pso);
+        l->IASetPrimitiveTopology(x.topology);
+        D3D12_VIEWPORT vp[16];
+        targets_set(l, x.bind.s, x.g, x.bind.dsv, vp);
+        l->SetGraphicsRoot32BitConstants(0, kPushWords, x.push, 0);
+        dxil_spirv_vertex_runtime_data rt{};   // (the records from vertex 0, one instance)
+        rt.viewport_width = vp[0].Width;
+        rt.viewport_height = vp[0].Height;
+        uint32_t words[kRuntimeWords]{};
+        std::memcpy(words, &rt, sizeof rt);
+        l->SetGraphicsRoot32BitConstants(1, kRuntimeWords, words, 0);
+        set_tables(l, false, *x.p, x.gt);
+        l->ExecuteIndirect(draw_signature.get(), 1, indirect_args.get(), x.draw_at, nullptr, 0);
+    }
+    if (drawn_aside) diag_aside_end();
+    ms.clear(), b.payload_used = 0;
+}
+
 static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {
     using namespace Shader::Backend::SPIRV;
     static const bool off = env_on("RX_D3D12_NO_MESH");
@@ -5663,6 +6058,15 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     const uint64_t threads = p->mesh_task_threads;
     const uint64_t payload = p->mesh_task ? (uint64_t)capacity * 4 + (capacity + threads - 1) / threads * p->mesh_payload_words * 4 : 4;
     if (!fallback_ready(payload)) return left(st_other, "no records or payload buffer");
+    // (RX_D3D12_MESH_BATCH: recorded with the mesh draws in a row around it, mesh_batch_join; its part of the batch's payloads
+    // made room for before its take, which that may send the list before)
+    const uint32_t batch_most = mesh_batch_most();
+    const bool batchable = batch_most && mesh_batchable(*p);
+    if (batch_most && !batchable) st_alone_writes++;
+    const uint32_t task_groups =
+        indirect ? 0u : std::min<uint32_t>(groups, std::max<uint32_t>(1, (uint32_t)(capacity / std::max<uint64_t>(threads, 1))));
+    const uint64_t batch_payload_need = batchable ? member_payload(*p, indirect, task_groups) : 0;
+    if (batch_payload_need && !batch_payload_ready(batch_payload_need)) return left(st_other, "no payload buffer for a mesh batch");
     // what it takes from the rings: each stage's tables, and the task stage's view of an indirect draw's arguments (it reads the
     // first workgroup there)
     Tables ct[2], gt[2];
@@ -5698,10 +6102,6 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         if (!mesh_pipes_ready(tg, *p, *ro, cpipe, fresh)) return left_pending("its pipeline is being made", kWorkLeftMesh);
         if (!(pso = ro->pso.get())) return left(st_no_pipeline, "no pipeline");
     }
-    ID3D12GraphicsCommandList* l = cmd();
-    if (!l) return left(st_other, "no command list");
-    set_heaps(l);
-    diag_aside("the mesh fallback: its task and mesh stages");   // (RX_D3D12_GPU_TIMES: the halves timed apart)
     // the push block, and the fallback's pointers in it: the draw's first workgroup for the task stage (an indirect draw's: the task
     // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
     uint32_t push[kPushWords];
@@ -5717,6 +6117,32 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         std::memcpy(b + MESH_FALLBACK_RECORDS_PUSH_OFFSET, &rec, 8);
         std::memcpy(b + MESH_FALLBACK_INDIRECT_INPUT_PUSH_OFFSET, &in, 8);
     }
+    if (batchable) {   // (its targets in the states its draw takes: else drawn now, its own transitions after its stages)
+        static MeshMember x;   // (replay_mu; copied as it joins)
+        DrawTargets own;
+        x.g = bound_as(tg, unbound, &own);
+        if (targets_ready(x.g, depth, depth_read)) {
+            x.p = p, x.pso = pso, x.cs[0] = cs[0], x.cs[1] = cs[1], x.topology = topology;
+            std::copy(ct, ct + 2, x.ct), std::copy(gt, gt + 2, x.gt);
+            std::memcpy(x.push, push, sizeof push);
+            x.indirect = indirect, x.groups = groups, x.task_groups = task_groups;
+            x.args = args, x.arg_off = arg_off;
+            if (indirect) live_source(m.indirect, 8, &x.args, &x.arg_off);
+            D3D12_VIEWPORT unused[16];
+            bind_targets(nullptr, s, x.g, depth, unused, depth_read, &x.bind);   // (marked drawn now; bound as it is recorded)
+            if (mesh_batch_join(x, batch_most, batch_payload_need)) {
+                st_drawn++;
+                st_mesh_fallback++;
+                return true;
+            }
+        } else {
+            st_alone_states++;
+        }
+    }
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l) return left(st_other, "no command list");
+    set_heaps(l);
+    diag_aside("the mesh fallback: its task and mesh stages");   // (RX_D3D12_GPU_TIMES: the halves timed apart)
     ID3D12Resource* const records = fb.records.get();
     ID3D12Resource* const payloads = fb.payload.get();
     // 1. the header from its template (the transition orders it after the last mesh draw's reads)
@@ -6054,9 +6480,11 @@ void draw_spans(std::vector<VaSpan>& out) {
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
         {check_buf.get(), "the home check's copies"},   {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},
-        {census_buf.get(), "RX_D3D12_BACK_CENSUS' copies"}};
+        {census_buf.get(), "RX_D3D12_BACK_CENSUS' copies"}, {batch_payload.get(), "the mesh batches' payloads"}};
     for (const auto& [r, what] : all)
         if (r) out.push_back({r->GetGPUVirtualAddress(), r->GetGPUVirtualAddress() + desc_of(r).Width, what});
+    for (const Ref<ID3D12Resource>& r : batch_records)   // (RX_D3D12_MESH_BATCH: a slot's)
+        if (r) out.push_back({r->GetGPUVirtualAddress(), r->GetGPUVirtualAddress() + desc_of(r.get()).Width, "a mesh batch's records"});
     // (and the shader-visible heaps, by their GPU handles: an address on drivers whose handles are one)
     if (view_gpu.ptr) out.push_back({view_gpu.ptr, view_gpu.ptr + (uint64_t)kViews * view_step, "the shaders' views (its heap)"});
     for (const auto& h : samp_heaps)
