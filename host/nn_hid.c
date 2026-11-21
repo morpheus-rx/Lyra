@@ -551,7 +551,8 @@ static void stick_max(int32_t stick[4], const int32_t v[4]) {
    Sprint (held, or toggled, it sets the game's dash input: host/oot_sprint.c; none by default, the Controls tab's Sprint
    row gives it Shift and the left stick's press, gpu/vk/menu/sprint.cpp apply_sprint_layout).
    A key can be a mouse button (1 2 4 5 6: left, right, middle, 4, 5), which counts
-   only while the mouse is captured; 4 and 5 also while one of the game's menus has it (mouse_buttons_arm) ---- */
+   from a press made while the mouse is captured, until it is let go; 4 and 5 also from a press made while one of the
+   game's menus has the mouse (mouse_buttons_arm) ---- */
 static const char *const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", "r", "zl", "zr", "plus",
                                                   "minus", "left", "up", "right", "down", "move_up", "move_down",
                                                   "move_left", "move_right", "cam_up", "cam_down", "cam_left",
@@ -1165,20 +1166,28 @@ static int motion_counts(int front, const char *env, int menu) {
 #define VK_XBUTTON1 0x05
 #define VK_XBUTTON2 0x06
 #endif
-/* A mouse button counts only while the mouse is captured, and one held when the capture began only after it was let go
-   (the click that captures never reaches the game). menu: one of the game's menus has the mouse (host/display.c
-   hos_mouse_in_game_menu; Windows). Its left, right and middle buttons are that menu's clicks there; the side buttons
-   are no menu's, so they stay their controls' as a key does (Mouse 4 on A must confirm in the text box's choices) */
+/* A mouse button counts from a press made while the mouse is captured, and one held when the capture began only after it
+   was let go (the click that captures never reaches the game). Once it counts it does until it is let go, as a key
+   does, also when the capture ends meanwhile: one of the game's menus taking the mouse (host/oot_menu.c). The
+   ocarina's song sheet is one, shown while ZL is held: dropped as the capture ended, the right button (ZL) that opened
+   it closed it again at once. A press made while the mouse is free is that menu's click, never the game's. menu: one
+   of the game's menus has the mouse (host/display.c hos_mouse_in_game_menu; Windows). Its left, right and middle
+   buttons are that menu's clicks there; the side buttons are no menu's, so they stay their controls' as a key does
+   (Mouse 4 on A must confirm in the text box's choices) */
 static int mouse_vk_slot(int vk) {
     return vk == VK_LBUTTON ? 0 : vk == VK_RBUTTON ? 1 : vk == VK_MBUTTON ? 2 : vk == VK_XBUTTON1 ? 3 : vk == VK_XBUTTON2 ? 4 : -1;
 }
-static int mouse_armed[5];
+static int mouse_armed[5], mouse_counts[5];   /* (counts: down, from a press the game got) */
 static void mouse_buttons_arm(int captured, int menu) {   /* (once a read) */
     static const int vks[5] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
-    for (int i = 0; i < 5; i++) mouse_armed[i] = (captured || (menu && i >= 3)) && (mouse_armed[i] || !key(vks[i]));
+    for (int i = 0; i < 5; i++) {
+        const int down = key(vks[i]), game = captured || (menu && i >= 3);   /* (game: the mouse's press is the game's) */
+        mouse_armed[i] = game && (mouse_armed[i] || !down || mouse_counts[i]);   /* (a press that counts: still armed) */
+        mouse_counts[i] = down && (game ? mouse_armed[i] : mouse_counts[i]);
+    }
 }
-/* whether a control's key is down: a key always (kmap_down: not Enter with Alt), a mouse button only with mouse (the
-   mouse captured or a game menu's, and the button armed) */
+/* whether a control's key is down: a key always (kmap_down: not Enter with Alt), a mouse button only with mouse (after
+   mouse_buttons_arm, when it counts) */
 static int bound_down(int i, int mouse) {
     for (int k = 0; k < 2; k++) {
         const int vk = sampled_key(i, k);
@@ -1187,7 +1196,7 @@ static int bound_down(int i, int mouse) {
             (oc_consumed_keys[vk] || vk == sampled_key(HOS_KEY_TOGGLE_HUD, 0) || vk == sampled_key(HOS_KEY_TOGGLE_HUD, 1)))
             continue;
         const int m = mouse_vk_slot(vk);
-        if (m >= 0 ? mouse && mouse_armed[m] && key(vk) : kmap_down(vk, key)) return 1;
+        if (m >= 0 ? mouse && mouse_counts[m] : kmap_down(vk, key)) return 1;
     }
     return 0;
 }
@@ -1416,6 +1425,7 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
     if (control_exclusive) {
         sprint_excluded = 1;
         hud_shortcut(0, 0);
+        memset(mouse_counts, 0, sizeof mouse_counts);   /* (the player's mouse is not read in this one: no press counts, and the click that brings it back is nobody's) */
         goto done;
     }
     oc_notes();   /* (marks the note rows' inputs consumed before the pads and keys below are read) */
@@ -1430,6 +1440,7 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
     if (exclusive && npresses > 0 && script_elapsed_ms(hos_now_ns()) < script_end_ms + 5000) {
         sprint_excluded = 1;
         hud_shortcut(0, 0);
+        memset(mouse_counts, 0, sizeof mouse_counts);
         goto done;
     }
     /* (longshot) A scripted press (HOS_INPUT_SCRIPT, HOS_INPUT_LIVE) and the control bridge's are the test's
@@ -1452,6 +1463,7 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
         if (pads_in_background(env, rx_option(4, 0))) pads_read(buttons, stick, NULL), sprint_now = pad_sprint_down();
         hud_shortcut(0, 0);
+        memset(mouse_counts, 0, sizeof mouse_counts);   /* (behind: a held press stops counting; the click that brings the window back is nobody's) */
         walk_held(0, 0, rx_option(HOS_OPT_WALK_MODE, 0) == 1);   /* (behind: a toggled walk is kept) */
         goto done;
     }
@@ -1524,23 +1536,22 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
     /* (the Deck's built-in controls put gameplay actions on the mouse's buttons as well: in its desktop layout R2 is
        a left click and L2 a right one, and the pad's own buttons already carry those actions, so the mouse interface
        must not fire them too. Menus keep their pointer and clicks. Arm every read, so a button held while this
-       applies is let go before counting again.) */
+       applies is let go before counting again: a press that counted is forgotten too, which a key never has to be.) */
+    if (deck_builtin_input) memset(mouse_counts, 0, sizeof mouse_counts);
     mouse_buttons_arm(captured && !deck_builtin_input, menu_mouse);
-    hud_shortcut(!rx_option(1, 0), captured || menu_mouse);
-    captured |= menu_mouse;   /* (from here on: whether a mouse button can be a control; the armed ones are) */
-    if (captured)
-        for (int i = 0; i < HOS_SW_N; i++)
-            if (bound_down(i, 1)) *buttons |= 1ULL << i;
-    if (bound_down(HOS_KEY_SPRINT, captured)) sprint_now |= SPRINT_KEY, player_used();
+    hud_shortcut(!rx_option(1, 0), 1);   /* (as for the other controls: the held presses decide, mouse_counts) */
+    for (int i = 0; i < HOS_SW_N; i++)   /* (captured or not: a press held as the capture ended still counts) */
+        if (bound_down(i, 1)) *buttons |= 1ULL << i;
+    if (bound_down(HOS_KEY_SPRINT, 1)) sprint_now |= SPRINT_KEY, player_used();
     /* (the left stick's and the camera's keys: WASD and the arrows or IJKL by default; the movement keys tilt the stick
        less while Link walks: walk_held) */
-    const int walk = walk_held(bound_down(HOS_KEY_WALK, captured), !rx_option(1, 0), rx_option(HOS_OPT_WALK_MODE, 0) == 1);
+    const int walk = walk_held(bound_down(HOS_KEY_WALK, 1), !rx_option(1, 0), rx_option(HOS_OPT_WALK_MODE, 0) == 1);
     int32_t move[2];
-    move_keys_stick(bound_down(HOS_KEY_MOVE_RIGHT, captured) - bound_down(HOS_KEY_MOVE_LEFT, captured),
-                    bound_down(HOS_KEY_MOVE_UP, captured) - bound_down(HOS_KEY_MOVE_DOWN, captured),
+    move_keys_stick(bound_down(HOS_KEY_MOVE_RIGHT, 1) - bound_down(HOS_KEY_MOVE_LEFT, 1),
+                    bound_down(HOS_KEY_MOVE_UP, 1) - bound_down(HOS_KEY_MOVE_DOWN, 1),
                     walk ? walk_percent(rx_option(HOS_OPT_WALK_SPEED, 0)) : 0, move);
-    const int cx = bound_down(HOS_KEY_CAM_RIGHT, captured) - bound_down(HOS_KEY_CAM_LEFT, captured),
-              cy = bound_down(HOS_KEY_CAM_UP, captured) - bound_down(HOS_KEY_CAM_DOWN, captured);
+    const int cx = bound_down(HOS_KEY_CAM_RIGHT, 1) - bound_down(HOS_KEY_CAM_LEFT, 1),
+              cy = bound_down(HOS_KEY_CAM_UP, 1) - bound_down(HOS_KEY_CAM_DOWN, 1);
     const int32_t keys[4] = {move[0], move[1], cx * 32767, cy * 32767};
     stick_max(stick, keys);
     if (keys[0] || keys[1] || keys[2] || keys[3]) player_used();

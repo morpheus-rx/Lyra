@@ -61,6 +61,9 @@ def main():
     read = block(hid, "static void read_input(")
     behind = read[read.index("if (!input_in_front)"):]
     behind = behind[:behind.index("goto done;") + len("goto done;")]
+    # (the one thing it may do with the mouse: forget the presses that counted, so none waits there to count again when
+    # the window comes back. It reads nothing of the player's devices; any other mention of them still fails below)
+    behind = behind.replace("memset(mouse_counts, 0, sizeof mouse_counts);", "")
     if "pads_in_background(" not in behind or "pads_read(" not in behind:
         raise SystemExit("behind another window the pads are never read")
     if "key(" in behind or "mouse" in behind:
@@ -112,7 +115,7 @@ volatile int hos_oot_live_action;
 int hos_oot_flight_shortcut_ready(void) { CHECK(!"unexpected cheat readiness query"); return 0; }
 void rx_option_set(int id, int value) { (void)id; (void)value; CHECK(!"unexpected cheat option change"); }
 void hos_oot_autoload_input(void) {}
-void hos_gameplay_hud_toggle(void) { CHECK(!"unexpected HUD toggle with the shortcut unbound"); }
+void hos_gameplay_hud_toggle(void) { CHECK(hud_on_mouse && "unexpected HUD toggle with the shortcut unbound"); hud_toggles++; }
 """
     # (the host's own stick, for the game's menus' mouse (host/oot_menu.c): none here; the player's input time it hides
     # the mouse by: not looked at. Its presses, hos_hid_tap and host_taps, are production's, below)
@@ -126,8 +129,8 @@ static void player_used(void) { player_stamps++; }
         re.search(r"^static SRWLOCK tap_lock = SRWLOCK_INIT;\nstatic char tap_text\[256\];", hid, re.M).group(0),
         block(hid, "void hos_hid_tap("), block(hid, "static void host_taps(void) {"), block(hid, "static void stick_max("),
         block(hid, "static int pads_in_background("),
-        # (the bound keys' helpers read_input calls: a mouse button counts only while the mouse is captured)
-        block(hid, "static int mouse_vk_slot("), re.search(r"^static int mouse_armed\[5\];", hid, re.M).group(0),
+        # (the bound keys' helpers read_input calls: a mouse button counts from a press made while the mouse is captured)
+        block(hid, "static int mouse_vk_slot("), re.search(r"^static int mouse_armed\[5\], mouse_counts\[5\];", hid, re.M).group(0),
         block(hid, "static void mouse_buttons_arm("), block(hid, "static int bound_down("),
         block(hid, "static uint64_t hud_pad_mask("), block(hid, "static void hud_shortcut("),
         block(hid, "static void oc_notes("), block(hid, "static uint64_t oc_pad_word("),

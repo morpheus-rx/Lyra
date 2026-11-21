@@ -208,14 +208,14 @@ class SprintTests(unittest.TestCase):
     def test_sources(self):
         hid = (ROOT / "host" / "nn_hid.c").read_text(encoding="utf-8")
         read = test_bound_keys.block(hid, "static void read_input(")
-        self.assertIn("bound_down(HOS_KEY_SPRINT, captured)", read, "read_input does not read Sprint's keys")
+        self.assertIn("bound_down(HOS_KEY_SPRINT, 1)", read, "read_input does not read Sprint's keys")
         self.assertEqual(read.count("sprint_now = pad_sprint_down();"), 2,
                          "read_input does not read Sprint's gamepad input, in front and behind another window")
         npad = test_bound_keys.block(hid, "static void npad_states(")
         enabled = "sprint_frame = (int)__atomic_load_n(&sprint_on, __ATOMIC_ACQUIRE);"
         self.assertLess(read.index("binds_load();"), read.index("AcquireSRWLockShared(&input_bind_lock);"))
         self.assertLess(read.index("AcquireSRWLockShared(&input_bind_lock);"), read.index(enabled))
-        self.assertLess(read.index(enabled), read.index("bound_down(HOS_KEY_SPRINT, captured)"))
+        self.assertLess(read.index(enabled), read.index("bound_down(HOS_KEY_SPRINT, 1)"))
         self.assertLess(read.index("ReleaseSRWLockShared(&input_bind_lock);"), read.index("hos_oot_autoload_input();"))
         self.assertLess(read.index("input_pads[i][k] = pad_bind[i][k]"), read.index("ReleaseSRWLockShared(&input_bind_lock);"))
         self.assertLess(npad.index("read_input(&buttons, &taps, stick);"), npad.index("const int sprint_enabled = sprint_frame;"))
