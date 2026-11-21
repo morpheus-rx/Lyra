@@ -100,7 +100,8 @@ def check_sources(framegen, main_cpp, dlss, menu, replay):
     assert "framegen_now()" in mult and "opts.framegen" not in mult, \
         "multiplier: frame generation runs at framegen_now(), the row's capped by DLSS FG's runtime"
     now = block(framegen, "int framegen_now() {", where="gpu/vk/vk_framegen.cpp")
-    assert "framegen_capped(opts.framegen, dlss_fg_most())" in now, "framegen_now: the row's value, capped while DLSS FG makes them"
+    assert "framegen_capped(framegen_running(), dlss_fg_most())" in now, \
+        "framegen_now: the row's value as it runs (framegen_running), capped while DLSS FG makes them"
     sf = block(main_cpp, "int swapchain_framegen() {", where="gpu/vk/vk_main.cpp")
     assert "framegen_now()" in sf and "opts.framegen" not in sf, "swapchain_framegen: the images for the capped multiplier"
     sd = block(main_cpp, "bool swapchain_dlssg() {", where="gpu/vk/vk_main.cpp")

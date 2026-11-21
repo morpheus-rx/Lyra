@@ -22,8 +22,9 @@ def main():
     a = p.parse_args()
     source = (ROOT / "gpu" / "vk" / "vk_framegen.cpp").read_text(encoding="utf-8")
     gate = source[source.index("bool framegen_on("):source.index("bool framegen_on(") + 400]
-    if "framegen_wanted(opts.framegen" not in gate:
-        raise SystemExit("presents still run the interpolation while the menu has it off")
+    # (the value that runs: the menu's, or the start's kind while a change waits for a restart, tests/test_framegen_hold.py)
+    if "framegen_wanted(framegen_running()" not in gate:
+        raise SystemExit("presents still run the interpolation while it is off")
     fn = block(source, "bool framegen_wanted(")
     fixture = r'''#include <cstdint>
 #include <cstdio>

@@ -6992,7 +6992,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
         sample.route = trace_route;
         sample.filter = opts.upscale;
         sample.sharpness = opts.sharpness;
-        sample.framegen = opts.framegen;
+        sample.framegen = framegen_running();
         const PresentTraceDecision decision = trace.note(sample);
         if (decision == PresentTraceDecision::Emit) {
             const char* kinds[] = {"game", "made", "startup"};

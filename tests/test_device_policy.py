@@ -795,9 +795,11 @@ def check_source():
             < create.index("dev.policy = device_policy(pf);"):
         raise SystemExit("FAIL: create_device: frame generation at the start (framegen_at_start: the menu's, RX_VK_FRAMEGEN over "
                          "it) is not in the facts before the policy is made")
-    if not create.index("vkCreateDevice(dev.physical, &ci") < create.find("if (fg_restart) menu_row_takes_restart(&opts.framegen);"):
+    if not create.index("vkCreateDevice(dev.physical, &ci") \
+            < create.find("if (fg_restart && menu_row_takes_restart(&opts.framegen)) framegen_hold();"):
         raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart, where the "
-                         "replay's queue's level follows it, once the device is made with it")
+                         "replay's queue's level follows it, once the device is made with it, and frame generation then "
+                         "held to the start's kind where the row took one (vk_framegen.cpp framegen_hold)")
     # (each queue's level as the rules above have it: looked for, asked, the row's restart; queue_step's cases. Only the
     # replay's queue, k 0, follows frame generation: the presents' own queue asks its switch's level or none)
     steps = ("policy_rule::replay_priority_follows_framegen(",

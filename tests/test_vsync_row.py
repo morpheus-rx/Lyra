@@ -86,6 +86,7 @@ DlssWhy why = DLSS_OK;      // (whether DLSS runs on this device)
 struct Fg { std::atomic<bool> start_failed{false}; std::atomic<unsigned> most_known{0}; };
 Fg& fgs() { static Fg f; return f; }
 int menu_vsync() { return row; }
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
 bool fg_asked() { return asked; }
 bool dlss_fg_wanted() { return asked; }
 bool temporal = true;       // (a temporal Upscaler chosen: DLSS-G's inputs, vk_temporal.cpp)

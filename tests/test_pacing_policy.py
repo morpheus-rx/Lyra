@@ -81,6 +81,7 @@ bool dlss_fg_wanted() { return true; }  // allow the requested-but-rejected path
 int dlss_why() { return DLSS_OK; }
 int ngx_most = 0;
 int dlss_fg_most() { return ngx_most; }
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
 void logf(const char*, ...) {}
 struct VkSwapchainCreateInfoKHR {
     int type;

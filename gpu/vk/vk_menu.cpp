@@ -248,7 +248,7 @@ bool gpu_card_missing = false;        // (that card is not among this run's GPUs
 /// One name each, "<engine> FG", on the Frame generation by row and the FPS counter alike; "DLSS FG paused" where DLSS FG
 /// showed the game's frames alone (the game's own menus: vk_dlss.cpp dlss_fg_holds)
 const char* framegen_maker_name() {
-    if (opts.framegen < 1) return nullptr;
+    if (framegen_running() < 1) return nullptr;
     switch (framegen_maker()) {
     case FgMaker::Dlss: return "DLSS FG";
     case FgMaker::Fsr3: return "FSR 3.1 FG";
@@ -1788,7 +1788,7 @@ int fps_cap_now() {
 }
 double fps_target_ms() {
     const int cap = fps_cap_now();
-    const bool fifo = menu_vsync() == 1 && opts.framegen == 0;
+    const bool fifo = menu_vsync() == 1 && framegen_running() == 0;
     return fps_stats::target_ms_for(cap, fifo, fifo ? (display_refresh_mhz() + 500) / 1000 : 0);
 }
 menu_hit::Map hits;      // (the menu's controls as last drawn: the mouse's, menu_tick)
@@ -4526,8 +4526,9 @@ void menu_set_gpu_count(int count) {
         if (rows[i].value == &opts.gpu_device) restart_state.restart_value(restart_slot[i], opts.gpu_device);
 }
 
-void menu_row_takes_restart(const int* value) {
+bool menu_row_takes_restart(const int* value) {
     restart_init();
+    bool took = false;
     for (int i = 0; i < (int)std::size(rows); i++) {
         Row& r = rows[i];
         if (r.value != value) continue;
@@ -4542,7 +4543,9 @@ void menu_row_takes_restart(const int* value) {
             restart_state.restart_value(restart_slot[i], row_restart_value(r));
         }
         r.restart = true;
+        took = true;
     }
+    return took;
 }
 
 bool menu_is_open() { return open_now.load(std::memory_order_relaxed); }
@@ -4834,7 +4837,7 @@ void menu_auto_tune(double gpu_ms, double draws, double fps) {
             return;
         }
     }
-    if (!on || auto_tuned == auto_for || opts.framegen || tuning.done) return;
+    if (!on || auto_tuned == auto_for || framegen_running() || tuning.done) return;
     // (the frame time the game runs to: the cap it started with, HOS_FPS_MAX over it, or the display's refresh with V-Sync On;
     // as the FPS counter's line. Uncapped without V-Sync: the display's refresh, else 60)
     const double target = fps_target_ms();
@@ -5831,11 +5834,12 @@ void menu_tick() {
         double shown = 0, game = 0;
         if (fps_take(now, shown_frames.load(), game_frames.load(), &next, &last_shown, &last_game, &shown, &game)) {
             snprintf(fps_text, sizeof fps_text, "%.0f", shown);
-            fps_rate_now = opts.framegen >= 1 ? game : shown;   // (the game's own against its cap, with frame generation too)
+            const bool fg_runs = framegen_running() >= 1;   // (as it runs: a change that waits for a restart, not yet)
+            fps_rate_now = fg_runs ? game : shown;   // (the game's own against its cap, with frame generation too)
             // (the game's own rate, "Base", and who makes the frames: DLSS FG, FSR 3.1 FG or Built-in FG, or DLSS FG paused)
             const char* who = framegen_maker_name();
-            if (opts.framegen >= 1 && who) snprintf(fps_sub, sizeof fps_sub, "Base %.0f, %s", game, who);
-            else if (opts.framegen >= 1) snprintf(fps_sub, sizeof fps_sub, "Base %.0f", game);
+            if (fg_runs && who) snprintf(fps_sub, sizeof fps_sub, "Base %.0f, %s", game, who);
+            else if (fg_runs) snprintf(fps_sub, sizeof fps_sub, "Base %.0f", game);
             else fps_sub[0] = 0;
             // (in the menu's language: the counter draws with Tab, past ui::'s translation, so it is put in here)
             if (const char* t = i18n::tr(fps_sub); t != fps_sub) snprintf(fps_sub, sizeof fps_sub, "%s", t);

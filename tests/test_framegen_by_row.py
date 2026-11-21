@@ -81,6 +81,7 @@ int dlss_fg_unavailable() { return unavailable; }
 DlssWhy dlss_why() { return why_dlss; }
 bool dlss_fg_forced() { return forced; }
 FgMaker framegen_maker() { return maker; }
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
 bool temporal_wanted() { return temporal_on; }
 bool temporal_scene_now() { return scene_now; }
 int dlss_fg_skip(unsigned* most) {

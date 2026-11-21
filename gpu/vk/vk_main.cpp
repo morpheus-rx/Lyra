@@ -1025,8 +1025,9 @@ bool create_device() {
         return false;
     }
     // (longshot) Frame generation's row asks for a restart where the replay's queue's level follows it (above): the device
-    // keeps the level it was made with
-    if (fg_restart) menu_row_takes_restart(&opts.framegen);
+    // keeps the level it was made with, and frame generation keeps the kind it started with until then (framegen_hold).
+    // With no room left in the menu for the row, each change runs at once, as without the level
+    if (fg_restart && menu_row_takes_restart(&opts.framegen)) framegen_hold();
 
 
     load_device(dev.device);

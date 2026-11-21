@@ -34,6 +34,7 @@ int aspect_calls = 0;
 float aspect_callback() { ++aspect_calls; return ratio; }
 Host h{aspect_callback}; Host* host = &h;
 struct { int upscale = 0, sharpness = 0, framegen = 0, hdr_contrast = 100; } opts;
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
 std::atomic<uint32_t> present_kind{0};
 bool scaled = false;
 bool encoded = false;

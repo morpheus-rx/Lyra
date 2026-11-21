@@ -4,12 +4,13 @@ replay's queue's global priority follows it (vk_main.cpp create_device).
 The real restart_init, row_restart_value, restart_changed and menu_row_takes_restart from gpu/vk/vk_menu.cpp, with
 gpu/vk/menu_restart.h's State and gpu/vk/menu/framegen.cpp's framegen_restart_value, are compiled over a few rows of the
 fixture's own. Each case is a run of its own (restart_init runs once a process):
-- the row gets a slot, its start value the one its restart_value gives, so the frame generation the game started with, and
+- the row gets a slot (and menu_row_takes_restart says so: vk_main.cpp holds frame generation's kind then), its start value
+  the one its restart_value gives, so the frame generation the game started with, and
   any multiplier that runs with the same priority, says nothing; Off or Auto against 2x and up says Restart needed;
 - asked again, it keeps its slot;
-- a value no row has changes nothing;
+- a value no row has changes nothing, and gets no slot;
 - with every slot of menu_restart.h's kMax taken, the row gets none: it does not say it takes a restart (Row::restart, what
-  the control bridge reports), as nothing would follow its value, and the log says so.
+  the control bridge reports), as nothing would follow its value, menu_row_takes_restart says so, and the log too.
 
     python -I -B tests/test_menu_row_takes_restart.py [--cxx clang++]
 """
@@ -70,7 +71,7 @@ int main(int argc, char** argv) {
     rows[n++] = {0, "Other", &opts.other};
     opts.framegen = start;
     opts.other = 5;
-    menu_row_takes_restart(&opts.framegen);
+    const bool took = menu_row_takes_restart(&opts.framegen);
     const int room = fillers + 1 < kMax;   /* (the fillers' slots and the Mods tab's, restart_init's) */
     const int slot = restart_slot_of(row);
     int fail = 0;
@@ -82,6 +83,7 @@ int main(int argc, char** argv) {
         }                                                                                                                     \
     } while (0)
     CHECK(restart_state.n == fillers + 1 + room);
+    CHECK(took == (room == 1));   /* (what vk_main.cpp holds frame generation's kind on: vk_framegen.h framegen_hold) */
     CHECK(row.restart == (room == 1));   /* (Row::restart: the control bridge's restart, the menu's After restart) */
     CHECK(room ? slot == fillers + 1 && !strcmp(restart_names[slot], "Frame generation") : slot == -1);
     CHECK(room ? !logged[0] : strstr(logged, "Frame generation: no room for one more row that takes a restart") != nullptr);
@@ -91,9 +93,9 @@ int main(int argc, char** argv) {
     }
     opts.framegen = start;
     for (int k = 0; k < fillers; k++) CHECK(!restart_changed(rows[1 + k]));
-    menu_row_takes_restart(&opts.framegen);   /* (asked again: the same slot, nothing more) */
+    CHECK(menu_row_takes_restart(&opts.framegen) == (room == 1));   /* (asked again: the same slot, nothing more) */
     CHECK(restart_state.n == fillers + 1 + room && restart_slot_of(row) == slot);
-    menu_row_takes_restart(&opts.output_res);   /* (a value no row has) */
+    CHECK(!menu_row_takes_restart(&opts.output_res));   /* (a value no row has) */
     CHECK(restart_state.n == fillers + 1 + room && !rows[n - 1].restart);
     return fail;
 }
@@ -117,7 +119,7 @@ def main():
     assert framegen, "gpu/vk/menu/framegen.cpp: no framegen_restart_value"
     # (the restart state, its rows' slots, restart_init, row_restart_value and restart_changed; then menu_row_takes_restart)
     menu_part = between(menu, "namespace mr = menu_restart;", "void restart_values(int* now) {") + \
-        between(menu, "void menu_row_takes_restart(const int* value) {", "bool menu_is_open()")
+        between(menu, "bool menu_row_takes_restart(const int* value) {", "bool menu_is_open()")
     # (start at Off, Auto, 2x, 3x, 8x with room; the last slot left; none left)
     cases = [(s, 3) for s in (0, 1, 2, 3, 8)] + [(3, kmax - 2), (0, kmax - 2), (3, kmax - 1), (1, kmax - 1)]
     with tempfile.TemporaryDirectory(prefix="menu-row-takes-restart-") as tmp:

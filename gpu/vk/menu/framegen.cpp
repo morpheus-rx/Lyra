@@ -37,7 +37,7 @@ const char* tx_framegen(int v) {
     // (Auto, chosen: who makes its frames now (vk_framegen.cpp framegen_maker, as the FPS counter names it). NVIDIA DLSS FG
     // makes fixed multipliers only, so they are AMD FSR 3.1's or the built-in one's; none made lately (the game keeps up with
     // the display): Auto alone)
-    if (v == 1 && opts.framegen == 1) {
+    if (v == 1 && framegen_running() == 1) {
         const FgMaker m = framegen_maker();
         if (m == FgMaker::Fsr3) return "Auto (FSR 3.1 FG)";
         if (m == FgMaker::BuiltIn) return "Auto (Built-in FG)";
@@ -174,10 +174,11 @@ const char* hn_framegen_by(int v, int variant) {
         forced = true;
     } else {
         if (v != 0) return t[v == 2 ? 2 : 1];
-        const FgMaker m = opts.framegen >= 1 ? framegen_maker() : FgMaker::None;
+        const int running = framegen_running();   // (as it runs: a change that waits for a restart, not yet)
+        const FgMaker m = running >= 1 ? framegen_maker() : FgMaker::None;
         if (m == FgMaker::DlssPaused) return paused;
         if (m != FgMaker::BuiltIn && m != FgMaker::Fsr3) return t[0];
-        why = opts.framegen == 1 ? (int)FG_SKIP_COUNT : dlss_fg_skip(&most);
+        why = running == 1 ? (int)FG_SKIP_COUNT : dlss_fg_skip(&most);
     }
     char* out = b[variant >= 0 ? variant : FG_SKIP_COUNT + kCannot + 3];
     if (forced) {   // (as the V-Sync row's switches)
@@ -225,7 +226,8 @@ const char* tx_fps_cap(int v) {
 /// The replay's queue's global priority follows it at the start with NVIDIA's driver on Windows (device_policy.h
 /// replay_queue_priority), and the device keeps it: vk_main.cpp create_device makes the row take a restart there
 /// (menu_row_takes_restart; the menu's own lines say it: After restart, Restart needed). Off and Auto run with the same
-/// priority, as do 2x to 8x; the frames themselves change at once)
+/// priority, as do 2x to 8x. Turned from one kind to the other, frame generation waits for the restart too (vk_framegen.cpp
+/// framegen_hold, framegen_running); a change within a kind runs at once)
 int framegen_restart_value(int v) { return v >= 2 ? 1 : 0; }
 
 MENU_MODULE(framegen) {

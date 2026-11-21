@@ -47,6 +47,7 @@ struct VkImageBlit { Layers srcSubresource, dstSubresource; Offset srcOffsets[2]
 struct Extent { uint32_t width = 0, height = 0, depth = 0; };
 struct VkImageCopy { Layers srcSubresource; Offset srcOffset; Layers dstSubresource; Offset dstOffset; Extent extent; };
 struct { int upscale = 0, sharpness = 0, framegen = 0, crt_filter = 0; } opts;
+int framegen_running() { return opts.framegen; }   // (vk_framegen.cpp: the row's value, no change waiting for a restart)
 struct SpyMutex {
     bool held = false;
     void lock() { CHECK(!held); held = true; }
