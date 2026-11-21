@@ -3323,7 +3323,8 @@ void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
     const auto it = late_pages.find(page);
     if (it == late_pages.end() || it->second.buffer != buffer || it->second.slot != slot) return;
     const LatePage lp = it->second;
-    bool fixed = lp.fix_value && lp.fix_value <= mem_completed;
+    // (a later logical signal passes fix_value even when this repair's own submit failed: only its exact part shows it done)
+    bool fixed = lp.submitted && lp.fix_value && lp.fix_value <= mem_completed && vk_recording_part_wait(lp.fix_part, 0);
     if (fixed) st_lfx.rd_fixed++;
     if (!fixed && lp.submitted && lp.fix_value) {
         if (lp.fix_part != late_part_wait_failed && vk_recording_part_wait(lp.fix_part, kPartWaitGuard)) {
