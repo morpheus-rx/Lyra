@@ -1429,8 +1429,9 @@ NV(nvnCommandBufferSetControlMemoryCallbackEnabled) {}
 NV(nvnCommandBufferSetDebugLabel) {}
 
 static void put_hdr(uint8_t *p, uint32_t op, uint32_t size) { nvn_op_hdr h = {op, size}; memcpy(p, &h, sizeof h); }
-static void cmd_reserve_rec(cmd_rec *o, size_t need) {
-    if (o->seg && need + OP_RESERVE <= (size_t)(o->end - o->cur)) return;
+/* the segment made, or grown to twice its size until the record fits (off the recording's straight line:
+   cmd_reserve_rec) */
+static __attribute__((noinline, cold)) void cmd_grow(cmd_rec *o, size_t need) {
     const size_t used = o->seg ? (size_t)(o->cur - o->seg) : 0;
     size_t cap = o->seg ? (size_t)(o->end - o->seg) : 0;
     if (!cap) cap = 64 << 10;
@@ -1447,7 +1448,14 @@ static void cmd_reserve_rec(cmd_rec *o, size_t need) {
     InterlockedAdd64(&seg_bytes, (LONG64)cap);
     o->seg = b, o->cur = b + used, o->end = b + cap;
 }
-static uint8_t *cmd_alloc(nvn_cmd *o, uint32_t size) {
+/* a record of need bytes fits, OP_RESERVE to spare, or the segment grows. (longshot) The test is inline: every recorded
+   command makes it, and as a call of its own it was 0.3 % of a core in its own instructions (exp/x86-asm-sync's
+   docs/cpu-profile.md, Hyrule Field). No switch: the bytes recorded are the same. Not measured yet */
+static inline void cmd_reserve_rec(cmd_rec *o, size_t need) {
+    if (__builtin_expect(!o->seg || need + OP_RESERVE > (size_t)(o->end - o->cur), 0)) cmd_grow(o, need);
+}
+/* (longshot) the caller writes the record's header: one written here first was written over by every caller */
+static inline uint8_t *cmd_alloc(nvn_cmd *o, uint32_t size) {
     size = (size + 7) & ~7u;
     cmd_rec *r = cmd_host(o);
     cmd_reserve_rec(r, size);
@@ -1456,7 +1464,6 @@ static uint8_t *cmd_alloc(nvn_cmd *o, uint32_t size) {
     o->cmd_used += size;
     o->hw_used += size;
     o->last_rec = size;
-    put_hdr(p, 0, size);
     return p;
 }
 /* the game sums GetCommandMemoryUsed over recordings to size its resource heaps: report the real encoding's size where
@@ -1836,7 +1843,9 @@ NV(nvnCommandBufferCopyCommands) {
 }
 
 /* records: payload after the header, zeroed */
-static void *rec(nvn_cmd *o, uint32_t op, size_t payload) {
+/* (longshot: always inline: the payload's size is a constant at nearly every call, so the zeroing is a few stores, not a
+   call of memset with a length to look at) */
+static inline __attribute__((always_inline)) void *rec(nvn_cmd *o, uint32_t op, size_t payload) {
     const uint32_t sz = (uint32_t)((8 + payload + 7) & ~(size_t)7);
     uint8_t *p = cmd_alloc(o, sz);
     put_hdr(p, op, sz);
