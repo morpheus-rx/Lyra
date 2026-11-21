@@ -24,11 +24,12 @@ def main():
 #include <mutex>
 #include <vector>
 
-struct Pool { uint64_t lo, hi, memory; };
+struct Pool { uint64_t lo, hi, memory; Pool* held_next; };
 std::map<uint64_t, Pool> imported;
 std::deque<decltype(imported)::node_type> retired_pools, evicted_pools;
-std::vector<Pool*> retired_held;   // (the retired pools still holding an import, as retire_pool lists them)
-bool retired_held_on() { return true; }
+Pool* retired_held = nullptr;   // (RX_VK_RETIRED_HELD's list: =0's walk here; tests/test_retired_held.py checks the list)
+uint64_t retired_walk_frees, retired_walk_free_seen;
+bool retired_held_on() { return false; }
 std::mutex pools_mu, bg_mu;
 std::map<uint64_t, uint64_t> bg_inflight;
 std::vector<std::pair<uint64_t, Pool>> bg_ready;
@@ -48,10 +49,8 @@ int main() {
     };
     check();
     retired_pools.push_back(imported.extract(0x2000));
-    retired_held.push_back(&retired_pools.back().mapped());
     check();
     evicted_pools.swap(retired_pools);
-    retired_held.clear();
     check();
     evicted_pools.front().mapped().memory = 0;
     assert(!memory_guest_imported(0x2000, 0x5000));

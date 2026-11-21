@@ -128,6 +128,7 @@ struct Pool {
     bool inherit_pending = false;
     uint64_t retired_epoch = 0;
     int64_t retired_ms = 0;      // (retired: when, import_now_ms; where its import waits before going back, the wait counts from here)
+    Pool* held_next = nullptr;   // (retired, still holding its import: the next in retired_held, RX_VK_RETIRED_HELD)
     bool prefetched = false;     // (amd-fix) imported ahead by the background thread, not bound yet
     // (longshot, mirror_trim.h) mostly outside every game pool since this submission (0: not); how often its range was trimmed
     // before; and, retired by a trim, its mirror's contents wanted by each of the pools made from its live parts
@@ -4550,11 +4551,15 @@ void cut_cpu_words(const Pool& p, std::vector<VkBufferCopy>& runs) {
 std::deque<std::map<uint64_t, Pool>::node_type> retired_pools;
 // (longshot) the retired pools still holding their import, in the order they were retired: what retired_imports_give_back
 // reads at every part of a submission and memory_guest_imported at every free of the game's. retired_pools only grows (a
-// pool given back stays in it); walking its nodes, apart in the heap, took 6.7-19.6 us a submission on the branch once other
-// work had them out of the cache (70-300 retired pools, 20 still imported), this list ~1.1 us. Only retired_imports_give_back
-// takes an import from a retired pool, and drops it from here as it does (tests/test_retired_held.py). RX_VK_RETIRED_HELD=0:
-// both walk retired_pools as before (the give-back past the oldest ones already given back), an A/B in one build
-std::vector<Pool*> retired_held;
+// pool given back stays in it), and its nodes lie apart in the heap. Only retired_imports_give_back takes an import from a
+// retired pool, and drops it from here as it does (tests/test_retired_held.py). Linked through the pools themselves
+// (Pool::held_next): listing one allocates nothing, so nothing can fail after the pool has left the table, and a pool kept
+// is not written again. Not measured in play yet. RX_VK_RETIRED_HELD (on unless 0): both walks read this list;
+// =0, they walk retired_pools as before (the give-back past the oldest ones already given back), an A/B in one build
+Pool* retired_held = nullptr;
+Pool** retired_held_tail = &retired_held;   // (the last listed pool's held_next, or retired_held while none is)
+// (the walks' counts, logged with the imports line and reset: the retired pools each walk looked at, either way)
+uint64_t retired_walk_parts = 0, retired_walk_give_seen = 0, retired_walk_frees = 0, retired_walk_free_seen = 0;
 bool retired_held_on() {
     static const bool on = env_on_or("RX_VK_RETIRED_HELD", 1);
     return on;
@@ -4576,7 +4581,10 @@ void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     if (old->mstate == Pool::MIRROR_ON) old->inherit_pending = true, old->retired_epoch = mirror_epoch;
     pools_gen++;
     retired_pools.push_back(imported_take(it));
-    if (old->memory && retired_held_on()) retired_held.push_back(old);
+    // (from here the pool is the node handle's: reached through it, not through the pointer the table gave)
+    old = &retired_pools.back().mapped();
+    old->held_next = nullptr;
+    if (old->memory && retired_held_on()) *retired_held_tail = old, retired_held_tail = &old->held_next;
     last_pool = nullptr;
     std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
     static int logged;
@@ -5072,6 +5080,9 @@ std::deque<DeadImport> dead_imports;
 
 extern std::deque<std::map<uint64_t, Pool>::node_type> evicted_pools;   // (imports_give_back's, below)
 int memory_guest_imported(uint64_t lo, uint64_t hi) {
+#ifdef TRACY_ENABLE
+    HT_SCOPE("memory_guest_imported");
+#endif
     if (hi <= lo) return 0;
     std::lock_guard lk(pools_mu);
     auto it = imported.lower_bound(hi);   // (pools by lo: those starting below hi, the last ones checked first)
@@ -5080,12 +5091,17 @@ int memory_guest_imported(uint64_t lo, uint64_t hi) {
         if (it->second.hi > lo) return 1;
         if (import_reach::beyond(live_reach, it->second.lo, lo)) break;   // (none further down reaches lo: import_reach.h)
     }
+    retired_walk_frees++;
     if (retired_held_on()) {
-        for (const Pool* r : retired_held)
+        for (const Pool* r = retired_held; r; r = r->held_next) {
+            retired_walk_free_seen++;
             if (r->memory && r->lo < hi && lo < r->hi) return 1;
+        }
     } else {
-        for (const auto& nh : retired_pools)
+        for (const auto& nh : retired_pools) {
+            retired_walk_free_seen++;
             if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+        }
     }
     // (longshot, 11-13) and the idle pools given back (imports_give_back) whose memory is not freed yet: waiting for the GPU, or
     // for their wait on AMD and Intel. Not counted, the game's freed pages under them were decommitted while the driver still
@@ -5537,6 +5553,9 @@ void memory_account_sample(uint64_t known[2]) {
     known[account.captures_in_vram ? VRAM : RAM] += account.captures.load(std::memory_order_relaxed);
 }
 void retired_imports_give_back() {   // (pools_mu held)
+#ifdef TRACY_ENABLE
+    HT_SCOPE("retired_imports_give_back");
+#endif
     using retired_give_back::Mode;
     const Mode mode = retired_mode();
     // (longshot) The wait (Windows AMD and Intel, retired_mode): a retired pool's import is given back once the GPU is
@@ -5584,17 +5603,22 @@ void retired_imports_give_back() {   // (pools_mu held)
         retired_alive++, retired_bytes += p.hi - p.lo;
         return true;
     };
+    retired_walk_parts++;
     if (retired_held_on()) {   // (only the retired pools still holding an import, retired_held: those given back leave it)
-        size_t kept = 0;
-        for (Pool* q : retired_held)   // (in the order they were retired: the oldest first)
-            if (holds(*q)) retired_held[kept++] = q;
-        retired_held.resize(kept);
+        Pool** link = &retired_held;
+        while (Pool* q = *link) {   // (in the order they were retired: the oldest first)
+            retired_walk_give_seen++;
+            if (holds(*q)) link = &q->held_next;
+            else *link = q->held_next, q->held_next = nullptr;
+        }
+        retired_held_tail = link;
     } else {
         // (this runs at every part of a submission. The oldest retired pools, their imports gone, are passed once: the list
         // only grows and a retired pool is never imported again)
         static size_t gone = 0;
         while (gone < retired_pools.size() && !retired_pools[gone].mapped().memory) gone++;
         for (size_t i = gone; i < retired_pools.size(); i++) holds(retired_pools[i].mapped());   // (the oldest first)
+        retired_walk_give_seen += retired_pools.size() - gone;
     }
     // (the budget line's copy, every 64th part: it is read every 600 presents, and the live pools are walked for it only then,
     // not at every part)
@@ -5612,6 +5636,13 @@ void retired_imports_give_back() {   // (pools_mu held)
         logf("vk: imports: %zu live (%llu MB), %zu retired still imported (%llu MB), %llu retired given back (%llu MB)",
              imported.size(), (unsigned long long)(live_bytes >> 20), retired_alive, (unsigned long long)(retired_bytes >> 20),
              (unsigned long long)st_retired_imports_freed, (unsigned long long)(st_retired_import_bytes_freed >> 20));
+        // (what the two walks of retired pools cost since the last line, for RX_VK_RETIRED_HELD's A/B: timed by the profiler's
+        // zones in a Tracy build)
+        logf("vk: retired walks (RX_VK_RETIRED_HELD %s): the give-back looked at %llu retired pools over %llu parts, the frees' "
+             "check at %llu over %llu calls",
+             retired_held_on() ? "on" : "off", (unsigned long long)retired_walk_give_seen, (unsigned long long)retired_walk_parts,
+             (unsigned long long)retired_walk_free_seen, (unsigned long long)retired_walk_frees);
+        retired_walk_parts = retired_walk_give_seen = retired_walk_frees = retired_walk_free_seen = 0;
     }
 }
 void mirror_free(Pool& p) {
