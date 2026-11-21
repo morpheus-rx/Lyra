@@ -3,6 +3,7 @@
 // picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
 // with the first shaders (M2).
 #include "d3d_draw.h"
+#include "d3d_ui.h"
 #include "d3d_xefg.h"
 #include "d3d_xell.h"
 
@@ -272,12 +273,14 @@ bool write_png(const std::wstring& path, const uint8_t* rgb, uint32_t w, uint32_
 }
 
 // (replay_mu) the picture's region copied into a readback buffer for the shots waiting; their files are written once the GPU
-// is done (retire_add's after), on a thread of their own
-std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r, int64_t number) {
+// is done (retire_add's after), on a thread of their own. buffer (RX_D3D12_SHOT_MENU): the swapchain's, in PRESENT, the
+// picture with the Insert menu's overlays drawn over it (r.w x r.h, its size), copied instead
+std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r, int64_t number, ID3D12Resource* buffer) {
     std::vector<Shot> taking;
     while (!shots.empty() && shots.front().after < number) taking.push_back(shots.front()), shots.pop_front();
     if (taking.empty()) return nullptr;
-    const uint32_t bpp = format_bytes(src->format);
+    const DXGI_FORMAT format = buffer ? sw_format : src->format;
+    const uint32_t bpp = format_bytes(format);
     const UINT pitch = (r.w * bpp + 255u) & ~255u;
     auto rb = std::make_shared<Ref<ID3D12Resource>>();
     D3D12_RESOURCE_DESC bd{};
@@ -298,16 +301,19 @@ std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r,
         for (const Shot& s : taking) s.done(s.ctx, number, 0);
         return nullptr;
     }
-    target_state(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (buffer)
+        barrier(c, buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    else
+        target_state(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION to{}, from{};
     to.pResource = rb->get();
     to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    to.PlacedFootprint.Footprint = {src->format, r.w, r.h, 1, pitch};
-    from.pResource = src->res.get();
+    to.PlacedFootprint.Footprint = {format, r.w, r.h, 1, pitch};
+    from.pResource = buffer ? buffer : src->res.get();
     from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    const D3D12_BOX box{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
+    const D3D12_BOX box = buffer ? D3D12_BOX{0, 0, 0, r.w, r.h, 1} : D3D12_BOX{r.x, r.y, 0, r.x + r.w, r.y + r.h, 1};
     c->CopyTextureRegion(&to, 0, 0, 0, &from, &box), list_copied();
-    const DXGI_FORMAT format = src->format;
+    if (buffer) barrier(c, buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
     const uint32_t w = r.w, h = r.h;
     return [rb, taking, w, h, pitch, format, number] {
         void* p = nullptr;
@@ -390,6 +396,8 @@ bool present_start(void* hwnd) {
 
 void present_resize(int, int) {}   // (DXGI stretches the buffers to the window: M1)
 
+HWND present_window() { return window; }
+
 void present(const nvn_tex* t, const int crop[4]) {
     static FrameTrace trace = frame_trace_open();   // (RX_VK_FRAME_TRACE: replay_mu)
     xell_present_begins();   // (XeLL: the frame's simulation ends, its submission starts)
@@ -414,6 +422,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         const DXGI_FORMAT family = src ? swap_format_for(src->format) : DXGI_FORMAT_UNKNOWN;
         const bool picture = src && r.w && r.h && family != DXGI_FORMAT_UNKNOWN;
         diag_pass(Pass::present);
+        ID3D12Resource* drawn_over = nullptr;   // (RX_D3D12_SHOT_MENU: the buffer the picture and the overlays went to)
         if (swap && !dev.lost) {
             if (picture && (r.w != sw_w || r.h != sw_h || family != sw_format)) swap_resize(r.w, r.h, family);
             const UINT i = swap->GetCurrentBackBufferIndex();
@@ -437,8 +446,16 @@ void present(const nvn_tex* t, const int crop[4]) {
                     barrier(c, buffers[i].get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
                 }
             }
+            // (the Insert menu: its keys, then the start-up screen, the menu and the FPS counter over the buffer, d3d_menu.cpp)
+            const bool shown = picture && r.w == sw_w && r.h == sw_h && family == sw_format;
+            menu_frame(c && buffers[i] ? buffers[i].get() : nullptr, buffer_views[i], sw_format, sw_w, sw_h, shown ? r.w : 0,
+                       shown ? r.h : 0);
+            static const bool shot_menu = env_on("RX_D3D12_SHOT_MENU");
+            if (shot_menu && shown && c) drawn_over = buffers[i].get();
         }
-        std::function<void()> after = picture ? shots_take(src, r, number) : nullptr;
+        // (the shots take the game's picture alone, copied from the game's texture; RX_D3D12_SHOT_MENU=1 (a test of the menu):
+        // the buffer the menu drew over)
+        std::function<void()> after = picture ? shots_take(src, r, number, drawn_over) : nullptr;
         if (number - 1 == draw_log_frame()) {   // (RX_D3D12_DUMP_TARGETS: the logged frame's targets, as it left them)
             if (std::function<void()> dumped = targets_dump(number - 1))
                 after = [shots = std::move(after), dumped = std::move(dumped)] {
@@ -453,6 +470,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         const uint64_t gpu = cmd_flush();
         pipes_remade(number);   // (here, with no list open: what drew with the pipelines put out of use ends at or before gpu)
+        ui_sent(gpu);   // (what the overlays let go before: released once the GPU passed it)
         xell_submitted();   // (XeLL: the frame's last list sent)
         if (swap && !dev.lost) {
             // (XeSS-FG: on for a frame whose gameplay upscale gave its depth and motion, its present id XeLL's frame. It

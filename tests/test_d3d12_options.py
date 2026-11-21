@@ -1,33 +1,32 @@
-"""The Direct3D 12 back end reads the player's settings (gpu/d3d12/d3d_options.cpp, docs/d3d12.md section 2): longshot_options.ini
-through the Insert menu's own rows (gpu/vk/menu/*.cpp and the model, built for their keys and limits alone, MENU_LAYOUT_ONLY),
-and answers the host's option() from them as the Vulkan back end does (vk_replay.cpp's option, vk_menu.cpp menu_init).
+"""The Direct3D 12 back end answers the host's options as the Vulkan back end does (gpu/d3d12/d3d_options.cpp, docs/d3d12.md
+section 2). The Insert menu (gpu/vk/vk_menu.cpp, its model and modules, built into longshot_d3d12.dll whole: d3d_menu.cpp) reads
+and saves longshot_options.ini; options_answer gives each id the Vulkan back end's answer (vk_replay.cpp's option): the rows'
+values and the menu's own answers. This back end differs on purpose where DIFFERENT says: no HDR (the picture is SDR), no
+render thread, the zstd decode's core by its own GPU, and the upscaler's full scale and jitter, which d3d_api.cpp's api_option
+answers before options_answer.
 
-Before it, the back end left option() null and the host took its own fallback for every id: the game's dynamic resolution, its
-1600-pixel shadows, and every row of the file (field of view, camera speed, hold toggles, button prompts...) at its default.
+Read from the sources:
+- every id the host asks (rx_option( in host/) and every id the Vulkan back end answers is a case of options_answer, so a new
+  one is answered on purpose;
+- each case returns the Vulkan back end's expression for its id (mkwvk:: and spacing aside), or DIFFERENT's for it; for the ids
+  d3d_api.cpp answers first, the Vulkan back end's expression is pinned too, so that a change there is mirrored here;
+- d3d_api.cpp starts the menu (settings_load's menu_start) before it gives the host the table, the table has option,
+  option_set, setting and setting_set, and api_option answers the jitter ids and ids 2 and 3 (temporal_full_scale) before
+  options_answer;
+- build.py builds the menu whole: vk_menu.cpp, the model, the modules and this back end's own menu files, none with
+  MENU_LAYOUT_ONLY.
 
-Built here with the menu's modules and run, no game:
-- no file: each answer the rows' defaults give, the Shadow resolution's Auto by the tier given (1 and 2 the game's 1600, 3
-  2200, 4 and up 3072, unknown 2200);
-- a file: its rows by their keys, each held to its row's limits (the module's own lo and hi); the Resolution row's share as
-  the fixed path's scale (100 % 10000, 75 % 7500...; Auto the game's dynamic resolution); the preset's tier (memory_budget)
-  for the Shadow resolution's Auto, and Auto (this PC)'s with the preset Auto and no memory_budget; toggle_<button>=1 as the
-  hold-toggle bits (not the - and + buttons); Damage taken only with the debug tools on (their row, or HOS_OOT_CHEATS=1, with
-  HOS_OOT_PROTECT_HEARTS's heart protection); a line longer than the buffer skipped whole, the next read;
-- an older file's upgrades: Real time without options_version, Resolution from dynamic_resolution, Vibration strength on its
-  steps of 25 as vk_menu.cpp's rumble_step (cut out and run beside it);
-- the environment over the file: HOS_REALTIME_STEP, HOS_DYNRES, HOS_SKIP_OPENING;
-- option_set: the mouse's sensitivity (the - and = keys) held to 10..500 and kept; what plays the controller;
+Built here with stand-ins for the menu's answers (MENU_LAYOUT_ONLY: vk_menu.h's options alone; the stand-ins' declarations
+are vk_menu.h's own) and run, no game and no Vulkan:
+- DIFFERENT's answers whatever the rows say (HDR on and its native output chosen, Upscaler DLAA);
+- answers through the menu: the debug tools' action, the HUD's placement by its id, Sprint's Toggle by the host's binding
+  (renderer interface 40 and up, none before);
+- HOS_OPT_NATIVE_ZSTD 0 until d3d_api.cpp tells it the GPU (options_gpu), then 2 on an Intel integrated GPU, 1 elsewhere;
+- option_set, setting and setting_set reach the menu's own (menu_option_set, menu_setting, menu_setting_set);
+- the log's summary: the Resolution row's share or Auto, the Shadow resolution;
 - Intel XeSS asked for (options_xess, d3d_temporal.cpp's temporal_start at mkwvk_init): the Upscaler row's Intel XeSS or its
   Native AA, RX_VK_XESS over the row as on the Vulkan back end (0 never, 1 and 2 always); its Native AA (options_xess_native,
-  the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up;
-- the rows main added since renderer interface 36: the HUD's placement (packed as widescreen.cpp's pack_placement, each held
-  to its row's limits), DualSense HD Haptics, Sprint and its Toggle (toggle_sprint=); HOS_OPT_NATIVE_ZSTD 0 until d3d_api.cpp
-  tells it the GPU (options_gpu), then 2 on an Intel integrated GPU and 1 elsewhere, as the Vulkan back end's device policy.
-
-Read from the sources: every id the host asks (rx_option( in host/) and every id the Vulkan back end answers is a case of
-options_answer, so a new one is answered on purpose; the toggle_ names are vk_menu.cpp's bind_names; d3d_api.cpp loads the
-file at mkwvk_init, before the host can ask, and fills option and option_set; build.py builds the modules and this file with
-MENU_LAYOUT_ONLY.
+  the 3D at the output's size) by the row's Native AA or RX_VK_XESS=2 and up.
 
     python -I -B tests/test_d3d12_options.py [--cxx clang++]
 """
@@ -49,80 +48,105 @@ VK = ROOT / "gpu" / "vk"
 D3D12 = ROOT / "gpu" / "d3d12"
 OPTIONS = D3D12 / "d3d_options.cpp"
 
-HARNESS = r'''#include "d3d_options.h"
-#include "menu_module.h"
-#include "upscaler_rows.h"
-#include "vk_api.h"   // (HOS_OPT_NATIVE_ZSTD)
+# The ids this back end answers otherwise than the Vulkan back end, on purpose: {id: (this back end's expression, the Vulkan
+# back end's pinned or None, why)}. Pinned: the Vulkan back end's answer is mirrored in d3d_api.cpp's api_option, so a change
+# to it fails here until the mirror follows
+DIFFERENT = {
+    "HOS_OPT_HDR_NATIVE": ("0", None, "no HDR: the picture is SDR"),
+    "HOS_OPT_HDR_TONEMAP": ("0", None, "no HDR: the picture is SDR"),
+    "HOS_OPT_RENDER_THREAD": ("0", None, "no render thread: host/nvn_native.c's present poll"),
+    "HOS_OPT_NATIVE_ZSTD": ("native_zstd.load(std::memory_order_acquire)", None, "this back end's GPU (options_gpu)"),
+    "2": ("resolution_auto()", "resolution_auto() && !temporal_full_scale()",
+          "XeSS's Native AA: d3d_api.cpp's api_option answers 0 first (temporal_full_scale)"),
+    "3": ("resolution_scale()", "(temporal_full_scale() ? 10000 : resolution_scale())",
+          "XeSS's Native AA: d3d_api.cpp's api_option answers 10000 first (temporal_full_scale)"),
+    "HOS_OPT_DLSS_JITTER_W": ("0", "jitter_option(id)", "XeSS's jitter: d3d_api.cpp's api_option answers it first"),
+    "HOS_OPT_DLSS_JITTER_H": ("0", "jitter_option(id)", "XeSS's jitter: d3d_api.cpp's api_option answers it first"),
+    "HOS_OPT_DLSS_JITTER_PHASES": ("0", "jitter_option(id)", "XeSS's jitter: d3d_api.cpp's api_option answers it first"),
+}
 
-#include <algorithm>
+HARNESS = r'''#include "d3d_options.h"
+#include "upscaler_rows.h"
+#include "vk_api.h"
+#include "vk_menu.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
-namespace vk_ref {
-#include "rumble_step.inc"
-#include "twelfths.inc"
-/// vk_menu.cpp resolution_scale, the game's own network the upscaler
-int resolution_scale(int v) {
-    namespace ur = mkwvk::upscaler_rows;
-    const float s = ur::percent(ur::snap_render(ur::GAME, v)) / 100.0f;
-    return s > 0 ? (int)(twelfths(s) * 10000.0f / 12.0f + 0.5f) : 0;
-}
-}
+// (the menu's answers: stand-ins, each its own number; vk_menu.cpp defines them in the DLL)
+namespace mkwvk {
+Options opts;
+const MkwVkHost* host;
+int set_id = -1, set_value = -1, setting_index = -1, setting_value = -1, scale = 7500;
+bool scale_auto = false;
+std::string setting_key;
+bool menu_is_open() { return true; }
+bool resolution_auto() { return scale_auto; }
+int resolution_scale() { return scale; }
+void menu_option_set(int id, int value) { set_id = id, set_value = value; }
+int menu_setting(int index, MkwVkSetting*) { return setting_index = index, 41; }
+int menu_setting_set(const char* key, int value, MkwVkSetting*) { return setting_key = key, setting_value = value, 42; }
+int menu_heart_protection() { return 501; }
+int menu_player_flight() { return 502; }
+int menu_free_camera() { return 503; }
+int menu_link_speed() { return 504; }
+int menu_transition_autosave() { return 505; }
+int menu_hud_option(int id) { return 600 + id; }
+int menu_shadow_res() { return 2; }
+int menu_damage_taken() { return 507; }
+int menu_take_cheat_action() { return 999; }
+int menu_vibration_status_option() { return 509; }
+}  // namespace mkwvk
 
-static void answers() {
-    for (int id = 0; id < 128; id++) printf("answer %d %d\n", id, d3d::options_answer(id));
+namespace {
+int bound = -1;
+int binding(int what, int, int) { return what == HOS_BIND_SPRINT_TOGGLE ? bound : -2; }
 }
 
 int main(int argc, char** argv) {
-    if (argc >= 4 && !strcmp(argv[1], "load")) {   // load <file|-> <tier> [set <id> <value>]...
-        const d3d::OptionsRead r = d3d::options_load(strcmp(argv[2], "-") ? argv[2] : nullptr, atoi(argv[3]));
-        printf("read %d %d %d %d\n", r.file ? 1 : 0, r.lines, r.rows, r.toggles);
-        for (int i = 4; i + 2 < argc && !strcmp(argv[i], "set"); i += 3) d3d::options_set(atoi(argv[i + 1]), atoi(argv[i + 2]));
-        printf("summary %s\n", d3d::options_summary().c_str());
-        printf("xess %d\n", d3d::options_xess() ? 1 : 0);
-        printf("xess_native %d\n", d3d::options_xess_native() ? 1 : 0);
-        answers();
+    using mkwvk::opts;
+    if (argc == 3 && !strcmp(argv[1], "xess")) {   // xess <dlss>: XeSS asked for and its Native AA (RX_VK_XESS from the run)
+        opts.dlss = atoi(argv[2]);
+        printf("xess %d %d\n", d3d::options_xess() ? 1 : 0, d3d::options_xess_native() ? 1 : 0);
         return 0;
     }
-    if (argc == 3 && !strcmp(argv[1], "rumble")) {   // rumble <file>: each strength through the file, against vk_menu.cpp's
-        for (int v : {-5, 0, 10, 24, 25, 36, 37, 38, 50, 60, 62, 63, 99, 100, 187, 188, 199, 200, 250}) {
-            mkwvk::opts = mkwvk::Options{};
-            FILE* f = fopen(argv[2], "w");
-            if (!f) return 2;
-            fprintf(f, "options_version=6\nvibration=0\nrumble_strength=%d\n", v);
-            fclose(f);
-            d3d::options_load(argv[2], 4);
-            const mkwvk::menu::Setting* s = mkwvk::menu::find("rumble_strength");
-            if (!s) return 3;
-            printf("rumble %d %d %d\n", v, d3d::options_answer(9), vk_ref::rumble_step(std::min(std::max(v, s->lo), s->hi)));
+    if (argc != 2 || strcmp(argv[1], "answers")) return 1;
+    // (the rows' values as far from DIFFERENT's answers as they go: HDR on with its native output, its peak and white)
+    opts.hdr = 2, opts.hdr_peak = 1000, opts.hdr_white = 200, opts.dlss = mkwvk::upscaler_rows::DLAA;
+    const int ids[] = {HOS_OPT_HDR_NATIVE, HOS_OPT_HDR_TONEMAP, HOS_OPT_RENDER_THREAD, HOS_OPT_DLSS_JITTER_W, HOS_OPT_DLSS_JITTER_H,
+                       HOS_OPT_DLSS_JITTER_PHASES, 2, 3, HOS_OPT_CHEAT_ACTION, HOS_OPT_HUD_LAYOUT, HOS_OPT_HUD_MINIMAP,
+                       HOS_OPT_HDR_PEAK};   // (the ids' enums are several: no initializer list of one type)
+    for (int id : ids)
+        printf("answer %d %d\n", id, d3d::options_answer(id));
+    mkwvk::scale_auto = true;
+    printf("answer auto2 %d\n", d3d::options_answer(2));
+    MkwVkHost h{};
+    h.binding = binding;
+    mkwvk::host = &h;
+    for (int version : {39, 40, 41})
+        for (int b : {0, 1}) {
+            h.version = version, bound = b;
+            printf("sprint %d %d %d\n", version, b, d3d::options_answer(HOS_OPT_SPRINT_TOGGLE));
         }
-        return 0;
-    }
-    if (argc == 3 && !strcmp(argv[1], "scales")) {   // scales <file>: each Resolution through the file, against vk_menu.cpp's
-        for (int v = -1; v <= mkwvk::upscaler_rows::kValues; v++) {
-            mkwvk::opts = mkwvk::Options{};
-            FILE* f = fopen(argv[2], "w");
-            if (!f) return 2;
-            fprintf(f, "options_version=6\nresolution=%d\n", v);
-            fclose(f);
-            d3d::options_load(argv[2], 4);
-            const mkwvk::menu::Setting* s = mkwvk::menu::find("resolution");
-            if (!s) return 3;
-            printf("scale %d %d %d\n", v, d3d::options_answer(3), vk_ref::resolution_scale(std::min(std::max(v, s->lo), s->hi)));
-        }
-        return 0;
-    }
-    if (argc == 2 && !strcmp(argv[1], "zstd")) {   // zstd: HOS_OPT_NATIVE_ZSTD before the GPU is told, then on each kind
-        d3d::options_load(nullptr, 4);
-        const int before = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
-        d3d::options_gpu(true);
-        const int integrated = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
-        d3d::options_gpu(false);
-        printf("zstd %d %d %d\n", before, integrated, d3d::options_answer(HOS_OPT_NATIVE_ZSTD));
-        return 0;
-    }
-    return 1;
+    mkwvk::host = nullptr;
+    printf("sprint none %d\n", d3d::options_answer(HOS_OPT_SPRINT_TOGGLE));
+    const int before = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
+    d3d::options_gpu(true);
+    const int integrated = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
+    d3d::options_gpu(false);
+    printf("zstd %d %d %d\n", before, integrated, d3d::options_answer(HOS_OPT_NATIVE_ZSTD));
+    d3d::options_set(7, 250);
+    MkwVkSetting s{};
+    const int got = d3d::options_setting(3, &s), put = d3d::options_setting_set("field_of_view", 120, &s);
+    printf("set %d %d setting %d %d set %s %d %d\n", mkwvk::set_id, mkwvk::set_value, mkwvk::setting_index, got,
+           mkwvk::setting_key.c_str(), mkwvk::setting_value, put);
+    mkwvk::scale_auto = false;
+    printf("summary %s\n", d3d::options_summary().c_str());
+    mkwvk::scale_auto = true;
+    printf("summary %s\n", d3d::options_summary().c_str());
+    return 0;
 }
 '''
 
@@ -145,15 +169,70 @@ def enums(text, prefix):
     return out
 
 
-def ids_of(tokens, names, where, fails):
-    out = set()
-    for t in tokens:
-        if t.isdigit():
-            out.add(int(t))
-        elif t in names:
-            out.add(names[t])
-        else:
-            fails.append("%s: an option id %s this check can't read (a number or a HOS_OPT_ name)" % (where, t))
+def id_of(token, names, where, fails):
+    if token.isdigit():
+        return int(token)
+    if token in names:
+        return names[token]
+    fails.append("%s: an option id %s this check can't read (a number or a HOS_OPT_ name)" % (where, token))
+    return None
+
+
+def norm(expression):
+    """An answer's expression as compared: mkwvk:: and the spacing aside"""
+    return re.sub(r"\s+", "", re.sub(r"\bmkwvk::", "", expression))
+
+
+def vulkan_answers(replay, names, fails):
+    """{id: expression} of vk_replay.cpp's option lambda: its if (id == X) return ...; lines, its HUD range, and the ternary
+    chain of its last return"""
+    body = block(replay, "t.option = [](int id) -> int {")
+    out = {}
+    for m in re.finditer(r"if \(id == (\w+)\)\s*return\s+(.*?);", body, re.S):
+        i = id_of(m.group(1), names, "vk_replay.cpp option", fails)
+        if i is not None:
+            out[i] = m.group(2)
+    for m in re.finditer(r"if \(id >= (\w+) && id <= (\w+)\)\s*return\s+(.*?);", body, re.S):
+        lo, hi = (id_of(t, names, "vk_replay.cpp option", fails) for t in m.groups()[:2])
+        if lo is not None and hi is not None:
+            for i in range(lo, hi + 1):
+                out[i] = m.group(3)
+    chain = re.search(r"return (id == 0 \?.*?);\s*\n", body, re.S)
+    if not chain:
+        fails.append("vk_replay.cpp option: no last return id == 0 ? ... : 0; this check reads")
+        return out
+    parts = re.split(r"\s+:\s+(?=id\s*==)", chain.group(1).strip())
+    for n, part in enumerate(parts):
+        m = re.match(r"((?:id == \w+\s*(?:\|\|\s*)?)+)\?\s*(.*)$", part, re.S)
+        if not m:
+            fails.append("vk_replay.cpp option's last return: %r is not id == X ? answer" % part[:80])
+            continue
+        expression = m.group(2).strip()
+        if n == len(parts) - 1:
+            tail = re.match(r"(.*?)\s*:\s*0$", expression, re.S)
+            if not tail:
+                fails.append("vk_replay.cpp option's last return does not end in : 0")
+                continue
+            expression = tail.group(1)
+        for token in re.findall(r"id == (\w+)", m.group(1)):
+            i = id_of(token, names, "vk_replay.cpp option", fails)
+            if i is not None:
+                out[i] = expression
+    return out
+
+
+def d3d12_answers(options, names, fails):
+    """{id: expression} of d3d_options.cpp options_answer's cases"""
+    body = block(options, "int options_answer(int id) {")
+    out = {}
+    for m in re.finditer(r"((?:\bcase\s+\w+\s*:\s*(?://[^\n]*\n\s*)?)+)return\s+(.*?);", body, re.S):
+        for token in re.findall(r"case\s+(\w+)\s*:", m.group(1)):
+            i = id_of(token, names, "d3d_options.cpp options_answer", fails)
+            if i is not None:
+                out[i] = m.group(2)
+    if len(re.findall(r"\bcase\s+\w+\s*:", body)) != len(out):
+        fails.append("d3d_options.cpp options_answer: %d cases, %d read as case X: return ...;" % (
+            len(re.findall(r"\bcase\s+\w+\s*:", body)), len(out)))
     return out
 
 
@@ -161,235 +240,141 @@ def sources_checks(fails):
     api = (VK / "vk_api.h").read_text(encoding="utf-8")
     names = enums(api, "HOS_OPT_")
     options = OPTIONS.read_text(encoding="utf-8")
-    cases = ids_of(re.findall(r"\bcase\s+(\w+)\s*:", block(options, "int options_answer(int id) {")), names,
-                   "d3d_options.cpp options_answer", fails)
+    mine = d3d12_answers(options, names, fails)
     host = set()
     for path in sorted((ROOT / "host").rglob("*")):
         if path.suffix not in (".c", ".h", ".cpp"):
             continue
-        tokens = [t for t in re.findall(r"\brx_option\(\s*(\w+)\s*,", path.read_text(encoding="utf-8", errors="replace"))
-                  if t != "int"]
-        host |= ids_of(tokens, names, path.relative_to(ROOT).as_posix(), fails)
+        for token in re.findall(r"\brx_option\(\s*(\w+)\s*,", path.read_text(encoding="utf-8", errors="replace")):
+            if token != "int":
+                i = id_of(token, names, path.relative_to(ROOT).as_posix(), fails)
+                if i is not None:
+                    host.add(i)
     if len(host) < 40:
         fails.append("host/: %d option ids asked; the check reads rx_option(id, otherwise) calls" % len(host))
-    for i in sorted(host - cases):
+    for i in sorted(host - set(mine)):
         fails.append("the host asks option %d, which d3d_options.cpp options_answer has no case for: answer it on purpose" % i)
-    replay = (VK / "vk_replay.cpp").read_text(encoding="utf-8")
-    vk = ids_of(re.findall(r"\bid == (\w+)", block(replay, "t.option = [](int id) -> int {")), names, "vk_replay.cpp option",
-                fails)
-    for i in sorted(vk - cases):
-        fails.append("the Vulkan back end answers option %d, which d3d_options.cpp options_answer has no case for" % i)
-    # (the toggle_ lines' buttons: vk_menu.cpp's names, the Switch buttons' (HOS_SW_*) first)
-    switches = enums(api, "HOS_SW_")
-    menu = (VK / "vk_menu.cpp").read_text(encoding="utf-8")
-    vk_names = re.findall(r'"(\w+)"', re.search(r"const char\* const bind_names\[HOS_KEY_N\] = \{(.*?)\};", menu, re.S).group(1))
-    mine = re.search(r"const char\* const kButtons\[HOS_SW_N\] = \{(.*?)\};", options, re.S)
-    if not mine or re.findall(r'"(\w+)"', mine.group(1)) != vk_names[:switches["HOS_SW_N"]]:
-        fails.append("d3d_options.cpp kButtons are not vk_menu.cpp's bind_names for the Switch's buttons (toggle_<name>)")
+    vulkan = vulkan_answers((VK / "vk_replay.cpp").read_text(encoding="utf-8"), names, fails)
+    if len(vulkan) < 40:
+        fails.append("vk_replay.cpp option: %d ids read; the check reads its if (id == X) return lines and last return" %
+                     len(vulkan))
+    different = {}
+    for key, value in DIFFERENT.items():
+        i = id_of(key, names, "DIFFERENT", fails)
+        if i is not None:
+            different[i] = (key, value)
+    for i in sorted(vulkan):
+        if i not in mine:
+            fails.append("the Vulkan back end answers option %d (%s), which d3d_options.cpp options_answer has no case for" % (
+                i, norm(vulkan[i])))
+        elif i in different:
+            key, (ours, theirs, why) = different[i]
+            if norm(mine[i]) != norm(ours):
+                fails.append("option %s: d3d_options.cpp answers %s, not %s (%s)" % (key, norm(mine[i]), ours, why))
+            if theirs is not None and norm(vulkan[i]) != norm(theirs):
+                fails.append("option %s: the Vulkan back end answers %s now, not %s: mirror it in d3d_api.cpp's api_option "
+                             "(%s), then here" % (key, norm(vulkan[i]), theirs, why))
+        elif norm(mine[i]) != norm(vulkan[i]):
+            fails.append("option %d: d3d_options.cpp answers %s, the Vulkan back end %s: the same, or a DIFFERENT entry "
+                         "that says why" % (i, norm(mine[i]), norm(vulkan[i])))
+    for i in sorted(set(different) - set(vulkan)):
+        fails.append("DIFFERENT names %s, which the Vulkan back end no longer answers" % different[i][0])
     api_cpp = (D3D12 / "d3d_api.cpp").read_text(encoding="utf-8")
     init = block(api_cpp, "const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {")
     if "settings_load();" not in init or init.index("settings_load();") > init.index("return &d3d::table;") or \
-            "options_load(" not in block(api_cpp, "void settings_load() {"):
-        fails.append("d3d_api.cpp: mkwvk_init does not load the options (settings_load) before it gives the host the table")
+            "menu_start();" not in block(api_cpp, "void settings_load() {"):
+        fails.append("d3d_api.cpp: mkwvk_init does not start the menu (settings_load's menu_start) before it gives the host "
+                     "the table")
     table = block(api_cpp, "const MkwVkRenderer table = {")
-    for member in (".option = ", ".option_set = "):
+    for member in (".option = ", ".option_set = ", ".setting = ", ".setting_set = "):
         if member not in table:
             fails.append("d3d_api.cpp: the renderer's table has no %s" % member.strip(" ="))
+    answer = block(api_cpp, "int api_option(int id) {")
+    first = answer.find("options_answer(id)")
+    for need in ("HOS_OPT_DLSS_JITTER_W", "HOS_OPT_DLSS_JITTER_H", "HOS_OPT_DLSS_JITTER_PHASES", "temporal_full_scale()"):
+        at = answer.find(need)
+        if at < 0 or first < 0 or at > first:
+            fails.append("d3d_api.cpp api_option: %s is not answered before options_answer" % need)
     build = (D3D12 / "build.py").read_text(encoding="utf-8")
-    if "-DMENU_LAYOUT_ONLY" not in build or '"d3d_options.cpp"' not in build:
-        fails.append("build.py: the menu's modules and d3d_options.cpp are not built with MENU_LAYOUT_ONLY")
+    own = re.search(r"MENU_OWN = \(([^)]*)\)", build)
+    shared = re.search(r"MENU_VK = \(([^)]*)\)", build)
+    if not own or set(re.findall(r'"([\w.]+)"', own.group(1))) != {"d3d_menu.cpp", "d3d_options.cpp", "d3d_ui.cpp"}:
+        fails.append("build.py: MENU_OWN is not d3d_menu.cpp, d3d_options.cpp and d3d_ui.cpp")
+    if not shared or not {"vk_menu.cpp", "menu_model.cpp"} <= set(re.findall(r'"([\w.]+)"', shared.group(1))):
+        fails.append("build.py: MENU_VK lacks vk_menu.cpp or menu_model.cpp: the menu is not built whole")
+    if 'os.path.join(VK, "menu")' not in build:
+        fails.append("build.py: the menu's modules (gpu/vk/menu) are not built")
+    if "MENU_LAYOUT_ONLY" in build:
+        fails.append("build.py: MENU_LAYOUT_ONLY: the menu is built for its options alone, not whole")
 
 
-USER_LIKE = """quality_preset=6
-resolution=1
-shadow_resolution=0
-field_of_view=120
-camera_speed=150
-text_speed=2
-game_speed=1
-frame_rate_cap=2
-volume=80
-button_prompts=2
-rumble_strength=60
-mouse_sensitivity=250
-damage_taken=2
-debug_tools=0
-walk_speed=60
-autosave:=0
-pad_a=0
-toggle_a=1
-toggle_zl=1
-toggle_plus=1
-toggle_b=0
-key_a=65,0
-memory_budget=4
-options_version=6
-"""
+def stand_in_header(fails):
+    """The menu's answers d3d_options.cpp asks for, declared as vk_menu.h declares them (behind MENU_LAYOUT_ONLY there), and
+    the host: forced in before d3d_options.cpp, built here with MENU_LAYOUT_ONLY"""
+    header = (VK / "vk_menu.h").read_text(encoding="utf-8")
+    used = sorted(set(re.findall(r"\bmkwvk::(\w+)\(", OPTIONS.read_text(encoding="utf-8"))))
+    lines = ['#include "vk_api.h"', "namespace mkwvk {", "extern const MkwVkHost* host;"]
+    for name in used:
+        m = re.search(r"^\s*((?:bool|int|void)\s+%s\([^;]*\);)" % name, header, re.M)
+        if not m:
+            fails.append("d3d_options.cpp asks mkwvk::%s, which vk_menu.h does not declare" % name)
+            continue
+        lines.append(m.group(1))
+    return "\n".join(lines + ["}  // namespace mkwvk", ""])
 
 
-class Runner:
-    def __init__(self, exe, folder, fails):
-        self.exe, self.folder, self.fails, self.n = exe, folder, fails, 0
-
-    def run(self, text, tier=4, env=None, sets=()):
-        """The harness on a file of text (None: no file): (read, summary, {id: answer})"""
-        self.n += 1
-        path = "-"
-        if text is not None:
-            path = str(self.folder / ("options%d.ini" % self.n))
-            Path(path).write_text(text, encoding="utf-8")
-        environment = {k: v for k, v in os.environ.items() if not k.startswith(("HOS_", "RX_"))}
-        environment.update(env or {})
-        command = [str(self.exe), "load", path, str(tier)]
-        for i, v in sets:
-            command += ["set", str(i), str(v)]
-        r = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", env=environment, timeout=60)
+def behaviour(exe, fails):
+    def run(*argv, env=None):
+        e = dict(os.environ)
+        e.pop("RX_VK_XESS", None)
+        if env:
+            e.update(env)
+        r = subprocess.run([str(exe)] + list(argv), capture_output=True, text=True, encoding="utf-8", env=e, timeout=60)
         if r.returncode:
-            self.fails.append("the harness exits %d: %s" % (r.returncode, r.stderr.strip()[-400:]))
-            return (0, 0, 0, 0), "", {}
-        read, summary, answers = None, "", {}
-        for line in r.stdout.splitlines():
-            cells = line.split(" ", 1)
-            if cells[0] == "read":
-                read = tuple(int(x) for x in cells[1].split())
-            elif cells[0] == "summary":
-                summary = cells[1]
-            elif cells[0] == "xess":
-                answers["xess"] = int(cells[1])
-            elif cells[0] == "xess_native":
-                answers["xess_native"] = int(cells[1])
-            elif cells[0] == "answer":
-                i, v = cells[1].split()
-                answers[int(i)] = int(v)
-        return read, summary, answers
+            fails.append("%s: exit %d %s" % (" ".join(argv), r.returncode, r.stderr.strip()[-300:]))
+        return r.stdout.splitlines()
 
-    def expect(self, what, answers, want):
-        for i, v in want.items():
-            if answers.get(i) != v:
-                self.fails.append("%s: option %d answers %s, not %d" % (what, i, answers.get(i), v))
-
-
-def place(x, y, scale):
-    """A HUD group's placement as the host asks it (widescreen.cpp pack_placement; HOS_HUD_DEFAULT_PLACEMENT is 0, 0, 100)"""
-    return (x + 16) | ((y + 16) << 6) | (scale << 12)
-
-
-def behaviour(exe, folder, fails):
-    api = (VK / "vk_api.h").read_text(encoding="utf-8")
-    o = enums(api, "HOS_OPT_")
-    r = Runner(exe, folder, fails)
-    # (no file: the rows' defaults; the renderer's own answers)
-    read, _, a = r.run(None)
-    if read != (0, 0, 0, 0):
-        fails.append("no file: read %s, not nothing" % (read,))
-    r.expect("no file", a, {0: 1, 1: 0, 2: 1, 3: 0, 5: 0, 7: 100, 9: 100, o["HOS_OPT_FOV"]: 100, o["HOS_OPT_CAMERA_SPEED"]: 100,
-                            o["HOS_OPT_SHADOW_RES"]: 2, o["HOS_OPT_PROMPTS"]: 0, o["HOS_OPT_RENDER_THREAD"]: 0,
-                            o["HOS_OPT_HDR_NATIVE"]: 0, o["HOS_OPT_HDR_TONEMAP"]: 0, o["HOS_OPT_HDR_PEAK"]: 1000,
-                            o["HOS_OPT_HDR_WHITE"]: 200, o["HOS_OPT_DISCORD"]: 1, o["HOS_OPT_DAMAGE_TAKEN"]: 1,
-                            o["HOS_OPT_CHEAT_HEARTS"]: -1, o["HOS_OPT_CHEAT_FLIGHT"]: -1, o["HOS_OPT_CHEAT_SPEED"]: 100,
-                            o["HOS_OPT_TRANSITION_AUTOSAVE"]: 1, o["HOS_OPT_GYRO"]: 1, o["HOS_OPT_WALK_SPEED"]: 45,
-                            o["HOS_OPT_VIBRATION"]: 0, o["HOS_OPT_HOLD_TOGGLE"]: 0, o["HOS_OPT_VOLUME"]: 100,
-                            o["HOS_OPT_DLSS_JITTER_W"]: 0, o["HOS_OPT_VIBRATION_STATUS"]: 0,
-                            o["HOS_OPT_HUD_LAYOUT"]: 0, o["HOS_OPT_HUD_HEALTH"]: place(0, 0, 100),
-                            o["HOS_OPT_HUD_BUTTONS"]: place(0, 0, 100), o["HOS_OPT_HUD_MINIMAP"]: place(0, 0, 100),
-                            o["HOS_OPT_DS_HD_HAPTICS"]: 1, o["HOS_OPT_SPRINT"]: 0, o["HOS_OPT_SPRINT_TOGGLE"]: 0,
-                            o["HOS_OPT_NATIVE_ZSTD"]: 0})
-    for tier, shadow in ((0, 1), (1, 0), (2, 0), (3, 1), (4, 2), (5, 2)):
-        _, _, a = r.run(None, tier=tier)
-        r.expect("no file, tier %d" % tier, a, {o["HOS_OPT_SHADOW_RES"]: shadow})
-    # (a player's file)
-    read, summary, a = r.run(USER_LIKE)
-    lines = sum(1 for line in USER_LIKE.splitlines() if "=" in line)
-    if not read or read[0] != 1 or read[1] != lines or read[3] != 2:
-        fails.append("the player's file: read %s, not (1, %d, rows, 2 toggles)" % (read, lines))
-    elif read[2] != 16:
-        fails.append("the player's file: %d of its lines read as the menu's rows, not 16 (pad_, key_, toggle_, memory_budget and "
-                     "options_version are not rows)" % read[2])
-    r.expect("the player's file", a, {2: 0, 3: 10000, o["HOS_OPT_SHADOW_RES"]: 2, o["HOS_OPT_FOV"]: 120,
-                                      o["HOS_OPT_CAMERA_SPEED"]: 150, 5: 2, 0: 1, o["HOS_OPT_FPS_CAP"]: 2,
-                                      o["HOS_OPT_VOLUME"]: 80, o["HOS_OPT_PROMPTS"]: 2, 9: 50, 7: 250,
-                                      o["HOS_OPT_DAMAGE_TAKEN"]: 1, o["HOS_OPT_WALK_SPEED"]: 60,
-                                      o["HOS_OPT_TRANSITION_AUTOSAVE"]: 0,
-                                      o["HOS_OPT_HOLD_TOGGLE"]: (1 << 0) | (1 << 8)})
-    for text in ("Resolution 100%", "Shadow resolution 3072 (Auto: tier 4)", "Field of view 120%"):
-        if text not in summary:
-            fails.append("the player's file: the summary %r has no %r" % (summary, text))
-    for res, scale in (("2", 7500), ("3", 6667), ("4", 5000)):
-        _, _, a = r.run(USER_LIKE.replace("resolution=1\n", "resolution=%s\n" % res))
-        r.expect("resolution=%s" % res, a, {2: 0, 3: scale})
-    _, summary, a = r.run(USER_LIKE.replace("resolution=1\n", "resolution=0\n"))
-    r.expect("resolution=0", a, {2: 1, 3: 0})
-    if "Resolution Auto" not in summary:
-        fails.append("resolution=0: the summary %r has no Resolution Auto" % summary)
-    _, _, a = r.run(USER_LIKE.replace("shadow_resolution=0", "shadow_resolution=1"))
-    r.expect("shadow_resolution=1", a, {o["HOS_OPT_SHADOW_RES"]: 0})
-    _, _, a = r.run(USER_LIKE.replace("shadow_resolution=0", "shadow_resolution=2"), tier=1)
-    r.expect("shadow_resolution=2", a, {o["HOS_OPT_SHADOW_RES"]: 1})
-    # (the rows' limits, from the modules)
-    _, _, a = r.run("options_version=6\nfield_of_view=999\ncamera_speed=1\nvolume=-20\nmouse_sensitivity=9000\nwalk_speed=5\n")
-    r.expect("past the limits", a, {o["HOS_OPT_FOV"]: 150, o["HOS_OPT_CAMERA_SPEED"]: 50, o["HOS_OPT_VOLUME"]: 0, 7: 500,
-                                    o["HOS_OPT_WALK_SPEED"]: 15})
-    # (the preset's tier for Auto shadows; Auto (this PC)'s with the preset Auto and no memory_budget)
-    _, _, a = r.run("options_version=6\nquality_preset=2\n", tier=5)
-    r.expect("quality_preset=2, no memory_budget", a, {o["HOS_OPT_SHADOW_RES"]: 0})
-    _, _, a = r.run("options_version=6\nquality_preset=6\n", tier=3)
-    r.expect("quality_preset=6, no memory_budget", a, {o["HOS_OPT_SHADOW_RES"]: 1})
-    _, _, a = r.run("options_version=6\nquality_preset=0\nmemory_budget=0\n", tier=1)
-    r.expect("quality_preset=0, memory_budget=0", a, {o["HOS_OPT_SHADOW_RES"]: 0})
-    # (the debug tools)
-    _, _, a = r.run(USER_LIKE.replace("debug_tools=0", "debug_tools=1"))
-    r.expect("debug_tools=1", a, {o["HOS_OPT_DAMAGE_TAKEN"]: 2, o["HOS_OPT_CHEAT_HEARTS"]: -1, o["HOS_OPT_CHEAT_FLIGHT"]: -1})
-    _, _, a = r.run(USER_LIKE, env={"HOS_OOT_CHEATS": "1", "HOS_OOT_PROTECT_HEARTS": "1"})
-    r.expect("HOS_OOT_CHEATS=1, HOS_OOT_PROTECT_HEARTS=1", a, {o["HOS_OPT_DAMAGE_TAKEN"]: 2, o["HOS_OPT_CHEAT_HEARTS"]: 1})
-    _, _, a = r.run(USER_LIKE, env={"HOS_OOT_CHEATS": "1"})
-    r.expect("HOS_OOT_CHEATS=1", a, {o["HOS_OPT_CHEAT_HEARTS"]: 0})
-    # (an older file's upgrades)
-    _, _, a = r.run("game_speed=0\n")
-    r.expect("no options_version", a, {0: 1})
-    _, _, a = r.run("options_version=6\ngame_speed=0\n")
-    r.expect("options_version=6, game_speed=0", a, {0: 0})
-    _, _, a = r.run("options_version=6\ndynamic_resolution=1\n")
-    r.expect("dynamic_resolution=1", a, {2: 1, 3: 0})
-    _, _, a = r.run("options_version=6\ndynamic_resolution=0\n")
-    r.expect("dynamic_resolution=0", a, {2: 0, 3: 10000})
-    _, _, a = r.run("options_version=6\ndynamic_resolution=0\nresolution=0\n")
-    r.expect("dynamic_resolution=0 and resolution=0", a, {2: 1})
-    # (a line past the buffer, skipped whole: the next line read)
-    _, _, a = r.run("options_version=6\naudio_output_device_id=" + "x" * 5000 + "\nfield_of_view=90\n")
-    r.expect("a long line", a, {o["HOS_OPT_FOV"]: 90})
-    # (the environment over the file)
-    _, _, a = r.run(USER_LIKE, env={"HOS_REALTIME_STEP": "0", "HOS_DYNRES": "1", "HOS_SKIP_OPENING": "1"})
-    r.expect("HOS_REALTIME_STEP=0, HOS_DYNRES=1, HOS_SKIP_OPENING=1", a, {0: 0, 2: 1, 3: 0, o["HOS_OPT_SKIP_OPENING"]: 1})
-    _, _, a = r.run(USER_LIKE.replace("resolution=1\n", "resolution=0\n"), env={"HOS_DYNRES": "0"})
-    r.expect("HOS_DYNRES=0", a, {2: 0, 3: 10000})
+    api = enums((VK / "vk_api.h").read_text(encoding="utf-8"), "HOS_OPT_")
+    out = run("answers")
+    got = {}
+    for line in out:
+        w = line.split()
+        if w[0] == "answer":
+            got[w[1]] = int(w[2])
+    want = {"HOS_OPT_HDR_NATIVE": 0, "HOS_OPT_HDR_TONEMAP": 0, "HOS_OPT_RENDER_THREAD": 0, "HOS_OPT_DLSS_JITTER_W": 0,
+            "HOS_OPT_DLSS_JITTER_H": 0, "HOS_OPT_DLSS_JITTER_PHASES": 0, "2": 0, "3": 7500, "HOS_OPT_CHEAT_ACTION": 999,
+            "HOS_OPT_HUD_LAYOUT": 600 + api["HOS_OPT_HUD_LAYOUT"], "HOS_OPT_HUD_MINIMAP": 600 + api["HOS_OPT_HUD_MINIMAP"],
+            "HOS_OPT_HDR_PEAK": 1000}
+    for key, value in want.items():
+        i = str(api.get(key, key))
+        if got.get(i) != value:
+            fails.append("option %s: %s, not %d" % (key, got.get(i), value))
+    if got.get("auto2") != 1:
+        fails.append("option 2 with Resolution Auto: %s, not 1 (the game's dynamic resolution)" % got.get("auto2"))
+    sprint = [line for line in out if line.startswith("sprint ")]
+    if sprint != ["sprint 39 0 0", "sprint 39 1 0", "sprint 40 0 0", "sprint 40 1 1", "sprint 41 0 0", "sprint 41 1 1",
+                  "sprint none 0"]:
+        fails.append("Sprint's Toggle by the host's binding (interface 40 and up), none before or without a host: %s" % sprint)
+    if "zstd 0 2 1" not in out:
+        fails.append("HOS_OPT_NATIVE_ZSTD before the GPU is told, on an Intel integrated GPU, on another: %s, not zstd 0 2 1" %
+                     [line for line in out if line.startswith("zstd")])
+    if "set 7 250 setting 3 41 set field_of_view 120 42" not in out:
+        fails.append("option_set, setting and setting_set do not reach the menu's own: %s" %
+                     [line for line in out if line.startswith("set ")])
+    summaries = [line for line in out if line.startswith("summary ")]
+    if len(summaries) != 2 or "Resolution 75%" not in summaries[0] or "Shadow resolution 3072" not in summaries[0] or \
+            "Resolution Auto" not in summaries[1]:
+        fails.append("the summary: %s" % summaries)
     # (Intel XeSS asked for: the Upscaler row's Intel XeSS (7) or its Native AA (8), RX_VK_XESS over the row: 0 never, 1 and 2
-    # always, empty the row's); and its Native AA, the 3D at the output's size (options_xess_native: the row's Native AA, or
-    # RX_VK_XESS=2 and up over the row)
-    for dlss, env, want, native in (("0", None, 0, 0), ("7", None, 1, 0), ("8", None, 1, 1), ("1", None, 0, 0),
-                                    ("6", None, 0, 0), ("7", "0", 0, 0), ("8", "0", 0, 0), ("0", "1", 1, 0), ("8", "1", 1, 0),
-                                    ("0", "2", 1, 1), ("7", "3", 1, 1), ("7", "", 1, 0), ("8", "", 1, 1), ("0", "", 0, 0)):
-        _, _, a = r.run("options_version=6\ndlss=%s\n" % dlss, env=None if env is None else {"RX_VK_XESS": env})
-        if a.get("xess") != want or a.get("xess_native") != native:
-            fails.append("dlss=%s%s: XeSS asked for: %s, not %d; its Native AA: %s, not %d" % (
-                dlss, "" if env is None else ", RX_VK_XESS=" + env, a.get("xess"), want, a.get("xess_native"), native))
-    # (option_set)
-    status = o["HOS_OPT_VIBRATION_STATUS"]
-    for value, kept in ((600, 500), (5, 10), (150, 150)):
-        _, _, a = r.run(USER_LIKE, sets=((7, value), (status, 33)))
-        r.expect("option_set(7, %d)" % value, a, {7: kept, status: 33})
-    # (the rows main added since renderer interface 36, from a file: the HUD's placement held to its rows' limits)
-    _, _, a = r.run("options_version=6\nhud_layout=2\nhud_health_x=5\nhud_health_y=-3\nhud_health_scale=120\n"
-                    "hud_minimap_x=40\nhud_minimap_scale=200\ndualsense_hd_haptics=0\nsprint=1\ntoggle_sprint=1\n")
-    r.expect("the HUD, DualSense and Sprint rows", a, {
-        o["HOS_OPT_HUD_LAYOUT"]: 2, o["HOS_OPT_HUD_HEALTH"]: place(5, -3, 120), o["HOS_OPT_HUD_BUTTONS"]: place(0, 0, 100),
-        o["HOS_OPT_HUD_MINIMAP"]: place(15, 0, 125), o["HOS_OPT_DS_HD_HAPTICS"]: 0, o["HOS_OPT_SPRINT"]: 1,
-        o["HOS_OPT_SPRINT_TOGGLE"]: 1})
-    _, _, a = r.run("options_version=6\ntoggle_sprint=0\n")
-    r.expect("toggle_sprint=0", a, {o["HOS_OPT_SPRINT_TOGGLE"]: 0, o["HOS_OPT_HOLD_TOGGLE"]: 0})
-    z = subprocess.run([str(exe), "zstd"], capture_output=True, text=True, encoding="utf-8", timeout=60)
-    if z.returncode or z.stdout.split() != ["zstd", "0", "2", "1"]:
-        fails.append("HOS_OPT_NATIVE_ZSTD before the GPU is told, on an Intel integrated GPU, on another: %r (exit %d), not "
-                     "zstd 0 2 1" % (z.stdout.strip(), z.returncode))
+    # always, empty the row's); and its Native AA, the 3D at the output's size (the row's Native AA, or RX_VK_XESS=2 and up)
+    for dlss, env, want_xess, native in (("0", None, 0, 0), ("7", None, 1, 0), ("8", None, 1, 1), ("1", None, 0, 0),
+                                         ("6", None, 0, 0), ("7", "0", 0, 0), ("8", "0", 0, 0), ("0", "1", 1, 0),
+                                         ("8", "1", 1, 0), ("0", "2", 1, 1), ("7", "3", 1, 1), ("7", "", 1, 0),
+                                         ("8", "", 1, 1), ("0", "", 0, 0)):
+        line = run("xess", dlss, env=None if env is None else {"RX_VK_XESS": env})
+        if line != ["xess %d %d" % (want_xess, native)]:
+            fails.append("dlss=%s%s: XeSS asked for and its Native AA: %s, not %d %d" % (
+                dlss, "" if env is None else ", RX_VK_XESS=" + env, line, want_xess, native))
 
 
 def main():
@@ -398,50 +383,28 @@ def main():
     args = parser.parse_args()
     fails = []
     sources_checks(fails)
-    menu = (VK / "vk_menu.cpp").read_text(encoding="utf-8")
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
     with tempfile.TemporaryDirectory(prefix="d3d12-options-") as temporary:
         folder = Path(temporary)
-        (folder / "rumble_step.inc").write_text(block(menu, "int rumble_step(int v) {") + "\n", encoding="utf-8")
-        output = (VK / "menu" / "output.cpp").read_text(encoding="utf-8")
-        (folder / "twelfths.inc").write_text(block(output, "int twelfths(float scale) {") + "\n", encoding="utf-8")
+        (folder / "stand_ins.h").write_text(stand_in_header(fails), encoding="utf-8")
         (folder / "test.cpp").write_text(HARNESS, encoding="utf-8")
         exe = folder / "d3d12_options_test.exe"
         compile_ = [args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
-                    "-DMENU_LAYOUT_ONLY", "-I" + str(folder), "-I" + str(D3D12), "-I" + str(VK), str(folder / "test.cpp"),
-                    str(OPTIONS), str(VK / "menu_model.cpp")] + [str(m) for m in sorted((VK / "menu").glob("*.cpp"))] + \
-            ["-o", str(exe)] + (["-static"] if os.name == "nt" else [])   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
+                    "-DMENU_LAYOUT_ONLY", "-include", str(folder / "stand_ins.h"), "-I" + str(D3D12), "-I" + str(VK),
+                    str(folder / "test.cpp"), str(OPTIONS), "-o", str(exe)] + \
+            (["-static"] if os.name == "nt" else [])   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
         result = subprocess.run(compile_, creationflags=flags, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", timeout=900)
         if result.returncode:
             print(result.stdout + result.stderr)
-            raise SystemExit("FAIL: the options and the menu's modules did not compile")
-        behaviour(exe, folder, fails)
-        rumble = subprocess.run([str(exe), "rumble", str(folder / "rumble.ini")], capture_output=True, text=True,
-                                encoding="utf-8", timeout=60)
-        seen = 0
-        for line in rumble.stdout.splitlines():
-            _, v, got, want = line.split()
-            seen += 1
-            if got != want:
-                fails.append("rumble_strength=%s: Vibration strength %s, not %s as vk_menu.cpp's rumble_step" % (v, got, want))
-        if rumble.returncode or seen < 19:
-            fails.append("the rumble steps: exit %d, %d values" % (rumble.returncode, seen))
-        scales = subprocess.run([str(exe), "scales", str(folder / "scales.ini")], capture_output=True, text=True,
-                                encoding="utf-8", timeout=60)
-        seen = 0
-        for line in scales.stdout.splitlines():
-            _, v, got, want = line.split()
-            seen += 1
-            if got != want:
-                fails.append("resolution=%s: the fixed path's scale %s, not %s as vk_menu.cpp's resolution_scale" % (v, got, want))
-        if scales.returncode or seen < 10:
-            fails.append("the Resolution scales: exit %d, %d values" % (scales.returncode, seen))
+            raise SystemExit("FAIL: d3d_options.cpp and the menu's stand-ins did not compile")
+        behaviour(exe, fails)
     for f in fails:
         print("FAIL: " + f)
     if fails:
         raise SystemExit(1)
-    print("ok: the Direct3D 12 back end answers the host's options from the player's file through the menu's own rows")
+    print("ok: the Direct3D 12 back end answers the host's options as the Vulkan back end does, through the menu, but where "
+          "DIFFERENT says why")
 
 
 if __name__ == "__main__":

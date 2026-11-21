@@ -9,12 +9,15 @@ packages, for the SPIR-V headers (default RX_CPM, set there too).
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
 and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
 (nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp; and SPIRV-Cross's HLSL back end
-(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. And the Insert menu's model and
-modules (gpu/vk/menu_model.cpp, gpu/vk/menu/*.cpp) with d3d_options.cpp, which reads the player's settings through their rows,
-built for the rows' keys and limits alone (MENU_LAYOUT_ONLY: no Vulkan, none of a row's hooks), in DIR/obj/menu. The back
-end's own objects go to DIR/obj. An
-object is compiled again when its source, a header it may include or its flags are newer than it: a change to this script
-that leaves the translator's flags alone does not compile its 165 files again. The linker's map goes beside the DLL
+(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. And the Insert menu whole, as the
+Vulkan back end builds it (nx2/build.py): gpu/vk/vk_menu.cpp, its model and modules with their hooks, its translations, the
+bug report and the gameplay upscale's route, with this folder's files that answer what it asks (d3d_menu.cpp, d3d_options.cpp)
+and draw it (d3d_ui.cpp), in DIR/obj/menu (the Vulkan and VMA headers from the CPM packages, for the types its headers name:
+nothing of Vulkan's is called); Dear ImGui's core (third_party/imgui) in DIR/obj/imgui; zstd's decoder (third_party/zstd: the
+game's own menu font, read from the player's files) in DIR/obj/zstd; the bundled fonts (nx2/ui_fonts.py), the logo's header
+(nx2/logo_rgba.py) and the version (nx2/version.py, vk_version.cpp alone) in DIR/obj/gen. The back end's own objects go to
+DIR/obj. An object is compiled again when its source, a header it may include or its flags are newer than it: a change to
+this script that leaves the translator's flags alone does not compile its 165 files again. The linker's map goes beside the DLL
 (longshot_d3d12.map), for the profilers (scripts/perf.py --maps), as longshot_vk.map does for the Vulkan back end.
 """
 import argparse
@@ -29,6 +32,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 GPU = os.path.join(ROOT, "gpu")
 VK = os.path.join(GPU, "vk")
+NX2 = os.path.join(ROOT, "nx2")
+IMGUI = os.path.join(ROOT, "third_party", "imgui")
+ZSTD = os.path.join(ROOT, "third_party", "zstd", "lib")
 DLL = "longshot_d3d12.dll"
 TARGET = ["--target=x86_64-w64-mingw32"]
 # (Microsoft's D3D12 headers, third_party/directx-headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's)
@@ -115,8 +121,19 @@ LINK = TARGET + ["-fuse-ld=lld", "-static", "-shared"]
 LIBS = ["-ld3d12", "-ldxgi", "-ldxguid", "-luser32", "-lole32"]
 
 
-# (built with the menu's modules, not with the back end's own flags: d3d_options.cpp includes them as they include each other)
-MENU_OWN = ("d3d_options.cpp",)
+# (built with the menu, not with the back end's own flags: they include its headers, and the Vulkan types they name)
+MENU_OWN = ("d3d_menu.cpp", "d3d_options.cpp", "d3d_ui.cpp")
+# (the Insert menu's files of gpu/vk beside its modules: as the Vulkan back end builds them, less Vulkan)
+MENU_VK = ("vk_menu.cpp", "vk_menu_i18n.cpp", "menu_model.cpp", "vk_bug_report.cpp", "upscale_route.cpp")
+# (Dear ImGui's core: no backend of its own, d3d_ui.cpp draws its lists. As nx2/build.py builds it: no shell, no Win32
+# clipboard or IME, no demo windows or debug tools)
+IMGUI_SOURCES = ("imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp")
+IMGUI_DEFINES = ["-DIMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS", "-DIMGUI_DISABLE_WIN32_FUNCTIONS", "-DIMGUI_DISABLE_DEMO_WINDOWS",
+                 "-DIMGUI_DISABLE_DEBUG_TOOLS"]
+# (zstd's decoder, as nx2/build.py zstd_jobs builds it)
+ZSTD_SOURCES = ("common/debug.c", "common/entropy_common.c", "common/error_private.c", "common/fse_decompress.c",
+                "common/xxhash.c", "common/zstd_common.c", "decompress/huf_decompress.c", "decompress/zstd_ddict.c",
+                "decompress/zstd_decompress.c", "decompress/zstd_decompress_block.c")
 
 
 def own_sources():
@@ -124,22 +141,54 @@ def own_sources():
 
 
 def menu_sources():
-    """The Insert menu's model and modules, and the file of this folder that reads the settings through them"""
+    """The Insert menu whole: its files of gpu/vk, its modules, and this folder's that answer what it asks and draw it"""
     menu = os.path.join(VK, "menu")
     modules = sorted(os.path.join(menu, f) for f in os.listdir(menu) if f.endswith(".cpp"))
-    return [os.path.join(VK, "menu_model.cpp")] + modules + [os.path.join(HERE, f) for f in MENU_OWN]
+    return [os.path.join(VK, f) for f in MENU_VK] + modules + [os.path.join(HERE, f) for f in MENU_OWN]
 
 
-def menu_flags(spirv_headers):
-    """The back end's own flags, with gpu/vk on the include path (a module's "menu_module.h", "menu/output.h") and its rows
-    alone (MENU_LAYOUT_ONLY)"""
-    return own_flags(spirv_headers) + ["-DMENU_LAYOUT_ONLY", "-I" + VK]
+def menu_flags(spirv_headers, vulkan_headers, vma_headers, gen_dir):
+    """The back end's own flags (without the translator's stamp: no menu file reads it), with gpu/vk on the include path, the
+    Vulkan and VMA headers for the types the menu's headers name, Dear ImGui's, zstd's and the build's own (the logo)"""
+    return [f for f in own_flags(spirv_headers) if not f.startswith("-DLONGSHOT_D3D12_SHADER_STAMP")] + [
+        "-I" + VK, "-I" + HERE, "-isystem", os.path.join(vulkan_headers, "include"), "-isystem",
+        os.path.join(vma_headers, "include"), "-isystem", IMGUI, "-isystem", ZSTD, "-I" + gen_dir, "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable"] + IMGUI_DEFINES
 
 
-def menu_headers():
-    """What the menu's objects may include: gpu/vk's own headers and the modules' (gpu/vk/menu), this folder's d3d_options.h"""
+def menu_headers(spirv_headers, gen_dir):
+    """What the menu's objects may include: gpu/vk's own headers and the modules', this folder's (d3d_ui.cpp and d3d_menu.cpp
+    include the back end's), Dear ImGui's, zstd's and the logo's"""
     out = [os.path.join(VK, f) for f in os.listdir(VK) if f.endswith(".h")] + tree(os.path.join(VK, "menu"))
-    return out + [os.path.join(HERE, "d3d_options.h"), os.path.join(VK, "compat", "longshot_env.h")]
+    out += [os.path.join(VK, "compat", f) for f in ("longshot_env.h", "longshot_redact.h")]
+    out += own_headers(spirv_headers) + tree(IMGUI) + tree(ZSTD)
+    return out + [os.path.join(gen_dir, "longshot_logo.h")]
+
+
+def imgui_flags():
+    return TARGET + ["-march=x86-64-v3", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-I" + IMGUI] + IMGUI_DEFINES
+
+
+def zstd_flags():
+    return TARGET + ["-march=x86-64-v3", "-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-DZSTD_DISABLE_ASM",
+                     "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_MULTITHREAD=0"]
+
+
+def generated(gen_dir):
+    """The build's own files in gen_dir: the bundled fonts (nx2/ui_fonts.py) and the logo's header (nx2/logo_rgba.py), each
+    written only when it changes; and the version's define (nx2/version.py)"""
+    sys.path.insert(0, NX2)
+    try:
+        import logo_rgba
+        import ui_fonts
+        import version
+    finally:
+        sys.path.remove(NX2)
+    os.makedirs(gen_dir, exist_ok=True)
+    fonts = os.path.join(gen_dir, "ui_fonts.cpp")
+    ui_fonts.write(fonts)
+    logo_rgba.write(os.path.join(gen_dir, "longshot_logo.h"))
+    return fonts, version.define(ROOT)
 
 
 SUYU_TEXTURES = os.path.join(GPU, "third_party", "suyu", "video_core", "textures")
@@ -231,30 +280,45 @@ def main():
     spirv_headers = cpm_package(a.cpm, "spirv-headers") if a.cpm else None
     if not spirv_headers:
         sys.exit("build.py: no SPIR-V headers: --cpm <folder> with spirv-headers in it, or RX_CPM (python -I scripts/dev.py env)")
+    vulkan_headers, vma_headers = cpm_package(a.cpm, "vulkanheaders"), cpm_package(a.cpm, "vulkanmemoryallocator")
+    if not vulkan_headers or not vma_headers:
+        sys.exit("build.py: no Vulkan or VMA headers (the types the Insert menu's headers name): --cpm <folder> with "
+                 "vulkanheaders and vulkanmemoryallocator in it, or RX_CPM (python -I scripts/dev.py env)")
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
     sc_dir = os.path.join(obj_dir, "sc")
     menu_dir = os.path.join(obj_dir, "menu")
-    os.makedirs(tp_dir, exist_ok=True)
-    os.makedirs(sc_dir, exist_ok=True)
-    os.makedirs(menu_dir, exist_ok=True)
+    imgui_dir = os.path.join(obj_dir, "imgui")
+    zstd_dir = os.path.join(obj_dir, "zstd")
+    gen_dir = os.path.join(obj_dir, "gen")
+    version_dir = os.path.join(gen_dir, "version")
+    for d in (tp_dir, sc_dir, menu_dir, imgui_dir, zstd_dir, gen_dir, version_dir):
+        os.makedirs(d, exist_ok=True)
+    fonts_cpp, version_define = generated(gen_dir)
+    cc = os.path.join(a.mingw, "bin", "clang.exe" if os.name == "nt" else "clang")   # (zstd's C)
+    base = os.path.basename
     jobs, objs = [], []
-    sets = ((own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), lambda s: os.path.basename(s)),
-            (translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers),
-             tp_name),
-            (sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), lambda s: os.path.basename(s)),
-            (menu_sources(), menu_dir, menu_flags(spirv_headers), menu_headers(), lambda s: os.path.basename(s)))
-    for srcs, d, flags, deps, name in sets:
+    sets = ((cxx, own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), base),
+            (cxx, translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers), tp_name),
+            (cxx, sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), base),
+            (cxx, menu_sources(), menu_dir, menu_flags(spirv_headers, vulkan_headers, vma_headers, gen_dir),
+             menu_headers(spirv_headers, gen_dir), base),
+            (cxx, [os.path.join(IMGUI, f) for f in IMGUI_SOURCES], imgui_dir, imgui_flags(), tree(IMGUI), base),
+            (cc, [os.path.join(ZSTD, *f.split("/")) for f in ZSTD_SOURCES], zstd_dir, zstd_flags(), tree(ZSTD), base),
+            # (the fonts' bytes, compiled as they are; the version alone in vk_version.cpp: a new one compiles that file only)
+            (cxx, [fonts_cpp], gen_dir, TARGET + ["-O0", "-g0", "-w"], [], base),
+            (cxx, [os.path.join(VK, "vk_version.cpp")], version_dir, TARGET + ["-O2", "-g0", version_define], [], base))
+    for compiler, srcs, d, flags, deps, name in sets:
         newest = max([os.path.getmtime(h) for h in deps if os.path.exists(h)] + [flags_stamp(os.path.join(d, "flags.txt"), flags)])
         for src in srcs:
             obj = os.path.join(d, os.path.splitext(name(src))[0] + ".o")
             objs.append(obj)
             if not os.path.exists(obj) or os.path.getmtime(obj) < max(os.path.getmtime(src), newest):
-                jobs.append((src, obj, flags))
+                jobs.append((compiler, src, obj, flags))
     t = time.time()
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs or os.cpu_count() or 4) as pool:
-        for src, rc, text in pool.map(lambda j: compile_one(cxx, *j), jobs):
+        for src, rc, text in pool.map(lambda j: compile_one(*j), jobs):
             if text:
                 print(text, flush=True)
             if rc:

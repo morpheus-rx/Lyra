@@ -105,6 +105,10 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   frame's picture goes to `logs/marks/mark<n>_present<p>.png` and its draws to the log (the draw log, 4000 of them unless
   `RX_D3D12_LOG_DRAWS_MAX` says), after the line `mark <n>`. `RX_D3D12_MARK_FILE=<path>`: that file appearing marks too,
   for a test that steers the game (the walk's `touch`). A mark takes the draw log's frame from `RX_D3D12_LOG_DRAWS`.
+- **The menu in the shots:** `RX_D3D12_SHOT_MENU=1` makes the shots (a test's, the bug report's, the marks) copy the
+  window's buffer, the Insert menu, the start-up screen and the FPS counter drawn over the picture; without it a shot
+  is the game's picture alone. `RX_VK_MENU_SCRIPT` presses the menu's keys at set times, so a test opens it without
+  typing in the window.
 - **Dumps of the logged frame:** `RX_D3D12_DUMP_TARGETS=<folder>` writes its render targets and storage images as DDS
   files, each as the frame left it (1 GB in all; at the save 106 targets, 386 MB). `RX_D3D12_DUMP_AFTER` adds colour
   targets after chosen draws, or after every draw of chosen programs.

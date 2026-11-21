@@ -3,16 +3,17 @@
 // Vulkan when it does not start. docs/d3d12.md has the plan; M1 is a device, the swapchain, the op stream's CPU-visible
 // operations, clears and presents.
 //
-// The host's option() and option_set() are the player's settings, longshot_options.ini read at mkwvk_init through the Insert
-// menu's own rows (d3d_options.cpp), before the host can ask. The members left null are the ones the host checks for null
-// (host/rx_backend.c), the control bridge's setting and setting_set among them (no menu here to set a row). Intel XeSS's
-// (d3d_temporal.cpp) answers the host's camera jitter, and with its Native AA the 3D's scale.
+// The host's option() and option_set() are the player's settings: the Insert menu's rows (gpu/vk/vk_menu.cpp, built into this
+// DLL: d3d_menu.cpp), longshot_options.ini read at mkwvk_init, before the host can ask, and answered as the Vulkan back end
+// answers them (d3d_options.cpp); the control bridge's setting and setting_set are the menu's too. The members left null are
+// the ones the host checks for null (host/rx_backend.c). Intel XeSS's (d3d_temporal.cpp) answers the host's camera jitter, and
+// with its Native AA the 3D's scale.
 #include "d3d_draw.h"
 #include "d3d_options.h"
 #include "d3d_prepare.h"
 #include "d3d_temporal.h"
+#include "d3d_ui.h"
 
-#include "../vk/auto_settings.h"
 #include "../vk/switches.h"
 
 #include <cstdlib>
@@ -34,6 +35,7 @@ int api_start(void* hwnd) {
         return 0;
     }
     replay_start();
+    menu_window_known();   // (Auto (this PC)'s hardware, the window's screen among it: as the Vulkan back end, at its start)
     started = true;
     logf("d3d12: started on %s (M2: draws with the programs translated to DXIL, sampled textures)", dev.name.c_str());
     return 1;
@@ -92,6 +94,8 @@ int api_option(int id) {
 }
 void api_jitter_sample(MkwVkJitter* out) { *out = temporal_jitter_sample(); }
 void api_option_set(int id, int value) { options_set(id, value); }
+int api_setting(int index, MkwVkSetting* out) { return options_setting(index, out); }
+int api_setting_set(const char* key, int value, MkwVkSetting* out) { return options_setting_set(key, value, out); }
 void api_frame_info(int64_t* presents, int64_t* draws, int* width, int* height) { frame_info(presents, draws, width, height); }
 int api_shot(const char* path, int64_t after, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
     return shot(path, after, done, ctx);
@@ -128,30 +132,18 @@ const MkwVkRenderer table = {
     .jitter_sample = api_jitter_sample,
     .frame_info = api_frame_info,
     .shot = api_shot,
+    .setting = api_setting,
+    .setting_set = api_setting_set,
     .nvn_invalidate_quick = api_invalidate_quick,
 };
 
-/// The player's settings, once, before the host can ask for one (d3d_options.cpp), with Auto (this PC)'s memory tier for the
-/// Shadow resolution's Auto: this card's (auto_settings.h, as the Vulkan back end's menu_auto_for_gpu chooses it)
+/// The player's settings, once, before the host can ask for one: the Insert menu's rows, read from longshot_options.ini
+/// (d3d_menu.cpp menu_start)
 void settings_load() {
-    ::auto_settings::Hardware hw;
-    DXGI_ADAPTER_DESC1 ad{};
-    if (dev.adapter && SUCCEEDED(dev.adapter->GetDesc1(&ad))) hw.vram_mb = (uint32_t)(ad.DedicatedVideoMemory >> 20);
+    menu_start();
     D3D12_FEATURE_DATA_ARCHITECTURE arch{};
-    hw.integrated = SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
-    hw.mesh_native = dev.caps.mesh_shaders;
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (GlobalMemoryStatusEx(&ms)) hw.ram_mb = (uint32_t)(ms.ullTotalPhys >> 20);
-    const ::auto_settings::Choice choice = ::auto_settings::choose(hw);
-    const char* path = host->options_path ? host->options_path() : nullptr;
-    const OptionsRead read = options_load(path, choice.tier);
-    options_gpu(ad.VendorId == 0x8086 && hw.integrated);   // (device_policy.h native_zstd_keep_core: an Intel integrated GPU)
-    if (read.file)
-        logf("d3d12: the options file: %d of its %d lines are the menu's rows, read (%d buttons hold-to-toggle); Auto (this PC): %s",
-             read.rows, read.lines, read.toggles, choice.why);
-    else
-        logf("d3d12: no options file: every row's default; Auto (this PC): %s", choice.why);
+    const bool integrated = SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
+    options_gpu(dev.vendor == 0x8086 && integrated);   // (device_policy.h native_zstd_keep_core: an Intel integrated GPU)
     logf("d3d12: settings: %s", options_summary().c_str());
 }
 
