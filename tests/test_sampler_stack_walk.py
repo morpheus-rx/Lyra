@@ -19,7 +19,11 @@ and on Windows they are also run, each case in a fresh process:
 - the samplers' sample of a thread that adds and removes vectored handlers without pause (so it often holds the lock of
   their list when suspended), its stack running through a function whose unwind data is unreadable (so every walk faults):
   400 samples must finish within 60 s and leave the thread running. A control case walks the same thread while it is
-  suspended, as the samplers did before, and says whether that hung (it is informative: it passes either way).
+  suspended, as the samplers did before, and says whether that hung (it is informative: it passes either way);
+- the samplers' sample of a thread stopped in a frame larger than their copy, the copy ending between its return address
+  and its save of rbx (cut_save), or under its saved rdi and return address (cut_return): the walk ends at that frame, as no
+  step reads past the bytes copied for this sample (where sample_stack takes a plain buffer, the test's has an earlier
+  sample's bytes past the copy).
 
 The last line says whether the run cases ran (runtime) or only the source checks did (source only).
 
@@ -80,8 +84,8 @@ def sources():
     need("walk_init();" in commit and "hos_crash_record_unwinder(crash_step);" in commit,
          "the crash report's guard or the crash record's step is not set at startup")
     walks = (("static LONG WINAPI report_crash(", "const StackRange stack = own_stack();", "unwind_step(&ctx, stack)"),
-             ("static DWORD WINAPI sample_thread(void *p)", "", "sample_stack(th, pcs, 48, copy)"),
-             ("static DWORD WINAPI sample_all_thread(void *p)", "", "sample_stack(th[i], pcs, 16, copy)"))
+             ("static DWORD WINAPI sample_thread(void *p)", "", "sample_stack(th, pcs, 48, "),
+             ("static DWORD WINAPI sample_all_thread(void *p)", "", "sample_stack(th[i], pcs, 16, "))
     for marker, stack_of, call in walks:
         body = block(src, marker)
         need(stack_of in body and call in body, "%s does not walk through %s" % (marker, call.split("(")[0]))
@@ -184,6 +188,32 @@ __asm__(
     "epi_fp_ret: retq\n"
     ".seh_endproc\n"
 
+    /* (run by a thread of their own, each spinning in its body once it has set cut_ready; laid out for a 128 KiB copy taken
+       from the stack pointer: cut_save's return address ends 8 bytes under the copy's end and its rbx is saved at the end, in
+       its caller's home space; cut_ret's saved rdi is at the copy's end, its return address above it) */
+    ".globl cut_save, cut_save_spin\n"
+    ".def cut_save; .scl 2; .type 32; .endef\n"
+    ".seh_proc cut_save\n"
+    "cut_save:\n"
+    "movq %rbx, 16(%rsp)\n"
+    "pushq %rdi\n.seh_pushreg %rdi\n"
+    "subq $0x1ffe8, %rsp\n.seh_stackalloc 0x1ffe8\n"
+    ".seh_savereg %rbx, 0x20000\n"
+    ".seh_endprologue\n"
+    "movl $1, cut_ready(%rip)\n"
+    "cut_save_spin: pause\njmp cut_save_spin\n"
+    ".seh_endproc\n"
+    ".globl cut_ret, cut_ret_spin\n"
+    ".def cut_ret; .scl 2; .type 32; .endef\n"
+    ".seh_proc cut_ret\n"
+    "cut_ret:\n"
+    "pushq %rdi\n.seh_pushreg %rdi\n"
+    "subq $0x20000, %rsp\n.seh_stackalloc 0x20000\n"
+    ".seh_endprologue\n"
+    "movl $1, cut_ready(%rip)\n"
+    "cut_ret_spin: pause\njmp cut_ret_spin\n"
+    ".seh_endproc\n"
+
     /* (by hand: a version 3 record, and a chained record whose parent's unwind data is far outside the image) */
     ".globl odd_v3, odd_chain\n"
     "odd_v3: nop\nnop\nnop\nretq\n"
@@ -209,7 +239,10 @@ __asm__(
     ".text\n");
 extern const char epi_avx_body[], epi_avx_jmp[], epi_avx_add[], epi_avx_pop[], epi_avx_pop1[], epi_avx_pop2[],
     epi_avx_vz[], epi_avx_ret[], epi_r16_pop[], epi_plain_pop[], epi_plain_ret[], epi_lea_lea[], epi_lea_pop[], epi_fp_lea[],
-    epi_fp_pop[], epi_fp_pop1[], epi_fp_ret[], odd_v3[], odd_chain[];
+    epi_fp_pop[], epi_fp_pop1[], epi_fp_ret[], odd_v3[], odd_chain[], cut_save_spin[], cut_ret_spin[];
+volatile LONG cut_ready;
+void cut_save(void);
+void cut_ret(void);
 void bad_loop(void);
 void spin_vectored(void);
 '''
@@ -497,7 +530,8 @@ static DWORD WINAPI spinner(void *p) { (void)p; bad_loop(); return 0; }
 static HANDLE spun;
 enum { LOCK_SAMPLES = 400 };
 static DWORD WINAPI lock_sampler(void *p) {
-    static BYTE copy[128 << 10];
+    Copy copy;
+    if (!COPY_OPEN(copy)) return 3;
     for (int i = 0; i < LOCK_SAMPLES; i++) {
         uint64_t pcs[48];
         const int n = p ? walk_suspended(spun, pcs, 48) : SAMPLE(spun, pcs, 48, copy);
@@ -543,6 +577,34 @@ static int lock_case(int control) {
            LOCK_SAMPLES);
     return 0;
 }
+/* (a thread stopped in cut_save or cut_ret, sampled: the walk ends at that frame, whose save or return address is past
+   the copy) */
+_Static_assert(SAMPLE_COPY == 0x20000, "cut_save and cut_ret are laid out for a 128 KiB copy");
+static DWORD WINAPI cut_thread(void *p) {
+    if (p) cut_ret();
+    else cut_save();
+    return 0;
+}
+static int cut_case(int ret) {
+    const char *const name = ret ? "cut_return" : "cut_save";
+    Copy copy;
+    if (!COPY_OPEN(copy)) { printf("FAIL: no buffer for the copy: %lu\n", GetLastError()); return 1; }
+    HANDLE t = CreateThread(NULL, 1 << 20, cut_thread, ret ? (void *)1 : NULL, 0, NULL);   /* (1 MiB committed: no probes) */
+    if (!t) { printf("FAIL: CreateThread: %lu\n", GetLastError()); return 1; }
+    for (int i = 0; i < 10000 && !cut_ready; i++) Sleep(1);
+    if (!cut_ready) { printf("FAIL: %s: the thread did not reach its frame\n", name); return 1; }
+    uint64_t pcs[8];
+    const int n = SAMPLE(t, pcs, 8, copy);
+    const uint64_t spin = (uint64_t)(uintptr_t)(ret ? cut_ret_spin : cut_save_spin);
+    if (n != 1 || pcs[0] - spin >= 4) {
+        printf("FAIL: %s: %d frames, the first %#llx, the second %#llx (want 1, in the spin at %#llx: the walk ends at the "
+               "frame the copy cuts)\n", name, n, (unsigned long long)(n > 0 ? pcs[0] : 0),
+               (unsigned long long)(n > 1 ? pcs[1] : 0), (unsigned long long)spin);
+        return 1;
+    }
+    printf("ok %s\n", name);
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
@@ -550,6 +612,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "avx_steps")) return stepped();
     if (!strcmp(argv[1], "sampler_lock") || !strcmp(argv[1], "suspended_walk_control"))
         return lock_case(!strcmp(argv[1], "suspended_walk_control"));
+    if (!strcmp(argv[1], "cut_save") || !strcmp(argv[1], "cut_return")) return cut_case(!strcmp(argv[1], "cut_return"));
     mem = VirtualAlloc(NULL, (PAGES + 4) * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     DWORD old;
     if (!mem || !VirtualProtect(mem + PAGES * PAGE, 4 * PAGE, PAGE_NOACCESS, &old)) return 3;
@@ -561,7 +624,8 @@ int main(int argc, char **argv) {
 '''
 
 CASES = ("avx_suffix", "avx_native", "plain_return", "ret_imm16", "lea_sib", "fp_epilogue", "version3", "bad_chain",
-         "no_access_suffix", "no_access_body", "wrap", "avx_steps", "sampler_lock", "suspended_walk_control")
+         "no_access_suffix", "no_access_body", "wrap", "avx_steps", "sampler_lock", "suspended_walk_control", "cut_save",
+         "cut_return")
 
 
 def helpers(src):
@@ -598,9 +662,16 @@ def compiled(cc, src):
             return 0
         exe = Path(tmp) / "walk_cases.exe"
         run = Path(tmp) / "walk_cases.c"
-        sample = "#define SAMPLE(th, pcs, max, copy) sample_stack(th, pcs, max, copy)\n" \
-            if "static int sample_stack(" in src else \
-            "#define SAMPLE(th, pcs, max, copy) ((void)(copy), walk_suspended(th, pcs, max))\n"   # (the samplers' walk before)
+        if "static int stack_copy_open(" in src:   # (the samplers' copy: its own buffer, sample_stack's)
+            sample = "typedef StackCopy Copy;\n#define COPY_OPEN(k) stack_copy_open(&(k))\n" \
+                "#define SAMPLE(th, pcs, max, k) sample_stack(th, pcs, max, &(k))\n"
+        elif "static int sample_stack(" in src:   # (a plain buffer: past this sample's copy, an earlier sample's bytes)
+            sample = "typedef BYTE *Copy;\nstatic BYTE stale[2 * SAMPLE_COPY];\n" \
+                "#define COPY_OPEN(k) (memset(stale, 0x5a, sizeof stale), (k) = stale, 1)\n" \
+                "#define SAMPLE(th, pcs, max, k) sample_stack(th, pcs, max, k)\n"
+        else:   # (the samplers' walk before)
+            sample = "typedef BYTE *Copy;\n#define COPY_OPEN(k) ((k) = NULL, 1)\n" \
+                "#define SAMPLE(th, pcs, max, k) ((void)(k), walk_suspended(th, pcs, max))\n"
         run.write_text(helpers(src) + ASM + DRIVER + sample + STEPS.replace("WALK_INIT", init), encoding="utf-8")
         r = subprocess.run([cc, "-std=gnu11", "-O2", "-Wall", "-Werror", "-Wno-unused-function", str(run), "-o", str(exe)],
                            capture_output=True, text=True)
