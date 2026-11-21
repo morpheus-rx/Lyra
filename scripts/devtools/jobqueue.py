@@ -668,10 +668,11 @@ class _HeatWatcher:
 
     def stop(self, noise):
         """Asks the worker to stop, then terminates and kills it if it does not, once (a later call does nothing), and
-        never raises for a worker that will not end. Its last complete aggregate goes into noise; a worker that did not
-        end by itself with status 0 is named in gpu_monitor ("failed (exit code N)", "terminated", "killed", or "not
-        stopped": alive after the kill, in a driver call it cannot leave), so readings it left cannot pass for a whole
-        run's. A worker not stopped is not waited for here: the run's history is written and its ticket removed; the
+        never raises. Its last complete aggregate goes into noise; a worker that did not end by itself with status 0 is
+        named in gpu_monitor ("failed (exit code N)", "terminated", "killed", "not stopped": alive after the kill, in a
+        driver call it cannot leave, or "stop failed (...)": waiting for it, terminating or killing it raised, so its
+        state is unknown), so readings it left cannot pass for a whole run's, and the command's status and history
+        stand. A worker not stopped is not waited for here: the run's history is written and its ticket removed; the
         runner's own exit (Python joins its child processes) waits until that call returns and the kill ends it"""
         if self.process is None:
             return
@@ -680,20 +681,25 @@ class _HeatWatcher:
             self.control.send_bytes(b"stop")
         except (BrokenPipeError, OSError):
             pass
-        how = None
-        process.join(1)
-        if process.is_alive():
-            how = "terminated"
-            process.terminate()
+        how, ended = None, False
+        try:
             process.join(1)
-        if process.is_alive():
-            how = "killed"
-            process.kill()
-            process.join(1)
-        if process.is_alive():
-            how = "not stopped"
-        elif how is None and process.exitcode:
-            how = "failed (exit code %s)" % process.exitcode
+            if process.is_alive():
+                how = "terminated"
+                process.terminate()
+                process.join(1)
+            if process.is_alive():
+                how = "killed"
+                process.kill()
+                process.join(1)
+            if process.is_alive():
+                how = "not stopped"
+            else:
+                ended = True
+                if how is None and process.exitcode:
+                    how = "failed (exit code %s)" % process.exitcode
+        except Exception as e:   # (an OS error from join, terminate or kill)
+            how = "stop failed (%s: %s)" % (type(e).__name__, e)
         start = 1 + 4 * self.shared[0]
         count, slowed, temp, incomplete = self.shared[start:start + 4]
         rec = {}
@@ -708,7 +714,7 @@ class _HeatWatcher:
         if rec:
             noise.heat_record = rec
         self.control.close()
-        if how != "not stopped":
+        if ended:
             process.close()
 
 
@@ -852,8 +858,8 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
                 say("%s: an NVIDIA adapter on the host reported thermal slowdown while it measured (%s): "
                     "check the numbers" % (name, json.dumps(rec["noise"])))
             if rec["noise"].get("gpu_monitor", "not started") != "not started":
-                say("%s: the GPU heat worker did not run to the run's end (%s): its readings, if any, cover part of it"
-                    % (name, rec["noise"]["gpu_monitor"]))
+                say("%s: the GPU heat worker did not end normally (%s): its readings, if any, may cover only part of "
+                    "the run" % (name, rec["noise"]["gpu_monitor"]))
         history_append(s, rec)
         return rc
     finally:
