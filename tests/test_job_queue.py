@@ -590,6 +590,25 @@ class GpuHeatRun(unittest.TestCase):
         self.assertTrue(out["ended"] and all(out["ended"]), "the cancelled command was left running")
         self.assertEqual(out["tickets"], [], "the cancelled run's ticket was left")
 
+    def test_success_with_a_worker_whose_stop_fails(self):
+        # (the command ends with status 0, then terminating its worker raises an OS error: the run returns the
+        # command's status, writes its history line with the worker's last complete reading and a gpu_monitor mark,
+        # and removes the ticket)
+        watcher, process, _ = GpuHeat.watcher(lambda: True)   # (made here: run_timed stands it in for _HeatWatcher)
+        process.terminate.side_effect = OSError(5, "Access is denied")
+        out = self.run_timed(lambda: watcher, seconds=0.5)
+        self.assertEqual(out.get("rc"), 0, out)
+        self.assertTrue(out["ended"] and all(out["ended"]), out)
+        self.assertEqual(out["tickets"], [], "the run's ticket was left")
+        self.assertEqual(len(out["history"]), 1, out)
+        noise = out["history"][0]["noise"]
+        self.assertEqual(out["history"][0]["status"], 0)
+        self.assertEqual({k: v for k, v in noise.items() if k.startswith("gpu_")},
+                         {"gpu_temp_max": 90, "gpu_samples": 1, "gpu_slowed_for_heat": 1, "gpu_incomplete_samples": 1,
+                          "gpu_monitor": "stop failed (OSError: [Errno 5] Access is denied)"})
+        self.assertTrue(any("stop failed" in m for m in out["said"]), out["said"])
+        process.close.assert_not_called()   # (its state unknown: close() refuses a live process)
+
     def test_real_worker(self):
         # (the worker process itself, spawned and stopped around a 3 s command: the command's status, its ticket
         # removed, and a normal end, so no gpu_monitor; a reading comes 5 s in, so none here)
