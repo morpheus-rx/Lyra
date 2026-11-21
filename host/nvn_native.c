@@ -2153,25 +2153,60 @@ static void bind_handles(nvn_cmd *o, uint32_t op, int stage, int first, int n, c
     hw_fix(o, hw ? hw : 16 + 4 * (uint64_t)n);
 }
 /* HOS_NVN_WATCH_TEX=<handle hex> (debugging): who binds that texture handle, as guest call chains (frame pointers),
-   each new chain logged once */
-static void watch_tex(Ctx *c, const uint64_t *h, int n) {
-    static uint64_t want = ~0ull;
-    if (want == ~0ull) want = getenv("HOS_NVN_WATCH_TEX") ? strtoull(getenv("HOS_NVN_WATCH_TEX"), NULL, 16) : 0;
-    if (!want) return;
+   each new chain logged once (64 of them, then one line says new ones no longer are). Every texture bind tests
+   watch_tex_want inline: ~0 until the first bind reads the switch, then the handle, or 0 when it is off (or wider than
+   the 32 bits compared). The walk reads only whole frames inside the recording thread's own guest stack
+   (hos_thread_stack, as svcQueryMemory bounds it) that are also mapped: a link into the heap, the image or another
+   thread's stack ends it. Threads recording at once: the switch is read once and the chains seen are looked up and
+   added under watch_tex_lock; the lines are logged outside it */
+static uint64_t watch_tex_want = ~0ull;
+static SRWLOCK watch_tex_lock = SRWLOCK_INIT;
+static __attribute__((noinline, cold)) void watch_tex_chains(Ctx *c, const uint64_t *h, int n);
+static inline void watch_tex(Ctx *c, const uint64_t *h, int n) {
+    if (__builtin_expect(__atomic_load_n(&watch_tex_want, __ATOMIC_RELAXED) != 0, 0)) watch_tex_chains(c, h, n);
+}
+static void watch_tex_chains(Ctx *c, const uint64_t *h, int n) {
+    uint64_t want = __atomic_load_n(&watch_tex_want, __ATOMIC_RELAXED);
+    if (want == ~0ull) {
+        AcquireSRWLockExclusive(&watch_tex_lock);
+        want = __atomic_load_n(&watch_tex_want, __ATOMIC_RELAXED);
+        if (want == ~0ull) {
+            const char *s = getenv("HOS_NVN_WATCH_TEX");
+            want = s ? strtoull(s, NULL, 16) : 0;
+            if (want > 0xFFFFFFFFull) want = 0;
+            __atomic_store_n(&watch_tex_want, want, __ATOMIC_RELAXED);
+        }
+        ReleaseSRWLockExclusive(&watch_tex_lock);
+    }
+    if (!want || n < 0 || n > 32) return;   /* (a count out of range: bind_handles stops the game next) */
     for (int i = 0; i < n; i++) {
         if ((h[i] & 0xFFFFFFFFull) != want) continue;
-        uint64_t chain[8] = {c->x[30]}, fp = c->x[29];
-        for (int k = 1; k < 8 && fp && fp < 0x8000000000ull && !(fp & 7); k++) chain[k] = G64(fp + 8), fp = G64(fp);
+        uint64_t chain[8] = {c->x[30]}, fp = c->x[29], stk = 0, stk_n = 0;
+        if (hos_self()) hos_thread_stack(hos_self(), &stk, &stk_n);   /* (none: no frame is walked) */
+        for (int k = 1; k < 8 && fp && !(fp & 7) && stk_n >= 16 && fp >= stk && fp - stk <= stk_n - 16 &&
+                        hos_mem_region(fp, 16); k++) {   /* (the whole frame in this thread's stack, and mapped) */
+            const uint64_t next = G64(fp);
+            chain[k] = G64(fp + 8);
+            if (next <= fp) break;   /* (a caller's frame lies above: any other link ends the walk) */
+            fp = next;
+        }
         static uint64_t seen[64];
-        static int nseen;
+        static int nseen, full;
         uint64_t key = 0;
         for (int k = 0; k < 8; k++) key = key * 0x9E3779B97F4A7C15ull + chain[k];
-        for (int k = 0; k < nseen; k++) if (seen[k] == key) return;
-        if (nseen < 64) seen[nseen++] = key;
-        hos_log("nvn: texture %llx bound from %llx < %llx < %llx < %llx < %llx < %llx < %llx < %llx",
-                (unsigned long long)want, (unsigned long long)chain[0], (unsigned long long)chain[1],
-                (unsigned long long)chain[2], (unsigned long long)chain[3], (unsigned long long)chain[4],
-                (unsigned long long)chain[5], (unsigned long long)chain[6], (unsigned long long)chain[7]);
+        int say = 1;   /* (1 a new chain, 2 the first new one once the table is full, 0 nothing) */
+        AcquireSRWLockExclusive(&watch_tex_lock);
+        for (int k = 0; k < nseen && say; k++) if (seen[k] == key) say = 0;
+        if (say && nseen < 64) seen[nseen++] = key;
+        else if (say) say = full ? 0 : 2, full = 1;
+        ReleaseSRWLockExclusive(&watch_tex_lock);
+        if (say == 2)
+            hos_log("nvn: HOS_NVN_WATCH_TEX: 64 call chains logged, new ones no longer are");
+        else if (say)
+            hos_log("nvn: texture %llx bound from %llx < %llx < %llx < %llx < %llx < %llx < %llx < %llx",
+                    (unsigned long long)want, (unsigned long long)chain[0], (unsigned long long)chain[1],
+                    (unsigned long long)chain[2], (unsigned long long)chain[3], (unsigned long long)chain[4],
+                    (unsigned long long)chain[5], (unsigned long long)chain[6], (unsigned long long)chain[7]);
         return;
     }
 }
