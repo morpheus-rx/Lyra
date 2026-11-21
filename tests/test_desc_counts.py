@@ -63,7 +63,8 @@ def main():
     p.add_argument("--headers", type=Path, help="the Vulkan headers, where the compiler does not find them itself")
     a = p.parse_args()
     src = (ROOT / "gpu" / "vk" / "vk_draw.cpp").read_text(encoding="utf-8")
-    build = block(src, "void build_descriptors(const NvnState& s, const Program& p) {")
+    # (the signature the sectional rebuild gave it: tests/test_desc_sections.py; a dispatch builds with neither section kept)
+    build = block(src, "void build_descriptors(const NvnState& s, const Program& p, bool keep_tex = false, bool keep_ssbo = false) {")
     for needle, why in (
         ("if (kept != ~0ull) {", "the kept word is used only when the program has one"),
         ("p.ready.load(std::memory_order_acquire)", "the counts are kept only for a program that is ready"),

@@ -265,7 +265,7 @@ def main():
     # motion and builds its descriptors: a draw left out is neither drawn again for its motion nor given a descriptor set)
     draw = block(draw_cpp, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
     order = ["skin_check(s, p, d, at, skinned);", "if (hidden_depth_draw(p, s, d, at, skinned.depth != nullptr)) SKIP_HERE();",
-             "if (skinned.depth) temporal_note_skinned_draw(skinned);", "build_descriptors(s, p);"]
+             "if (skinned.depth) temporal_note_skinned_draw(skinned);", "build_descriptors(s, p, keep_tex, keep_ssbo);"]
     at = [draw.find(x) for x in order]
     if -1 in at or at != sorted(at):
         raise SystemExit("vk_draw.cpp draw(): not in this order: " + " / ".join(order))

@@ -4561,8 +4561,16 @@ struct DescWriter {
     std::vector<VkDescriptorImageInfo> imgs;
     std::vector<VkBufferView> views;
     const Program* prog = nullptr;   // (the program they were built for: a dispatch builds its own over a draw's)
+    bool has_storage_buffers = false;   // (a storage buffer write was made: RX_VK_DESC_REFRESH keeps none it did not check)
+    /// (RX_VK_DESC_REFRESH) Whether every descriptor but the uniform buffers is in a section the build keeps, or there is none
+    /// of it: then the writes the writer holds stand as they are, and only the uniform buffers' infos are resolved again
+    bool can_refresh_uniforms(bool keep_tex, bool keep_ssbo) const {
+        return (keep_tex || keep_ssbo) && (keep_tex || (imgs.empty() && views.empty())) &&
+               (keep_ssbo || !has_storage_buffers);
+    }
     void reset() {
         writes.clear(), bufs.clear(), imgs.clear(), views.clear();
+        has_storage_buffers = false;
     }
 };
 TLS_OBJECT(dw, DescWriter)
@@ -4707,6 +4715,185 @@ void desc_fp_note(uint32_t handle) {
     desc_fp_dummy |= handle == 0;
 }
 
+// ---- (longshot) The sectional rebuild (RX_VK_DESC_SECTIONS=0: off, every build makes every descriptor again, as before) ----
+// A draw keeps its neighbour's descriptors only while nothing at all was bound since (same_desc in draw()), and OoT binds a
+// uniform buffer for nearly every draw: most draws built every descriptor again, the textures with their samplers and the
+// storage buffers too, though only a uniform buffer's range had changed. The descriptors are three sections by what they are
+// read from:
+//   the uniform buffers (the driver banks, c1, the bound uniform buffers): made at every build, as before;
+//   the texture section (textures with their samplers, storage images, texel buffers): from the handles in c2 of their stage;
+//   the storage section (storage buffers): from the storage buffer table in c0 of their stage.
+// A build for the program the last build was for, whose descriptors that build bound, keeps a section's infos as they are
+// while all that section was made from stands (desc_tex_kept, desc_ssbo_kept below); the rest is built as ever, and
+// bind_descriptors pushes what differs from what is pushed, as ever. A section is kept only where that gives what building
+// it again would; whatever is not known to takes the whole build:
+//   - only for a program whose every descriptor of the section is read from its own stage's driver bank (desc_sections_of):
+//     a handle program, a handle or an address in a uniform buffer, a table, a texel buffer or anything the program writes
+//     leaves the section out for that program, and so does a task, mesh or compute stage (their c0 holds more than the table);
+//   - only within a recording and only over the build that was bound (cb.desc.valid, cb.desc.build in draw()): a
+//     recording's first draw, a draw after a dispatch, after a draw left out between its build and its bind, or after
+//     anything else bound descriptors builds all of them;
+//   - not a storage section that bound a buffer in a virtual pool: gp_table_cover looks at its pages at every binding;
+//   - never with a diagnostic that looks at every binding of every build, or in a frame dump.
+// RX_VK_DESC_REFRESH (on with it): a build that keeps every section but its uniform buffers resolves those alone, in the writes
+// the last build made (refresh_uniform_descriptors). Neither is measured yet.
+constexpr uint32_t kSectTex = 1u << 16, kSectSsbo = 1u << 17;   // (Program::desc_sections; below them the stages each is read
+                                                                // (from, a bit an NVN stage: textures 0-7, storage buffers 8-15)
+/// A texture's or a storage image's handle is read from c2 of its own stage and from nothing else: it changes only when that
+/// stage's textures, samplers or images are bound anew (NvnState::tex_gen; vk_bank.cpp driver_bank_word's bank 2), the rule
+/// vk_shader.cpp's answer_stage_mask has for the program picks. A handle program reads uniform and storage memory
+bool desc_handle_in_c2(uint32_t handle_program, uint32_t cbuf_index, bool has_secondary, uint32_t secondary_cbuf_index) {
+    return handle_program == ~0u && cbuf_index == 2 && (!has_secondary || secondary_cbuf_index == 2);
+}
+/// A storage buffer whose address and size are one entry of c0 of its own stage, and which the program only reads: of a
+/// graphics stage, those words change only when that stage's storage buffers are bound anew (NvnState::ssbo_gen; vk_bank.cpp
+/// driver_bank_word's bank 0). Not a table (count > 1: its entries are guesses bound by what the pools hold at the moment, and
+/// the pointer table's are read from memory), not RX_VK_MISS_LOG's slot at 0xff0, and nothing written: a written binding
+/// queues its write-back and stamps its pages at every build (gpu_buffer_bind, memory_stamp_gpu). Not a simulated-turf private
+/// buffer either (Shader::IsSimTurfStorage: sim_turf_private_binding sizes and binds it by its demand at every build)
+bool desc_ssbo_in_c0(uint32_t cbuf_index, uint32_t cbuf_offset, uint32_t count, bool is_written) {
+    return cbuf_index == 0 && count == 1 && !is_written && cbuf_offset != 0xff0 && !(cbuf_offset & Shader::kSimTurfStorageBit);
+}
+/// Which sections of a program's descriptors can be kept at all, and the stages each is read from (kSectTex, kSectSsbo and the
+/// stage bits): the program's own, the same at every build, so worked out once and kept with it once it is ready, as its
+/// descriptor counts are. A section with no descriptor in it can be kept (there is nothing to build). Stages 0-4 only: the
+/// bank cache's rule (uniform_range: compute, task and mesh stages stay on bind_gen)
+uint32_t desc_sections_of(const Program& p) {
+    const uint32_t known = p.desc_sections.load(std::memory_order_relaxed);
+    if (known != ~0u) return known;
+    bool tex = true, ssbo = true;
+    uint32_t tex_stages = 0, ssbo_stages = 0;
+    for (const Stage& st : p.stages) {
+        const Shader::Info& info = st.info;
+        const bool graphics = st.nvn_stage >= 0 && st.nvn_stage <= 4;
+        const uint32_t bit = graphics ? 1u << st.nvn_stage : 0u;
+        // (a texel buffer is resolved and its pool stamped at every build, whatever was resolved before: vk_texture.cpp
+        // texel_buffer_view)
+        if (!info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty()) tex = false;
+        for (const auto& d : info.texture_descriptors) {
+            tex = tex && graphics && desc_handle_in_c2(d.handle_program, d.cbuf_index, d.has_secondary, d.secondary_cbuf_index);
+            tex_stages |= bit;
+        }
+        for (const auto& d : info.image_descriptors) {   // (one the program stores into is marked written at every build)
+            tex = tex && graphics && !d.is_written && desc_handle_in_c2(d.handle_program, d.cbuf_index, false, 0);
+            tex_stages |= bit;
+        }
+        for (const auto& d : info.storage_buffers_descriptors) {
+            ssbo = ssbo && graphics && desc_ssbo_in_c0(d.cbuf_index, d.cbuf_offset, d.count, d.is_written);
+            ssbo_stages |= bit;
+        }
+    }
+    const uint32_t packed = (tex ? kSectTex | tex_stages : 0u) | (ssbo ? kSectSsbo | ssbo_stages << 8 : 0u);
+    // (kept only once the program is whole, as its counts are: its stages are filled in by a worker before `ready`)
+    if (p.ready.load(std::memory_order_acquire)) p.desc_sections.store(packed, std::memory_order_relaxed);
+    return packed;
+}
+/// RX_VK_DESC_SECTIONS, read once (a static's one initialisation): on unless it says off (0, off, false, no), and off while any
+/// switch is set whose diagnostic looks at every binding of every build or changes what a storage buffer is bound to by what
+/// the pools hold at the moment (a kept section is not looked at again: those runs see every build whole, as before)
+bool desc_sections_on() {
+    static const bool on = [] {
+        if (!env_on_or("RX_VK_DESC_SECTIONS", 1)) {
+            logf("vk: RX_VK_DESC_SECTIONS=0: every descriptor build makes every descriptor again");
+            return false;
+        }
+        static const char* const whole[] = {"RX_VK_DRAW_STATS", "RX_VK_DRAW_STATS_PROGS", "RX_VK_SLOW_DESC", "RX_VK_WATCH_PROG",
+                                            "RX_VK_PEEK_PROG", "RX_VK_TRACE_TEX", "RX_VK_LOG_IMG", "RX_VK_LOG_HITS",
+                                            "RX_VK_SSBO_STRETCH", "RX_VK_SSBO_WIDE", "RX_VK_ASYNC_IMPORT", "RX_VK_GP_TABLE"};
+        for (const char* name : whole)
+            if (getenv(name)) {
+                logf("vk: descriptor sections off: %s is set, so every build makes every descriptor again", name);
+                return false;
+            }
+        logf("vk: descriptor sections ready: a draw of the program before it keeps its textures and storage buffers while "
+             "their bindings stand, and builds its uniform buffers only (RX_VK_DESC_SECTIONS=0: off)");
+        return true;
+    }();
+    return on;
+}
+/// RX_VK_DESC_REFRESH, read once, at the first build that keeps a section: on unless it says off (0, off, false, no)
+bool desc_refresh_on() {
+    static const bool on = [] {
+        const bool v = env_on_or("RX_VK_DESC_REFRESH", 1);
+        logf(v ? "vk: descriptor refresh ready: a build that keeps every section but its uniform buffers resolves those alone, "
+                 "in the writes it has (RX_VK_DESC_REFRESH=0: the sections copied back and every write made again)"
+               : "vk: RX_VK_DESC_REFRESH=0: a build that keeps its sections copies them back and makes every write again");
+        return v;
+    }();
+    return on;
+}
+// What the last build on this thread made its two sections from (the writer's sections: whoever keeps one leaves its record
+// as it is). desc_fp, desc_fp_dummy, desc_fp_on, desc_samp_seen and desc_destroy_seen above are the texture section's too
+thread_local uint64_t desc_build_no = 0;          // (this thread's builds, counted: draw() knows the one it bound by it)
+thread_local uint64_t desc_tex_gen[kNvnStages];   // (the state's tex_gen when the texture section was made)
+thread_local uint64_t desc_ssbo_gen[kNvnStages];  // (and its ssbo_gen when the storage section was)
+thread_local uint64_t desc_reg_seen = 0;          // (the registrations' generation when the texture section's build began)
+thread_local uint32_t desc_epoch_seen = 0;        // (the texture epoch then: a texture is touched once a submission)
+thread_local uint64_t desc_stamp_seen = 0;        // (gpu_bind_stamp when the storage section's build began)
+thread_local bool desc_ssbo_again = false;        // (a storage buffer that came out unbound, or one in a virtual pool: the
+                                                  // next build binds them all again)
+thread_local int64_t desc_tex_dummies = 0;        // (the texture section's share of st_dummy_textures: counted again when kept)
+// (the textures the texture section resolved, each with whether the GPU had written it: a texture joins draw_sampled, the
+// pass hazards' list, only once the GPU wrote it, so a section kept over a texture written since would leave it out)
+struct DescTexSeen {
+    const Texture* tex;
+    bool written;
+};
+TLS_OBJECT(desc_tex_seen, std::vector<DescTexSeen>)
+// (draws that built descriptors; of them, those that kept a section: the frame log's. Atomics, as every recording thread counts
+// into them and the frame log reads them; desc_count adds without a locked add (a count two threads add at once may lose one:
+// a log line's count))
+std::atomic<int64_t> st_desc_builds{0}, st_desc_tex_kept{0}, st_desc_ssbo_kept{0};
+inline void desc_count(std::atomic<int64_t>& c, bool by = true) {
+    if (by) c.store(c.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+/// Whether the texture section the writer holds is what building it again would give. stages: the program's (desc_sections_of).
+/// Their tex_gen stands, so every handle is the one read then; each handle then resolves through texture_view_of's table to
+/// the view kept there while its slot's version, the destroy generation (issue 1126: a kept view of a texture that went is
+/// freed memory) and the submission's epoch stand (a hit in the same epoch touches nothing), and to the same sampler while no
+/// sampler registration changed. The registrations are checked as same_desc checks them, by the slots' versions (Descriptor
+/// reuse on, and on when the section was made) or by the global generation. Last, each texture is as written by the GPU as it
+/// was (the pointers are good: nothing was destroyed since, checked first)
+bool desc_tex_kept(const NvnState& s, uint32_t stages, uint64_t reg_gen, uint64_t dgen, bool slotgen) {
+    for (int k = 0; k < kNvnStages; k++)
+        if ((stages >> k & 1) && desc_tex_gen[k] != s.tex_gen[k]) return false;
+    if (desc_destroy_seen != dgen || desc_destroy_seen != texture_destroy_generation()) return false;
+    if (desc_samp_seen != sampler_registrations_generation()) return false;
+    if (desc_epoch_seen != texture_epoch()) return false;
+    if (slotgen) {
+        if (!desc_fp_on) return false;   // (made with the row off: no versions to check, as same_desc has it)
+        if (desc_fp_dummy && desc_reg_seen != reg_gen) return false;
+        for (const uint64_t e : desc_fp())
+            if (texture_slot_version((int)(e & 0xFFFFF)) != (uint32_t)(e >> 20)) return false;
+    } else if (desc_reg_seen != reg_gen) {
+        return false;
+    }
+    for (const DescTexSeen& t : desc_tex_seen())
+        if (t.tex->gpu_written != t.written) return false;
+    return true;
+}
+/// Whether the storage section the writer holds is what building it again would give. Their ssbo_gen stands, so every address
+/// and size is the one read then; a read binding of the same range is the same buffer and offset while gpu_bind_stamp stands
+/// (vk_memory.cpp: what gpu_buffer_bind itself remembers a read binding by), and the first build made the pool's mirror sync
+/// for this submission. One that came out unbound, or one in a virtual pool, is bound again
+bool desc_ssbo_kept(const NvnState& s, uint32_t stages) {
+    if (desc_ssbo_again || desc_stamp_seen != gpu_bind_stamp()) return false;
+    for (int k = 0; k < kNvnStages; k++)
+        if ((stages >> k & 1) && desc_ssbo_gen[k] != s.ssbo_gen[k]) return false;
+    return true;
+}
+/// The frame log's line (every 120 presents, with the skips: draw_skip_report)
+void desc_sections_report(double frames) {
+    if (!desc_sections_on()) return;
+    static int64_t last_builds, last_tex, last_ssbo;
+    const int64_t builds = st_desc_builds.load(std::memory_order_relaxed), tex = st_desc_tex_kept.load(std::memory_order_relaxed),
+                  ssbo = st_desc_ssbo_kept.load(std::memory_order_relaxed);
+    logf("vk: a frame: %.0f draws kept their texture section, %.0f their storage section (of %.0f that built descriptors)",
+         (tex - last_tex) / frames, (ssbo - last_ssbo) / frames, (builds - last_builds) / frames);
+    last_builds = builds, last_tex = tex, last_ssbo = ssbo;
+}
+
 /// (a descriptor that took over 2 ms to resolve: logged, 40 of them)
 void slow_descriptor(std::chrono::steady_clock::time_point t0, const char* what, uint64_t addr, uint64_t size) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4776,7 +4963,40 @@ void dump_ssbos(VkCommandBuffer cmd, const Program& p, const char* when) {
     }
 }
 
-void build_descriptors(const NvnState& s, const Program& p) {
+// (the sectional rebuild) The last build's infos, for the sections a build keeps: it takes them from here back to the places
+// they had. A program's descriptors are the same count in the same order at every build, so an info's place is its descriptor's
+struct DescKept {
+    std::vector<VkDescriptorBufferInfo> bufs;
+    std::vector<VkDescriptorImageInfo> imgs;
+    std::vector<VkBufferView> views;
+};
+TLS_OBJECT(desc_prev, DescKept)
+
+/// (RX_VK_DESC_REFRESH) A build that keeps every section but its uniform buffers: the writes the writer holds name the right
+/// places already, the storage buffers' between the stages' uniform buffers included, so they and every info stay where they
+/// are, and only the uniform buffers' infos are resolved again, in the build's order. Nothing is kept past the sections' checks
+void refresh_uniform_descriptors(const NvnState& s, const Program& p, DescWriter& out) {
+    size_t binding = 0;
+    for (const Stage& st : p.stages) {
+        const auto& info = st.info;
+        for (const auto& d : info.constant_buffer_descriptors) {
+            const VkWriteDescriptorSet& w = out.writes[binding++];
+            const size_t first = (size_t)(w.pBufferInfo - out.bufs.data());
+            for (uint32_t k = 0; k < d.count; k++) {
+                const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                out.bufs[first + k] = uniform_range(s, st, d.index + k);
+                if (slow_desc_timing()) slow_descriptor(t0, "uniform buffer", d.index + k, out.bufs[first + k].range);
+            }
+        }
+        // (a write a list entry: the build's order after the stage's uniform buffers)
+        binding += info.storage_buffers_descriptors.size() + info.texture_buffer_descriptors.size() +
+                   info.image_buffer_descriptors.size() + info.texture_descriptors.size() + info.image_descriptors.size();
+    }
+}
+
+/// keep_tex, keep_ssbo (the sectional rebuild, from draw() alone): the texture section or the storage section stays as the last
+/// build on this thread made it, for this program, and only the rest is built. A dispatch builds everything
+void build_descriptors(const NvnState& s, const Program& p, bool keep_tex = false, bool keep_ssbo = false) {
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("build_descriptors");
 #endif
@@ -4784,15 +5004,6 @@ void build_descriptors(const NvnState& s, const Program& p) {
     // build made dozens of them
     const UbReadsScope ub_reads;   // (the uniform copies' reads made together when the build is over: ub_read_batch_mode)
     DescWriter& out = dw();
-    out.reset();
-    out.prog = &p;
-    desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
-    desc_fp_on = desc_slotgen_on();             // (the row read once for the whole build: it changes in play)
-    desc_samp_seen = sampler_registrations_generation();   // (so one registered during the build still forces the next rebuild)
-    desc_destroy_seen = texture_destroy_generation();      // (an eviction retires views behind the slots' backs: it bumps only this)
-    draw_sampled().clear();
-    dump_written().clear();
-    dump_inputs().clear();
     // (longshot) how many of each the program has: its own, the same at every build. Counted once and kept with the program
     // (desc_counts): every build walked six lists a stage only for these three numbers
     size_t nbuf = 0, nimg = 0, nview = 0;
@@ -4814,14 +5025,56 @@ void build_descriptors(const NvnState& s, const Program& p) {
             if (packed != ~0ull) p.desc_counts.store(packed, std::memory_order_relaxed);
         }
     }
+    // (the sectional rebuild) a section is kept only out of this program's own last build, whole: the writer holds its infos,
+    // as many as the program has (draw() asks for it under the same conditions; here nothing is taken on trust). With
+    // RX_VK_DESC_SECTIONS=0 nothing is kept and nothing is noted for it: the build as it was
+    static const bool sections = desc_sections_on();
+    if (!sections || out.prog != &p || out.bufs.size() != nbuf || out.imgs.size() != nimg || out.views.size() != nview)
+        keep_tex = keep_ssbo = false;
+    // (RX_VK_DESC_REFRESH) every section but the uniform buffers kept: the writer stays as it is (refresh_uniform_descriptors)
+    const bool refresh = (keep_tex || keep_ssbo) && desc_refresh_on() && out.can_refresh_uniforms(keep_tex, keep_ssbo);
+    DescKept& prev = desc_prev();
+    if (!refresh) {
+        if (keep_tex || keep_ssbo) prev.bufs.swap(out.bufs), prev.imgs.swap(out.imgs), prev.views.swap(out.views);
+        out.reset();
+    }
+    out.prog = &p;
+    desc_build_no++;
+    std::vector<DescTexSeen>& tex_seen = desc_tex_seen();
+    if (!keep_tex) {   // (a kept texture section keeps what it was made from, to be checked again at the next build)
+        desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
+        desc_fp_on = desc_slotgen_on();             // (the row read once for the whole build: it changes in play)
+        desc_samp_seen = sampler_registrations_generation();   // (so one registered during the build still forces the next rebuild)
+        desc_destroy_seen = texture_destroy_generation();      // (an eviction retires views behind the slots' backs: it bumps only this)
+        draw_sampled().clear();
+        if (sections) {   // (and what the sectional rebuild checks besides, read before the first handle too)
+            desc_reg_seen = registrations_generation();
+            desc_epoch_seen = texture_epoch();
+            std::memcpy(desc_tex_gen, s.tex_gen, sizeof desc_tex_gen);
+            tex_seen.clear(), desc_tex_dummies = 0;
+        }
+    }
+    if (sections && !keep_ssbo) {   // (and the storage section: the stamp read before its first binding, so a mirror made
+        desc_stamp_seen = gpu_bind_stamp();   // (by one of them, which moves it, has the next build bind them all again)
+        std::memcpy(desc_ssbo_gen, s.ssbo_gen, sizeof desc_ssbo_gen);
+        desc_ssbo_again = false;
+    }
+    dump_written().clear();
+    dump_inputs().clear();
     out.bufs.reserve(nbuf), out.imgs.reserve(nimg), out.views.reserve(nview);   // (stable pointers below)
     FINE_N(FC_DESCS, (int64_t)(nbuf + nimg + nview));
+    if (refresh) {
+        refresh_uniform_descriptors(s, p, out);
+        if (keep_tex) st_dummy_textures += desc_tex_dummies;
+        return;
+    }
     uint32_t binding = 0;
     auto write = [&](VkDescriptorType type, uint32_t count) {
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = binding++;
         w.descriptorCount = count;
         w.descriptorType = type;
+        if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) out.has_storage_buffers = true;
         return w;
     };
     const uint64_t salign = storage_binding_align();   // (the translator's: vk_internal.h)
@@ -4841,9 +5094,15 @@ void build_descriptors(const NvnState& s, const Program& p) {
         }
         for (const auto& d : info.storage_buffers_descriptors) {
             FINE_SCOPE(FT_STORAGE);
-            FINE_N(FC_SSBO_DESCS, d.count);
             VkWriteDescriptorSet w = write(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, d.count);
             const size_t first = out.bufs.size();
+            if (keep_ssbo) {   // (the sectional rebuild: as the last build bound them, nothing looked up)
+                out.bufs.insert(out.bufs.end(), prev.bufs.begin() + first, prev.bufs.begin() + first + d.count);
+                w.pBufferInfo = &out.bufs[first];
+                out.writes.push_back(w);
+                continue;
+            }
+            FINE_N(FC_SSBO_DESCS, d.count);
             for (uint32_t k = 0; k < d.count; k++) {
                 const uint32_t off = Shader::SimTurfStorageOrig(d) + k * 16;
                 if (d.count == 1 && d.cbuf_index == 0 && d.cbuf_offset == 0xff0) {   // (EvilOOT, RX_VK_MISS_LOG)
@@ -4966,6 +5225,8 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // recording in the submission (vk_memory.cpp memory_rb_refresh)
                 if (b && d.is_written && (bare || wide_n)) memory_note_gpu_write(base, n);
                 if (b) gp_table_cover(p.key, st, base, n, b);   // (as bound at last, the smaller retry's and the wide one's)
+                // (the sectional rebuild: a virtual pool's binding is not kept, gp_table_cover looks at its pages at every binding)
+                if (sections && page_table_cover_wanted(base, false)) desc_ssbo_again = true;
                 {   // (EvilOOT) the wanted programs' storage descriptors in order, once: descriptor n = the IR's "#n"
                     static std::mutex lm;
                     static std::unordered_set<uint64_t> told;
@@ -5062,6 +5323,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     }
                 }
                 if (addr && plausible && !b) {   // (a storage buffer that could not be bound: the program reads zeros from it)
+                    desc_ssbo_again = true;   // (the sectional rebuild: not kept, the next build tries it again as it always did)
                     static std::atomic<int> unbound{0};
                     if (unbound++ < 40)
                         logf("vk: storage buffer NOT bound (reads zeros): program %016llx stage %d c%u+%#x addr %#llx size "
@@ -5097,6 +5359,12 @@ void build_descriptors(const NvnState& s, const Program& p) {
             for (const auto& d : list) {
                 VkWriteDescriptorSet w = write(type, d.count);
                 const size_t first = out.views.size();
+                if (keep_tex) {   // (the sectional rebuild; no program with a texel buffer keeps its section: desc_sections_of)
+                    out.views.insert(out.views.end(), prev.views.begin() + first, prev.views.begin() + first + d.count);
+                    w.pTexelBufferView = &out.views[first];
+                    out.writes.push_back(w);
+                    continue;
+                }
                 for (uint32_t k = 0; k < d.count; k++) {
                     const uint32_t handle = handle_of(s, st, d, k);
                     desc_fp_note(handle);   // (Descriptor reuse)
@@ -5118,6 +5386,12 @@ void build_descriptors(const NvnState& s, const Program& p) {
             FINE_SCOPE(FT_TEX);
             VkWriteDescriptorSet w = write(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, d.count);
             const size_t first = out.imgs.size();
+            if (keep_tex) {   // (the sectional rebuild: the views and samplers the last build resolved, nothing looked up)
+                out.imgs.insert(out.imgs.end(), prev.imgs.begin() + first, prev.imgs.begin() + first + d.count);
+                w.pImageInfo = &out.imgs[first];
+                out.writes.push_back(w);
+                continue;
+            }
             const VkImageViewType vt = view_type(d.type);
             // (Lichii bd0171f7) A handle table's array: the shader indexes it per pixel with an index it read itself (OoT's
             // clustered lights: a light index from the pixel's list), and element k is table entry k's texture (that light's
@@ -5196,8 +5470,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                (unsigned long long)p.key, k, handle, tex ? tex->id : 0, (unsigned long long)(tex ? tex->gpu : 0),
                                tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->layers : 0, tex ? (void*)tex->image : nullptr,
                                (void*)view, view ? "" : " (dummy)");
+                if (sections && view && tex) tex_seen.push_back({tex, tex->gpu_written});   // (the sectional rebuild: desc_tex_kept)
                 if (view && tex && tex->gpu_written) draw_sampled().push_back(tex);
-                if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0;
+                if (!view) view = dummies.view[(int)vt], st_dummy_textures += handle != 0, desc_tex_dummies += handle != 0;
                 // (an image of one level: no anisotropy of the row's, sampler_make)
                 out.imgs.push_back({sampler_for((int)(handle >> 20), d.is_depth, tex && tex->levels <= 1), view,
                                     VK_IMAGE_LAYOUT_GENERAL});
@@ -5208,6 +5483,12 @@ void build_descriptors(const NvnState& s, const Program& p) {
         for (const auto& d : info.image_descriptors) {
             VkWriteDescriptorSet w = write(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, d.count);
             const size_t first = out.imgs.size();
+            if (keep_tex) {   // (the sectional rebuild: read-only images alone, desc_sections_of)
+                out.imgs.insert(out.imgs.end(), prev.imgs.begin() + first, prev.imgs.begin() + first + d.count);
+                w.pImageInfo = &out.imgs[first];
+                out.writes.push_back(w);
+                continue;
+            }
             const VkImageViewType vt = view_type(d.type);
             for (uint32_t k = 0; k < d.count; k++) {
                 const uint32_t handle = handle_of(s, st, d, k);
@@ -5242,6 +5523,8 @@ void build_descriptors(const NvnState& s, const Program& p) {
             out.writes.push_back(w);
         }
     }
+    // (the sectional rebuild: the dummies a kept texture section holds, counted as building it again would have)
+    if (keep_tex) st_dummy_textures += desc_tex_dummies;
 }
 
 /// Binds the descriptors built: pushed, or a set from the recording's pool
@@ -5402,7 +5685,7 @@ void driver_faulted_module(uint64_t key) {
 std::atomic<bool> st_left_workers{false};
 void prepare_left_workers_note() { st_left_workers.store(true); }
 bool prepare_left_workers() { return st_left_workers.load(); }
-void draw_skip_report(double frames) { skip_report_impl(frames), fine_report(frames); }
+void draw_skip_report(double frames) { skip_report_impl(frames), fine_report(frames), desc_sections_report(frames); }
 void descriptors_disturbed() {
     pushed()[0].cmd = pushed()[1].cmd = VK_NULL_HANDLE;
 }
@@ -5807,6 +6090,7 @@ struct DescBound {
     bool fp_dummy = false;
     bool fp_on = false;   // (the last build recorded its handles: one made with the row off has none to check)
     uint64_t samp = 0, destroy = 0;
+    uint64_t build = 0;   // (the sectional rebuild: the build, by desc_build_no, whose descriptors were bound)
 };
 int64_t st_desc_slotgen_saves;   // (reuses the global registrations' generation check would have rebuilt for)
 struct LastVb { VkBuffer b[16]; VkDeviceSize o[16], z[16], s[16]; };
@@ -9394,9 +9678,26 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (!same_desc) {
         PROF_HOT(PROF_DESC);
         FINE_N(FC_BUILDS, 1);
+        desc_count(st_desc_builds);
+        // (longshot) the sectional rebuild (above build_descriptors): this program again, over the build that was bound and no
+        // other since (a dispatch's build, or a draw left out between its build and its bind, moves desc_build_no; a new
+        // recording, a clear or an upscaler's pass clears cb.desc.valid), so the writer holds what was bound: then its
+        // textures and its storage buffers stay while all they were made from stands, and only the uniform buffers are built.
+        // The mesh fallback builds all (issue 640: its writes are pushed for its dispatches too), and so does a frame dump
+        // (it logs every binding). RX_VK_DESC_SECTIONS=0: never
+        static const bool sections = desc_sections_on();
+        bool keep_tex = false, keep_ssbo = false;
+        if (sections && !no_reuse && cb.desc.valid && cb.desc.prog == &p && dw().prog == &p && cb.desc.build == desc_build_no &&
+            !p.fallback && !dump_on()) {
+            const uint32_t sect = desc_sections_of(p);
+            // (a section with no descriptor in it has nothing to keep: not counted, and its vectors not swapped for it)
+            keep_tex = (sect & kSectTex) && (sect & 0xFF) && desc_tex_kept(s, sect & 0xFF, reg_gen, dgen, slotgen);
+            keep_ssbo = (sect & kSectSsbo) && (sect >> 8 & 0xFF) && desc_ssbo_kept(s, sect >> 8 & 0xFF);
+            desc_count(st_desc_tex_kept, keep_tex), desc_count(st_desc_ssbo_kept, keep_ssbo);
+        }
         trace_tex_hit = nullptr, trace_tex_mask = 0;
         ub_prog_key = p.key;   // (the Grass distance row: uniform_range)
-        build_descriptors(s, p);   // (textures first used here are uploaded by the recording's upload command buffer)
+        build_descriptors(s, p, keep_tex, keep_ssbo);   // (textures first used here are uploaded by the recording's upload command buffer)
         ub_prog_key = 0;
         FINE_N(FC_WRITES, (int64_t)dw().writes.size());
         static std::string last_logged;
@@ -9539,7 +9840,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_SCOPE(FT_BINDDESC);
         if (!bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p)) SKIP_HERE();
         cb.desc.valid = true, cb.desc.prog = &p, cb.desc.bind = s.bind_gen, cb.desc.reg = reg_gen;
-        cb.desc.ub = ub_gen, cb.desc.dgen = dgen;
+        cb.desc.ub = ub_gen, cb.desc.dgen = dgen, cb.desc.build = desc_build_no;
         cb.desc.fp_on = desc_fp_on;
         if (desc_fp_on)   // (Descriptor reuse: what its handles resolved; the next such draw may keep it through other slots' churn)
             cb.desc.fp = desc_fp(), cb.desc.fp_dummy = desc_fp_dummy, cb.desc.samp = desc_samp_seen,

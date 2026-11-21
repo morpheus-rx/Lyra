@@ -103,6 +103,9 @@ struct Program {
     mutable std::atomic<int64_t> wm_sig{-1};   // (longshot: what its write masks are made from, vk_draw.cpp program_wm_sig; -1: not asked yet)
     // (longshot) how many buffer, image and texel view descriptors its stages have, packed (draw_key.h desc_counts_pack); ~0: not counted yet
     mutable std::atomic<uint64_t> desc_counts{~0ull};
+    // (longshot) which of its descriptors stand while their stage's bindings do, packed (vk_draw.cpp desc_sections_of: the sectional
+    // rebuild's texture and storage sections, and the stages each is read from); ~0: not worked out yet
+    mutable std::atomic<uint32_t> desc_sections{~0u};
     // (longshot) the translation's texture questions as answered, in the order asked: what makes this variant again with nothing
     // bound (the pipeline state list, vk_draw.cpp)
     std::vector<uint8_t> questions;
