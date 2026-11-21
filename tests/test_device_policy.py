@@ -806,6 +806,18 @@ def check_source():
         raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart, where the "
                          "replay's queue's level follows it, once the device is made with it, and frame generation then "
                          "held to the start's kind where the row took one (vk_framegen.cpp framegen_hold)")
+    # (the device refused the level and made again without it: the replay's queue at the driver's own, and frame
+    # generation's row takes no restart, none having the level. No driver refused it here: the branch runs with
+    # tests/test_queue_priority.py's made-up driver, and its text is checked here. A device that failed otherwise with the
+    # level asked is made again without it all the same, so both logs come before the two lines, and the retry after them)
+    refused_at = create.find("vkCreateDevice refused the queues' global priority")
+    failed_at = create.find("vkCreateDevice failed (VkResult %d) with the global priority asked", refused_at)
+    remade_at = create.find("made = vkCreateDevice(dev.physical, &ci", refused_at) if refused_at >= 0 else -1
+    refused = create[max(refused_at, failed_at):remade_at] if remade_at >= 0 and failed_at >= 0 else ""
+    for text in ("dev.policy.replay_queue_priority = 0;", "fg_restart = false;"):
+        if text not in refused:
+            raise SystemExit("FAIL: create_device: the device made again without the queues' global priority it refused, "
+                             "or failed with, does not do without it: no %s after both logs" % text)
     # (each queue's level as the rules above have it: looked for, asked, the row's restart; queue_step's cases. Only the
     # replay's queue, k 0, follows frame generation: the presents' own queue asks its switch's level or none)
     steps = ("policy_rule::replay_priority_follows_framegen(",

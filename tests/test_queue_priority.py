@@ -32,10 +32,11 @@ facts and switches by device_policy.h's device_policy and device_policy_env, as 
   level is said.
 - default_fg: NVIDIA's driver on Windows, frame generation at 2x at the start, the switch unset: low asked for the
   replay's queue by this PC's default, the menu's Frame generation row then taking a restart; default_fg_refused: the
-  same refused, the device made again without it, the policy's level none and no restart; default_fg_off: frame
-  generation off at the start: low looked for, not asked, the row taking a restart; default_fg_off_unlisted: the same
-  with no list given (VK_EXT_global_priority alone); default_fg_auto: Auto at the start, as off; default_unlisted: a
-  family that does not list low: not asked, no restart; default_switch_off, default_framegen_off (RX_VK_FRAMEGEN=0),
+  same refused, the device made again without it, the policy's level none and no restart; default_fg_failed: the same
+  failing otherwise (out of host memory), the same; default_fg_off: frame generation off at the start: low looked for,
+  not asked, the row taking a restart; default_fg_off_unlisted: the same with no list given (VK_EXT_global_priority
+  alone); default_fg_auto: Auto at the start, as off; default_unlisted: a family that does not list low: not asked, no
+  restart; default_switch_off, default_framegen_off (RX_VK_FRAMEGEN=0),
   default_windowless (HOS_HEADLESS, frame generation then off at the start) and default_amd (AMD's Windows driver):
   nothing asked, nothing said, no restart.
 
@@ -234,6 +235,7 @@ int main(int argc, char** argv) {
         dev.facts.windows = true, dev.facts.driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY, dev.facts.framegen = 2;
         if (c == "default_fg") make({KHR}, UINT32_MAX);
         else if (c == "default_fg_refused") results = {VK_ERROR_NOT_PERMITTED_KHR}, make({KHR}, UINT32_MAX);
+        else if (c == "default_fg_failed") results = {VK_ERROR_OUT_OF_HOST_MEMORY}, make({KHR}, UINT32_MAX);
         else if (c == "default_fg_off") dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
         else if (c == "default_fg_off_unlisted") dev.facts.framegen = 0, make({EXT}, UINT32_MAX);
         else if (c == "default_fg_auto") dev.facts.framegen = 1, make({KHR}, UINT32_MAX);
@@ -247,9 +249,9 @@ int main(int argc, char** argv) {
 }
 """
 CREATE_CASES = ("refused_not_permitted", "refused_initialization", "failed_other", "unread_no_call", "unread_family",
-                "unlisted_ext", "made_no_own_queue", "made_own_queue", "default_fg", "default_fg_refused", "default_fg_off",
-                "default_fg_off_unlisted", "default_fg_auto", "default_unlisted", "default_switch_off", "default_framegen_off",
-                "default_windowless", "default_amd")
+                "unlisted_ext", "made_no_own_queue", "made_own_queue", "default_fg", "default_fg_refused", "default_fg_failed",
+                "default_fg_off", "default_fg_off_unlisted", "default_fg_auto", "default_unlisted", "default_switch_off",
+                "default_framegen_off", "default_windowless", "default_amd")
 
 
 def check_create(cxx, headers, tmp):
@@ -328,6 +330,8 @@ def check_create(cxx, headers, tmp):
     restart = "; turning frame generation on or off in the menu takes a restart"
     made_low = ("vk: the device was made with the queues' global priority asked (VK_KHR_global_priority; the replay's low, "
                 "the presents on the replay's queue (none of their own))")
+    failed = ("vk: vkCreateDevice failed (VkResult -1) with the global priority asked: made again without it, the cause "
+              "may be another")
     unasked = "not asked: frame generation is not at a fixed multiplier (2x or more) at the start"
     refused = "vk: vkCreateDevice refused the queues' global priority (VkResult -1000174001): made again without it"
     unlisted = ("the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
@@ -335,6 +339,8 @@ def check_create(cxx, headers, tmp):
     for case, lines, creates_want, level, row in (
             ("default_fg", [default + "the family lists low/medium" + restart, made_low], ["CREATE chained 1 ext 1"], 128, 1),
             ("default_fg_refused", [default + "the family lists low/medium" + restart, refused],
+             ["CREATE chained 1 ext 1", "CREATE chained 0 ext 0"], 0, 0),
+            ("default_fg_failed", [default + "the family lists low/medium" + restart, failed],
              ["CREATE chained 1 ext 1", "CREATE chained 0 ext 0"], 0, 0),
             ("default_fg_off",
              [default + "the family lists low/medium; " + unasked + restart],
