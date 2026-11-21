@@ -1214,6 +1214,30 @@ bool unpack_patch(std::vector<uint32_t>& w, uint32_t locations, std::string& why
     if (vars.empty()) return true;   // (none of them read)
     if (!functions || !t_float) return why = "no functions, or no 32-bit float type", false;
     if (last_type > first_var) return why = "a type it needs declared after the first variable", false;
+    // Whether operand k (from 0, the word after the opcode's) of an instruction in a function is a literal, or past one where no
+    // operand is a pointer (memory and image operands, a switch's labels), in the instructions with literals Eden writes there.
+    // A literal holds any number, an id's too: GLSL.std.450's Sqrt is instruction 31, and an attribute's variable can be id 31.
+    // Read as an id, it refused the stage, which then read its normals as zeros: lit surfaces black
+    auto literal = [](uint32_t op, uint32_t k) {
+        switch (op) {
+        case 8: return k >= 1;                     // (OpLine: its line and column)
+        case 12: return k == 3;                    // (OpExtInst: the instruction's number; its operands are ids)
+        case 54: case 59: return k == 2;           // (OpFunction's control, OpVariable's storage class)
+        case 61: case 64: case 81: return k >= 3;  // (OpLoad's and OpCopyMemorySized's memory operands, OpCompositeExtract's indices)
+        case 62: case 63: return k >= 2;           // (OpStore's and OpCopyMemory's memory operands)
+        case 79: case 82: return k >= 4;           // (OpVectorShuffle's components, OpCompositeInsert's indices)
+        case 87: case 88: case 91: case 92: case 95: case 98:   // (image operands: OpImageSample, Proj, Fetch, Read)
+        case 305: case 306: case 309: case 310: case 313: case 320: return k >= 4;   // (and their sparse forms)
+        case 89: case 90: case 93: case 94: case 96: case 97:   // (after a Dref or a component: Dref, Gather)
+        case 307: case 308: case 311: case 312: case 314: case 315: return k >= 5;
+        case 99: return k >= 3;                    // (OpImageWrite)
+        case 246: case 251: return k >= 2;         // (OpLoopMerge's control, OpSwitch's cases and their labels)
+        case 247: return k >= 1;                   // (OpSelectionMerge's control)
+        case 250: return k >= 3;                   // (OpBranchConditional's weights)
+        case 342: return k == 3;                   // (OpGroupNonUniformBallotBitCount's group operation)
+        default: return op >= 349 && op <= 364 && k == 3;   // (the group operation of OpGroupNonUniformIAdd to LogicalXor)
+        }
+    };
     std::unordered_map<uint32_t, uint32_t> chains;   // (access chains into those variables: their index ids)
     for (size_t i = functions; i < w.size();) {
         const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
@@ -1225,8 +1249,9 @@ bool unpack_patch(std::vector<uint32_t>& w, uint32_t locations, std::string& why
         } else if (op == OpLoad && n >= 4 && chains.count(a[2])) {
             if (a[0] != t_float) return why = "a component loaded as other than a 32-bit float", false;
         } else {
-            for (uint32_t k = 1; k < n; k++)
-                if (vars.count(w[i + k]) || chains.count(w[i + k])) return why = "the attribute read other than a component at a time", false;
+            for (uint32_t k = 0; k + 1 < n; k++)
+                if (!literal(op, k) && (vars.count(a[k]) || chains.count(a[k])))
+                    return why = "the attribute read other than a component at a time (opcode " + std::to_string(op) + ")", false;
         }
         i += n;
     }
