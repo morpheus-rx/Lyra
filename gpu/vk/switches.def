@@ -102,7 +102,7 @@ SW(HOS_MOUSE_MIN_DECAY, tune, float, "0.20", "The least the mouse's stick deflec
 SW(HOS_MOUSE_NATIVE, player, bool, "the Insert menu's Mouse camera row (off)", "1 or 0 turns native mouse look on or off, over the menu's Mouse camera row.")
 SW(HOS_MOUSE_SENS, player, float, "the menu's mouse sensitivity (or user/mouse_sens.txt, moved into the menu once)", "Sets the mouse sensitivity and stops the old mouse_sens.txt being moved into the menu.")
 SW(HOS_MOVIE_PACE, kill, bool, "on: a 60 FPS cap is raised for a movie's pictures", "=0 leaves the pacing at the frame rate cap while a movie plays.")
-SW(HOS_MUTEX_TRACE, diag, int, "0: off", "Logs mutex waits longer than <ms>, with the thread that held the mutex.")
+SW(HOS_MUTEX_TRACE, diag, int, "0: off", "Logs mutex waits longer than <ms> (1 to 2147483647, and 1 logs nearly every wait; any other value is off), with the thread that held the mutex when the wait started to sleep; read once, at the first wait that sleeps.")
 SW(HOS_MUTEX_WATCH, diag, string, "off", "Logs every operation on the mutex at that guest address (hex) and its condition variables' signals.")
 SW(HOS_MW_WAKE, kill, enum, "only changes to objects linked into a multi-wait wake WaitAny", "=all: every event, semaphore or queue change wakes every WaitAny, as before.")
 SW(HOS_NATIVE_ZSTD, hw, enum, "the game's zstd streams decoded on the host's libzstd, the virtual core given up meanwhile (1), kept (2) on an Intel integrated GPU", "1 gives the virtual core up while it decodes, 2 keeps it, 0 decodes with the game's own zstd.")
