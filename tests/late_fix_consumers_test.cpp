@@ -422,11 +422,27 @@ int main() {
         CHECK(read() == 42 && st_lfx.rd_earlier_rec == 0 && st_lfx.rd_fixed == 0 && whole_waits == 0);
         CHECK(exact_waits == std::vector<uint64_t>{100});
     }
-    // If that exact wait cannot finish, the page is copied from guest memory.
+    // If that exact wait cannot finish, the sealed repair may still run: its submission stays pending, its table and the
+    // capture's slot are left as they are and its record kept, and both consumers get a copy of guest memory taken after the
+    // page's write-backs. The reaper gives the page back once the part is done.
     {
         reset(); auto capture = pending(); emit(); submit(); mem_rec_value = 30; wait_timeout = true;
-        CHECK(read() == 55 && word(capture->cpu) == 55 && whole_waits == 1);
+        const auto table = late_fix_tables[0].alloc->cpu, table_device = late_fix_tables[0].alloc->gpu;
+        const auto slot = capture->cpu, slot_device = capture->gpu;
+        const int flushed = flushes;
+        CHECK(read() == 55 && whole_waits == 1 && guarded_copies == 1 && invalidations == 0 && flushes == flushed);
         CHECK(st_lfx.rd_earlier_rec + st_lfx.rd_this_part == 1);
+        tex_merged.push_back({4096, 8192});
+        std::vector<uint8_t> scratch;
+        uint32_t texture_value;
+        std::memcpy(&texture_value, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
+        CHECK(texture_value == 55 && !shadow.count(1) && invalidations == 0 && flushes == flushed);
+        CHECK(submitted.count(100) && !completed_parts.count(100) && late_pages.size() == 1);
+        CHECK(((const LateFix*)late_fix_tables[0].map)->count == 1);
+        CHECK(late_fix_tables[0].alloc->cpu == table && late_fix_tables[0].alloc->gpu == table_device);
+        CHECK(capture->cpu == slot && capture->gpu == slot_device);
+        wait_timeout = false; complete_part(100); mem_completed = 20; reap();
+        CHECK(late_pages.empty() && word(capture->cpu) == 42);
     }
     {
         reset(); (void)pending(); emit(); submit();
@@ -451,13 +467,15 @@ int main() {
         std::memcpy(&retained, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
         CHECK(retained == value && memory_has_shadow(4096, 4));
     }
-    // A repair whose exact recording is unsubmitted, timed out, or unavailable is copied again from guest memory.
+    // A sealed repair whose exact recording is not put where waiters find it, times out, or cannot be shown done is not
+    // touched: the read gets a copy of guest memory, and the capture and the record stay for the reaper.
     for (int failure = 0; failure < 3; failure++) {
         reset(); auto capture = pending(); emit();
         if (failure == 0) memory_recording_submitted(100); else submit();
         if (failure == 1) wait_timeout = true;
         if (failure == 2) available = false;
-        CHECK(read() == 55 && word(capture->cpu) == 55 && invalidations == 0 && whole_waits == 1 && guarded_copies == 1);
+        CHECK(read() == 55 && word(capture->cpu) == 7 && invalidations == 0 && whole_waits == 1 && guarded_copies == 1);
+        CHECK(late_pages.size() == 1);
     }
     reset(); auto invisible_capture = pending(); emit(); submit(); invalidate_fail = true;
     CHECK(read() == 55 && word(invisible_capture->cpu) == 55 && invalidations == 0 && guarded_copies == 1 && whole_waits == 1);
