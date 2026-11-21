@@ -283,6 +283,9 @@ struct ProgramFile {
         if (_fseeki64(f, end, SEEK_SET) || fwrite(h, 8, 2, f) != 2 ||
             fwrite(payload.data(), 1, payload.size(), f) != payload.size() || fflush(f))
             return close(), false;
+        // (listed as the start's records are: a key no draw has wanted yet, the prepare's (d3d_prepare.cpp), is read back by
+        // its first draw in this run too, not translated again)
+        unread[key].push_back({end + kRecordHead, (uint64_t)payload.size()});
         end += kRecordHead + (int64_t)payload.size();
         return true;
     }
@@ -335,6 +338,13 @@ void progcache_save(const Program& p) {
     std::lock_guard<std::mutex> lk(cache_mu);
     file_open();
     if (file.f && !file.add(p.key, record_of(p))) logf("d3d12: the program cache: a record was not written: off for this run");
+}
+
+int progcache_has(uint64_t key) {
+    std::lock_guard<std::mutex> lk(cache_mu);
+    file_open();
+    if (!file.f) return -1;
+    return file.unread.count(key) != 0;
 }
 
 }  // namespace d3d

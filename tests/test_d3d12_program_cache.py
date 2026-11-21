@@ -13,8 +13,9 @@ d3d_shader.h's Stage and Program:
 - a record cut short, or with a byte more, reads as none, and one damaged anywhere reads without a byte read past its end (the
   bytes end where a page no read may touch starts) or a count past its bytes; one with a descriptor array of more than
   kMaxDescriptorCount reads as none;
-- the file: its records listed when it opens again, each read once and in its order; a record cut short by a run's end cut
-  off, the records added after it read; another stamp, magic or layout, or a file too short to have a head, started again.
+- the file: its records listed when it opens again, each read once and in its order; a record added in a run listed and read
+  in it too (the preparation's, d3d_prepare.cpp, by the run's draws); a record cut short by a run's end cut off, the records
+  added after it read; another stamp, magic or layout, or a file too short to have a head, started again.
 
 Read from the sources: that Shader::Info's members but INFO_CONTAINERS are plain data (its bytes are written as they lie, an
 address of this run in them none); that every member of Stage and Program is in the records but the key and this run's
@@ -66,7 +67,8 @@ IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd(
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",
                     "making": "this run's worker job (d3d_jobs.cpp): a kept program is whole",
-                    "mesh_native_making": "this run's worker job for its native half: a kept program is whole"}
+                    "mesh_native_making": "this run's worker job for its native half: a kept program is whole",
+                    "prepared": "this run's: the preparation translated it (d3d_prepare.cpp); read back, a draw's like any"}
 STAMPED = {"d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp", "d3d_hlsl.cpp", "d3d_hlsl.h"}
 ENV_READ = re.compile(r"\b(?:getenv|env_on|env_int|EnvSwitch)\s*\(\s*\"([A-Za-z0-9_]+)\"")
 
@@ -383,6 +385,9 @@ static void file(Rng& rng, const std::string& folder, const std::vector<bool>& m
         ProgramFile f;
         EXPECT(f.open(path.c_str(), stamp) && f.started && !f.cut && f.kept == 0 && f.end == kFileHead, "a new file");
         EXPECT(f.add(1, a) && f.add(2, b) && f.add(1, c), "records added");
+        // (the preparation's records, read by the same run's draws: progcache_has and progcache_load look in unread)
+        EXPECT(f.unread.count(2) == 1 && f.take(2) == Payloads{b} && f.unread.count(2) == 0,
+               "a record added in this run listed and read back in it");
         f.close();
         EXPECT(file_size(path) == kFileHead + 3 * kRecordHead + 3107, "a new file's size: %lld", (long long)file_size(path));
     }

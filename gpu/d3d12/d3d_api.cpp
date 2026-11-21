@@ -9,6 +9,7 @@
 // (d3d_temporal.cpp) answers the host's camera jitter, and with its Native AA the 3D's scale.
 #include "d3d_draw.h"
 #include "d3d_options.h"
+#include "d3d_prepare.h"
 #include "d3d_temporal.h"
 
 #include "../vk/auto_settings.h"
@@ -163,5 +164,6 @@ const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     d3d::description = d3d::dev.name + " (Direct3D 12)";
     d3d::settings_load();
     d3d::temporal_start();   // (Intel XeSS, when asked for: its library, a context and its pipelines built meanwhile)
+    d3d::prepare_start();    // (RX_D3D12_PREPARE=1: the shader list translated into the program cache, the game going on)
     return &d3d::table;
 }

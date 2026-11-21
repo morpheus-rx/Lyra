@@ -49,7 +49,12 @@ CsLayout cs_layout_of(const uint8_t* c) {   // (c: the control section from +0x5
     l.push = ((uint32_t)c[0xa9 - 0x58] * 4 + 15) & ~15u;
     return l;
 }
+// (d3d_shader.cpp prepare_program: a compute program of the shader list is translated with nothing bound, so its layout comes
+// from its own control section, as play's from the bound program's. Translated with no layout, one would be kept with the
+// right key and the wrong storage buffers: gpu/vk/vk_bank.cpp seed_cs_control)
+thread_local const uint8_t* cs_assumed = nullptr;
 CsLayout cs_layout(const State& s) {
+    if (cs_assumed) return cs_layout_of(cs_assumed + 0x58);   // (before the thread's last program's: the blank state's serial is 0)
     // (a thread's last program's: a compute bank asks for each of its words, and the lock for each was 1 % of the replay's time)
     thread_local uint64_t last_serial = 0;
     thread_local CsLayout last;
@@ -251,6 +256,15 @@ uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_en
 void cs_slot_counts(const State& s, uint32_t* tex, uint32_t* img) {
     const CsLayout l = cs_layout(s);
     *tex = l.tex, *img = l.img;
+}
+
+void cs_layout_assume(const uint8_t* control) { cs_assumed = control; }
+
+bool cs_assumed_buffer_word(uint32_t offset) {
+    if (!cs_assumed || (offset & 15)) return false;
+    const CsLayout l = cs_layout_of(cs_assumed + 0x58);
+    const auto in = [offset](uint32_t at, uint32_t n) { return offset >= at && offset < at + 16 * std::min(n, 16u); };
+    return in(l.ubo_at(), l.ubo) || in(l.ssbo_at(), l.ssbo);
 }
 
 uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset) {

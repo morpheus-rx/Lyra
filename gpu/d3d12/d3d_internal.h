@@ -409,6 +409,12 @@ uint64_t sampler_generation();         // changes whenever a sampler id may reso
 uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_end);
 /// The bound compute program's own texture and image slots (later ones hold other passes' bindings)
 void cs_slot_counts(const State& s, uint32_t* tex, uint32_t* img);
+/// (d3d_shader.cpp prepare_program) While a compute program of the shader list is translated on this thread, nothing bound:
+/// its control section, which c0's layout is read from in place of the bound program's (null: done)
+void cs_layout_assume(const uint8_t* control);
+/// (the same) Whether c0's word at offset begins an entry of that layout's uniform or storage buffer table: a buffer's address
+/// in play
+bool cs_assumed_buffer_word(uint32_t offset);
 /// One word of a driver constant bank (c0 / c2) as the NVN driver lays it out for the bound state
 uint32_t driver_bank_word(const State& s, int bank, int stage, uint32_t offset);
 void driver_bank_fill(const State& s, int bank, int stage, uint8_t* d, uint32_t n);

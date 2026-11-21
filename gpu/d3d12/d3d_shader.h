@@ -77,6 +77,9 @@ struct Program {
     // nvn_stage, info and c1; the rest (DXIL, registers, vertex_inputs, failed) is the worker's. Null: made where it was
     // wanted (a mesh program; one read from the cache)
     JobRef making;
+    // The preparation's (prepare_program): translated for no draw, with nothing bound. Kept when whole; a failure is neither
+    // kept nor logged nor counted (a draw's state may translate it), nor is its time the game's
+    bool prepared = false;
 };
 /// Whether p's translation is whole: its DXIL and the rest can be read (failed among them)
 bool program_made(const Program& p);
@@ -109,6 +112,33 @@ void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variant
 /// A program just translated, whole, kept for the next runs (on a worker, as its translation's back half ends; the file has a
 /// lock of its own)
 void progcache_save(const Program& p);
+/// (d3d_prepare.cpp) Whether the file has a record of key not read in yet (1), none (0), or there is no file to keep one (-1:
+/// the cache off or not opened)
+int progcache_has(uint64_t key);
+
+/// A stage of the game's shader list (d3d_prepare.cpp): its control section and its code area, as the list has them
+struct PrepareStage {
+    const uint8_t* control = nullptr;   // (kControlSize bytes)
+    const uint8_t* code = nullptr;
+    uint32_t code_bytes = 0;
+};
+/// What prepare_program did with a program of the list
+enum class Prepared {
+    kQueued,      // translated: its back half on a worker (*out), kept in the program cache once whole
+    kKept,        // the cache has its key, or this run's draws have it
+    kNoVariant,   // the variant asked for reads nothing the plain one does not (no attribute 6, or 7, read; a compute program)
+    kFailed,      // a stage does not parse, or its front end fails with nothing bound: left to play
+    kAsksState,   // it asks whether a constant-buffer word holds a storage buffer's address, which only a draw's state answers
+    kMesh,        // a mesh program (task and mesh stages): left to play
+    kNotOne,      // not a program this back end draws: a stage cut short or twice, no vertex or compute stage, other stages
+    kNoCache,     // the program cache is off or did not open: nothing to keep it in
+};
+/// (d3d_prepare.cpp's thread) A program of the shader list (its n stages) translated as a draw with nothing bound would
+/// translate it, unless the cache or this run has it: float colour outputs and vertex inputs, but for inputs 1 (attribute 6
+/// as RGBA8UI) and 2 (6 and 7): the skinned models' bone indices; each texture as its stage reads it, which still_valid
+/// checks at play; for a compute stage, c0's uniform and storage buffer tables as its control section lays them out, which
+/// hold buffers' addresses in play. kQueued: *out's back half is on a worker, kept in the cache once whole
+Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::unique_ptr<Program>* out);
 
 template <class D>
 uint32_t handle_of(const State& s, const Stage& st, const D& d, uint32_t k) {

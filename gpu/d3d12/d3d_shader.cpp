@@ -211,6 +211,11 @@ uint8_t texture_answer(uint32_t handle) {
     return handle ? (uint8_t)((uint8_t)handle_texture_type(handle) | (handle_is_integer(handle) ? 0x80 : 0)) : 0xFF;
 }
 
+// (prepare_program's thread, while it translates a program of the shader list: nothing is bound, so what the state answers is
+// answered as play would answer it, or the program is left to play)
+thread_local bool blank_state = false;
+thread_local int pointer_questions = 0;   // (asked whether a word holds a storage buffer's address, which only play answers)
+
 class Env final : public Shader::Environment {
 public:
     Env(const State& state, const Code& c, Shader::Stage st) : s{state}, nvn{c} {
@@ -269,6 +274,13 @@ public:
     bool IsNativeProgram() const override { return true; }
     bool IsCbufStorageBufferPointer(u32 index, u32 offset) override {
         if (index == 1) return false;
+        // (prepare_program: a compute stage's c0 buffer tables hold buffers' addresses in play, where its layout says, as the
+        // Vulkan back end's seed answers them; any other word only a draw's state answers: the program is left to play)
+        if (blank_state) {
+            if (stage == Shader::Stage::Compute && index == 0 && cs_assumed_buffer_word(offset)) return true;
+            pointer_questions++;
+            return false;
+        }
         const uint64_t key = (uint64_t)index << 32 | offset;
         if (const auto it = pointer_answers.find(key); it != pointer_answers.end()) return it->second;
         const uint64_t v = ReadCbufValue(index, offset) | (uint64_t)ReadCbufValue(index, offset + 4) << 32;
@@ -1599,14 +1611,18 @@ void translate_back(Program& p, Back& b) {
                 logf("d3d12: program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
                      dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(p.stages[1].dxil, "ISG1").c_str());
         }
-        st_translated++;
+        if (!p.prepared) st_translated++;
     } catch (const std::exception& e) {
         p.failed = true;
-        static std::atomic<int> told{0};
-        if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
-        st_failed++;
+        if (!p.prepared) {
+            static std::atomic<int> told{0};
+            if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
+            st_failed++;
+        }
     }
-    progcache_save(p);   // (whole, failed or not, as the front end's failures are)
+    // (whole, failed or not, as the front end's failures are; the preparation's failures not: a draw's state may translate them)
+    if (!(p.prepared && p.failed)) progcache_save(p);
+    if (p.prepared) return;   // (its time is not the game's: the preparation logs its own)
     const int64_t ns = b.front_ns + (work_clock() - t0);
     st_translate_ns += ns;
     work_add(kWorkTranslate, ns);
@@ -1707,12 +1723,17 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
         if (questions) record_answers(p, s);
     } catch (const std::exception& e) {
         p.failed = true;
+        if (p.prepared) return;   // (prepare_program's: not the game's, and a draw's state may translate it)
         static std::atomic<int> told{0};
         if (told++ < 60) logf("d3d12: program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         st_failed++;
         const int64_t ns = work_clock() - t0;
         st_translate_ns += ns;
         work_add(kWorkTranslate, ns);
+        return;
+    }
+    if (p.prepared && pointer_questions) {   // (left to play, no back half: prepare_program says why)
+        p.failed = true;
         return;
     }
     back->front_ns = work_clock() - t0;
@@ -2210,6 +2231,88 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     // (failed is the worker's while it makes the back half: the callers look once program_made says so)
     Program* made = variants.back().get();
     return made->making || !made->failed ? made : nullptr;
+}
+
+// doc: docs/d3d12.md#35-signing-and-the-cache
+Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::unique_ptr<Program>* out) {
+    // (each stage by its NVN stage, its code area as far as its control section says: what read_code reads of a draw's)
+    const PrepareStage* by[8]{};
+    uint32_t ends[8]{};
+    for (size_t i = 0; i < n; i++) {
+        uint32_t end = 0;
+        if (!control_end(stages[i].control, &end) || end > stages[i].code_bytes) return Prepared::kNotOne;
+        uint16_t st = 0;   // (control_end: 7 at the most)
+        std::memcpy(&st, stages[i].control + 0x56, 2);
+        if (by[st]) return Prepared::kNotOne;
+        by[st] = &stages[i], ends[st] = end;
+    }
+    if (by[6] || by[7]) return Prepared::kMesh;
+    const bool compute = by[5] != nullptr;
+    if (by[2] || by[3] || by[4] || (compute ? by[0] || by[1] : !by[0])) return Prepared::kNotOne;
+    const auto header_only = [&](int k) {   // (parse_code's: a graphics header and no code)
+        uint32_t len = 0;
+        std::memcpy(&len, by[k]->control + 0x38, 4);
+        return len <= kAmpereHeader + 16;
+    };
+    if (!compute && header_only(0)) return Prepared::kNotOne;
+    if (by[1] && header_only(1)) by[1] = nullptr;   // (a draw takes no fragment stage of it either: program_for)
+    // (the key first, from the stages' heads, as a draw makes it: a program kept already is only looked up)
+    Code head[8];
+    for (const int k : {0, 1, 5})
+        if (by[k]) {
+            head[k].stage = k;
+            head[k].key = hash_bytes(by[k]->code, ends[k], hash_bytes(by[k]->control, kControlSize));
+            if (k != 5) std::memcpy(head[k].sph, by[k]->code, std::min<size_t>(sizeof head[k].sph, ends[k]));
+        }
+    uint32_t vattr[16]{};
+    if (inputs) {   // (a variant only where it changes what the vertex stage reads: gpu/vk/vk_shader.cpp seed_program)
+        if (compute) return Prepared::kNoVariant;
+        const auto read = [&](size_t g) {
+            const auto used = header_of(head[0]).vtg.InputGeneric(g);
+            return used[0] || used[1] || used[2] || used[3];
+        };
+        if (!read(6) || (inputs == 2 && !read(7))) return Prepared::kNoVariant;
+        nvn_va_st a{};
+        a.fmt = NVN_FORMAT_RGBA8UI;
+        static_assert(sizeof a == sizeof vattr[0], "a vertex attribute's word");
+        std::memcpy(&vattr[6], &a, sizeof a);
+        if (inputs == 2) vattr[7] = vattr[6];
+    }
+    static const uint8_t float_outputs[8]{};   // (Shader::AttributeType::Float each)
+    const uint64_t key = compute ? head[5].key : graphics_key(head[0], by[1] ? &head[1] : nullptr, vattr, float_outputs);
+    {
+        std::lock_guard<std::mutex> lk(shader_mu);
+        if (programs.count(key)) return Prepared::kKept;   // (this run's draws translated it, or read it in)
+    }
+    if (const int has = progcache_has(key)) return has > 0 ? Prepared::kKept : Prepared::kNoCache;
+    // (parsed as codes_of parses a draw's)
+    Code code[8];
+    for (const int k : {0, 1, 5})
+        if (by[k]) {
+            code[k] = parse_code(by[k]->control, std::vector<uint8_t>(by[k]->code, by[k]->code + ends[k]));
+            if (!code[k].ok || code[k].header_only) return Prepared::kFailed;
+        }
+    auto blank = std::make_unique<State>();
+    blank->nvattr = 16;
+    std::memcpy(blank->vattr, vattr, sizeof vattr);
+    auto p = std::make_unique<Program>();
+    p->key = key;
+    p->compute = compute;
+    p->prepared = true;
+    struct Blank {   // (this thread's translation for no draw, while it lasts)
+        explicit Blank(const uint8_t* cs) { blank_state = true, pointer_questions = 0, cs_layout_assume(cs); }
+        ~Blank() { blank_state = false, pointer_questions = 0, cs_layout_assume(nullptr); }
+    };
+    bool asked = false;
+    {
+        const Blank b{compute ? by[5]->control : nullptr};
+        translate_into(*p, *blank, compute ? nullptr : &code[0], by[1] ? &code[1] : nullptr, compute ? &code[5] : nullptr,
+                       float_outputs);
+        asked = pointer_questions != 0;
+    }
+    if (!p->making) return asked ? Prepared::kAsksState : Prepared::kFailed;
+    *out = std::move(p);
+    return Prepared::kQueued;
 }
 
 bool program_made(const Program& p) {
