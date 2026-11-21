@@ -358,6 +358,30 @@ static DWORD64 *gpr(CONTEXT *c, unsigned r) {
                             &c->R8,  &c->R9,  &c->R10, &c->R11, &c->R12, &c->R13, &c->R14, &c->R15};
     return m[r & 15];
 }
+/* the code at ctx->Rip when it is inside the function's range f, else NULL */
+static const BYTE *code_at(const CONTEXT *ctx, DWORD64 image, const RUNTIME_FUNCTION *f) {
+    return ctx->Rip >= image + f->BeginAddress && ctx->Rip < image + f->EndAddress ? (const BYTE *)ctx->Rip : NULL;
+}
+/* the pops at b (pop r64, 0 to 16, none of rsp), before end: their registers in pops, their count in n, the byte after
+   them; NULL when end comes among them */
+static const BYTE *pops_at(const BYTE *b, const BYTE *end, unsigned *pops, unsigned *n) {
+    for (*n = 0;; ++*n) {
+        unsigned r;
+        if ((b[0] & 0xf8) == 0x58) r = b[0] & 7u, b += 1;   /* pop r64 */
+        else if (end - b >= 2 && (b[0] & 0xf0) == 0x40 && (b[1] & 0xf8) == 0x58) r = (b[0] & 1u) << 3 | (b[1] & 7u), b += 2;   /* REX pop */
+        else return b;
+        if (r == 4 || *n == 16 || b >= end) return NULL;   /* (pop rsp; more pops than registers; the range ends) */
+        pops[*n] = r;
+    }
+}
+/* those n pops and the ret, run from rsp: 1; -1 when their reads would leave the stack s */
+static int run_return(CONTEXT *ctx, StackRange s, uint64_t rsp, const unsigned *pops, unsigned n) {
+    if (!span_on(s, rsp, 8 * (uint64_t)(n + 1))) return -1;
+    for (unsigned i = 0; i < n; i++, rsp += 8) *gpr(ctx, pops[i]) = *(const uint64_t *)rsp;
+    ctx->Rip = *(const uint64_t *)rsp;
+    ctx->Rsp = rsp + 8;
+    return 1;
+}
 /* (longshot, issue 1584) clang's AVX code (the lifted game, the host and the renderer at -march=native) ends a function with
    its pops, then a vzeroupper, then the ret (the vzeroupper is put after .seh_endepilogue: clang 23, x86_64-w64-mingw32).
    Windows' unwinder knows an epilogue only as an add or lea to rsp, pops and a ret or jump, so a thread stopped on one of
@@ -369,29 +393,35 @@ static DWORD64 *gpr(CONTEXT *c, unsigned r) {
    left to RtlVirtualUnwind. Runs under walk_guarded. 1: ctx is the caller's frame; 0: not that suffix at ctx->Rip; -1: it is,
    and its reads would leave the stack s */
 static int unwind_avx_return(CONTEXT *ctx, StackRange s, DWORD64 image, const RUNTIME_FUNCTION *f) {
-    if (ctx->Rip < image + f->BeginAddress || ctx->Rip >= image + f->EndAddress) return 0;
-    const BYTE *b = (const BYTE *)ctx->Rip, *const end = (const BYTE *)(image + f->EndAddress);
-    unsigned pops[16], n = 0;
-    for (;; n++) {
-        unsigned r;
-        if ((b[0] & 0xf8) == 0x58) r = b[0] & 7u, b += 1;   /* pop r64 */
-        else if (end - b >= 2 && (b[0] & 0xf0) == 0x40 && (b[1] & 0xf8) == 0x58) r = (b[0] & 1u) << 3 | (b[1] & 7u), b += 2;   /* REX pop */
-        else break;
-        if (r == 4 || n == 16 || b >= end) return 0;   /* (pop rsp; more pops than registers; the range ends) */
-        pops[n] = r;
-    }
-    if (end - b < 4 || b[0] != 0xc5 || b[1] != 0xf8 || b[2] != 0x77 || b[3] != 0xc3) return 0;
-    if (!span_on(s, ctx->Rsp, 8 * (uint64_t)(n + 1))) return -1;
-    uint64_t rsp = ctx->Rsp;
-    for (unsigned i = 0; i < n; i++, rsp += 8) *gpr(ctx, pops[i]) = *(const uint64_t *)rsp;
-    ctx->Rip = *(const uint64_t *)rsp;
-    ctx->Rsp = rsp + 8;
-    return 1;
+    const BYTE *b = code_at(ctx, image, f), *const end = (const BYTE *)(image + f->EndAddress);
+    unsigned pops[16], n;
+    if (!b || !(b = pops_at(b, end, pops, &n)) || end - b < 4 || b[0] != 0xc5 || b[1] != 0xf8 || b[2] != 0x77 || b[3] != 0xc3)
+        return 0;
+    return run_return(ctx, s, ctx->Rsp, pops, n);
 }
-/* the step proper (walk_guarded runs it): the AVX return suffix here, any other frame by RtlVirtualUnwind */
+/* (longshot) Windows' unwinder decodes an epilogue's lea rsp, [r12 + disp] (49 8d 64 24 disp8, 49 8d a4 24 disp32) without
+   its SIB byte: it takes the SIB byte (0x24) for the displacement and the instruction's last byte for the next one. With
+   lea rsp, [r12 + 0x58] that is a pop rax, and before pops and a ret it unwinds an epilogue the processor never runs (a
+   stack pointer 0x2c under the caller's). So a stop on that lea followed by pops and a ret (c3), every byte inside f, is run
+   here as the processor will run it. (With the vzeroupper before the ret Windows unwinds the body there, which is right.)
+   Runs under walk_guarded; 1, 0 and -1 as unwind_avx_return's */
+static int unwind_r12_lea(CONTEXT *ctx, StackRange s, DWORD64 image, const RUNTIME_FUNCTION *f) {
+    const BYTE *b = code_at(ctx, image, f), *const end = (const BYTE *)(image + f->EndAddress);
+    if (!b || end - b < 6 || b[0] != 0x49 || b[1] != 0x8d || (b[2] != 0x64 && b[2] != 0xa4) || b[3] != 0x24) return 0;
+    const int wide = b[2] == 0xa4;   /* (disp32) */
+    if (wide && end - b < 9) return 0;
+    const int32_t disp = wide ? (int32_t)((uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24)
+                              : (int8_t)b[4];
+    unsigned pops[16], n;
+    if (!(b = pops_at(b + (wide ? 8 : 5), end, pops, &n)) || b[0] != 0xc3) return 0;
+    return run_return(ctx, s, ctx->R12 + (uint64_t)(int64_t)disp, pops, n);
+}
+/* the step proper (walk_guarded runs it): the AVX return suffix and the lea through r12 here, any other frame by
+   RtlVirtualUnwind */
 static int step_frame(CONTEXT *ctx, StackRange s, DWORD64 image, PRUNTIME_FUNCTION f) {
-    const int avx = unwind_avx_return(ctx, s, image, f);
-    if (avx) return avx > 0 && (on_stack(s, ctx->Rsp) || !ctx->Rip);
+    int self = unwind_avx_return(ctx, s, image, f);
+    if (!self) self = unwind_r12_lea(ctx, s, image, f);
+    if (self) return self > 0 && (on_stack(s, ctx->Rsp) || !ctx->Rip);
     /* (UNWIND_INFO, versions 1 and 2: version and flags, the prologue's size, the count of codes, the frame register (the low
        nibble, 0 for none) and its offset /16. Version 3's fourth byte is laid out otherwise: such a frame ends the walk. An
        entry whose UnwindData has its low bit set points at the RUNTIME_FUNCTION that has it) */
@@ -400,7 +430,19 @@ static int step_frame(CONTEXT *ctx, StackRange s, DWORD64 image, PRUNTIME_FUNCTI
     const BYTE *info = (const BYTE *)(image + rf->UnwindData);
     if ((info[0] & 7) != 1 && (info[0] & 7) != 2) return 0;
     const unsigned frame_reg = info[3] & 15;
-    if (frame_reg && !on_stack(s, *gpr(ctx, frame_reg) - (uint64_t)(info[3] >> 4) * 16)) return 0;
+    /* (a stop on an ordinary epilogue's pops or its ret, in a version 1 record's function, whose epilogues Windows finds by
+       these bytes: it runs them as the processor will and reads only their slots and the return address above the stack
+       pointer. The frame register is not read there: after lea rsp, [r12 + 0x58] it lies below the stack pointer (in the
+       samplers' copy, still in the thread's addresses), after its pop it holds the caller's value. Anywhere else (and in a
+       version 2 record's function) the step may read through it when the function has one) */
+    unsigned pops[16], n;
+    const BYTE *b = (info[0] & 7) == 1 ? code_at(ctx, image, f) : NULL;
+    if (b) b = pops_at(b, (const BYTE *)(image + f->EndAddress), pops, &n);
+    if (b && b[0] == 0xc3) {
+        if (!span_on(s, ctx->Rsp, 8 * (uint64_t)(n + 1))) return 0;
+    } else if (frame_reg && !on_stack(s, *gpr(ctx, frame_reg) - (uint64_t)(info[3] >> 4) * 16)) {
+        return 0;
+    }
     void *handler_data;
     DWORD64 frame;
     RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx->Rip, f, ctx, &handler_data, &frame, NULL);
