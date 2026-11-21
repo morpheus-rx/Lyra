@@ -363,6 +363,9 @@ WIRED = {
     # one left to the watcher is replayed before anything else the replay does, whatever the switch says by then, and the
     # registrations kept meanwhile are made after it: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_SIGNAL_THREAD": "gpu/d3d12/d3d_replay.cpp",
+    # (read at each put and take of the dead render targets' pool (pool_most): off, nothing is kept or taken and the pool goes
+    # at the next take; a target made of a pooled resource is cleared as a new one is: tests/test_d3d12_target_pool.py)
+    "RX_D3D12_TARGET_POOL_MB": "gpu/d3d12/d3d_texture.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",
     # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the

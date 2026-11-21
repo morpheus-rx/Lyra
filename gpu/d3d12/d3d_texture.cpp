@@ -431,6 +431,85 @@ void dump_note(const Target* t) {
 }
 }  // namespace
 
+// doc: docs/d3d12.md#84-dead-render-targets
+// The resources of the dead render targets, kept for the next target asked of the same description and format
+// (RX_D3D12_TARGET_POOL_MB, 256: the most kept; 0: none, each let go with its target and each new target's made). OoT makes a
+// frame's targets one after another in a scratch heap whose offsets shift from frame to frame, so each is a new target here and
+// as many of the frame before go (targets_dead): at the save about 9 a frame, each a committed resource made on the replay's
+// thread, through the kernel, and let go a few presents later. One taken from here is cleared to 0 as a new one is. Kept
+// kPoolPresents presents at most, the oldest let go first past the most
+namespace {
+constexpr uint64_t kPoolPresents = 60;   // (as kSameStartUnused: a shape a few presents apart is taken again)
+struct Pooled {
+    D3D12_RESOURCE_DESC asked{};
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    Ref<ID3D12Resource> res;
+    std::vector<D3D12_RESOURCE_STATES> level_states;   // (as its target left them)
+    uint64_t bytes = 0, pooled_at = 0;                  // (pooled_at: the presents counted when it came here)
+    bool castable = false, uav = false;
+};
+std::vector<std::unique_ptr<Pooled>> pool;   // (replay_mu) the oldest first
+uint64_t pool_bytes = 0;                     // (replay_mu)
+int64_t st_pool_taken = 0;                   // (replay_mu) targets made of a pooled resource
+
+bool same_ask(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
+    return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width && a.Height == b.Height &&
+           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format &&
+           a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality && a.Layout == b.Layout &&
+           a.Flags == b.Flags;
+}
+
+/// (any thread) RX_D3D12_TARGET_POOL_MB in bytes: read at each put and take, so HOS_AB may flip it
+uint64_t pool_most() {
+    static const int mb = env_int("RX_D3D12_TARGET_POOL_MB", 256);
+    const bool ab = host->version >= 36 && host->ab_value;
+    return (uint64_t)std::max(0, ab ? host->ab_value("RX_D3D12_TARGET_POOL_MB", mb) : mb) << 20;
+}
+
+/// (replay_mu) the pooled resources past most, or kept kPoolPresents presents, let go: the oldest first
+void pool_trim(uint64_t most) {
+    size_t n = 0;
+    while (n < pool.size() && (pool_bytes > most || pool[n]->pooled_at + kPoolPresents <= targets_now))
+        pool_bytes -= std::min(pool_bytes, pool[n]->bytes), n++;
+    pool.erase(pool.begin(), pool.begin() + (ptrdiff_t)n);
+}
+
+/// (replay_mu, target_free: the GPU is past its last use) a dead target's resource kept for the next target asked of its
+/// description and format; left with the target (let go with it) when the pool is off
+void pool_put(Target& y) {
+    const uint64_t most = pool_most();
+    if (!y.res || dev.lost || y.bytes > most) return pool_trim(most);
+    auto p = std::make_unique<Pooled>();
+    p->asked = y.asked, p->format = y.format;
+    p->res.p = y.res.p, y.res.p = nullptr;   // (the reference moves: Ref is not copied)
+    p->level_states = std::move(y.level_states);
+    p->bytes = y.bytes, p->pooled_at = targets_now, p->castable = y.castable, p->uav = y.uav;
+    pool_bytes += p->bytes;
+    pool.push_back(std::move(p));
+    pool_trim(most);
+}
+
+/// (replay_mu) The newest pooled resource asked of that description and format, into x (its resource, its levels' states, its
+/// bytes, whether it is castable and a storage image): false when none is
+bool pool_take(const D3D12_RESOURCE_DESC& asked, DXGI_FORMAT format, Target& x) {
+    if (pool.empty()) return false;
+    if (!pool_most()) return pool_trim(0), false;
+    for (size_t i = pool.size(); i-- > 0;) {
+        Pooled& p = *pool[i];
+        if (p.format != format || !same_ask(p.asked, asked)) continue;
+        x.res.reset();
+        x.res.p = p.res.p, p.res.p = nullptr;
+        x.level_states = std::move(p.level_states);
+        x.bytes = p.bytes, x.castable = p.castable, x.uav = p.uav;
+        pool_bytes -= std::min(pool_bytes, p.bytes);
+        pool.erase(pool.begin() + (ptrdiff_t)i);
+        st_pool_taken++;
+        return true;
+    }
+    return false;
+}
+}  // namespace
+
 size_t target_count() { return n_targets; }
 
 void view_levels(uint32_t levels, const nvn_view* v, uint32_t* first, uint32_t* count) {
@@ -548,8 +627,10 @@ Target* target_for(const nvn_tex* t) {
     // came out a fifth as bright. The Vulkan back end's images are mutable to the formats of their size class:
     // gpu/vk/vk_texture.cpp. Made in the COMMON layout: the only one legacy barriers take a texture from (the debug layer's 1350),
     // then to RENDER_TARGET for its first clear)
-    HRESULT hr = E_FAIL;
-    if (dev.caps.relaxed_casting && samples == 1 && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && castable_family(rd.Format)) {
+    x->asked = rd;   // (a dead target's resource asked the same, pooled, takes the place of a new one: pool_take)
+    const bool pooled = pool_take(rd, format, *x);
+    HRESULT hr = pooled ? S_OK : E_FAIL;
+    if (!pooled && dev.caps.relaxed_casting && samples == 1 && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && castable_family(rd.Format)) {
         // (a list names every format the resource is viewed in, its own family's too: the debug layer refuses any other view)
         static const DXGI_FORMAT r11[] = {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
         static const DXGI_FORMAT rgba8[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UINT,
@@ -569,7 +650,8 @@ Target* target_for(const nvn_tex* t) {
             logf("d3d12: a render target (DXGI %d, %ux%u) is not made castable (%#lx): no 32-bit integer stores into it", (int)format,
                  t->d.width, t->d.height, (unsigned long)hr);
     }
-    if (!x->castable) hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
+    if (!pooled && !x->castable)
+        hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
     if (FAILED(hr) && (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !dev.lost) {   // (refused with it: without)
         static int logged;
         if (logged++ < 8)
@@ -579,7 +661,7 @@ Target* target_for(const nvn_tex* t) {
         hr = dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, initial, &cv, IID_PPV_ARGS(x->res.put()));
     }
     if (!device_ok(hr, "CreateCommittedResource (a render target)")) return nullptr;
-    {
+    if (!pooled) {   // (a pooled one's are as its last target left them)
 #if defined(_MSC_VER) || !defined(_WIN32)
         const D3D12_RESOURCE_ALLOCATION_INFO ai = dev.dev->GetResourceAllocationInfo(0, 1, &rd);
 #else
@@ -587,12 +669,12 @@ Target* target_for(const nvn_tex* t) {
         dev.dev->GetResourceAllocationInfo(&ai, 0, 1, &rd);
 #endif
         x->bytes = ai.SizeInBytes == ~0ull ? 0 : ai.SizeInBytes;
+        x->level_states.assign(x->levels, x->castable ? D3D12_RESOURCE_STATE_COMMON : initial);
+        x->uav = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     }
     x->used_present = targets_now;
     name_object(x->res.get(), "target %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, t->d.width, t->d.height, t->d.depth,
                 (unsigned)t->d.format);
-    x->level_states.assign(x->levels, x->castable ? D3D12_RESOURCE_STATE_COMMON : initial);
-    x->uav = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     ID3D12GraphicsCommandList* c = cmd();
     if (depth) {
         if (!dsv_heap.alloc(&x->view)) return nullptr;
@@ -604,6 +686,7 @@ Target* target_for(const nvn_tex* t) {
         else if (array) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
         else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         dev.dev->CreateDepthStencilView(x->res.get(), &dv, x->view);
+        if (c) target_state(x.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);   // (a pooled one from where its last target left it)
         if (c)
             c->ClearDepthStencilView(x->view, (D3D12_CLEAR_FLAGS)(D3D12_CLEAR_FLAG_DEPTH | (stencil ? D3D12_CLEAR_FLAG_STENCIL : 0)),
                                      0.0f, 0, 0, nullptr);
@@ -619,7 +702,7 @@ Target* target_for(const nvn_tex* t) {
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
         dev.dev->CreateRenderTargetView(x->res.get(), &rv, x->view);
         const float zero[4] = {0, 0, 0, 0};
-        if (c && x->castable) target_state(x.get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (c) target_state(x.get(), D3D12_RESOURCE_STATE_RENDER_TARGET);   // (a castable one from COMMON, a pooled one from its last)
         if (c) c->ClearRenderTargetView(x->view, zero, 0, nullptr);
     }
     x->used = ++use_count;
@@ -1821,13 +1904,15 @@ int64_t st_dead = 0, st_dead_bytes = 0;   // (replay_mu) the dead render targets
 // back end keeps those until past its budget, then 60 presents unused: vk_texture.cpp's eviction, RX_VK_EVICT_MIN_UNUSED)
 constexpr uint64_t kSameStartUnused = 60;
 
-/// (replay_mu) A render target gone: its views given back and its resource let go (the GPU is past its last use)
+/// (replay_mu) A render target gone: its views given back and its resource pooled for the next target of its shape, or let go
+/// (the GPU is past its last use)
 void target_free(Target* y) {
     ViewHeap& h = y->depth ? dsv_heap : rtv_heap;
     h.release(y->view);
     for (const auto& [k, v] : y->views) h.release(v);
     for (const auto& [k, v] : y->read_only) dsv_heap.release(v);
     dump_set.erase(y);
+    pool_put(*y);
     target_bytes -= std::min(target_bytes, y->bytes);
     n_targets--;
     st_dead++, st_dead_bytes += (int64_t)y->bytes;
@@ -1897,6 +1982,7 @@ void textures_frame(int64_t present) {
     for (uint64_t p = std::max<uint64_t>(recorded + 1, tex_now > 63 ? tex_now - 63 : 0); p <= tex_now; p++)
         signaled_at[p % 64] = dev.signaled;
     recorded = tex_now;
+    pool_trim(pool_most());   // (the pooled resources kept kPoolPresents let go)
     if (dev.fence) targets_dead(tex_now, dev.fence->GetCompletedValue(), signaled_at);
     static Ref<IDXGIAdapter3> a3;
     static uint64_t budget = 0;
@@ -1987,12 +2073,13 @@ std::string targets_line() {
                  (unsigned long long)(top[i].first >> 20));
         most += s;
     }
-    char b[640];
+    char b[720];
     snprintf(b, sizeof b, "render targets: %zu at %zu addresses, %llu MB; %llu not used in 600 presents (%llu MB); %llu behind a newer one "
-             "at their address (%llu MB); %lld dead ones let go (%lld MB); the most: %s", n_targets, targets.size(),
+             "at their address (%llu MB); %lld dead ones let go (%lld MB), %lld made of their resources, %zu of those kept (%llu MB); "
+             "the most: %s", n_targets, targets.size(),
              (unsigned long long)(target_bytes >> 20), (unsigned long long)idle, (unsigned long long)(idle_bytes >> 20),
              (unsigned long long)behind, (unsigned long long)(behind_bytes >> 20), (long long)st_dead, (long long)(st_dead_bytes >> 20),
-             most.c_str());
+             (long long)st_pool_taken, pool.size(), (unsigned long long)(pool_bytes >> 20), most.c_str());
     return b;
 }
 

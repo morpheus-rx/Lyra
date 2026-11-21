@@ -250,6 +250,7 @@ struct Target {
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // (the views'; the resource is of its typeless family)
     bool depth = false, stencil = false;
     Ref<ID3D12Resource> res;
+    D3D12_RESOURCE_DESC asked{};   // (what its resource was asked to be: the key of the pool its resource goes to, target_free)
     uint32_t levels = 1;   // the resource's: the texture's, which views draw into one at a time (a mip chain made by draws)
     // each level's state (all its layers'): a level drawn while the one before it is sampled, as a chain of mips is made
     std::vector<D3D12_RESOURCE_STATES> level_states;

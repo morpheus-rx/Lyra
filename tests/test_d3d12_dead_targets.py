@@ -193,6 +193,13 @@ struct Target {
 };
 
 std::unordered_map<uint64_t, std::vector<std::unique_ptr<Target>>> targets;
+// (the pool of the dead targets' resources: tests/test_d3d12_target_pool.py runs it; none is kept here)
+std::vector<int> pool;
+uint64_t pool_bytes = 0;
+int64_t st_pool_taken = 0;
+uint64_t pool_most() { return 0; }
+void pool_trim(uint64_t) {}
+void pool_put(Target&) {}
 size_t n_targets;
 uint64_t use_count;
 uint64_t target_bytes = 0;
@@ -795,8 +802,8 @@ void census() {
           "%llu let go)", (unsigned long long)unused, (unsigned long long)behind, (unsigned long long)gone_n);
     char want[640];
     snprintf(want, sizeof want, "render targets: %zu at %zu addresses, %llu MB; %llu not used in 600 presents (%llu MB); %llu "
-             "behind a newer one at their address (%llu MB); %llu dead ones let go (%llu MB); the most: 2560x1440 NVN 0x25 x1 14 "
-             "MB, ", held, targets.size(), (unsigned long long)(bytes >> 20), (unsigned long long)unused,
+             "behind a newer one at their address (%llu MB); %llu dead ones let go (%llu MB), 0 made of their resources, 0 of those "
+             "kept (0 MB); the most: 2560x1440 NVN 0x25 x1 14 MB, ", held, targets.size(), (unsigned long long)(bytes >> 20), (unsigned long long)unused,
              (unsigned long long)(unused_bytes >> 20), (unsigned long long)behind, (unsigned long long)(behind_bytes >> 20),
              (unsigned long long)gone_n, (unsigned long long)(gone_bytes >> 20));
     const std::string line = targets_line();
