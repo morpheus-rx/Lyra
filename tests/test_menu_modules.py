@@ -5,7 +5,9 @@ rows in their order with their ini keys, its sections). So:
 - every module's place resolves (no missing anchor, no cycle, no doubled key, no page or section no one made): build()'s
   diagnostics are empty;
 - each module's rows are where they belong (the HDR section after Screen, its rows in order), show when they should, and
-  give the text the rows had in vk_menu.cpp.
+  give the text the rows had in vk_menu.cpp;
+- Frame generation's row compares a restart by on at 2x and up (where the replay's queue's priority follows it: Off and Auto
+  alike, 2x to 8x alike), and takes none by its own setting.
 
     python -I -B tests/test_menu_modules.py [--cxx g++]
 """
@@ -89,6 +91,14 @@ int main() {
     for (const char* key : {"hdr", "hdr_paper_white", "hdr_peak_brightness", "hdr_contrast", "hdr_tone_mapper"})
         CHECK(menu::find(key) && menu::find(key)->preset_exempt && !menu::find(key)->restart);
     CHECK(menu::find("colour_vision") && menu::find("colour_vision")->preset_exempt && !menu::find("colour_vision")->restart);
+    {   // (Frame generation: no restart by its own setting; where the replay's queue's priority follows it, vk_main.cpp makes it
+        // take one (menu_row_takes_restart), compared by its restart_value: on at 2x and up, Off and Auto alike)
+        const menu::Setting* fg = menu::find("frame_generation");
+        CHECK(fg && fg->restart_value && !fg->restart);
+        if (fg && fg->restart_value)
+            CHECK(fg->restart_value(0) == 0 && fg->restart_value(1) == 0 && fg->restart_value(2) == 1 && fg->restart_value(3) == 1 &&
+                  fg->restart_value(8) == 1);
+    }
     if (failures) {
         fprintf(stderr, "the Graphics tab as built: %s\n", g.c_str());
         return 1;
