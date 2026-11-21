@@ -1574,7 +1574,8 @@ void shadow_copy(ID3D12GraphicsCommandList* l, uint64_t at, uint64_t n) {
 /// The live copies in out back to their pools, those whose views were written: a home compared with its shadow, as far as the
 /// views changed it (back_diffs), the others copied there whole, with one transition of each copy's buffer for them all; the
 /// pools left as unordered access again (the page table's pointers reach them with no transition of their own), the copies'
-/// buffers too (other copies still live). Their homes stay, no longer live
+/// buffers too (other copies still live). Their homes stay, no longer live. l: the open list, or null when none of out was
+/// written (nothing is recorded then)
 void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
     if (out.empty()) return;
     static std::vector<uint8_t> diffed;   // (replay_mu) each of out: compared, not copied whole
@@ -2143,7 +2144,8 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
         if (ID3D12GraphicsCommandList* l = cmd()) live_back_all(l);
         return;
     }
-    // (the open list asked for only where a home goes live or a copy goes back: a mesh batch waiting stays so otherwise)
+    // (the open list asked for only where a home goes live with pages copied in, or a written copy goes back: a mesh batch
+    // waiting stays so otherwise)
     ID3D12GraphicsCommandList* l = nullptr;
     static std::vector<std::array<uint64_t, 3>> views;   // (lo, hi, its stage's number)
     static std::vector<uint8_t> global;                  // (each stage: global memory whose pointers reach the pools)
@@ -2185,7 +2187,10 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
             if (v[2] == g) held.push_back({v[0], v[1]});
         live.take_unheld(held, &out);
     }
-    if (!out.empty() && (l || (l = cmd()))) live_back(l, out);
+    if (out.empty()) return;
+    bool written = false;   // (none: they go back with nothing recorded, live_back)
+    for (const LiveRange& r : out) written |= r.dirty;
+    if (!written || l || (l = cmd())) live_back(l, out);
 }
 
 /// Indirect arguments at [addr, addr + n): from the live copy that holds them, when one does (live_prepare sent back any over
