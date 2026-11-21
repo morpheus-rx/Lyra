@@ -49,7 +49,7 @@ std::atomic<uint64_t> mem_rec_part{100}, cap_view_gen{1};
 @RECPART@
 std::atomic<bool> captures_seen{true};
 bool available = true, wait_timeout = false, fail_create = false, mirrors_enabled = false, mirror_upload = true;
-bool invalidate_fail = false;
+bool invalidate_fail = false, wait_error = false, writeback_done = true;
 int flushes = 0, invalidations = 0, dispatches = 0, whole_waits = 0, guarded_copies = 0;
 uint32_t guest_after_wait = 55, mirror_word = 0;
 std::vector<uint8_t> guest_memory(4 * 4096);
@@ -266,10 +266,11 @@ void complete_part(uint64_t part) {
         it = submitted.erase(it);
     }
 }
-enum class RecPart { done, failed, pending };
+enum class RecPart { done, failed, pending, error };
 RecPart vk_recording_part_state(uint64_t part, uint64_t timeout) {
     exact_waits.push_back(part);
     if (failed_parts.count(part)) return RecPart::failed;
+    if (wait_error && timeout) return RecPart::error;   // (the wait came back with an error: the part may still run)
     if (wait_timeout || (!submitted.count(part) && !completed_parts.count(part))) return RecPart::pending;
     if (!completed_parts.count(part)) {
         if (!timeout) return RecPart::pending;
@@ -277,9 +278,9 @@ RecPart vk_recording_part_state(uint64_t part, uint64_t timeout) {
     }
     return RecPart::done;
 }
-void vk_timeline_wait(uint64_t) {
+void vk_timeline_wait(uint64_t) {   // (the write-back wait: it returns whether or not that write-back is done, writeback_done)
     whole_waits++;
-    put(guest_memory, guest_after_wait, 4096);
+    if (writeback_done) put(guest_memory, guest_after_wait, 4096);
 }
 @TABLE_GET@
 @PUBLISH@
@@ -332,7 +333,7 @@ void reset() {
     st_lfx = LateStats{};
     mem_rec_value = 20; mem_completed = 9; mem_rec_part = 100; cap_view_gen++;
     available = true; wait_timeout = false; fail_create = false; mirrors_enabled = false; mirror_upload = true;
-    invalidate_fail = false;
+    invalidate_fail = false; wait_error = false; writeback_done = true;
     flushes = invalidations = dispatches = whole_waits = guarded_copies = 0;
     guest_after_wait = 55; mirror_word = 0; gpu_ordered = false;
     std::fill(guest_memory.begin(), guest_memory.end(), 0);
@@ -369,6 +370,16 @@ uint32_t read() {
     uint32_t value = 0;
     CHECK(memory_read_as_submitted(4096, &value, 4));
     return value;
+}
+// (a replay read that fails: the page reported not read, zero in its place, never guest memory's later bytes)
+bool unread() {
+    uint32_t value = 0x11;
+    return !memory_read_as_submitted(4096, &value, 4) && value == 0;
+}
+// (a texture upload's read that fails: nothing to upload from now; vk_texture.cpp keeps the image and tries again later)
+bool texture_unread() {
+    std::vector<uint8_t> scratch;
+    return memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch) == nullptr;
 }
 void reap() { std::lock_guard lk(pools_mu); late_fix_reap(); }
 // (a part's vkQueueSubmit2 failed with a recoverable error: its work never runs, and no new repairs are made after it)
@@ -439,26 +450,35 @@ int main() {
         CHECK(exact_waits == std::vector<uint64_t>{100});
     }
     // If that exact wait cannot finish, the sealed repair may still run: its submission stays pending, its table and the
-    // capture's slot are left as they are and its record kept, and both consumers get a copy of guest memory taken after the
-    // page's write-backs. The reaper gives the page back once the part is done.
+    // capture's slot are left as they are and its record kept, and neither consumer is given guest memory, which may already
+    // hold the game's later writes: the replay's read says the page was not read, and the texture upload has nothing to
+    // upload from now (vk_texture.cpp keeps its image and tries again later). The reaper gives the page back once the part is
+    // done, and the page is read from its repaired capture then.
     {
         reset(); auto capture = pending(); emit(); submit(); mem_rec_value = 30; wait_timeout = true;
         const auto table = late_fix_tables[0].alloc->cpu, table_device = late_fix_tables[0].alloc->gpu;
         const auto slot = capture->cpu, slot_device = capture->gpu;
         const int flushed = flushes;
-        CHECK(read() == 55 && whole_waits == 1 && guarded_copies == 1 && invalidations == 0 && flushes == flushed);
-        CHECK(st_lfx.rd_earlier_rec + st_lfx.rd_this_part == 1);
+        CHECK(unread() && whole_waits == 0 && guarded_copies == 0 && invalidations == 0 && flushes == flushed);
+        CHECK(st_lfx.rd_earlier_rec + st_lfx.rd_this_part == 1 && exact_waits == std::vector<uint64_t>{100});
         tex_merged.push_back({4096, 8192});
-        std::vector<uint8_t> scratch;
-        uint32_t texture_value;
-        std::memcpy(&texture_value, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
-        CHECK(texture_value == 55 && !shadow.count(1) && invalidations == 0 && flushes == flushed);
+        CHECK(texture_unread() && !shadow.count(1) && whole_waits == 0 && invalidations == 0 && flushes == flushed);
         CHECK(submitted.count(100) && !completed_parts.count(100) && late_pages.size() == 1);
         CHECK(((const LateFix*)late_fix_tables[0].map)->count == 1);
         CHECK(late_fix_tables[0].alloc->cpu == table && late_fix_tables[0].alloc->gpu == table_device);
         CHECK(capture->cpu == slot && capture->gpu == slot_device);
         wait_timeout = false; complete_part(100); mem_completed = 20; reap();
-        CHECK(late_pages.empty() && word(capture->cpu) == 42);
+        CHECK(late_pages.empty() && word(capture->cpu) == 42 && read() == 42);
+    }
+    // Nor whatever the page's write-back wait did: one that ran out, with guest memory written by the game since the capture
+    // took the page, gives neither consumer those later bytes.
+    for (bool texture : {false, true}) {
+        reset(); auto capture = pending(); emit(); submit(); wait_timeout = true;
+        writeback_done = false; put(guest_memory, 0x66, 4096);
+        const auto slot = capture->cpu;
+        if (texture) tex_merged.push_back({4096, 8192});
+        CHECK(texture ? texture_unread() && !shadow.count(1) : unread());
+        CHECK(guarded_copies == 0 && capture->cpu == slot && late_pages.size() == 1);
     }
     {
         reset(); (void)pending(); emit(); submit();
@@ -483,19 +503,19 @@ int main() {
         std::memcpy(&retained, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
         CHECK(retained == value && memory_has_shadow(4096, 4));
     }
-    // A sealed repair whose exact recording is not put where waiters find it, or times out, is not touched: the read gets a
-    // copy of guest memory, and the capture and the record stay for the reaper. One whose submit failed never runs: its
-    // capture is the CPU's again, copied from guest memory and given back.
-    for (int failure = 0; failure < 3; failure++) {
+    // A sealed repair not shown done is read neither from its slot nor from guest memory, and its slot is left as it is: its
+    // exact recording not put where waiters find it, timed out, its wait come back with an error, its submit failed (it never
+    // runs), or its page not made visible to the CPU.
+    for (int failure = 0; failure < 5; failure++) {
         reset(); auto capture = pending(); emit();
         if (failure == 0) memory_recording_submitted(100); else submit();
         if (failure == 1) wait_timeout = true;
-        if (failure == 2) fail_part(100);
-        CHECK(read() == 55 && invalidations == 0 && whole_waits == 1 && guarded_copies == 1);
-        CHECK(failure == 2 ? word(capture->cpu) == 55 && late_pages.empty() : word(capture->cpu) == 7 && late_pages.size() == 1);
+        if (failure == 2) wait_error = true;
+        if (failure == 3) fail_part(100);
+        if (failure == 4) invalidate_fail = true;
+        CHECK(unread() && invalidations == 0 && whole_waits == 0 && guarded_copies == 0);
+        CHECK(word(capture->cpu) == 7 && late_pages.size() == 1);
     }
-    reset(); auto invisible_capture = pending(); emit(); submit(); invalidate_fail = true;
-    CHECK(read() == 55 && word(invisible_capture->cpu) == 55 && invalidations == 0 && guarded_copies == 1 && whole_waits == 1);
     // The capture is read with pools_mu held: its repair is final before the read and cannot be replaced during it.
     reset(); auto old_capture = pending(); emit(); submit();
     CHECK(read() == 42 && word(old_capture->cpu) == 42 && whole_waits == 0 && exact_waits == std::vector<uint64_t>{100});
@@ -519,21 +539,13 @@ int main() {
     reap();
     CHECK(word(failed_capture->cpu) == 55 && invalidations == 0 && late_pages.empty() && whole_waits == 1 && guarded_copies == 1);
     // Nor does a later logical signal past a failed repair's value make the replay's read or a texture upload take the
-    // unrepaired capture as repaired: what either gets is guest memory after the page's write-backs.
+    // unrepaired capture as repaired, or guest memory instead: neither is read, and nothing is published.
     for (bool texture : {false, true}) {
-        reset(); (void)pending(); emit(); submit(); fail_part(100); mem_completed = 30;
-        uint32_t value = 0;
-        if (texture) {
-            tex_merged.push_back({4096, 8192});
-            std::vector<uint8_t> scratch;
-            std::memcpy(&value, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
-        } else {
-            value = read();
-        }
-        CHECK(value == 55 && invalidations == 0 && st_lfx.rd_fixed == 0 && whole_waits == 1 && guarded_copies == 1);
-        uint32_t published = 55;   // (a texture shadow, if one was made, holds what the consumer got)
-        if (const auto s = shadow.find(1); s != shadow.end()) std::memcpy(&published, s->second.b.get(), 4);
-        CHECK(published == 55);
+        reset(); auto capture = pending(); emit(); submit(); fail_part(100); mem_completed = 30;
+        if (texture) tex_merged.push_back({4096, 8192});
+        CHECK(texture ? texture_unread() : unread());
+        CHECK(invalidations == 0 && st_lfx.rd_fixed == 0 && whole_waits == 0 && guarded_copies == 0);
+        CHECK(!shadow.count(1) && word(capture->cpu) == 7);
     }
     reset(); auto deferred_capture = pending(); emit(); submit(); mem_completed = 20;
     const auto deferred_stamps = stamp_blocks.at(4096);
@@ -617,5 +629,6 @@ int main() {
         CHECK(failed ? late_pages.empty() && word(oldest->cpu) == 55 && !oldest->alive
                      : late_pages.size() == 1 && word(oldest->cpu) == 7 && cap_bufs.count(1) && oldest->alive);
     }
-    std::puts("PASS: capture prefix repair, immutable exact-part CPU/texture reads, cache visibility, fallback and lifetime semantics");
+    std::puts("PASS: capture prefix repair, immutable exact-part CPU/texture reads (failed, never guest memory, when not shown "
+              "done), cache visibility, fallback and lifetime semantics");
 }

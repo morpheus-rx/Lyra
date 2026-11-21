@@ -22,7 +22,12 @@ the test's own, with stand-ins for the buffers and the GPU's progress:
 Repair emission and CPU consumers additionally run production excerpts in late_fix_consumers_test.cpp. Its separated
 CPU/device caches and deferred queue catch stale capture bytes, mutable submitted tables, missing exact-part proof,
 missing host visibility, texture bypasses and the real wait/copy fallbacks; with take_capture's retirement of the kept
-captures, a repair whose part's submit failed or is still pending must not stop the later captures retiring.
+captures, a repair whose part's submit failed or is still pending must not stop the later captures retiring. A sealed
+repair not shown done (the exact wait ran out or came back with an error, its part's submit failed, its page not made
+visible) is never read from guest memory, whatever the page's write-back wait did: the replay's read fails (the page
+reported not read, zero in its place) and the texture upload gets nothing to upload. vk_texture.cpp is read as text for
+that: every guest_bytes call fails its upload on a nullptr, which marks nothing done (the image keeps what it has and is
+tried again), and so does texture_touch's upload of what the CPU wrote over a GPU-written image.
 
 late_fix_emit is read as text: a full_barrier(up) comes right before the fix's dispatch is bound (no command of the
 upload command buffer between them), as it can run several times in one recording, with shadow_sync_copy writing the
@@ -50,6 +55,38 @@ def block(text, marker):
         depth += (text[end] == '{') - (text[end] == '}')
         end += 1
     return text[start:end]
+
+
+def check_texture_uploads(tex):
+    """a texture upload over a capture page not readable as submitted (memory_as_submitted's nullptr, through guest_bytes)
+    uploads nothing of it now: the upload fails, marking nothing done, so it is tried again"""
+    if 'return gpu < (1ull << 40) ? memory_as_submitted(gpu, p, n, scratch) : p;' not in block(
+            tex, 'const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {'):
+        raise SystemExit("guest_bytes: memory_as_submitted's answer is not what it gives")
+    sites, at = 0, 0
+    while (at := tex.find('guest_bytes(', at + 1)) >= 0:
+        start = tex.rfind('\n', 0, at) + 1
+        line = tex[start:tex.index('\n', at)]
+        if 'const uint8_t* guest_bytes(uint64_t gpu' in line:
+            continue
+        sites += 1
+        head = line[:line.index('guest_bytes(')].strip()
+        name = head.split()[-2] if head.endswith('=') else None
+        after = tex[tex.index('\n', at) + 1:].lstrip()
+        guard = ''
+        if name and after.startswith('if (!%s) ' % name):   # (its statement: a block, or one line)
+            then = after[len('if (!%s) ' % name):]
+            guard = then[:then.index('}') + 1] if then.startswith('{') else then[:then.index(';') + 1]
+        if not name or 'return false;' not in guard:
+            raise SystemExit("vk_texture.cpp: guest_bytes' bytes used without asking whether there are any (a capture page "
+                             "not readable as submitted gives none: the upload must fail): " + line.strip())
+    if sites != 4:
+        raise SystemExit("vk_texture.cpp: the uploads' guest_bytes calls have changed (%d found): does each fail its upload "
+                         "on a nullptr?" % sites)
+    touch = block(tex, 'Texture* texture_touch(Texture* tex, bool for_sampling) {')
+    if 'if (!upload(*tex, &inner)) return tex;' not in touch:
+        raise SystemExit("texture_touch: a failed upload of what the CPU wrote over a GPU-written image is marked taken "
+                         "(upload_gen): never tried again")
 
 
 def section(text, first, before):
@@ -608,6 +645,8 @@ def main():
         subprocess.run([args.cxx, '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-I', str(ROOT),
                         str(consumer_src), '-o', str(consumer_exe)], check=True)
         subprocess.run([str(consumer_exe)], check=True, env=env, timeout=60)
+    # (and the texture upload, memory_as_submitted's caller, honours its nullptr)
+    check_texture_uploads((args.source.parent / 'vk_texture.cpp').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':

@@ -1,4 +1,5 @@
-"""Run the renderer's scalar and batched reads against distinct live and captured pages.
+"""Run the renderer's scalar and batched reads against distinct live and captured pages, and a captured page not readable
+as submitted (late_fix_cpu_read: a capture repair not shown done), whose read fails with zero, not guest memory's bytes.
 
 python -I -B tests/test_capture_read_once.py --cxx g++
 """
@@ -66,9 +67,11 @@ bool submitted_page_reuse(uint64_t p,uint64_t g,uint64_t v,uint64_t q,uint64_t h
     return p==q && g==h && v==w;
 }
 // The current capture covers page 1. Multi-page requests overlay only that part.
+bool unreadable = false;   // (page 1 not readable as submitted: -1)
 int64_t submitted_read_locked(uint64_t a, void *dst, uint64_t n) {
     uint64_t lo = std::max<uint64_t>(a,4096), hi = std::min<uint64_t>(a+n,8192);
     if (lo>=hi) return 0;
+    if (unreadable) return -1;
     std::memset(static_cast<uint8_t*>(dst)+(lo-a), 42, hi-lo);
     return 1;
 }
@@ -105,6 +108,16 @@ int main() {
     const SubmittedRead mixed[]={{8196,batch[0],8},{4100,batch[1],8},{8188,batch[2],8}};
     memory_read_as_submitted_many(mixed,3);
     assert(batch[0][0]==19 && batch[1][0]==42 && batch[2][3]==42 && batch[2][4]==19);
+    unreadable = true;   // (failed, zero; in a batch the other reads are made all the same)
+    std::memset(b,0x11,sizeof b);
+    assert(!memory_read_as_submitted(4100,b,8) && b[0]==0 && b[7]==0);
+    std::memset(b,0x11,sizeof b);
+    assert(!memory_read_as_submitted(8188,b,8) && b[0]==0 && b[7]==0);
+    std::memset(batch, 0x11, sizeof batch);
+    const SubmittedRead failing[]={{4100,batch[0],8},{8196,batch[1],8},{8188,batch[2],8}};
+    memory_read_as_submitted_many(failing,3);
+    assert(batch[0][0]==0 && batch[0][7]==0 && batch[1][0]==19 && batch[2][0]==0 && batch[2][7]==0);
+    unreadable = false;
     captures_seen=false;
     assert(memory_read_as_submitted(4100,b,8) && b[0]==19);
 }
@@ -114,7 +127,7 @@ int main() {
         src.write_text(fixture)
         subprocess.run([args.cxx, "-std=c++17", str(src), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True, cwd=tmp)
-    print("PASS: captured reads avoid live copies, scalar and batched fallbacks preserve bytes")
+    print("PASS: captured reads avoid live copies, scalar and batched fallbacks preserve bytes, unreadable captures fail")
 
 
 if __name__ == "__main__":

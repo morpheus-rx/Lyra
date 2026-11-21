@@ -21,8 +21,9 @@ meanwhile. The statements are cut from the source and run against stand-ins for 
   - a range RX_VK_READBACK_LATE names (readback_late.h: its writer is the newest submission, or its size) is read without
     its wait, and every other range waits as before.
   - a capture repair's exact part state (vk_recording_part_state, vk_memory.cpp's late_fix_cpu_read and late_fix_reap):
-    no part, a part never put where waiters find it (waited for 250 ms at most), timeouts and failed waits are pending,
-    never done; a recording whose submit failed is failed (even after a later signal), and a part whose own recording
+    no part, a part never put where waiters find it (waited for 250 ms at most) and timeouts are pending, never done; a
+    wait that comes back with an error is error, never done, and one that finds the device lost ends the run
+    (device_lost); a recording whose submit failed is failed (even after a later signal), and a part whose own recording
     ran is done after another one's failure; it does not depend on RX_VK_PER_QUEUE_FENCES; a zero-time ask neither waits
     nor flushes; a held part is flushed before the wait; the capture repairs are sealed before submit_recording puts a
     part anywhere the GPU or a waiter gets it; every failed submit (a held batch: each recording it held) is noted.
@@ -99,7 +100,7 @@ static uint64_t waited_seq;   // (the recording the last wait was for; 0: none)
 static uint64_t recording_done, wait_timeout;
 static int wait_status, counter_status, flushes, semaphore_waits;
 static bool held_recording, fail_held;
-constexpr int VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_DEVICE_LOST = -4;
+constexpr int VK_SUCCESS = 0, VK_TIMEOUT = 2, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_DEVICE_LOST = -4;
 constexpr int VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO = 1, VK_NULL_HANDLE = 0, FR_WAIT = 1;
 using VkResult = int;
 static thread_local VkResult wait_rec_result = VK_SUCCESS;
@@ -111,7 +112,7 @@ struct VkSemaphoreWaitInfo {
 };
 static std::atomic<bool> rec_parts_failed{false};
 /* FAILED */
-enum class RecPart { done, failed, pending };
+enum class RecPart { done, failed, pending, error };
 static int vkGetSemaphoreCounterValue(int, VkSemaphore, uint64_t* value) {
     *value = recording_done;
     return counter_status;
@@ -132,6 +133,8 @@ namespace fps_stats { constexpr int kGpuWait = 0; }
 struct FpsWait { explicit FpsWait(int) {} };
 static int fps_gpu_wait_kind() { return fps_stats::kGpuWait; }
 static void wait_lost(const char*, uint64_t) {}
+struct DeviceLost {};   // (device_lost ends the process: here it throws, for the check to see it called)
+[[maybe_unused, noreturn]] static void device_lost(const char* = nullptr) { throw DeviceLost{}; }
 static bool wait_seq_submitted(uint64_t, uint64_t&) { return true; }   // (rec::wait_submitted without the hand-off by part)
 namespace rec { struct Settled { Settled() {} }; }
 /* RECORDING_WAIT */
@@ -328,7 +331,16 @@ int main() {
               "a mapped/attempted guest part wait is not successful completion");
         check(vk_recording_part_state(1, 19) == RecPart::pending, "a mapped capture part whose wait times out is not complete");
         wait_status = VK_ERROR_DEVICE_LOST;
-        check(vk_recording_part_state(1, 19) == RecPart::pending, "a failed Vulkan wait never publishes repaired capture bytes");
+        bool lost = false;
+        try {
+            (void)vk_recording_part_state(1, 19);
+        } catch (const DeviceLost&) {
+            lost = true;
+        }
+        check(lost, "a capture part's wait that finds the device lost ends the run (device_lost), never publishes");
+        wait_status = VK_ERROR_OUT_OF_HOST_MEMORY;
+        check(vk_recording_part_state(1, 19) == RecPart::error, "a capture part's wait that comes back with an error is not "
+                                                                 "complete, and says it failed rather than ran out");
         counter_status = VK_ERROR_DEVICE_LOST, wait_status = VK_SUCCESS;
         check(vk_recording_part_state(1, 19) == RecPart::done, "a failed progress query still permits a successful checked semaphore wait");
         counter_status = VK_SUCCESS, recording_done = 1, waited_seq = 0;
