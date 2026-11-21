@@ -1790,7 +1790,7 @@ inline SubmittedPage& submitted_page_for(uint64_t page) {   // (a page and its n
     return submitted_pages[(page + (page >> 5) * 13) & (kSubmittedPages - 1)];
 }
 
-void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot);   // (pools_mu held: the late pages' fix, below)
+const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot);   // (pools_mu held: the late pages' fix, below)
 bool late_defer_any();   // (pools_mu held: RX_VK_LATE_DEFER, below)
 void late_defer_cpu_read(uint32_t page, uint64_t gen, uint32_t slot, VmaAllocation alloc, uint8_t* map);
 namespace {
@@ -1827,10 +1827,11 @@ int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {
         if (!e.gen || e.gen != page_gen(page)) continue;
         auto b = cap_bufs.find(e.gen);
         if (b == cap_bufs.end() || !b->second.map) continue;
-        late_fix_cpu_read((uint32_t)page, b->second.buffer, (uint8_t*)b->second.map + (uint64_t)e.slot * 4096);
+        // (the slot, or a copy of guest memory while the slot's repair may still run on the GPU: late_fix_cpu_read)
+        const uint8_t* bytes = late_fix_cpu_read((uint32_t)page, b->second.buffer, (uint8_t*)b->second.map + (uint64_t)e.slot * 4096);
         if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
         const uint64_t a = std::max(page << kPageShift, guest), z = std::min((page + 1) << kPageShift, guest + n);
-        std::memcpy((uint8_t*)dst + (a - guest), (const uint8_t*)b->second.map + (uint64_t)e.slot * 4096 + (a - (page << kPageShift)), z - a);
+        std::memcpy((uint8_t*)dst + (a - guest), bytes + (a - (page << kPageShift)), z - a);
         from++;
     }
     if (page0 == page1 && from == 0) {   // (in no capture: guest memory stands for its next words too)
@@ -1987,11 +1988,11 @@ const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t
             const auto b = cap_bufs.find(e.gen);
             if (b == cap_bufs.end() || !b->second.map) continue;
             uint8_t* slot = (uint8_t*)b->second.map + (uint64_t)e.slot * 4096;
-            late_fix_cpu_read((uint32_t)page, b->second.buffer, slot);
+            const uint8_t* bytes = late_fix_cpu_read((uint32_t)page, b->second.buffer, slot);   // (the slot, or a copy of guest memory)
             if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
             begin_overlay();
             const uint64_t a = std::max(page << 12, guest), z = std::min((page + 1) << 12, guest + n);
-            std::memcpy(scratch.data() + (a - guest), slot + (a - (page << 12)), z - a);
+            std::memcpy(scratch.data() + (a - guest), bytes + (a - (page << 12)), z - a);
         }
     }
     // (older shadows survive capture retirement. A page a live capture serves above is not overlaid from its shadow, and
@@ -3312,41 +3313,52 @@ void late_fix_texture_publish(uint32_t page, const LatePage& lp) {
     std::memcpy(dst.b.get(), lp.slot, 4096);
 }
 
-// (pools_mu held) A capture page's pending repair is final before its bytes are read. A repair the GPU has not read (its table
-// not submitted) is cancelled, and the page copied again from guest memory once its write-backs are done. A submitted repair
-// waits for its exact recording, for at most kPartWaitGuard (a hang guard, logged once per part). Past that wait, or when its
-// bytes cannot be made visible to the CPU, the page is copied again from guest memory, as it was before the repairs.
+// (pools_mu held) A capture page's pending repair is final before its bytes are read: what to read them from. A repair the GPU
+// has not read (its table not submitted) is cancelled, and the page copied again from guest memory once its write-backs are
+// done. A submitted repair waits for its exact recording, for at most kPartWaitGuard (a hang guard, logged once per part); when
+// its bytes cannot be made visible to the CPU, the page is copied again from guest memory, as it was before the repairs. One
+// not shown done may still be queued or run on the GPU: its table, its capture's slot and its record are left as they are
+// (late_fix_reap gives the page back), and the read gets late_read_copy, guest memory once the page's write-backs are done.
 constexpr uint64_t kPartWaitGuard = 5000000000ull;   // (ns)
-uint64_t late_part_wait_failed = 0;   // (the last recording that ran past the guard: later reads copy again without waiting for it)
-void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
-    if (late_pages.empty()) return;
+uint64_t late_part_wait_failed = 0;   // (the last recording that ran past the guard: later reads do not wait for it again)
+uint8_t late_read_copy[4096];   // (the page of the last read of a repair not shown done; pools_mu)
+const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
+    if (late_pages.empty()) return slot;
     const auto it = late_pages.find(page);
-    if (it == late_pages.end() || it->second.buffer != buffer || it->second.slot != slot) return;
+    if (it == late_pages.end() || it->second.buffer != buffer || it->second.slot != slot) return slot;
     const LatePage lp = it->second;
+    const bool sealed = lp.submitted && lp.fix_value;
     // (a later logical signal passes fix_value even when this repair's own submit failed: only its exact part shows it done)
-    bool fixed = lp.submitted && lp.fix_value && lp.fix_value <= mem_completed && vk_recording_part_wait(lp.fix_part, 0);
-    if (fixed) st_lfx.rd_fixed++;
-    if (!fixed && lp.submitted && lp.fix_value) {
+    bool ran = sealed && lp.fix_value <= mem_completed && vk_recording_part_wait(lp.fix_part, 0);
+    if (ran) st_lfx.rd_fixed++;
+    if (!ran && sealed) {
         if (lp.fix_part != late_part_wait_failed && vk_recording_part_wait(lp.fix_part, kPartWaitGuard)) {
-            fixed = true;
+            ran = true;
             st_lf_part_waits++;
         } else {
             st_lf_part_fell++;
             if (lp.fix_part != late_part_wait_failed) {
                 late_part_wait_failed = lp.fix_part;
-                logf("vk: a capture repair's recording did not finish within %llu s; its pages are copied again from guest memory",
+                logf("vk: a capture repair's recording did not finish within %llu s; its pages are read from guest memory until it has",
                      (unsigned long long)(kPartWaitGuard / 1000000000ull));
             }
         }
     }
-    if (fixed && !invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096)) fixed = false;
+    const bool fixed = ran && invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096);
+    if (!fixed) {
+        if (!lp.fix_value) st_lfx.rd_not_recorded++;
+        else if (lp.fix_map) (lp.fix_part == rec_part() ? st_lfx.rd_this_part : st_lfx.rd_earlier_rec)++;
+    }
+    if (sealed && !ran) {   // (the GPU may still read its table and write its slot: neither is touched, nor is it published)
+        vk_timeline_wait(lp.late_value);
+        guarded_copy(late_read_copy, (uint8_t*)host->guest_base() + ((uint64_t)page << kPageShift), 4096);
+        st_lf_cpu_reads++;
+        return late_read_copy;
+    }
     if (!fixed) {
         if (!lp.fix_value) {
-            st_lfx.rd_not_recorded++;
             for (size_t k = lp.first; k < lp.first + lp.n && k < late_fixes.size(); k++) late_fixes[k].count = 0;
-        } else if (lp.fix_map) {
-            if (lp.fix_part == rec_part()) st_lfx.rd_this_part++;
-            else st_lfx.rd_earlier_rec++;
+        } else if (!sealed && lp.fix_map) {   // (recorded, not submitted: the GPU never reads it)
             for (size_t k = 0; k < lp.n; k++) lp.fix_map[k].count = 0;
             flush_mapped(lp.fix_alloc, lp.fix_end);
         }
@@ -3360,6 +3372,7 @@ void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
     if (done != late_pages.end() && done->second.buffer == lp.buffer && done->second.slot == lp.slot &&
         done->second.fix_part == lp.fix_part)
         late_pages.erase(done);
+    return slot;
 }
 
 void memory_recording_submitted(uint64_t part) {

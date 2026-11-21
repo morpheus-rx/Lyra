@@ -568,7 +568,7 @@ def main():
         'LATEPAGE': 'struct LatePage {',
         'TABLE': 'struct LateFixTable {',
         'TABLE_GET': 'LateFixTable* late_fix_table_get(uint64_t bytes) {',
-        'CPU': 'void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {',
+        'CPU': 'const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {',
         'SEAL': 'void memory_recording_submitted(uint64_t part) {',
         'BUSY': 'bool late_fix_buffer_pending(VkBuffer buffer) {',
         'PUBLISH': 'void late_fix_texture_publish(uint32_t page, const LatePage& lp) {',
@@ -582,7 +582,7 @@ def main():
     }.items():
         consumer = consumer.replace('@' + token + '@', block(text, marker))
     guard = text.index('constexpr uint64_t kPartWaitGuard')
-    consumer = consumer.replace('@PART_GUARD@', text[guard:text.index('void late_fix_cpu_read(', guard)])
+    consumer = consumer.replace('@PART_GUARD@', text[guard:text.index('const uint8_t* late_fix_cpu_read(', guard)])
     consumer = consumer.replace('@READ_HELPERS@', 'namespace {\n' + section(text, 'int submitted_read_unlocked(', 'bool memory_read_as_submitted('))
     consumer = consumer.replace('@RECPART@', section(text, 'uint64_t rec_part() {', 'void note_in_place_read('))
     env = {k: v for k, v in os.environ.items()
