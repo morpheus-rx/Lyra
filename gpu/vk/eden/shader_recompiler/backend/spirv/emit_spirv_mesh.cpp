@@ -359,14 +359,10 @@ void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
             for (u32 g = 0; g < groups; ++g) {
                 const Id values{ctx.OpCompositeConstruct(
                     ctx.U32[4],
-                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
-                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g)))),
-                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
-                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 1)))),
-                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
-                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 2)))),
-                    ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
-                                                      LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 3)))))};
+                    LoadAttribute(ctx, LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g))),
+                    LoadAttribute(ctx, LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 1))),
+                    LoadAttribute(ctx, LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 2))),
+                    LoadAttribute(ctx, LineIndex(ctx, vertex, 0, vertex_lines, ctx.Const(4 * g + 3))))};
                 StoreVec(ctx, BufferVecAt(ctx, records,
                                           ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + g * 4 * fit),
                                                      ctx.OpIMul(ctx.U32[1], record, ctx.Const(4U)))),
@@ -374,9 +370,8 @@ void WritePackedRecords(EmitContext& ctx, Id base, Id taken) {
             }
             // (the remainder's lines: Soa's columns, one word a store)
             for (u32 t = 0; t < tail; ++t) {
-                const Id value{ctx.OpLoad(ctx.U32[1], SharedWord(ctx, ctx.mesh_attributes,
-                                                                 LineIndex(ctx, vertex, 0, vertex_lines,
-                                                                           ctx.Const(4 * groups + t))))};
+                const Id value{LoadAttribute(ctx, LineIndex(ctx, vertex, 0, vertex_lines,
+                                                             ctx.Const(4 * groups + t)))};
                 StoreWord(ctx,
                           BufferWordAt(ctx, records,
                                        ctx.OpIAdd(ctx.U32[1], ctx.Const(MESH_FALLBACK_HEADER_WORDS + (4 * groups + t) * fit),
