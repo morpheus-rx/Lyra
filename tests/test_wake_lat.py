@@ -1,8 +1,10 @@
-"""HOS_WAKE_LAT's buckets, on host/nn_os_sync.c's own event_wait, queue_get and wake_lat_note: an event wait that wakes
-to a clear event and sleeps again counts in "after sleeping" and in "of them more than once"; a single sleep only in "after
-sleeping"; a wait that times out (after a clear wake and a second sleep) in nothing; a message queue receive that slept in
-"after sleeping" (the shared denominator) and never in "more than once". Rows are keyed by the thread's id and keep a copy of
-its name: a thread that ends, its HosThread then reused by another thread, keeps its own row and name.
+"""HOS_WAKE_LAT's buckets, on host/nn_os_sync.c's own event_wait, queue_get (and the queue_get_impl it calls) and
+wake_lat_note: an event wait that wakes to a clear event and sleeps again counts in "after sleeping" and in "of them more
+than once"; a single sleep only in "after sleeping"; a wait that times out (after a clear wake and a second sleep) in
+nothing; a message queue receive that slept in "after sleeping" (the shared denominator) and never in "more than once",
+and it calls none of the presentation observer's hooks (only the one ReceiveLightMessageQueue caller nvn_native.c
+watches does). Rows are keyed by the thread's id and keep a copy of its name: a thread that ends, its HosThread then
+reused by another thread, keeps its own row and name.
 
 The waits run on real threads; the condition variable only wakes for a notify (no spurious wakes), a timed sleep runs out
 only when the check says so, and a clock of the fixture's own moves on such a sleep and when the check asks for the 5 s
@@ -61,7 +63,7 @@ constexpr DWORD INFINITE = UINT_MAX;
 struct Cv { std::condition_variable_any cv; std::atomic<uint64_t> gen{0}; int expired = 0; };
 struct Obj {
     uint64_t key{}; int signaled{}, autoclear{}, mwait{}; int64_t sig_ns{};
-    int qlen{}, qcap{}, qhead{}; uint64_t *q{};
+    int qlen{}, qcap{}, qhead{}; uint64_t *q{}; unsigned life{};
     std::mutex lk; Cv cv;
 };
 struct HosThread { uint64_t id; char name[48]; };
@@ -91,6 +93,9 @@ void poke_multiwait(Obj *) {}
 int wake_lat_on() { return 1; }
 void spin_until_set(Obj *, volatile int *) {}
 void queue_trace(Obj *, uint64_t, const char *) {}
+std::atomic<int> observed{};   // (the presentation observer's hooks: a plain receive calls none)
+void nvn_detached_present_wait(const int *, std::mutex *, const unsigned *) { ++observed; }
+void nvn_detached_present_received(std::mutex *, unsigned) { ++observed; }
 // Wakes only for a notify; a timed sleep also when the check runs it out (expire), which moves the fixture's clock on by
 // its length
 void hos_cv_sleep(Cv *c, std::mutex *m, DWORD ms) {
@@ -158,6 +163,7 @@ int main() {
     for (int i = 0; i < 101; ++i) { step(); CHECK(queue_put(&q, i, 0, 0)); }
     step(); clear_wake(e); step(); event_signal(&e);
     d.join();
+    CHECK(observed.load() == 0);
     // Again's thread has ended; its HosThread is reused by another thread, renamed: 101 single sleeps of its own
     ta.id = 0x56; std::strcpy(ta.name, "Reused");
     want = sleeps.load();   // (no thread of the case runs yet)
@@ -193,7 +199,7 @@ def main():
     functions = "\n".join(block(source, name) for name in
                           ("static int wait_until(", "static int event_peek(", "static void event_signal(",
                            "static void wake_lat_note(", "static int event_wait(", "static int queue_put(",
-                           "static int queue_get("))
+                           "static int queue_get_impl(", "static int queue_get("))
     with tempfile.TemporaryDirectory() as tmp:
         cpp = Path(tmp) / "wake_lat.cpp"
         exe = cpp.with_suffix(".exe")
