@@ -89,6 +89,14 @@ def main():
                              "seq-reuse", "seq-held-reuse", "seq-done"]:
                     subprocess.run([str(exe), case, cache], check=True, timeout=20)
                     print(name, cache, case, "passed", flush=True)
+                # (RX_VK_SUBMIT_BATCH: a slot's wait or read that establishes nothing stops the renderer, the slot not reused:
+                # replay_fatal (exit 3) for a failed wait, device_lost (exit 4) for a lost device)
+                for case, code in (("seq-wait-fails", 3), ("seq-wait-lost", 4), ("seq-read-lost", 4)):
+                    r = subprocess.run([str(exe), case, cache], capture_output=True, text=True, timeout=20)
+                    if r.returncode != code:
+                        raise SystemExit("FAIL: %s %s %s: exit %d, want %d: %s" % (name, cache, case, r.returncode, code,
+                                                                                   (r.stderr or r.stdout).strip()))
+                    print(name, cache, case, "passed", flush=True)
 
 
 if __name__ == "__main__":

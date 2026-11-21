@@ -98,17 +98,28 @@ void gprof_begin_recording(int,VkCommandBuffer,VkCommandBuffer){}
 uint64_t completed(){return 0;}
 // (RX_VK_SUBMIT_BATCH: a slot free again by its recording's number on the recordings' timeline, gpu/vk/vk_replay.cpp's
 // slot_free_by_seq, the real one below. rec_gpu: how far the GPU is on that timeline; need_flushed: the batch a held submit
-// with such a number is in, which must be sent before its wait)
-VkSemaphore rec_timeline{};uint64_t rec_done_seen=0,rec_gpu=0,need_flushed=0;unsigned fence_waits=0,seq_waits=0,counter_reads=0;
-VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice,VkSemaphore,uint64_t* v){counter_reads++;*v=rec_gpu;return VK_SUCCESS;}
+// with such a number is in, which must be sent before its wait; want_seq: the number the slot's wait must be for; the
+// results the driver gives a read and a wait of that timeline. A handle of its own, told from any other semaphore)
+VkSemaphore rec_timeline=handle<VkSemaphore>();uint64_t rec_done_seen=0,rec_gpu=0,need_flushed=0,want_seq=0;
+unsigned fence_waits=0,seq_waits=0,counter_reads=0;VkResult counter_result=VK_SUCCESS,wait_result=VK_SUCCESS;
+[[noreturn]] void device_lost(const char* =nullptr){std::printf("device_lost\n");std::fflush(stdout);std::_Exit(4);}
+[[noreturn]] void replay_fatal(const char* why){std::printf("FATAL: %s\n",why);std::fflush(stdout);std::_Exit(3);}
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice,VkSemaphore s,uint64_t* v){
+    require(s==rec_timeline,"the recordings' timeline read");counter_reads++;
+    if(counter_result!=VK_SUCCESS) return counter_result;
+    *v=rec_gpu;return VK_SUCCESS;
+}
 void memory_recording_value(uint64_t,uint64_t){} void memory_recording_part(uint64_t){} void texture_begin_recording(VkCommandBuffer,uint64_t){}
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice,uint32_t,const VkFence*,VkBool32,uint64_t){fence_waits++;read_pending();pending.clear();return VK_SUCCESS;}
 VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice,uint32_t,const VkFence*){return VK_SUCCESS;}
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice,const VkSemaphoreWaitInfo* info,uint64_t){
     require(info->semaphoreCount==1,"one semaphore waited for");
-    if(info->pSemaphores==&rec_timeline) {   // (the recordings' timeline: the slot's own number)
+    if(info->pSemaphores[0]==rec_timeline) {   // (the recordings' timeline: the slot's own number, exactly)
         require(batch_flushed>=need_flushed,"held submit must be sent before the wait for its recording");
-        seq_waits++;rec_gpu=std::max(rec_gpu,*info->pValues);
+        require(*info->pValues==want_seq,"the wait is for the slot's own recording's number");
+        seq_waits++;
+        if(wait_result!=VK_SUCCESS) return wait_result;   // (nothing established: the GPU may still read them)
+        rec_gpu=std::max(rec_gpu,*info->pValues);
     } else require(*info->pValues<=batch_flushed,"held batch must be submitted before its GPU wait");
     read_pending();pending.clear();return VK_SUCCESS;
 }
@@ -159,15 +170,21 @@ int main(int argc,char**argv) {
     }
     for(unsigned i=2;i<=9;i++)evaluate(i);
     if(mode=="growth") { auto more=uniform_upload(3u<<20);require(bool(more.binding),"large upload grows stream");evaluate(10); }
-    if(mode=="fence-reuse" || mode=="batch-reuse" || mode=="seq-reuse" || mode=="seq-held-reuse" || mode=="seq-done") {
+    if(mode=="fence-reuse" || mode=="batch-reuse" || mode=="seq-reuse" || mode=="seq-held-reuse" || mode=="seq-done"
+       || mode=="seq-wait-fails" || mode=="seq-wait-lost" || mode=="seq-read-lost") {
         Recording& old=recordings[0];old.slot=0;old.value=1;old.submitted=true;old.batch=mode=="batch-reuse" || mode=="seq-held-reuse"?1:0;
         old.cmd=handle<VkCommandBuffer>();old.upload=handle<VkCommandBuffer>();old.fence=handle<VkFence>();
         // (RX_VK_SUBMIT_BATCH: a slot whose submit carried its recording's number is free again by that number on the
         // recordings' timeline, slot_free_by_seq, not by its fence)
         const bool by_seq=mode.rfind("seq-",0)==0;
-        if(by_seq) { old.seq=7;rec_gpu=6;need_flushed=old.batch; }
+        if(by_seq) { old.seq=7;rec_gpu=6;need_flushed=old.batch;want_seq=7; }
         if(mode=="seq-done") { read_pending();pending.clear();rec_gpu=7; }   // (the GPU has read them: its timeline says so)
+        // (a wait or a read that establishes nothing: the renderer stops, the slot is not reused under the GPU)
+        if(mode=="seq-wait-fails") wait_result=VK_ERROR_OUT_OF_HOST_MEMORY;
+        if(mode=="seq-wait-lost") wait_result=VK_ERROR_DEVICE_LOST;
+        if(mode=="seq-read-lost") counter_result=VK_ERROR_DEVICE_LOST;
         begin_recording(2);
+        require(wait_result==VK_SUCCESS && counter_result==VK_SUCCESS,"the slot was reused though its recording's completion was not established");
         if(by_seq) {
             require(!fence_waits,"a slot sent by its number is not waited for by its fence");
             require(seq_waits==(mode=="seq-done"?0u:1u),"the recordings' timeline is waited for only while the slot's number is not reached");

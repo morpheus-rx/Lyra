@@ -1,5 +1,6 @@
 """Execute production stream allocation/reset and serial/segment submission against host caches."""
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -11,6 +12,9 @@ from srccut import block   # noqa: E402
 ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
+# (the real submit_recording reads RX_VK_BATCH_MAX, the held batch's cap: a developer's own value would send the batch the
+# cases hold, so the fixture runs without it, at the default cap)
+FIXTURE_ENV = {k: v for k, v in os.environ.items() if k.upper() != "RX_VK_BATCH_MAX"}
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,7 +52,7 @@ def main():
                         "-I" + str(a.headers), str(cpp), "-o", str(exe)], check=True)
         for cache in (["coherent", "noncoherent"] if a.cache == "all" else [a.cache]):
             for case in cases:
-                subprocess.run([str(exe), case, cache], check=True, timeout=20)
+                subprocess.run([str(exe), case, cache], check=True, timeout=20, env=FIXTURE_ENV)
 
 
 if __name__ == "__main__":

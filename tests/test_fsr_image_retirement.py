@@ -10,6 +10,10 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block   # noqa: E402
 
+# (the real submit_recording reads RX_VK_BATCH_MAX, the held batch's cap: a developer's own value would send the batch the
+# cases hold, so the fixture runs without it, at the default cap)
+FIXTURE_ENV = {k: v for k, v in os.environ.items() if k.upper() != "RX_VK_BATCH_MAX"}
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -33,7 +37,7 @@ def main():
             cpp.write_text(code, encoding="utf-8")
             subprocess.run([args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-I" + args.headers, str(cpp), "-o", str(exe)], check=True)
             for case in ["pending", "resumed", "post-present", "batch", "completed", "several", "out-of-order", "empty", "no-timeline", "overflow", "queue-serial", "queue-batch", "queue-parallel", "queue-post-present"]:
-                subprocess.run([str(exe), case], check=True)
+                subprocess.run([str(exe), case], check=True, env=FIXTURE_ENV)
                 print(backend, case, "passed", flush=True)
 
 
