@@ -19,7 +19,10 @@ makes and the command list it records on:
     into R11G11B10F, RGB9E5 into RGBA8), an output smaller than its input, and a pass whose only image it also samples;
   - with Intel XeSS on (d3d_temporal.cpp, stood in for here): the gameplay pass goes to XeSS first, with the pass's input and
     output, and when XeSS draws it the stand-in records nothing; when XeSS does not this frame, the stand-in draws it as
-    before; the movie's pass and the passes turned away never reach XeSS.
+    before; the movie's pass and the passes turned away never reach XeSS;
+  - the Upscaler row followed at each pass (d3d_temporal.cpp temporal_follow, stood in for): Intel XeSS chosen there draws
+    the very next gameplay pass; the row's Off draws the gameplay pass as a plain linear stretch (no FXAA, as the Vulkan
+    back end's Off), said in the log, the movie's pass as before; the game's own again, the edge smoothing again.
 
     python -I -B tests/test_d3d12_upscale_stub.py [--cxx clang++]
 """
@@ -166,9 +169,12 @@ void set_tables(ID3D12GraphicsCommandList*, bool, const Program&, const Tables*)
 uint64_t flushes = 0, compute_root_at = kNone;
 Ref<ID3D12RootSignature> root_compute;
 bool env_on(const char*) { return false; }   // (RX_D3D12_NO_UPSCALE_STUB: not set)
-// (Intel XeSS, d3d_temporal.cpp: on or not, and whether it draws the pass it is given)
-bool temporal_on = false, xess_draws = false;
-int xess_calls = 0;
+// (Intel XeSS, d3d_temporal.cpp: the Upscaler row, which temporal_follow turns XeSS on or off by at each pass; whether XeSS
+// draws the pass it is given; the row's Off, a plain linear stretch while XeSS does not draw)
+bool row_xess = false, row_off = false, temporal_on = false, xess_draws = false;
+int xess_calls = 0, follows = 0;
+void temporal_follow() { follows++, temporal_on = row_xess; }
+bool temporal_stretch() { return row_off && !temporal_on; }
 uint64_t xess_in = 0, xess_out = 0;
 bool temporal_upscale(uint64_t, const nvn_tex& in, const nvn_view*, const nvn_tex& out, const nvn_view*) {
     xess_calls++, xess_in = in.gpu, xess_out = out.gpu;
@@ -182,6 +188,9 @@ void logf(const char* f, ...) {
     vsnprintf(b, sizeof b, f, a);
     va_end(a);
     lines.push_back(b);
+}
+bool said(const char* what) {   // (a line of the last pass's)
+    return std::any_of(lines.begin(), lines.end(), [&](const std::string& l) { return l.find(what) != std::string::npos; });
 }
 
 // ---- the stand-ins (cut), their programs translated and pipelines made here
@@ -232,7 +241,7 @@ bool pass(const std::vector<int>& tex, const std::vector<int>& img) {
     tex_slots = (uint32_t)tex.size(), img_slots = (uint32_t)img.size();
     list = ID3D12GraphicsCommandList{};
     srvs.clear(), uavs.clear(), lines.clear();
-    xess_calls = 0, xess_in = xess_out = 0;
+    xess_calls = 0, xess_in = xess_out = 0, follows = 0;
     return upscale_stub(s);
 }
 
@@ -240,6 +249,7 @@ void stood_in(const char* what, const std::vector<int>& tex, const std::vector<i
     const std::string name = named(what, in, out);
     const nvn_tex &i = textures[in], &o = textures[out];
     const bool gameplay = o.d.format == NVN_FORMAT_R11G11B10F;
+    const bool stretch = gameplay && row_off && !row_xess;   // (the row's Off: no FXAA)
     const uint32_t w = o.d.width, h = o.d.height;
     const char* why = nullptr;
     char b[256];
@@ -257,7 +267,7 @@ void stood_in(const char* what, const std::vector<int>& tex, const std::vector<i
                           m.as != (gameplay ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
                })) {
         why = "an image is not the pass's output, written, in the output's format";
-    } else if (list.push[0] != w || list.push[1] != h || list.push[2] != (gameplay ? 2u : 0u)) {
+    } else if (list.push[0] != w || list.push[1] != h || list.push[2] != (gameplay && !stretch ? 2u : 0u)) {
         snprintf(b, sizeof b, "its push constants are %u %u %u", list.push[0], list.push[1], list.push[2]);
         why = b;
     } else if (list.dispatches != 1 || list.groups[0] != (w + 7) / 8 || list.groups[1] != (h + 7) / 8 || list.groups[2] != 1) {
@@ -266,6 +276,8 @@ void stood_in(const char* what, const std::vector<int>& tex, const std::vector<i
         why = b;
     } else if (list.uav_barriers_after != 1) {
         why = "no UAV barrier after its dispatch";
+    } else if (follows != 1) {
+        why = "the Upscaler row not followed once at the pass";
     }
     if (why) printf("FAIL: %s: %s\n", name.c_str(), why), bad++;
 }
@@ -318,8 +330,8 @@ int main() {
     in = texture(E5, 1280, 720), out = texture(R11, 2560, 1440);
     turned_away("a pass whose only image it also samples", {in, out}, {out}, in, out);
 
-    // Intel XeSS on: the gameplay pass at each share is XeSS's when it draws it
-    temporal_on = true, xess_draws = true;
+    // Intel XeSS chosen at the row: from the very next pass, the gameplay pass at each share is XeSS's when it draws it
+    row_xess = true, xess_draws = true;
     for (const auto& sh : shares) {
         const int i = texture(E5, sh.w, sh.h), side = texture(RG16UI, sh.w / 4, sh.h / 4), o = texture(R11, 2560, 1440);
         drawn_by_xess(sh.name, {i}, {side, o}, i, o);
@@ -336,9 +348,25 @@ int main() {
     if (xess_calls) printf("FAIL: the movie's pass given to XeSS\n"), bad++;
     in = texture(E5, 2560, 1440), out = texture(R11, 1920, 1080);
     turned_away("an output smaller than its input, with XeSS on", {in}, {out}, in, out);
+
+    // the row's Off from the next pass: XeSS off, the gameplay pass a plain linear stretch (push[2] 0, no FXAA), said in the
+    // log; the movie's pass as before
+    row_xess = false, row_off = true;
+    in = texture(E5, 1920, 1080), out = texture(R11, 2560, 1440);
+    stood_in("the gameplay pass at the row's Off", {in}, {out}, in, out);
+    if (xess_calls) printf("FAIL: the gameplay pass at the row's Off given to XeSS\n"), bad++;
+    if (!said("plain linear stretch")) printf("FAIL: the row's Off: no line says the gameplay upscale is a plain stretch\n"), bad++;
+    in = texture(RGBA8, 1280, 720), out = texture(RGBA8, 2560, 1440);
+    stood_in("the movie's pass at the row's Off", {in}, {out}, in, out);
+    // the game's own again: the stand-in's edge smoothing again
+    row_off = false;
+    in = texture(E5, 1920, 1080), out = texture(R11, 2560, 1440);
+    stood_in("the gameplay pass, the row back at the game's own", {in}, {out}, in, out);
+    if (!said("edge smoothing")) printf("FAIL: the row back at the game's own: no line says the edge smoothing is back\n"), bad++;
     if (bad) return 1;
     printf("PASS: the upscale stand-in takes the gameplay pass at every Resolution share (100 %% too) and the movie's, and "
-           "turns away a pass the same size that is not the gameplay pass; with XeSS on, the gameplay pass is XeSS's first\n");
+           "turns away a pass the same size that is not the gameplay pass; with XeSS chosen, the gameplay pass is XeSS's first "
+           "from the next pass; at the row's Off, a plain linear stretch\n");
     return 0;
 }
 """
