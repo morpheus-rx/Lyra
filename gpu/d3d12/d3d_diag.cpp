@@ -634,6 +634,13 @@ struct Idle {
     double waited_record_ms = 0;                  // (those lists' time on the CPU since the list before was sent)
     uint64_t frame_first_ticks = 0;               // (before a frame's first list)
     std::vector<Sum> before;                      // waited gaps by the first pass of the list after them
+    std::deque<std::pair<int64_t, int64_t>> stops;   // the queues' stops at a wait (from, to on the CPU's counter), the last 256
+    double waited_stopped_ms = 0;                 // (the waited gaps' time while a queue was stopped)
+    uint64_t waited_stopped = 0;                  // (the waited gaps a stop overlapped)
+    uint64_t went_on = 0;                         // (the waited gaps a stopped queue went on in)
+    std::deque<std::pair<int64_t, int64_t>> runs;   // the replay's runs of a queue's work (from, to), the last 4096
+    double waited_running_ms = 0;                 // (the waited gaps' time the replay ran in)
+    double went_on_before_ms = 0, went_on_after_ms = 0;   // (those gaps' time before the last such go and after it)
 } idle;
 
 /// (RX_D3D12_GPU_TIMES) the GPU's timestamps matched to the CPU's counter again (the gaps' report)
@@ -775,6 +782,29 @@ void times_read() {
                 if (t.frame != idle.prev_frame) idle.frame_first_ticks += gap;
                 if (began_ms < kWaitedMs) {
                     idle.waited++, idle.waited_ticks += gap;
+                    // (the part of the gap a queue was stopped at a wait in: the game had not signaled what the work after it
+                    // waited for)
+                    const double g0 = (double)idle.cal_cpu + ((double)idle.prev_end - (double)idle.cal_gpu) * idle.cpu_per_tick;
+                    const double g1 = (double)idle.cal_cpu + ((double)a - (double)idle.cal_gpu) * idle.cpu_per_tick;
+                    double in_stop = 0, last_go = 0;
+                    for (const auto& [from, to] : idle.stops) {
+                        in_stop += std::max(0.0, std::min(g1, (double)to) - std::max(g0, (double)from));
+                        if ((double)to > g0 && (double)to <= g1) last_go = std::max(last_go, (double)to);
+                    }
+                    const double per_ms = idle.cpu_per_tick * (double)ticks_per_s / 1000.0;
+                    double running = 0;   // (the replay recording in the gap: the GPU waited for its recording)
+                    for (const auto& [from, to] : idle.runs)
+                        running += std::max(0.0, std::min(g1, (double)to) - std::max(g0, (double)from));
+                    idle.waited_running_ms += std::min(running, g1 - g0) / per_ms;
+                    if (in_stop > 0) {
+                        idle.waited_stopped++;
+                        idle.waited_stopped_ms += std::min(in_stop, g1 - g0) / per_ms;
+                    }
+                    if (last_go > 0) {   // (a stopped queue went on in the gap: before it, the game had not signaled)
+                        idle.went_on++;
+                        idle.went_on_before_ms += (last_go - g0) / per_ms;
+                        idle.went_on_after_ms += (g1 - last_go) / per_ms;
+                    }
                     idle.waited_record_ms += (double)(t.sent - idle.prev_sent) / (idle.cpu_per_tick * (double)ticks_per_s / 1000.0);
                     const uint32_t first = t.spans.size() > 1 ? t.spans[1].name : 0;
                     if (idle.before.size() < names.size()) idle.before.resize(names.size());
@@ -822,14 +852,17 @@ void times_report() {
         }
         logf("d3d12: GPU idle between lists: %.2f ms a frame in %.1f gaps, %.2f ms of it before a frame's first list; %.2f ms "
              "(%.1f gaps) before lists the GPU began within %.2f ms of their submit, waiting for the replay (their recording "
-             "%.2f ms on average since the list before was sent), %.2f ms before lists sent earlier. Waiting before:%s",
+             "%.2f ms on average since the list before was sent; %.2f ms of it, in %.1f gaps, while a queue was stopped at a "
+             "wait for the game's signal; in %.1f gaps a stopped queue went on: %.2f ms before it went on, %.2f ms after; the "
+             "replay ran in %.2f ms of them), %.2f ms before lists sent earlier. Waiting before:%s",
              (double)idle.ticks * ms / f, (double)idle.gaps / f, (double)idle.frame_first_ticks * ms / f,
              (double)idle.waited_ticks * ms / f, (double)idle.waited / f, kWaitedMs,
-             idle.waited ? idle.waited_record_ms / (double)idle.waited : 0.0, (double)(idle.ticks - idle.waited_ticks) * ms / f,
-             top.empty() ? " none" : top.c_str());
+             idle.waited ? idle.waited_record_ms / (double)idle.waited : 0.0, idle.waited_stopped_ms / f,
+             (double)idle.waited_stopped / f, (double)idle.went_on / f, idle.went_on_before_ms / f, idle.went_on_after_ms / f,
+             idle.waited_running_ms / f, (double)(idle.ticks - idle.waited_ticks) * ms / f, top.empty() ? " none" : top.c_str());
     }
-    idle.gaps = idle.ticks = idle.waited = idle.waited_ticks = idle.frame_first_ticks = 0;
-    idle.waited_record_ms = 0;
+    idle.gaps = idle.ticks = idle.waited = idle.waited_ticks = idle.frame_first_ticks = idle.waited_stopped = idle.went_on = 0;
+    idle.waited_record_ms = idle.waited_stopped_ms = idle.went_on_before_ms = idle.went_on_after_ms = idle.waited_running_ms = 0;
     std::fill(idle.before.begin(), idle.before.end(), Sum{});
     idle_calibrate();
     std::fill(sums.begin(), sums.end(), Sum{});
@@ -870,6 +903,25 @@ void timers_make() {
 }
 
 }  // namespace
+
+int64_t diag_clock() {
+    if (!times_every) return 0;
+    LARGE_INTEGER c{};
+    QueryPerformanceCounter(&c);
+    return (int64_t)c.QuadPart;
+}
+
+void diag_stopped(int64_t from, int64_t to) {
+    if (!times_every || !from || to < from) return;
+    idle.stops.emplace_back(from, to);
+    if (idle.stops.size() > 256) idle.stops.pop_front();
+}
+
+void diag_replay_ran(int64_t from, int64_t to) {
+    if (!times_every || !from || to < from) return;
+    idle.runs.emplace_back(from, to);
+    if (idle.runs.size() > 4096) idle.runs.pop_front();
+}
 
 void diag_before_device() {
     pix_load();

@@ -185,6 +185,11 @@ void diag_mark(const char* text, const std::string* detail = nullptr);
 void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list
 void diag_list_named(ID3D12GraphicsCommandList* l, const char* name);   // (cmd) a list made, and its name (its marks' key in a report)
 void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`
+/// (replay_mu; RX_D3D12_GPU_TIMES) a queue was stopped at a wait from `from` to `to` (diag_clock's): the GPU's idle while one was
+/// is told apart in the idle line
+void diag_stopped(int64_t from, int64_t to);
+void diag_replay_ran(int64_t from, int64_t to);   // (replay_mu; RX_D3D12_GPU_TIMES) the replay ran a queue's work from..to
+int64_t diag_clock();   // (RX_D3D12_GPU_TIMES: the CPU's counter now; 0 without the timers)
 /// (replay_mu, after each present) the frame ended: the GPU times read and reported, the draw log's frame's captures begun or ended
 void diag_present(int64_t number, int64_t logged);
 /// (d3d_memory.cpp open_pool) RenderDoc is in the process: the pools opened in place stay mapped, so that its capture takes what

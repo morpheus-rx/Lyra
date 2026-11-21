@@ -57,6 +57,7 @@ struct Queue {
     bool parked = false;          // stopped at a NOP_WAIT_EVENT that does not hold
     int64_t parked_ns = 0;        // (the host's clock) since when
     int64_t held_at = 0;          // (overdue) the parked_ns of the stop it was last held on past 50 ms in
+    int64_t stopped_at = 0;       // (diag_clock: RX_D3D12_GPU_TIMES' idle line) its stop's start
     uint64_t last_value = 0;      // its last submit's fence value
     bool render_enabled = true;   // NOP_RENDER_ENABLE, NOP_RENDER_COND: clears and draws are left out while false
     Attachment color[8] = {};     // NOP_SET_RT's, through the game's views of them
@@ -650,6 +651,10 @@ bool replay(Queue& q, Pending& p, bool force) {
                 // and the textures take what was written since (tests/test_d3d12_resume_collects.py)
                 if (q.parked) homes_note("a stopped queue goes on");
                 if (q.parked) memory_collect_written();
+                if (q.parked) {   // (RX_D3D12_GPU_TIMES' idle line: the stop's span)
+                    diag_stopped(q.stopped_at, diag_clock());
+                    q.stopped_at = 0;
+                }
             } else {
                 op(q, p, h);
                 send_if_long();
@@ -697,8 +702,11 @@ void send_at_stop() {
 
 bool run(Queue& q, bool force) {
     struct Timed {
-        int64_t t0 = work_clock();
-        ~Timed() { work_ran(work_clock() - t0); }
+        int64_t t0 = work_clock(), c0 = diag_clock();
+        ~Timed() {
+            work_ran(work_clock() - t0);
+            diag_replay_ran(c0, diag_clock());   // (RX_D3D12_GPU_TIMES' idle line)
+        }
     } timed;
     while (!q.pending.empty()) {
         Pending& p = q.pending.front();
@@ -713,6 +721,7 @@ bool run(Queue& q, bool force) {
                 watch_cv.notify_all();
             }
             if (!q.parked_ns || moved || force) q.parked_ns = host->now_ns();
+            if (stopped_now) q.stopped_at = diag_clock();
             if (stopped_now) send_at_stop();
             return false;
         }

@@ -48,9 +48,15 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 - **The GPU's idle between lists** (`GPU idle between lists`, after each report of `RX_D3D12_GPU_TIMES`): the gaps from
   one command list's last timestamp to the next's first, each list's submit put on the GPU's clock with
   `GetClockCalibration`. A list the GPU began within 0.25 ms of its submit found it idle: the GPU waited for the replay to
-  record it. The line gives the idle a frame, the part before a frame's first list, the part the GPU waited for the
-  replay (and how long those lists took to record), and the passes the waited-for lists began with. It counts no gap
-  inside a list, and none around a list whose timestamps were dropped (the query ring full).
+  record it. The line gives:
+  - the idle a frame, and the part of it before a frame's first list;
+  - the part the GPU waited for the replay, and how long those lists took to record. Of it: the time a queue was stopped
+    at a wait for the game's signal; the gaps a stopped queue went on in, split where it went on (before: the game had
+    not signaled; after: the replay recorded what follows the wait); and the time the replay ran a queue's work (the
+    rest, it had none: it waited for the game's submits);
+  - the passes the waited-for lists began with.
+
+  It counts no gap inside a list, and none around a list whose timestamps were dropped (the query ring full).
 - **The replay's line:** every 5 s in which the replay ran 1 s or more, or translated programs or made pipelines: the
   time it ran on the game's submitting threads, its longest run, where it went (programs translated, pipelines made,
   waits for ring space, storage snapshots, storage buffers bound in place, texture uploads and the ASTC decodes in them,

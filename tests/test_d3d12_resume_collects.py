@@ -92,6 +92,9 @@ void homes_note(const char*) {}   // (RX_D3D12_HOME_TRACE's)
 uint64_t flushed = 0;
 uint64_t cmd_flush() { return ++flushed; }
 const void* cmd_open() { return &flushed; }   // (a list is open)
+int64_t diag_clock() { return 0; }
+void diag_stopped(int64_t, int64_t) {}
+void diag_replay_ran(int64_t, int64_t) {}
 int64_t drawn_unsent() { return 1; }
 
 %(globals)s
