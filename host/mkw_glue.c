@@ -487,28 +487,54 @@ static int copy_step(CONTEXT *ctx, uint64_t base, StackRange c) {
     }
     return stepped;
 }
-enum { SAMPLE_COPY = 128 << 10 };   /* (the most of a sampled thread's stack copied, from its stack pointer up) */
+/* (longshot) sample_stack's copy of a thread's stack: SAMPLE_COPY read-write bytes, right under COPY_GUARD reserved,
+   no-access ones. A copy ends at top, so a step that would read past the bytes copied for this sample (a frame larger than
+   the copy, a copy cut short) faults in the guard, and walk_guarded ends the walk there, instead of reading past the
+   buffer or what an earlier sample left in it. COPY_GUARD is the stack the host gives the game's threads (hos_thread.c,
+   hos_main.c): no frame on a stack no deeper than the copy and the guard reads past them. Below the copy everything is
+   zero (low: the lowest byte a copy may have written since) */
+enum { SAMPLE_COPY = 128 << 10, COPY_GUARD = 64 << 20 };
+typedef struct { BYTE *top, *low; } StackCopy;
+static int stack_copy_open(StackCopy *k) {
+    BYTE *const b = VirtualAlloc(NULL, SAMPLE_COPY + COPY_GUARD, MEM_RESERVE, PAGE_NOACCESS);
+    if (!b) return 0;
+    if (!VirtualAlloc(b, SAMPLE_COPY, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree(b, 0, MEM_RELEASE);
+        return 0;
+    }
+    k->top = k->low = b + SAMPLE_COPY;
+    return 1;
+}
 /* (longshot) One sample of th for the samplers: its return addresses into pcs (at most max, leaf first), their count; -1
    when th can't be suspended or resumed (it ended). The thread is suspended only to take its context and copy its stack
-   into copy (SAMPLE_COPY bytes): system calls, through ReadProcessMemory, which reports an unreadable page as a short
-   copy instead of faulting. A fault or a lock taken while it is suspended could wait for the thread itself (a fault's
+   into copy (at most SAMPLE_COPY bytes): system calls, through ReadProcessMemory, which reports an unreadable page as a
+   short copy instead of faulting. A fault or a lock taken while it is suspended could wait for the thread itself (a fault's
    dispatch can need the vectored-handler list's lock, which the thread holds while it adds or removes a handler; the
    walk's lookups may take locks the thread holds), and the sampler would never resume it. So the walk
-   (RtlLookupFunctionEntry, RtlVirtualUnwind, the guard) runs after the resume, in the copy, and the module lookups after it */
-static int sample_stack(HANDLE th, uint64_t *pcs, int max, BYTE *copy) {
+   (RtlLookupFunctionEntry, RtlVirtualUnwind, the guard) runs after the resume, in the copy, and the module lookups after it.
+   A stack deeper than the copy and its guard is walked no further than its first frame */
+static int sample_stack(HANDLE th, uint64_t *pcs, int max, StackCopy *copy) {
     if (SuspendThread(th) == (DWORD)-1) return -1;
     CONTEXT ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
     const BOOL got = GetThreadContext(th, &ctx);
     const StackRange s = got ? thread_stack(th) : (StackRange){0, 0};
+    const SIZE_T want = !got || !on_stack(s, ctx.Rsp) ? 0
+                        : (SIZE_T)(s.hi - ctx.Rsp < SAMPLE_COPY ? s.hi - ctx.Rsp : SAMPLE_COPY);
+    BYTE *const at = copy->top - want;
+    if (at < copy->low) copy->low = at;
     SIZE_T n = 0;
-    if (got && on_stack(s, ctx.Rsp))
-        ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)ctx.Rsp, copy,
-                          (SIZE_T)(s.hi - ctx.Rsp < SAMPLE_COPY ? s.hi - ctx.Rsp : SAMPLE_COPY), &n);   /* (n: what it read) */
+    if (want) ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)ctx.Rsp, at, want, &n);   /* (n: what it read) */
     if (ResumeThread(th) == (DWORD)-1) return -1;
     if (!got) return 0;
-    const StackRange c = {(uint64_t)(uintptr_t)copy, (uint64_t)(uintptr_t)copy + (n & ~(SIZE_T)7)};
+    n &= ~(SIZE_T)7;
+    BYTE *const lo = copy->top - n;   /* (a short copy moved up to the guard; zero under it) */
+    if (n < want) memmove(lo, at, n);
+    memset(copy->low, 0, (size_t)(lo - copy->low));
+    copy->low = lo;
+    const StackRange c = {(uint64_t)(uintptr_t)lo,
+                          (uint64_t)(uintptr_t)(n && s.hi - ctx.Rsp - n <= COPY_GUARD ? copy->top : lo)};
     const uint64_t base = ctx.Rsp;
     int k = 0;
     while (k < max && ctx.Rip) {
@@ -759,13 +785,16 @@ static DWORD WINAPI sample_thread(void *p) {
     /* HOS_SAMPLE_FILE=<path>: every sample's whole stack too, one line of module+offset frames (leaf first), for
        an offline profile (scripts/perf.py stacks maps them to functions with the linker maps) */
     FILE *stacks = getenv("HOS_SAMPLE_FILE") ? fopen(getenv("HOS_SAMPLE_FILE"), "w") : NULL;
-    BYTE *const copy = malloc(SAMPLE_COPY);   /* (sample_stack's copy of the thread's stack) */
-    if (!copy) { hos_log("prof: sampling thread \"%s\": no memory for its stack's copy", want); return 0; }
+    StackCopy copy;   /* (sample_stack's copy of the thread's stack) */
+    if (!stack_copy_open(&copy)) { hos_log("prof: sampling thread \"%s\": no memory for its stack's copy", want); return 0; }
     for (;;) {
         Sleep(1);
         uint64_t pcs[48];
-        const int n = sample_stack(th, pcs, 48, copy);
-        if (n < 0) return 0;   /* (the thread ended) */
+        const int n = sample_stack(th, pcs, 48, &copy);
+        if (n < 0) {   /* (the thread ended) */
+            VirtualFree(copy.top - SAMPLE_COPY, 0, MEM_RELEASE);
+            return 0;
+        }
         const int got = n > 0;
         uint64_t keys[2] = {0, 0};
         char stack_line[1024];
@@ -991,8 +1020,8 @@ static DWORD WINAPI sample_all_thread(void *p) {
        5 s (threads come and go), nothing written here */
     const int ring = path == hos_slow_frames_path();
     int64_t listed_at = 0;
-    BYTE *const copy = malloc(SAMPLE_COPY);   /* (sample_stack's copy of a thread's stack: this thread's own) */
-    if (!copy) { hos_log("prof: all-thread sampling: no memory for a stack's copy"); return 0; }
+    StackCopy copy;   /* (sample_stack's copy of a thread's stack: this thread's own) */
+    if (!stack_copy_open(&copy)) { hos_log("prof: all-thread sampling: no memory for a stack's copy"); return 0; }
     for (;;) {
         if (!ring && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES) {
             if (out) { fclose(out); out = NULL; hos_log("prof: all-thread sampling stopped"); }
@@ -1051,7 +1080,7 @@ static DWORD WINAPI sample_all_thread(void *p) {
         const long ms = (long)((sweep_ns - t0) / 1000000);
         for (int i = 0; i < nt; i++) {
             uint64_t pcs[16];
-            const int n = sample_stack(th[i], pcs, 16, copy);
+            const int n = sample_stack(th[i], pcs, 16, &copy);
             if (n < 0) continue;
             char line[1024];
             int len = snprintf(line, sizeof line, "%ld %s|", ms, tn[i]);
