@@ -1155,6 +1155,7 @@ struct Capture {
     // (indices into pages, a part of late: the pages found late only at the take, capture_late_at_replay. Their copy keeps
     // the CPU's words as they were at the submit and takes the GPU's from the write-backs since: late_fix_build)
     std::vector<uint32_t> late_new;
+    std::vector<uint8_t> st;   // (longshot: by index in pages, the page's kind and kCapCopied: CapBuf::st once taken)
 };
 // (the staging blocks, kept for the next capture: a fresh 20 MB block is ~5000 page faults on the game's thread)
 std::mutex stage_mu;   // (a leaf lock)
@@ -1225,11 +1226,98 @@ inline void cap_entry_set(uint64_t page, CapEntry e) {
     cap_table[c][page % kCapChunkPages] = e;
 }
 // (each kept capture's copy on the GPU, by its generation)
-struct CapBuf { uint64_t value; VkBuffer buffer; VmaAllocation alloc; uint64_t size; void* map; uint64_t last_use = 0; };
+struct CapBuf {
+    uint64_t value; VkBuffer buffer; VmaAllocation alloc; uint64_t size; void* map;
+    uint64_t last_use = 0;
+    std::vector<uint8_t> st = {};    // (longshot: each slot's kind and whether a reader took it: cap_slot_read)
+    std::vector<uint32_t> pages = {};   // (and its page: the capture's pages, by slot)
+};
 std::map<uint64_t, CapBuf> cap_bufs;
 uint64_t cap_bytes = 0;
 constexpr size_t kKeep = 24;
 constexpr uint64_t kCapBytesMax = 768ull << 20;   // (and no more than this in them: loads capture hundreds of MB)
+// ---- (longshot) what the captures' copies are for. A copy is a page as it was at its submit, for whatever reads it before
+// the page is captured again: a mirror's sync (or a new mirror) copying it in, the replay's own reads of guest memory as
+// submitted (memory_read_as_submitted, memory_as_submitted), the texture shadow. Counted by the page's kind (a mirrored
+// pool's, the texture storage's, a small pool's with no mirror), by its first reader, and those nothing read before they
+// were replaced or let go, every 600 takes. Counting changes nothing: no copy is left out but with RX_VK_CAPTURE_SKIP ----
+enum : uint8_t { kCapMirror, kCapTexture, kCapPool, kCapOther };   // (a slot's kind: the low two bits)
+enum : uint8_t { kCapInTex = 0x08, kCapCopied = 0x10, kCapRead = 0x20, kCapCounted = 0x40 };   // (and in the texture storage)
+enum { kByMirrorSync, kByNewMirror, kByCpuRead, kByTexture };
+int64_t st_cap_read[4][4], st_cap_replaced[4], st_cap_retired[4], st_cap_skip_missed;   // (pools_mu)
+// (by page, 256 MB of guest memory a chunk: the copies of a page in a row that nothing read (written under pools_mu, read by
+// the capture without it), and whether the page's last capture left it out (the capture's, read under pools_mu))
+constexpr uint64_t kCapByteChunks = (1ull << 27) / kCapChunkPages;
+std::atomic<uint8_t*> cap_unread[kCapByteChunks], cap_left_out[kCapByteChunks];
+uint8_t* cap_byte(std::atomic<uint8_t*>* chunks, uint64_t page, bool make) {
+    if (page >= (1ull << 27)) return nullptr;
+    std::atomic<uint8_t*>& c = chunks[page / kCapChunkPages];
+    uint8_t* p = c.load(std::memory_order_acquire);
+    if (!p && make) {   // (one writer a table: no race to make it)
+        p = new (std::nothrow) uint8_t[kCapChunkPages]();   // (none: nothing counted for the page)
+        c.store(p, std::memory_order_release);
+    }
+    return p ? p + page % kCapChunkPages : nullptr;
+}
+inline uint8_t cap_byte_get(std::atomic<uint8_t*>* chunks, uint64_t page) {
+    const uint8_t* b = cap_byte(chunks, page, false);
+    return b ? std::atomic_ref<uint8_t>(*const_cast<uint8_t*>(b)).load(std::memory_order_relaxed) : 0;
+}
+inline void cap_byte_set(std::atomic<uint8_t*>* chunks, uint64_t page, uint8_t v) {
+    if (uint8_t* b = cap_byte(chunks, page, v != 0)) std::atomic_ref<uint8_t>(*b).store(v, std::memory_order_relaxed);
+}
+/// (pools_mu held) a reader took page's copy from slot of b: counted at its first reader, and the page's unread run ends
+void cap_slot_read(CapBuf& b, uint32_t slot, uint64_t page, int by) {
+    if (slot >= b.st.size() || (b.st[slot] & (kCapRead | kCapCounted))) return;
+    b.st[slot] |= kCapRead;
+    st_cap_read[by][b.st[slot] & 3]++;
+    cap_byte_set(cap_unread, page, 0);
+}
+/// (pools_mu held) page's copy in slot of b goes unread: replaced by a later capture's, or let go with its buffer
+void cap_slot_unread(CapBuf& b, uint32_t slot, uint64_t page, bool replaced) {
+    if (slot >= b.st.size() || !(b.st[slot] & kCapCopied) || (b.st[slot] & (kCapRead | kCapCounted))) return;
+    b.st[slot] |= kCapCounted;
+    (replaced ? st_cap_replaced : st_cap_retired)[b.st[slot] & 3]++;
+    const uint8_t run = cap_byte_get(cap_unread, page);
+    if (run < 255) cap_byte_set(cap_unread, page, (uint8_t)(run + 1));
+}
+/// (pools_mu held) a reader found no copy of page as of its submit: one RX_VK_CAPTURE_SKIP left out is read from guest memory
+/// as it is now instead (counted), and the page is copied again from the next capture on
+void cap_skip_check(uint64_t page) {
+    if (!cap_byte_get(cap_left_out, page)) return;
+    st_cap_skip_missed++;
+    cap_byte_set(cap_unread, page, 0);
+}
+// (longshot, RX_VK_CAPTURE_SKIP=<n>, 1-255; off by default, an experiment: NOT the same GPU-visible memory) A page whose last n
+// copies nothing read before they were replaced or let go is left out of the next captures: no copy of it as at its submit,
+// and a reader that does want it (a mirror's sync, a new mirror, the replay's reads as submitted) takes guest memory as it is
+// then, the frame ahead, as before the captures (cap_skip_check counts those). Never a late page or the texture storage's,
+// and every 32nd capture of a page copies it again, to see whether something reads it now. Kokiri Forest (a HEAD log, 600
+// submits): ~500 pages copied a submit, mirror syncs read ~130 of them; the "capture use" line says what the rest were for
+uint8_t capture_skip_after() {
+    static const uint8_t v = [] {
+        const char* e = getenv("RX_VK_CAPTURE_SKIP");
+        char* end = nullptr;
+        const long long v = e ? std::strtoll(e, &end, 10) : 0;
+        const int n = e && end != e ? (int)std::clamp<long long>(v, 0, 255) : 0;   // (not a number: off)
+        if (n) logf("vk: RX_VK_CAPTURE_SKIP=%d: a page whose last %d copies nothing read is left out of the captures "
+                    "(an experiment: its readers take guest memory as it is then)", n, n);
+        return (uint8_t)n;
+    }();
+    return v;
+}
+/// (RX_VK_CAPTURE_USE=1, or with RX_VK_CAPTURE_SKIP: off by default) the counts of what the captures' copies are for: the
+/// pages' kinds at the capture, each copy's first reader or its end unread at the take and the buffers' retirement, and the
+/// two "capture copies" and "capture use" lines every 600 (their cost a submit is not measured on this code)
+bool capture_use_on() {
+    static const bool v = env_on("RX_VK_CAPTURE_USE") || capture_skip_after();
+    return v;
+}
+/// (RX_VK_CAPTURE_SKIP) whether a capture leaves page out: its last `after` copies unread, not late, not the texture storage's,
+/// and not this page's every-32nd capture (st: its kind byte, serial: the capture's)
+bool capture_leaves_out(uint8_t st, bool late, uint32_t serial, uint32_t page, uint8_t after) {
+    return after && !late && !(st & kCapInTex) && (serial + page) % 32 != 0 && cap_byte_get(cap_unread, page) >= after;
+}
 // (retired buffers, for the next captures: making and freeing a 5 MB buffer every submit cost the replay too)
 struct FreeBuf { VkBuffer buffer; VmaAllocation alloc; void* map; uint64_t size; };
 std::vector<FreeBuf> cap_free;
@@ -1321,6 +1409,8 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
     destroy_buffer(buffer, alloc);
 }
 void cap_buf_retire(std::map<uint64_t, CapBuf>::iterator it) {
+    for (uint32_t s = 0; s < it->second.st.size() && s < it->second.pages.size(); s++)   // (longshot: its copies nothing read)
+        cap_slot_unread(it->second, s, it->second.pages[s], false);
     cap_bytes -= it->second.size;
     cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
     cap_bufs.erase(it);
@@ -1720,9 +1810,13 @@ int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {
     int64_t from = 0;
     for (uint64_t page = guest >> kPageShift; page < (guest + n + 4095) >> kPageShift; page++) {
         const CapEntry e = cap_entry(page);
-        if (!e.gen || e.gen != page_gen(page)) continue;
+        if (!e.gen || e.gen != page_gen(page)) {
+            if (capture_skip_after()) cap_skip_check(page);   // (longshot: a page RX_VK_CAPTURE_SKIP left out, live)
+            continue;
+        }
         auto b = cap_bufs.find(e.gen);
         if (b == cap_bufs.end() || !b->second.map) continue;
+        if (capture_use_on()) cap_slot_read(b->second, e.slot, page, kByCpuRead);
         late_fix_cpu_read((uint32_t)page, b->second.buffer, (uint8_t*)b->second.map + (uint64_t)e.slot * 4096);
         if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
         const uint64_t a = std::max(page << kPageShift, guest), z = std::min((page + 1) << kPageShift, guest + n);
@@ -2268,6 +2362,7 @@ std::unique_ptr<Capture> capture_make() {
     // (the list the replay publishes when it makes mirrors: pools_mu here waited ~40 ms a submit for the replay)
     static thread_local std::vector<std::pair<uint64_t, uint64_t>> mirrored;
     static thread_local std::vector<std::pair<uint64_t, uint64_t>> texr;   // (tex_cap_ranges, sorted and merged: the staged pages)
+    static thread_local std::vector<std::pair<uint64_t, uint64_t>> mir, small;   // (longshot: the mirrored pools', the small pools'; the counts)
     {   // (and the texture storage the replay uploads from: see "texture storage in the capture"; and the small pools)
         std::lock_guard lk(cap_ranges_mu);
         captures_made++;
@@ -2294,6 +2389,8 @@ std::unique_ptr<Capture> capture_make() {
                 else texr[m++] = r;
             }
             texr.resize(m);
+            mir = cap_ranges;   // (the imported pools': sorted, apart)
+            small = pool_cap_ranges;
         }
     }
     captures_seen.store(true, std::memory_order_relaxed);
@@ -2330,8 +2427,39 @@ std::unique_ptr<Capture> capture_make() {
         else if (v) vk_timeline_wait(v);
     }
     if (n > 0) shadow_written(pages, n);
+    c->st.clear();
+    static uint32_t serial = 0;   // (longshot: the captures one by one: one at a time, submit_order_mu)
+    serial++;
+    int64_t left_out = 0, again1 = 0, again6 = 0, by_kind[4] = {};
+    const uint32_t* copy_list = pages;   // (longshot: what copy_pages takes; RX_VK_CAPTURE_SKIP's with the pages it leaves out)
     if (n > 0) {
         c->pages.assign(pages, pages + n);
+        // (longshot, RX_VK_CAPTURE_USE or RX_VK_CAPTURE_SKIP) each page's kind (the mirrored pools' first, then the texture
+        // storage's, then the small pools'), for the counts of what the copies are for (take_capture), and the choice of the
+        // pages RX_VK_CAPTURE_SKIP leaves out
+        if (capture_use_on()) {
+            c->st.assign((size_t)n, 0);
+            RangeWalk in_mir{mir}, in_tex{texr}, in_pool{small};
+            for (int64_t i = 0; i < n; i++) {
+                const uint64_t g = (uint64_t)pages[i] << kPageShift;
+                const bool m = in_mir.in(g), t = in_tex.in(g), s = in_pool.in(g);   // (each walk asked every page: in order)
+                c->st[(size_t)i] = (uint8_t)((m ? kCapMirror : t ? kCapTexture : s ? kCapPool : kCapOther) | (t ? kCapInTex : 0));
+            }
+        }
+        static thread_local std::vector<uint32_t> keep;   // (RX_VK_CAPTURE_SKIP: the pages, the ones left out past the guest's end)
+        if (const uint8_t after = capture_skip_after()) {
+            keep.assign(pages, pages + n);
+            size_t lj = 0;
+            for (int64_t i = 0; i < n; i++) {
+                while (lj < c->late.size() && c->late[lj] < (uint32_t)i) lj++;
+                const bool late = lj < c->late.size() && c->late[lj] == (uint32_t)i;
+                // (never a late page or the texture storage's; and every 32nd capture of a page copies it, to see whether it is read)
+                const bool skip = capture_leaves_out(c->st[(size_t)i], late, serial, pages[i], after);
+                cap_byte_set(cap_left_out, pages[i], skip ? 1 : 0);
+                if (skip) keep[(size_t)i] = UINT32_MAX, left_out++;   // (copy_part passes a page past the guest's end over)
+            }
+            copy_list = keep.data();
+        }
         if ((uint64_t)n * 4096 <= (256ull << 20) &&   // (a load writes more: those are read later, as before)
             cap_buf_get((uint64_t)n * 4096, c->buffer, c->alloc, c->map, c->bsize)) {
             static thread_local std::vector<uint8_t> ok;
@@ -2355,20 +2483,36 @@ std::unique_ptr<Capture> capture_make() {
                 }
                 if (!tn || !stage_get(*c, (size_t)tn * 4096)) c->sidx.clear();
             }
-            copy_pages(pages, n, (uint8_t*)c->map, ok.data(), c->sidx.empty() ? nullptr : c->stage.get(),
+            copy_pages(copy_list, n, (uint8_t*)c->map, ok.data(), c->sidx.empty() ? nullptr : c->stage.get(),
                        c->sidx.empty() ? nullptr : c->sidx.data());
-            for (int64_t i = 0; i < n; i++)
-                if (ok[i]) c->copied.push_back(pages[i]), c->slots.push_back((uint32_t)i);
+            static std::vector<std::unique_ptr<uint32_t[]>> last_at;   // (by page: the serial of the capture that last copied it)
+            for (int64_t i = 0; i < n; i++) {
+                if (!ok[i]) continue;
+                c->copied.push_back(pages[i]), c->slots.push_back((uint32_t)i);
+                if (c->st.empty()) continue;   // (the rest: RX_VK_CAPTURE_USE's counts)
+                c->st[(size_t)i] |= kCapCopied;
+                by_kind[c->st[(size_t)i] & 3]++;
+                const uint64_t ch = pages[i] / kCapChunkPages;
+                if (ch >= last_at.size()) last_at.resize(ch + 1);
+                if (!last_at[ch]) last_at[ch].reset(new (std::nothrow) uint32_t[kCapChunkPages]());
+                if (!last_at[ch]) continue;   // (no memory for the table: the page's repeats not counted)
+                uint32_t& at = last_at[ch][pages[i] % kCapChunkPages];
+                if (at && at == serial - 1) again1++;
+                else if (at && serial - at <= 6) again6++;
+                at = serial;
+            }
             c->nbytes = (size_t)n * 4096;
             flush_mapped(c->alloc, c->nbytes);
         }
     }
     if (pages) host->free_pages(pages);
     {   // (what it cost, every 600 submits)
-        static int64_t subs, written, copied;
+        static int64_t subs, written, copied, st_left_out, st_again1, st_again6, st_kind[4];
         static double ms, ms_lock, ms_scan;
         static uint64_t span;
         subs++, written += n > 0 ? n : 0, copied += (int64_t)c->copied.size();
+        st_left_out += left_out, st_again1 += again1, st_again6 += again6;
+        for (int k = 0; k < 4; k++) st_kind[k] += by_kind[k];
         const auto now = std::chrono::steady_clock::now();
         ms += std::chrono::duration<double, std::milli>(now - t0).count();
         ms_lock += std::chrono::duration<double, std::milli>(t_lock - t0).count();
@@ -2379,7 +2523,16 @@ std::unique_ptr<Capture> capture_make() {
             logf("vk: capture: a submit %.2f ms (lock %.2f, scan %.2f over %zu ranges, %llu MB), %.0f pages written, %.0f "
                  "copied (%.1f MB)", ms / 600, ms_lock / 600, ms_scan / 600, mirrored.size(),
                  (unsigned long long)(span >> 20), written / 600.0, copied / 600.0, copied * 4096.0 / 600 / 1048576);
+            // (longshot, RX_VK_CAPTURE_USE) whose pages they are, and how many the capture before, or one of the five before it,
+            // copied too
+            if (capture_use_on())
+                logf("vk: capture copies (600 submits), pages a submit: %.1f of mirrored pools, %.1f of texture storage, %.1f of "
+                     "small pools with no mirror, %.1f other; %.1f copied by the capture before too, %.1f by one of the five before "
+                     "it; %.1f left out (RX_VK_CAPTURE_SKIP)", st_kind[kCapMirror] / 600.0, st_kind[kCapTexture] / 600.0,
+                     st_kind[kCapPool] / 600.0, st_kind[kCapOther] / 600.0, st_again1 / 600.0, st_again6 / 600.0, st_left_out / 600.0);
             ms = ms_lock = ms_scan = 0, written = copied = 0;
+            st_left_out = st_again1 = st_again6 = 0;
+            for (auto& k : st_kind) k = 0;
         }
     }
     return c;
@@ -3500,6 +3653,11 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                 const int32_t sx = c->sidx.empty() ? -1 : c->sidx[c->slots[i]];
                 if (sx >= 0) pairs.push_back({slot.b.get(), (const uint8_t*)c->stage.get() + (uint64_t)sx * 4096}), from_stage++;
                 else pairs.push_back({slot.b.get(), (const uint8_t*)c->map + (uint64_t)c->slots[i] * 4096}), from_map++;
+                if (c->slots[i] < c->st.size() && !(c->st[c->slots[i]] & kCapRead)) {   // (longshot: the shadow read it)
+                    c->st[c->slots[i]] |= kCapRead;
+                    st_cap_read[kByTexture][c->st[c->slots[i]] & 3]++;
+                    cap_byte_set(cap_unread, p, 0);
+                }
             }
             // (shadow_mu still held: no slot taken here goes before its copy; the sweep above drops only older ones)
             if (!pairs.empty()) copy_pairs(pairs.data(), (int64_t)pairs.size());
@@ -3518,8 +3676,15 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     if (!c->copied.empty() && g && c->map) {   // (its buffer kept with the captures, for the mirror syncs)
         CapBuf b{value, c->buffer, c->alloc, c->bsize, c->map};
         c->buffer = VK_NULL_HANDLE, c->alloc = nullptr, c->map = nullptr, c->bsize = 0;
-        cap_bufs.emplace(g, b);
-        cap_bytes += b.size;
+        if (capture_use_on()) {   // (longshot, RX_VK_CAPTURE_USE: what its copies are for, and the copies these replace)
+            b.st.swap(c->st), b.pages = c->pages;
+            for (size_t i = 0; i < c->copied.size(); i++) {
+                const CapEntry old = cap_entry(c->copied[i]);
+                if (!old.gen) continue;
+                if (const auto ob = cap_bufs.find(old.gen); ob != cap_bufs.end()) cap_slot_unread(ob->second, old.slot, c->copied[i], true);
+            }
+        }
+        cap_bytes += cap_bufs.emplace(g, std::move(b)).first->second.size;
         cur_cap_gen = g;
         if (!late_defer.empty())   // (a page this capture took again is no longer late in an older one)
             for (uint32_t p : c->copied) late_defer.erase(p);
@@ -3550,6 +3715,22 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                  st_tk_all / 600, st_tk_late / 600, (long long)st_tk_late_n, st_tk_lock / 600, st_tk_stamp / 600, st_tk_copy / 600,
                  cap_bufs.size(), (unsigned long long)(cap_bytes >> 20), cap_free.size(), shadow_n.load(std::memory_order_relaxed),
                  (unsigned long long)(shadow_n.load(std::memory_order_relaxed) >> 8));
+            // (longshot, RX_VK_CAPTURE_USE) what the copies were for: their first reader, by the page's kind; and those nothing read
+            const auto kinds = [](const int64_t* k) {
+                static char s[96];
+                std::snprintf(s, sizeof s, "%lld / %lld / %lld / %lld", (long long)k[kCapMirror], (long long)k[kCapTexture],
+                              (long long)k[kCapPool], (long long)k[kCapOther]);
+                return std::string(s);
+            };
+            if (capture_use_on())
+                logf("vk: capture use (600 takes), pages by kind (mirrored pool / texture storage / small pool with no mirror / "
+                     "other): read first by a mirror sync %s, by a new mirror %s, by the replay's reads as submitted %s, by the "
+                     "texture shadow %s; replaced unread %s; let go unread %s; left out and then read from guest memory %lld "
+                     "(RX_VK_CAPTURE_SKIP)", kinds(st_cap_read[kByMirrorSync]).c_str(), kinds(st_cap_read[kByNewMirror]).c_str(),
+                     kinds(st_cap_read[kByCpuRead]).c_str(), kinds(st_cap_read[kByTexture]).c_str(), kinds(st_cap_replaced).c_str(),
+                     kinds(st_cap_retired).c_str(), (long long)st_cap_skip_missed);
+            std::memset(st_cap_read, 0, sizeof st_cap_read), std::memset(st_cap_replaced, 0, sizeof st_cap_replaced);
+            std::memset(st_cap_retired, 0, sizeof st_cap_retired), st_cap_skip_missed = 0;
             st_tk_all = st_tk_stamp = st_tk_copy = st_tk_late = st_tk_lock = 0, st_tk_late_n = 0;
             if (late_defer_on()) {   // (and the late pages left to their reads; a copy no read came for, gone with its capture)
                 std::erase_if(late_defer, [](const auto& kv) { return !cap_bufs.count(kv.second.gen); });
@@ -4769,6 +4950,7 @@ void mirror_sync(Pool& p) {
                     (e.gen == cur_cap_gen ? st_sync_cap_pages : st_sync_old_pages)++;
                     if (mem_check_on())   // (RX_VK_MEM_CHECK: over a newer GPU write?)
                         mem_check_sync(p, page, true, (const uint8_t*)b->second.map + (uint64_t)e.slot * 4096, pg);
+                    cap_slot_read(b->second, e.slot, page, kByMirrorSync);
                     page++;
                     continue;
                 }
@@ -4776,6 +4958,7 @@ void mirror_sync(Pool& p) {
         }
         if (dirty) {
             st_sync_live_pages++;   // (dirty, not in this submit's capture: guest memory as it is now)
+            cap_skip_check(page);   // (longshot, RX_VK_CAPTURE_SKIP: one it left out)
             live_by_pool[p.lo]++;
             if (mem_check_on()) {   // (RX_VK_MEM_CHECK: a live read, by why no capture had the page)
                 const CapEntry e = cap_entry(page);
@@ -6331,7 +6514,10 @@ namespace {
 void cap_pages_over(Pool& p, uint64_t lo, uint64_t hi, std::map<VkBuffer, std::vector<VkBufferCopy>>& over) {
     for (uint64_t page = lo >> kPageShift; page < (hi + 4095) >> kPageShift; page++) {
         const CapEntry e = cap_entry(page);
-        if (!e.gen || e.gen != page_gen(page)) continue;
+        if (!e.gen || e.gen != page_gen(page)) {
+            if (capture_skip_after()) cap_skip_check(page);   // (longshot: a page RX_VK_CAPTURE_SKIP left out, from guest memory)
+            continue;
+        }
         auto b = cap_bufs.find(e.gen);
         if (b == cap_bufs.end()) continue;
         const uint64_t ga = std::max(page << kPageShift, lo), gb = std::min((page + 1) << kPageShift, hi);
@@ -6342,6 +6528,7 @@ void cap_pages_over(Pool& p, uint64_t lo, uint64_t hi, std::map<VkBuffer, std::v
         }
         over[b->second.buffer].push_back({(uint64_t)e.slot * 4096 + (ga - (page << kPageShift)), ga - p.lo, gb - ga});
         b->second.last_use = std::max(b->second.last_use, mem_rec_value);
+        cap_slot_read(b->second, e.slot, page, kByNewMirror);
     }
 }
 
