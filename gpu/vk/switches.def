@@ -493,7 +493,7 @@ SW(RX_VK_LOG_TINY_FLUSH, diag, bool, "no logging", "Logs the values of up to 400
 SW(RX_VK_LOG_UPLOADS, diag, int, "unset: no lines", "Present number from which texture uploads are logged, 200 of them.")
 SW(RX_VK_LOG_VMAP_CHANGING, diag, bool, "off: no lines", "Logs each vmap_changing call (pages about to be unmapped or remapped), up to 300 lines.")
 SW(RX_VK_LOG_WB_SKIPS, diag, bool, "no logging", "Logs the written bindings left out of the write-back, by guest range, every 600 submits.")
-SW(RX_VK_LOG_WRITEBACK, diag, bool, "off", "Logs programs binding written storage buffers of 8 MB or more, and the pools written back the most.")
+SW(RX_VK_LOG_WRITEBACK, diag, bool, "off", "Logs programs binding written storage buffers of 8 MB or more, and the pools written back the most; with them, every 600 write-back submissions, the report words' merges (count, mean and max us: plain, those that built or grew their index, those without it) and the index's slots. Read once, at the first write-back or merge.")
 SW(RX_VK_LOG_WRITTEN, diag, bool, "off", "Logs every storage buffer range a program writes, once each, 300 at most.")
 SW(RX_VK_LOWER_SKIP, diag, string, "empty: none skipped", "Comma list of program key prefixes left unlowered, as if they did not lower, for a bisection.")
 SW(RX_VK_LOW_SPEC, attempt, bool, "off", "Opt-in low-VRAM profile: first run starts on preset 1 without upscale filter, no staging blocks kept, no capture copy helpers.")

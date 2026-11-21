@@ -27,12 +27,14 @@ def main():
     parser.add_argument('--source', type=Path, default=ROOT / 'gpu/vk/vk_memory.cpp')
     args = parser.parse_args()
     text = args.source.read_text(encoding='utf-8')
-    # (the index of both sets' words, cpu_words_merge's, and the one object of it)
+    # (the index of both sets' words, cpu_words_merge's, and the one object of it; the merges' times, RX_VK_LOG_WRITEBACK's)
     helper = (block(text, 'struct WordIndex {') + ';' + chr(10) + 'WordIndex cpu_words_index;' + chr(10) +
+              block(text, 'struct MergeTimes {') + ';' + chr(10) + 'MergeTimes cpu_words_times[4];' + chr(10) +
               block(text, 'void sorted_merge(') + chr(10) + block(text, 'void cpu_words_merge(') + chr(10) +
               block(text, 'void memory_cpu_owned(') + chr(10) + block(text, 'void cut_cpu_words('))
     fixture = r'''
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,7 +74,7 @@ void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, size_t) noexcept { std::free(p); }
 void operator delete[](void* p, size_t) noexcept { std::free(p); }
 ''' + helper + r'''
-size_t index_slots() { return cpu_words_index.slot.size(); }
+size_t index_slots() { return cpu_words_index.cap; }
 // after a merge: both sets sorted with no repeats, no word in both, nothing left noted, and together exactly the words in want
 bool sets_hold(const std::set<uint64_t>& want) {
     if (!std::is_sorted(cpu_words.begin(), cpu_words.end()) || !std::is_sorted(cpu_words_recent.begin(), cpu_words_recent.end()))

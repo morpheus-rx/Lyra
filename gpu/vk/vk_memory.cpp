@@ -4481,34 +4481,67 @@ std::mutex cpu_words_mu;
 // once when it filled, ~4% of the replay thread in a Kokiri profile; one sorted vector with every write-back's new words
 // merged in moved the whole of it each time, ~2.4% on a 3900X there (11-08): report words come at new addresses all the time)
 std::vector<uint64_t> cpu_words, cpu_words_recent, cpu_words_new;
-// (the words of both sets, hashed: whether a noted word is kept already is one probe. Two binary searches a word (the 512 KB
-// big set's mostly cache misses) and the sort of every noted word were 0.7 and 0.4 % of a core of the replay threads in a
-// Kokiri profile; now only the fresh words are sorted. It holds what the sets hold: cpu_words_merge, the one place that
-// adds to them, adds to it too, and builds it again when the counts differ, after memory_cpu_owned forgot the sets)
+// (the words of both sets, hashed: whether a noted word is kept already is one lookup (a probe of one slot or a few on a
+// collision). Two binary searches a word (the 512 KB big set's mostly cache misses) and the sort of every noted word were
+// 0.7 and 0.4 % of a core of the replay threads in a Kokiri profile; now only the fresh words are sorted. It holds what the
+// sets hold: cpu_words_merge, the one place that adds to them, adds to it too, and builds it again when the counts differ.
+// Its table is optional: 32 KB at first, doubled as it fills, at most 1 MB (65536 words half full, the most memory_cpu_owned
+// keeps); one it cannot have (past that, or refused at the commit limit) and the merge looks the words up in the sets, as
+// before it. memory_cpu_owned gives the table back when it forgets the sets)
 struct WordIndex {
     static constexpr uint64_t kEmpty = ~0ull;   // (no word: words are 8-byte aligned)
-    std::vector<uint64_t> slot;                 // (open addressing, half full at most)
-    size_t n = 0;
-    bool add(uint64_t w) {   // (true: it was not there)
-        if ((n + 1) * 2 > slot.size()) grow();
-        const size_t mask = slot.size() - 1;
-        for (size_t i = (size_t)((w >> 3) * 0x9E3779B97F4A7C15ull >> 40) & mask;; i = (i + 1) & mask) {
-            if (slot[i] == w) return false;
-            if (slot[i] == kEmpty) return slot[i] = w, n++, true;
+    static constexpr size_t kMin = (size_t)1 << 12, kMax = (size_t)1 << 17;   // (slots)
+    std::unique_ptr<uint64_t[]> slot;           // (open addressing, half full at most)
+    size_t cap = 0, n = 0;
+    size_t probe(uint64_t w) const {   // (w's slot, else the empty one it would go in)
+        size_t i = (size_t)((w >> 3) * 0x9E3779B97F4A7C15ull >> 40) & (cap - 1);
+        while (slot[i] != kEmpty && slot[i] != w) i = (i + 1) & (cap - 1);
+        return i;
+    }
+    // (a table of `want` slots with the words in it: false, past kMax or refused, and the index is as it was)
+    bool resize(size_t want) {
+        if (want > kMax) return false;
+        std::unique_ptr<uint64_t[]> next;
+        {
+            const NewNothrow nothrow;   // (a refusal: no index, not the new_handler's wait and stop)
+            next.reset(new (std::nothrow) uint64_t[want]);
         }
+        if (!next) return false;
+        std::fill_n(next.get(), want, kEmpty);
+        next.swap(slot), std::swap(cap, want);
+        for (size_t k = 0; k < want; k++)
+            if (next[k] != kEmpty) slot[probe(next[k])] = next[k];
+        return true;
     }
-    void grow() {
-        std::vector<uint64_t> old;
-        old.swap(slot);
-        slot.assign(old.empty() ? (size_t)1 << 16 : old.size() * 2, kEmpty), n = 0;
-        for (const uint64_t w : old)
-            if (w != kEmpty) add(w);
+    int add(uint64_t w) {   // (1: it was not there and is now; 0: it was there; -1: no room for it, nothing changed)
+        size_t i = cap ? probe(w) : 0;
+        if (cap && slot[i] == w) return 0;   // (looked up before any growth: a known word never grows it)
+        if ((n + 1) * 2 > cap) {
+            if (!resize(cap ? cap * 2 : kMin)) return -1;
+            i = probe(w);
+        }
+        slot[i] = w, n++;
+        return 1;
     }
-    void clear() {
-        if (n) std::fill(slot.begin(), slot.end(), kEmpty), n = 0;
+    bool build(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {   // (from both sets, in a table fit to them)
+        clear();
+        size_t want = kMin;
+        while (want < 2 * (a.size() + b.size())) want *= 2;
+        if (!resize(want)) return false;
+        for (const std::vector<uint64_t>* set : {&a, &b})
+            for (const uint64_t w : *set) {
+                const size_t i = probe(w);
+                if (slot[i] != w) slot[i] = w, n++;
+            }
+        return true;
     }
+    void clear() { slot.reset(), cap = n = 0; }   // (the table given back: the next add takes a small one)
 };
 WordIndex cpu_words_index;
+// (RX_VK_LOG_WRITEBACK=1: the merges' times, those that built the index or grew it, or went without it, apart; their line
+// with the pools written back the most, holding cpu_words_mu)
+struct MergeTimes { uint64_t count = 0, ns = 0, max_ns = 0; };
+MergeTimes cpu_words_times[4];   // (plain, built, grown, without the index)
 void sorted_merge(std::vector<uint64_t>& into, const uint64_t* b, const uint64_t* e) {
     // (from the back, in place: only the words above the smallest new one move, and no buffer is allocated for it, as
     // std::inplace_merge did at every merge)
@@ -4518,22 +4551,44 @@ void sorted_merge(std::vector<uint64_t>& into, const uint64_t* b, const uint64_t
 }
 void cpu_words_merge() {   // (holding cpu_words_mu)
     if (cpu_words_new.empty()) return;
-    if (cpu_words_index.n != cpu_words.size() + cpu_words_recent.size()) {   // (the sets forgotten since: memory_cpu_owned)
-        cpu_words_index.clear();
-        for (const uint64_t w : cpu_words) cpu_words_index.add(w);
-        for (const uint64_t w : cpu_words_recent) cpu_words_index.add(w);
-    }
+    static const bool timed = env_on("RX_VK_LOG_WRITEBACK");
+    const auto t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    int kind = 0;
     // (only the words not kept already, each once: the same report words come every frame)
-    size_t fresh = 0;
-    for (const uint64_t w : cpu_words_new)
-        if (cpu_words_index.add(w)) cpu_words_new[fresh++] = w;
-    std::sort(cpu_words_new.begin(), cpu_words_new.begin() + (ptrdiff_t)fresh);
+    bool indexed = cpu_words_index.n == cpu_words.size() + cpu_words_recent.size();
+    if (!indexed) indexed = cpu_words_index.build(cpu_words, cpu_words_recent), kind = 1;   // (the sets forgotten or changed since)
+    const size_t cap = cpu_words_index.cap;
+    size_t fresh = 0, i = 0;
+    for (int r; indexed && i < cpu_words_new.size() && (r = cpu_words_index.add(cpu_words_new[i])) >= 0; i++)
+        if (r) cpu_words_new[fresh++] = cpu_words_new[i];
+    if (i < cpu_words_new.size()) {
+        // (no index, or no room in it: the words looked up in the sets. Those left out so far were known ones and repeats of
+        // fresh ones, which are still at the front: every word of the batch is still there. The index is built again at the
+        // next merge)
+        cpu_words_index.clear(), kind = 3;
+        cpu_words_new.erase(cpu_words_new.begin() + (ptrdiff_t)fresh, cpu_words_new.begin() + (ptrdiff_t)i);
+        std::sort(cpu_words_new.begin(), cpu_words_new.end());
+        cpu_words_new.erase(std::unique(cpu_words_new.begin(), cpu_words_new.end()), cpu_words_new.end());
+        fresh = 0;
+        for (const uint64_t w : cpu_words_new)
+            if (!std::binary_search(cpu_words.begin(), cpu_words.end(), w) &&
+                !std::binary_search(cpu_words_recent.begin(), cpu_words_recent.end(), w))
+                cpu_words_new[fresh++] = w;
+    } else {
+        if (!kind && cpu_words_index.cap != cap) kind = 2;
+        std::sort(cpu_words_new.begin(), cpu_words_new.begin() + (ptrdiff_t)fresh);
+    }
     if (fresh) sorted_merge(cpu_words_recent, cpu_words_new.data(), cpu_words_new.data() + fresh);
     if (cpu_words_recent.size() > std::max<size_t>(4096, cpu_words.size() / 8)) {
         sorted_merge(cpu_words, cpu_words_recent.data(), cpu_words_recent.data() + cpu_words_recent.size());
         cpu_words_recent.clear();
     }
     cpu_words_new.clear();
+    if (timed) {
+        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+        MergeTimes& t = cpu_words_times[kind];
+        t.count++, t.ns += ns, t.max_ns = std::max(t.max_ns, ns);
+    }
 }
 } // namespace
 void memory_cpu_owned(uint64_t guest, uint64_t size) {
@@ -4542,7 +4597,7 @@ void memory_cpu_owned(uint64_t guest, uint64_t size) {
     std::lock_guard lk(cpu_words_mu);
     if (cpu_words.size() + cpu_words_recent.size() + cpu_words_new.size() > 65536) {   // (as before: forgotten when it gets this big)
         cpu_words_merge();   // (which leaves cpu_words_new empty)
-        if (cpu_words.size() + cpu_words_recent.size() > 65536) cpu_words.clear(), cpu_words_recent.clear();
+        if (cpu_words.size() + cpu_words_recent.size() > 65536) cpu_words.clear(), cpu_words_recent.clear(), cpu_words_index.clear();
     }
     for (uint64_t a = guest & ~7ull; a < guest + size; a += 8) cpu_words_new.push_back(a);
     // (the write itself, guest_cpu_write, has told the write-back diff's shadows)
@@ -7322,6 +7377,19 @@ void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
                         }
                         logf("vk: write-back a submission, by pool:%s", s.c_str());
                         by_pool.clear();
+                        {   // (the report words' merges since the last line, by kind: what a frame-time outlier there cost)
+                            std::lock_guard lk(cpu_words_mu);
+                            static const char* const kinds[4] = {"plain", "built the index", "grew it", "without it"};
+                            std::string m;
+                            for (int k = 0; k < 4; k++) {
+                                const MergeTimes& t = cpu_words_times[k];
+                                char b[96];
+                                snprintf(b, sizeof b, "%s %s %llu %.1f %.1f", k ? "," : "", kinds[k], (unsigned long long)t.count,
+                                         t.count ? t.ns / 1000.0 / (double)t.count : 0.0, t.max_ns / 1000.0);
+                                m += b, cpu_words_times[k] = MergeTimes{};
+                            }
+                            logf("vk: report words' merges (count, mean and max us):%s; index %zu slots", m.c_str(), cpu_words_index.cap);
+                        }
                     }
                 }
             }

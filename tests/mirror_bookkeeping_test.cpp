@@ -1,11 +1,16 @@
 // tests/test_mirror_bookkeeping.py puts vk_memory.cpp's bookkeeping for the mirrors' write-backs where ACTUAL is: the
 // replay's own report words (memory_cpu_owned) and the pages the CPU wrote (shadow_written_to and its callers).
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <vector>
+
+struct NewNothrow { NewNothrow() {} };   // (the report words' index: its refusals are tests/test_report_words.py's)
 
 #define CHECK(c)                                                           \
     do {                                                                   \
