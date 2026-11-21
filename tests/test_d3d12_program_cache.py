@@ -61,7 +61,8 @@ NOT_TRANSLATION = {
     "RX_D3D12_LOCKED_LOOKUPS": "it takes the registrations' lock for each lookup: the answers are the same",
 }
 # Switches the stamped sources read whose value the stamp holds: the reader it calls for it, and that reader's first line
-IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd() {")}
+IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd() {"),
+            "RX_D3D12_FRAGZ_NUDGE": ("(uint64_t)frag_z_nudge,", "uint32_t frag_z_nudge_for(uint32_t vendor) {")}
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",
                     "making": "this run's worker job (d3d_jobs.cpp): a kept program is whole",

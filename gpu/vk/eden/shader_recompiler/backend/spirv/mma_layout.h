@@ -56,6 +56,12 @@ inline bool frag_nan_guard = false;
 // the colour pass is then rejected in spots: holes showing the bright sky, blown up by bloom (the glowing flowers).
 // On for every card but NVIDIA (vk_coopmat.cpp); RX_VK_NO_INVARIANT=1 off. From NX2navi patch 0007.
 inline bool position_invariant = false;
+// (longshot) A pixel shader's own depth (FragCoord.z, EmitGetAttribute's PositionZ) read this many floats nearer, in one
+// that does not write depth; 0 reads it as the GPU gives it. On Intel's GPUs under Direct3D 12 a pixel shader's
+// SV_Position.z is, at some pixels, one float past the depth the depth test stored for the same triangle, and a shader
+// that discards what lies past a depth pass of its own geometry dropped those pixels (the ground fog drawn in dashes).
+// Set by the Direct3D 12 back end alone (gpu/d3d12/d3d_shader.cpp frag_z_nudge_for: 1 on Intel's GPUs; docs/d3d12.md 8.6)
+inline uint32_t frag_z_nudge = 0;
 // (longshot) An out-of-bounds texel fetch answers zero, as NVIDIA's GPUs answer it (measured on an RTX 3090), rather than
 // whatever the host's does (EmitImageFetch). Vulkan leaves it undefined without robustImageAccess; on AMD the ground fog's
 // off-screen depth reads drew a pale box at the screen's edges. Every card but NVIDIA (gpu/vk/device_policy.h); RX_VK_FETCH_BOUNDS

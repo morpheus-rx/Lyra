@@ -388,6 +388,15 @@ Shader::HostTranslateInfo host_info() {
     return h;
 }
 
+/// How many floats nearer a pixel shader reads its own depth (Eden's frag_z_nudge, docs/d3d12.md section 8.6): 1 on Intel's GPUs,
+/// whose pixel shaders' SV_Position.z is at some pixels one float past the depth their depth test stored; 0 on the rest.
+/// RX_D3D12_FRAGZ_NUDGE=<n> gives n on any GPU, 0 off
+uint32_t frag_z_nudge_for(uint32_t vendor) {
+    const char* e = getenv("RX_D3D12_FRAGZ_NUDGE");
+    if (e && *e) return (uint32_t)strtoul(e, nullptr, 10);
+    return vendor == 0x8086 ? 1u : 0u;
+}
+
 void translator_init() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -400,6 +409,7 @@ void translator_init() {
         Shader::Backend::SPIRV::fetch_bounds_buffers = false;
         Shader::Backend::SPIRV::nan_bits = false;
         Shader::Backend::SPIRV::global_table_loop = false;
+        Shader::Backend::SPIRV::frag_z_nudge = frag_z_nudge_for(dev.vendor);
     });
 }
 
@@ -2127,6 +2137,7 @@ uint64_t translator_stamp() {
         (uint64_t)(host->depth_minus_w() != 0),
         (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
             (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5,
+        (uint64_t)frag_z_nudge,
         // (and the profile's own switch: RX_D3D12_NO_WAVE_FADD)
         (uint64_t)wave_fadd(),
         // (the records keep Shader::Info and the descriptors as they lie: another C++ library's layouts are another file)
