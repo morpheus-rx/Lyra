@@ -17,7 +17,9 @@ Compiles, with stand-ins for the driver, each case in a fresh process:
     the first read (the flip checked).
 
 (The same slot wait also runs in tests/test_fsr_uniform_ownership.py through the real begin_recording and
-recording_wait; that fixture does not build on main f1f2dc5b either: its stand-ins are behind main's begin_recording.)
+recording_wait, and tests/test_fsr_image_retirement.py's slot-fence case checks the fence the real submit_recording gives
+the driver, on and off; neither fixture builds on main 9dd41326: their stand-ins are behind main's recording code until
+#2037 repairs them.)
 
 Reads the source:
 

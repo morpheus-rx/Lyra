@@ -36,7 +36,7 @@ def main():
             exe = Path(tmp) / (backend + (".exe" if os.name == "nt" else ".test"))
             cpp.write_text(code, encoding="utf-8")
             subprocess.run([args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-I" + args.headers, str(cpp), "-o", str(exe)], check=True)
-            for case in ["pending", "resumed", "post-present", "batch", "completed", "several", "out-of-order", "empty", "no-timeline", "overflow", "queue-serial", "queue-batch", "queue-parallel", "queue-post-present"]:
+            for case in ["pending", "resumed", "post-present", "batch", "completed", "several", "out-of-order", "empty", "no-timeline", "overflow", "queue-serial", "queue-batch", "queue-parallel", "queue-post-present", "slot-fence"]:
                 subprocess.run([str(exe), case], check=True, env=FIXTURE_ENV)
                 print(backend, case, "passed", flush=True)
 

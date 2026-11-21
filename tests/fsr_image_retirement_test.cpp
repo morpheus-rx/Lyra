@@ -63,8 +63,9 @@ bool batched = false;
 bool batch_on() { return batched; }
 bool batch_gpu_idle() { return false; }   // (#1993's flush at an idle GPU: none here)
 // (RX_VK_SLOT_BY_TIMELINE, gpu/vk/vk_replay.cpp: on, as it ships: a recording's slot is free again by its number on the recordings'
-// timeline, so its submit carries no fence)
-bool slot_by_timeline_on() { return true; }
+// timeline, so its submit carries no fence; off in the "slot-fence" case's second half)
+bool by_timeline = true;
+bool slot_by_timeline_on() { return by_timeline; }
 bool texture_uploads_recorded() { return false; }
 // Stream flushing is a modeled boundary; keep the real submission's slot/order contract.
 int flushed_slot = -1;
@@ -89,8 +90,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer) { return VK_S
 struct Queued { std::vector<uintptr_t> uses; uint64_t signal = 0; };
 std::deque<Queued> queued;
 std::map<VkCommandBuffer,std::vector<uintptr_t>> command_uses;
-VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t count, const VkSubmitInfo2* info, VkFence) {
-    need(count == 1, "one submit"); Queued q;
+VkFence submit_fence = VK_NULL_HANDLE;   // (the fence the last submit carried)
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t count, const VkSubmitInfo2* info, VkFence fence) {
+    need(count == 1, "one submit"); Queued q; submit_fence = fence;
     for (uint32_t i = 0; i < info->commandBufferInfoCount; i++) {
         auto& uses = command_uses[info->pCommandBufferInfos[i].commandBuffer];
         q.uses.insert(q.uses.end(), uses.begin(), uses.end());
@@ -139,6 +141,25 @@ void freed(uintptr_t id) { need(bundles[id].views == 3 && bundles[id].image, "co
 int main(int argc, char** argv) {
     need(argc == 2, "case required");
     const char* mode = argv[1];
+    if (!std::strcmp(mode, "slot-fence")) {   // (RX_VK_SLOT_BY_TIMELINE: the fence the real submit_recording gives the driver)
+        auto submit = [](uintptr_t id) {
+            Recording r; r.value = 9; r.cmd = reinterpret_cast<VkCommandBuffer>(id); r.fence = reinterpret_cast<VkFence>(id + 1);
+            submit_fence = reinterpret_cast<VkFence>(uintptr_t(99)); submit_recording(r, false);
+            need(r.submitted, "the recording submitted");
+            return r;
+        };
+        Recording a = submit(20);
+        need(submit_fence == VK_NULL_HANDLE, "a submit given its recording's number carries no fence");
+        need(a.seq && a.seq == rec_seq, "its slot keeps the number it is free again by");
+        by_timeline = false;
+        Recording b = submit(30);
+        need(submit_fence == b.fence, "with the switch off the submit carries the slot's fence, as before");
+        need(!b.seq, "with the switch off the slot is left to its fence");
+        by_timeline = true; rec_timeline = VK_NULL_HANDLE;
+        Recording c = submit(40);
+        need(submit_fence == c.fence && !c.seq, "with no recordings' timeline the submit carries the slot's fence, as before");
+        return 0;
+    }
     if (!std::strncmp(mode, "queue-", 6)) {
         gpu_done = 20;
         batched = !std::strcmp(mode, "queue-batch");
