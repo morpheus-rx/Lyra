@@ -429,6 +429,52 @@ static int unwind_step(CONTEXT *ctx, StackRange s) {
     if (!f) return 0;
     return walk_guarded(ctx, s, image, f);
 }
+/* one frame up in a copy of a thread's stack: ctx in the thread's addresses, the copy c of its stack from base. Every
+   register that points into [base, base + c's size) (the stack pointer, a frame register) is moved into the copy for the
+   step and back after it */
+static int copy_step(CONTEXT *ctx, uint64_t base, StackRange c) {
+    const uint64_t len = c.hi - c.lo;
+    for (unsigned r = 0; r < 16; r++) {
+        DWORD64 *const g = gpr(ctx, r);
+        if (*g - base < len) *g = *g - base + c.lo;
+    }
+    const int stepped = unwind_step(ctx, c);
+    for (unsigned r = 0; r < 16; r++) {
+        DWORD64 *const g = gpr(ctx, r);
+        if (*g - c.lo < len) *g = *g - c.lo + base;
+    }
+    return stepped;
+}
+enum { SAMPLE_COPY = 128 << 10 };   /* (the most of a sampled thread's stack copied, from its stack pointer up) */
+/* (longshot) One sample of th for the samplers: its return addresses into pcs (at most max, leaf first), their count; -1
+   when th can't be suspended or resumed (it ended). The thread is suspended only to take its context and copy its stack
+   into copy (SAMPLE_COPY bytes): system calls, through ReadProcessMemory, which reports an unreadable page as a short
+   copy instead of faulting. A fault or a lock taken while it is suspended could wait for the thread itself (a fault's
+   dispatch can need the vectored-handler list's lock, which the thread holds while it adds or removes a handler; the
+   walk's lookups may take locks the thread holds), and the sampler would never resume it. So the walk
+   (RtlLookupFunctionEntry, RtlVirtualUnwind, the guard) runs after the resume, in the copy, and the module lookups after it */
+static int sample_stack(HANDLE th, uint64_t *pcs, int max, BYTE *copy) {
+    if (SuspendThread(th) == (DWORD)-1) return -1;
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    const BOOL got = GetThreadContext(th, &ctx);
+    const StackRange s = got ? thread_stack(th) : (StackRange){0, 0};
+    SIZE_T n = 0;
+    if (got && on_stack(s, ctx.Rsp))
+        ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)ctx.Rsp, copy,
+                          (SIZE_T)(s.hi - ctx.Rsp < SAMPLE_COPY ? s.hi - ctx.Rsp : SAMPLE_COPY), &n);   /* (n: what it read) */
+    if (ResumeThread(th) == (DWORD)-1) return -1;
+    if (!got) return 0;
+    const StackRange c = {(uint64_t)(uintptr_t)copy, (uint64_t)(uintptr_t)copy + (n & ~(SIZE_T)7)};
+    const uint64_t base = ctx.Rsp;
+    int k = 0;
+    while (k < max && ctx.Rip) {
+        pcs[k++] = ctx.Rip;
+        if (k == max || !copy_step(&ctx, base, c)) break;
+    }
+    return k;
+}
 #endif
 
 static LONG WINAPI report_crash(EXCEPTION_POINTERS *info) {
@@ -671,43 +717,40 @@ static DWORD WINAPI sample_thread(void *p) {
     /* HOS_SAMPLE_FILE=<path>: every sample's whole stack too, one line of module+offset frames (leaf first), for
        an offline profile (scripts/perf.py stacks maps them to functions with the linker maps) */
     FILE *stacks = getenv("HOS_SAMPLE_FILE") ? fopen(getenv("HOS_SAMPLE_FILE"), "w") : NULL;
+    BYTE *const copy = malloc(SAMPLE_COPY);   /* (sample_stack's copy of the thread's stack) */
+    if (!copy) { hos_log("prof: sampling thread \"%s\": no memory for its stack's copy", want); return 0; }
     for (;;) {
         Sleep(1);
-        if (SuspendThread(th) == (DWORD)-1) return 0;   /* (the thread ended) */
-        CONTEXT ctx = {0};
-        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        const BOOL got = GetThreadContext(th, &ctx);
-        const StackRange stack = got ? thread_stack(th) : (StackRange){0, 0};   /* (the walk stays on it) */
+        uint64_t pcs[48];
+        const int n = sample_stack(th, pcs, 48, copy);
+        if (n < 0) return 0;   /* (the thread ended) */
+        const int got = n > 0;
         uint64_t keys[2] = {0, 0};
         char stack_line[1024];
         int stack_len = 0;
-        if (got) {
-            for (int depth = 0; depth < 48 && ctx.Rip; depth++) {
-                HMODULE m = NULL;
-                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   (LPCSTR)ctx.Rip, &m);
-                int mi = -1;
-                for (int i = 0; i < nmods; i++) if (mods[i] == m) mi = i;
-                if (mi < 0 && nmods < 64) {
-                    mi = nmods++;
-                    mods[mi] = m;
-                    char path[MAX_PATH] = "?";
-                    if (m) GetModuleFileNameA(m, path, MAX_PATH);
-                    const char *b = strrchr(path, '\\');
-                    snprintf(modname[mi], sizeof modname[mi], "%s", b ? b + 1 : path);
-                }
-                const uint64_t key = (uint64_t)(mi < 0 ? 63 : mi) << 56 | (ctx.Rip - (uint64_t)m);
-                if (stacks && stack_len < (int)sizeof stack_line - 96)
-                    stack_len += snprintf(stack_line + stack_len, sizeof stack_line - stack_len, "%s%s+%llx",
-                                          depth ? ";" : "", mi < 0 ? "?" : modname[mi],
-                                          (unsigned long long)(ctx.Rip - (uint64_t)m));
-                if (depth == 0) keys[0] = key;
-                if (m == exe && !keys[1]) keys[1] = key;
-                if (m == exe && !stacks) break;
-                if (!unwind_step(&ctx, stack)) break;
+        for (int depth = 0; depth < n; depth++) {
+            HMODULE m = NULL;
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)pcs[depth], &m);
+            int mi = -1;
+            for (int i = 0; i < nmods; i++) if (mods[i] == m) mi = i;
+            if (mi < 0 && nmods < 64) {
+                mi = nmods++;
+                mods[mi] = m;
+                char path[MAX_PATH] = "?";
+                if (m) GetModuleFileNameA(m, path, MAX_PATH);
+                const char *b = strrchr(path, '\\');
+                snprintf(modname[mi], sizeof modname[mi], "%s", b ? b + 1 : path);
             }
+            const uint64_t key = (uint64_t)(mi < 0 ? 63 : mi) << 56 | (pcs[depth] - (uint64_t)m);
+            if (stacks && stack_len < (int)sizeof stack_line - 96)
+                stack_len += snprintf(stack_line + stack_len, sizeof stack_line - stack_len, "%s%s+%llx",
+                                      depth ? ";" : "", mi < 0 ? "?" : modname[mi],
+                                      (unsigned long long)(pcs[depth] - (uint64_t)m));
+            if (depth == 0) keys[0] = key;
+            if (m == exe && !keys[1]) keys[1] = key;
+            if (m == exe && !stacks) break;
         }
-        ResumeThread(th);
         if (stacks && got && stack_len) fprintf(stacks, "%s\n", stack_line);
         if (got) {
             total++;
@@ -906,6 +949,8 @@ static DWORD WINAPI sample_all_thread(void *p) {
        5 s (threads come and go), nothing written here */
     const int ring = path == hos_slow_frames_path();
     int64_t listed_at = 0;
+    BYTE *const copy = malloc(SAMPLE_COPY);   /* (sample_stack's copy of a thread's stack: this thread's own) */
+    if (!copy) { hos_log("prof: all-thread sampling: no memory for a stack's copy"); return 0; }
     for (;;) {
         if (!ring && GetFileAttributesA(go) == INVALID_FILE_ATTRIBUTES) {
             if (out) { fclose(out); out = NULL; hos_log("prof: all-thread sampling stopped"); }
@@ -963,17 +1008,15 @@ static DWORD WINAPI sample_all_thread(void *p) {
         const int64_t sweep_ns = hos_now_ns();   /* (the ring's: one time a sweep) */
         const long ms = (long)((sweep_ns - t0) / 1000000);
         for (int i = 0; i < nt; i++) {
-            if (SuspendThread(th[i]) == (DWORD)-1) continue;
-            CONTEXT ctx = {0};
-            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-            const BOOL got = GetThreadContext(th[i], &ctx);
-            const StackRange stack = got ? thread_stack(th[i]) : (StackRange){0, 0};   /* (the walk stays on it) */
+            uint64_t pcs[16];
+            const int n = sample_stack(th[i], pcs, 16, copy);
+            if (n < 0) continue;
             char line[1024];
             int len = snprintf(line, sizeof line, "%ld %s|", ms, tn[i]);
-            for (int depth = 0; got && depth < 16 && ctx.Rip && len < (int)sizeof line - 96; depth++) {
+            for (int depth = 0; depth < n && len < (int)sizeof line - 96; depth++) {
                 HMODULE m = NULL;
                 GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   (LPCSTR)ctx.Rip, &m);
+                                   (LPCSTR)pcs[depth], &m);
                 int mi = -1;
                 for (int k = 0; k < nmods; k++) if (mods[k] == m) mi = k;
                 if (mi < 0 && nmods < 64) {
@@ -985,10 +1028,8 @@ static DWORD WINAPI sample_all_thread(void *p) {
                     snprintf(modname[mi], sizeof modname[mi], "%s", b ? b + 1 : mp);
                 }
                 len += snprintf(line + len, sizeof line - len, "%s%s+%llx", depth ? ";" : "", mi < 0 ? "?" : modname[mi],
-                                (unsigned long long)(ctx.Rip - (uint64_t)m));
-                if (!unwind_step(&ctx, stack)) break;
+                                (unsigned long long)(pcs[depth] - (uint64_t)m));
             }
-            ResumeThread(th[i]);
             if (ring) hos_slow_sample(sweep_ns, strchr(line, ' ') + 1);
             else hos_sample_write(out, line);   /* (packed with HOS_SAMPLE_PACKED: host/profiling.c) */
         }
