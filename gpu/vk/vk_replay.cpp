@@ -266,12 +266,17 @@ bool submit_batch_on() {
 // same thing twice: a fence in each submit, and a wait for it and a reset at each reuse, 48 recordings later, when it has long
 // been signalled. The timeline's value is kept as it was last read (it only goes up) and read again only for a number past it:
 // about once a frame, where the fence cost two driver calls a recording. A held submit (RX_VK_BATCH) is sent first, as
-// recording_wait does for one. replay_mu held, as for recording_wait
+// recording_wait does for one. replay_mu held, as for recording_wait. A read or a wait that comes back with anything else
+// establishes nothing: a lost device goes to device_lost(), and a wait that failed otherwise stops the renderer
+// (replay_fatal), since the slot's pools and streams cannot be reset while the GPU may still run its command buffers
+[[noreturn]] void replay_fatal(const char* why);   // (below)
 uint64_t rec_done_seen = 0;   // (rec_timeline as last read; replay_mu)
 bool rec_done(uint64_t seq) {
     if (seq <= rec_done_seen) return true;
     uint64_t v = 0;
-    if (vkGetSemaphoreCounterValue(dev.device, rec_timeline, &v) == VK_SUCCESS && v > rec_done_seen) rec_done_seen = v;
+    const VkResult res = vkGetSemaphoreCounterValue(dev.device, rec_timeline, &v);
+    if (res == VK_ERROR_DEVICE_LOST) device_lost();
+    if (res == VK_SUCCESS && v > rec_done_seen) rec_done_seen = v;
     return seq <= rec_done_seen;
 }
 /// True when the slot's last submit was one sent that way, and it is done; false: by its fence or its batch (recording_wait)
@@ -286,7 +291,15 @@ bool slot_free_by_seq(Recording& r) {
         wi.semaphoreCount = 1;
         wi.pSemaphores = &rec_timeline;
         wi.pValues = &r.seq;
-        if (vkWaitSemaphores(dev.device, &wi, UINT64_MAX) == VK_SUCCESS && r.seq > rec_done_seen) rec_done_seen = r.seq;
+        const VkResult res = vkWaitSemaphores(dev.device, &wi, UINT64_MAX);
+        if (res == VK_ERROR_DEVICE_LOST) device_lost();
+        if (res != VK_SUCCESS) {
+            char why[200];
+            std::snprintf(why, sizeof why, "the wait for recording %llu on the recordings' timeline came back %d: its slot cannot "
+                          "be used again while the GPU may still run it", (unsigned long long)r.seq, (int)res);
+            replay_fatal(why);
+        }
+        if (r.seq > rec_done_seen) rec_done_seen = r.seq;
     }
     r.seq = 0, r.batch = 0, r.submitted = false;
     return true;
@@ -574,14 +587,18 @@ void gpu_time_collect(Recording& r) {
 /// so the values are that recording's and no query read is one never reset. A slot not done by the present after, or not on
 /// that timeline (no rec_timeline), is read when it comes round, as before. With the frame overlap's tracking on
 /// (fo_tracking) every slot is read as it comes round, as before: fo_collect takes each recording's timestamps in the order
-/// the recordings were made
+/// the recordings were made. So with RX_VK_GPU_TIMELINE on (gtl_on): a slot's submit time is written by whichever thread
+/// submits it (the recorder's part_submit), and recording_wait reads it after the recorder's ticket for the slot
+/// (rec::Settled), which nothing here waits for. A lost device seen by either read goes to device_lost()
 void gpu_time_collect_done() {
-    if (!ts_pool || !rec_timeline || !submit_batch_on() || fo_tracking()) return;
+    if (!ts_pool || !rec_timeline || !submit_batch_on() || fo_tracking() || gtl_on()) return;
     bool any = false;
     for (int s = 0; s < kRecordings && !any; s++) any = ts_pending[s] && ts_seq[s];
     if (!any) return;
     uint64_t done = 0;
-    if (vkGetSemaphoreCounterValue(dev.device, rec_timeline, &done) != VK_SUCCESS) return;
+    const VkResult read = vkGetSemaphoreCounterValue(dev.device, rec_timeline, &done);
+    if (read == VK_ERROR_DEVICE_LOST) device_lost();
+    if (read != VK_SUCCESS) return;
     if (done > rec_done_seen) rec_done_seen = done;
     const auto ready = [](int s) { return ts_pending[s] && ts_seq[s] && ts_seq[s] <= rec_done_seen; };
     uint64_t t[2 * kRecordings][2];   // (a query: its value, then whether it is there)
@@ -594,6 +611,7 @@ void gpu_time_collect_done() {
         while (e < kRecordings && ready(e)) e++;
         const VkResult res = vkGetQueryPoolResults(dev.device, ts_pool, 2 * s, 2 * (e - s), (size_t)(e - s) * sizeof t[0] * 2, t, sizeof t[0],
                                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res == VK_ERROR_DEVICE_LOST) device_lost();
         if (res == VK_SUCCESS || res == VK_NOT_READY)
             for (int k = s; k < e; k++) {
                 const uint64_t* t0 = t[2 * (k - s)];
@@ -1252,7 +1270,6 @@ void part_submit(const PartSubmit& s) {
 }
 /// (RX_VK_RECORDER_PARTS) The part's end and submit to the recorder thread (rec::post_part), its number kept for the slot's reuse;
 /// not taken (no ring, the queue's lock held here): made here at once
-[[noreturn]] void replay_fatal(const char* why);   // (below)
 void post_part_submit(const PartSubmit& s) {
     // (never under a queue lock: part_submit takes dev.present_mu, and a part handed over from under it could not be submitted)
     if (rec::t_queue_held) replay_fatal("a part's submit asked for under the queue's lock (RX_VK_RECORDER_PARTS)");
