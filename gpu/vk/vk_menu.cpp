@@ -4531,14 +4531,17 @@ void menu_row_takes_restart(const int* value) {
     for (int i = 0; i < (int)std::size(rows); i++) {
         Row& r = rows[i];
         if (r.value != value) continue;
-        r.restart = true;
         if (restart_slot[i] < 0) {
             restart_slot[i] = restart_state.add(row_restart_value(r));
-            if (restart_slot[i] >= 0) restart_names[restart_slot[i]] = r.name;
-            else logf("menu: %s: no room for one more row that takes a restart (menu_restart.h kMax)", r.name);
+            if (restart_slot[i] < 0) {   // (no slot: nothing would follow its value, so it does not say it takes a restart)
+                logf("menu: %s: no room for one more row that takes a restart (menu_restart.h kMax)", r.name);
+                continue;
+            }
+            restart_names[restart_slot[i]] = r.name;
         } else {
             restart_state.restart_value(restart_slot[i], row_restart_value(r));
         }
+        r.restart = true;
     }
 }
 
