@@ -58,7 +58,6 @@ struct Queue {
     int64_t parked_ns = 0;        // (the host's clock) since when
     int64_t held_at = 0;          // (overdue) the parked_ns of the stop it was last held on past 50 ms in
     int64_t stopped_at = 0;       // (diag_clock: RX_D3D12_GPU_TIMES' idle line) its stop's start
-    uint64_t last_value = 0;      // its last submit's fence value
     bool render_enabled = true;   // NOP_RENDER_ENABLE, NOP_RENDER_COND: clears and draws are left out while false
     Attachment color[8] = {};     // NOP_SET_RT's, through the game's views of them
     Attachment depth;
@@ -66,6 +65,10 @@ struct Queue {
 };
 
 std::unordered_map<uint64_t, Queue> queues;      // (replay_mu) by the host's queue (its nvn_queue's address; 0: nvn_submit)
+// (last_mu) each queue's last submit's fence value, set by submit: fence_of answers from here, not under replay_mu, so a game's
+// thread asking it (the game's FenceSync) does not wait while the watcher replays what a CPU signal left it
+std::mutex last_mu;
+std::unordered_map<uint64_t, uint64_t> last_values;
 std::unordered_map<uint64_t, uint32_t> events;   // (replay_mu) the replay's view of the events' values
 std::atomic<uint64_t> pushed{0};                 // fence values handed out: one a submit, one a present
 std::atomic<uint64_t> completed{0};              // the last value whose GPU work and memory writes are done
@@ -806,9 +809,10 @@ void settle() {
 }
 
 // doc: docs/d3d12.md#6-sync
-// (RX_D3D12_SIGNAL_THREAD=1, HOS_AB at each signal) whether the CPU's signal leaves the replay it lets go on to the watcher
+// (on unless RX_D3D12_SIGNAL_THREAD=0; HOS_AB at each signal) whether the CPU's signal leaves the replay it lets go on to the
+// watcher
 bool signal_thread() {
-    static const bool on = env_on("RX_D3D12_SIGNAL_THREAD");
+    static const bool on = env_int("RX_D3D12_SIGNAL_THREAD", 1) != 0;
     const bool ab = host->version >= 36 && host->ab_value;
     return ab ? host->ab_value("RX_D3D12_SIGNAL_THREAD", on) != 0 : on;
 }
@@ -1000,7 +1004,10 @@ void submit(const uint64_t* handles, int n, uint64_t queue) {
         std::lock_guard<std::mutex> g(retire_mu);
         retire_q.push_back(std::move(r));
     }
-    q.last_value = p.value;
+    {
+        std::lock_guard<std::mutex> g(last_mu);
+        last_values[queue] = p.value;
+    }
     q.pending.push_back(std::move(p));
     if (q.pending.size() == 1) run(q, false);   // (a queue stopped at a wait keeps its later submits behind it)
     if (parked_count > 0) settle();       // (this submit's signals may be what another queue waits for)
@@ -1032,9 +1039,9 @@ WorkTotals work_totals() {
 
 uint64_t fence_now() { return pushed.load(); }
 uint64_t fence_of(uint64_t queue) {
-    std::lock_guard<std::mutex> lk(replay_mu);
-    const auto it = queues.find(queue);
-    return it != queues.end() && it->second.last_value ? it->second.last_value : pushed.load();
+    std::lock_guard<std::mutex> g(last_mu);   // (not replay_mu: last_values)
+    const auto it = last_values.find(queue);
+    return it != last_values.end() && it->second ? it->second : pushed.load();
 }
 uint64_t pushed_now() { return pushed.load(); }
 uint64_t replayed_now() { return completed.load(); }
@@ -1093,9 +1100,9 @@ int wait_for(uint64_t fence, uint64_t timeout_ns) {
 void finish() { wait_for(pushed.load(), UINT64_MAX); }
 
 // doc: docs/d3d12.md#6-sync
-// The game's CPU signals an event: the queues stopped at a wait for it go on. RX_D3D12_SIGNAL_THREAD=1 leaves that replay to the
-// watcher, and the signal's thread goes on at once (OoT's main thread replayed a frame's main pass here, 7.4 ms a frame in
-// the market); the registrations made meanwhile wait for it (catch_up)
+// The game's CPU signals an event: the queues stopped at a wait for it go on. That replay is left to the watcher (unless
+// RX_D3D12_SIGNAL_THREAD=0), and the signal's thread goes on at once (OoT's main thread replayed a frame's main pass here,
+// 7.4 ms a frame in the market); the registrations made meanwhile wait for it (catch_up)
 void event_signal(uint64_t gpu, uint32_t value) {
     std::lock_guard<std::mutex> lk(replay_mu);
     catch_up();            // (an earlier signal's replay first)
