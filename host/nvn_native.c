@@ -1174,6 +1174,8 @@ static void wait_note(int kind, int64_t t0) {
 /* never fenced: times out, as on the console; fenced: released once the GPU reached the fence */
 NV(nvnSyncWait) {
     const nvn_sync *s = (const nvn_sync *)P(0);
+    /* (`done` is the host's answer (rx_nvn_replayed): with RX_VK_REPLAYED_CACHE on, the timeline as last read, up to 63
+       calls old, and this call counts as one of the 64; RX_VK_REPLAYED_CACHE=0 for the driver's value at every line) */
     if (sync_log()) hos_log("nvn: SyncWait %p fence %llu timeout %llu (lr %#llx); latest %llu, done %llu", (void *)s,
                             (unsigned long long)s->fence, (unsigned long long)U64(1), (unsigned long long)c->x[30],
                             (unsigned long long)rx_nvn_fence(), (unsigned long long)rx_nvn_replayed());
@@ -1571,6 +1573,7 @@ static uint64_t dead_bytes, dead_peak, free_passes, free_ns, free_max_ns;
 static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
+    /* (timed past here only: dead_first is the least `after` exactly, so every pass that gets here lets a copy go) */
     const int64_t t0 = hos_now_ns();
     uint64_t first = UINT64_MAX;
     for (size_t i = 0; i < ndead;) {
