@@ -57,11 +57,18 @@ counted when the object is made again, a waiter from an earlier life counted out
 on its own mutex, not passing its wake on while a hand-off is owed, passing on only one, or moving the generation as it
 does, or (Wait, TimedWait) sleeping on at a wake, a TimedWait not passing its life, a Wait passing generation 0, a
 release that does not wake the timed acquire, and bury_locked without its guard.
+- HOS_MUTEX_TRACE (mutex_lock's log of a long wait), a fresh process for each value, two waits of about 20 ms
+  each with the variable flipped after the first (it is read once): only a number of milliseconds from 1 to
+  2147483647 logs them (unset, 0, -1, 1x and an oversized number do not), and the log names the thread that held the
+  mutex when the wait started to sleep, after that thread has unlocked and ended (its record dead: hos_thread_name
+  refuses it).
 
-python -I -B tests/test_cv_handoff_threads.py [--cc gcc]
+python -I -B tests/test_cv_handoff_threads.py [--cc <C compiler>]   (default: $CC, else on Windows LONGSHOT_MINGW's
+                                                                     clang, else clang, gcc or cc on PATH)
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,7 +77,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
 from srccut import between, block  # noqa: E402
 
-RUN_ALL_ARGS = ["--cc", "gcc"]
+
+def compiler(given):
+    """--cc, else $CC, else the configured llvm-mingw's clang (LONGSHOT_MINGW, Windows: run_all.py sets it to the
+    clone's folder), else clang, gcc or cc on PATH"""
+    for c in (given, os.environ.get("CC")):
+        if c:
+            return shutil.which(c) or c
+    mingw = os.environ.get("LONGSHOT_MINGW", "") if os.name == "nt" else ""
+    if mingw and os.path.isfile(os.path.join(mingw, "bin", "clang.exe")):
+        return os.path.join(mingw, "bin", "clang.exe")
+    for n in ("clang", "gcc", "cc"):
+        if shutil.which(n):
+            return shutil.which(n)
+    raise SystemExit("test_cv_handoff_threads: no C compiler (pass --cc or set CC)")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 HLE = {"@LOCK@": "HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {",
@@ -200,11 +221,15 @@ static int cv_sleep(CONDITION_VARIABLE *cv, SRWLOCK *lk, unsigned ms) {   /* 1 w
     return woken;
 }
 static LONG InterlockedIncrement(volatile LONG *v) { return __atomic_add_fetch(v, 1, __ATOMIC_SEQ_CST); }
-struct HosThread { int id; };
+/* (a thread's record: its name, and dead once the thread has ended, when the host would have freed it) */
+struct HosThread { int id, dead; const char *name; };
 typedef struct HosThread HosThread;
 static _Thread_local HosThread me;
 static HosThread *hos_self(void) { return &me; }
-static const char *hos_thread_name(HosThread *t) { (void)t; return "thread"; }
+static const char *hos_thread_name(HosThread *t) {
+    CHECK(!__atomic_load_n(&t->dead, __ATOMIC_SEQ_CST));   /* (a freed record read) */
+    return t->name ? t->name : "thread";
+}
 static void hos_log(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
 static int hos_chain_on;
 static void hos_chain_note(int kind, uint64_t key, uint64_t lr) { (void)kind, (void)key, (void)lr; }
@@ -237,9 +262,18 @@ static void watch_log(const char *w, uint64_t m, uint64_t cv, Ctx *c, Obj *o) { 
    (a waiter woken and not yet run), then takes cv->lk again and returns */
 static _Thread_local int gated;
 static int gate_open, in_gate, sema_woken = -1;
+static HosThread *trace_holder;   /* (the HOS_MUTEX_TRACE cases: the thread that held mo, made dead once it has unlocked) */
 static int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     const int r = cv_sleep((CONDITION_VARIABLE *)cv, (SRWLOCK *)lk, ms);
     if (cv == (void *)&so.cv) __atomic_store_n(&sema_woken, r, __ATOMIC_SEQ_CST);
+    HosThread *h = __atomic_load_n(&trace_holder, __ATOMIC_SEQ_CST);
+    if (h && cv == (void *)&mo.cv && !__atomic_load_n(&mo.owner, __ATOMIC_SEQ_CST)) {   /* (woken by its unlock) */
+        const int64_t until = hos_now_ns() + 15000000000ll;
+        while (!__atomic_load_n(&h->dead, __ATOMIC_SEQ_CST)) {   /* (the waiter logs after the holder has ended) */
+            CHECK(hos_now_ns() < until);
+            sleep_ms(1);
+        }
+    }
     if (gated && cv == (void *)&cvo.cv && !__atomic_load_n(&gate_open, __ATOMIC_SEQ_CST)) {
         __atomic_add_fetch(&in_gate, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock((pthread_mutex_t *)lk);
@@ -846,10 +880,64 @@ static void read_switches(void) {
     pthread_join(t, NULL);
 }
 
+/* HOS_MUTEX_TRACE (the "trace" group, run alone, its value set by the caller): main waits about 20 ms for mo, held by
+   a thread named "holder", which unlocks it and is dead (its record freed, in the host) before main's wait ends
+   (hos_cv_sleep's hook); twice, the variable flipped between the two (it is read once). The caller counts the logs */
+static int trace_held, trace_done;
+static void *hold_then_end(void *p) {
+    (void)p;
+    me.name = "holder";
+    lock_m();
+    __atomic_store_n(&trace_holder, &me, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&trace_held, 1, __ATOMIC_SEQ_CST);
+    const int64_t until = hos_now_ns() + 60000000000ll;
+    while (!__atomic_load_n(&mo.mwait, __ATOMIC_SEQ_CST)) {   /* (main is asleep on mo) */
+        CHECK(hos_now_ns() < until);
+        sleep_ms(1);
+    }
+    sleep_ms(20);
+    unlock_m();
+    __atomic_store_n(&me.dead, 1, __ATOMIC_SEQ_CST);
+    CHECK(wait_for(&trace_done, 15000));   /* (the record itself kept until main is done: dead is what is checked) */
+    return NULL;
+}
+static void trace_wait(void) {
+    reset();
+    __atomic_store_n(&trace_held, 0, __ATOMIC_SEQ_CST), __atomic_store_n(&trace_done, 0, __ATOMIC_SEQ_CST);
+    pthread_t t;
+    pthread_create(&t, NULL, hold_then_end, NULL);
+    CHECK(wait_for(&trace_held, 15000));
+    lock_m();
+    unlock_m();
+    __atomic_store_n(&trace_done, 1, __ATOMIC_SEQ_CST);
+    pthread_join(t, NULL);
+    __atomic_store_n(&trace_holder, (HosThread *)NULL, __ATOMIC_SEQ_CST);
+}
+static void set_trace(const char *v) {
+#ifdef _WIN32
+    char s[64];
+    snprintf(s, sizeof s, "HOS_MUTEX_TRACE=%s", v);
+    CHECK(_putenv(s) == 0);
+#else
+    CHECK(setenv("HOS_MUTEX_TRACE", v, 1) == 0);
+#endif
+}
+static void trace_cases(void) {
+    const char *e = getenv("HOS_MUTEX_TRACE");
+    const int on = e && !strcmp(e, "1");
+    trace_wait();
+    set_trace(on ? "0" : "1");
+    trace_wait();
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 || argc == 3);
     const int handoff = atoi(argv[1]);   /* (HOS_NO_HANDOFF set by the caller) */
-    const char *only = argc == 3 ? argv[2] : NULL;   /* (one group of cases: a broken variant's) */
+    const char *only = argc == 3 ? argv[2] : NULL;   /* (one group of cases: a broken variant's, or "trace") */
+    if (only && !strcmp(only, "trace")) {   /* (alone: the switch's first read is its own) */
+        trace_cases();
+        return 0;
+    }
 #define GROUP(name) (!only || !strcmp(only, name))
     read_switches();
     if (GROUP("ordering")) {
@@ -917,8 +1005,9 @@ int main(void) {
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cc", default="gcc")
+    p.add_argument("--cc", help="C compiler (default: $CC, else LONGSHOT_MINGW's clang on Windows, else clang, gcc or cc)")
     a = p.parse_args()
+    cc = compiler(a.cc)
 
     path = ROOT / "host" / "nn_os_sync.c"
     src = path.read_text(encoding="utf-8")
@@ -938,7 +1027,7 @@ def main():
             text = text.replace(key, changed.get(key, part))
         c, exe = Path(tmp) / (name + ".c"), Path(tmp) / (name + ".exe")
         c.write_text(text, encoding="utf-8")
-        subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-value",
+        subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-value",
                         "-pthread", "-I", str(ROOT / "gpu" / "vk" / "compat"), str(c), "-o", str(exe)], check=True)
         return exe
 
@@ -958,7 +1047,7 @@ def main():
                 text = text.replace(key, part)
             c, exe = Path(tmp) / (name + ".c"), Path(tmp) / (name + ".exe")
             c.write_text(text, encoding="utf-8")
-            subprocess.run([a.cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I",
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-I",
                             str(ROOT / "gpu" / "vk" / "compat"), str(c), "-o", str(exe)], check=True)
             r = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=60)
             if name == "bury":
@@ -973,6 +1062,15 @@ def main():
             check(r.returncode == 0, "HOS_NO_HANDOFF %r: not as expected\n%s" % (no_handoff, r.stderr))
             r = run(exe, no_handoff, 1 - handoff)
             check(r.returncode != 0 and "FAIL:" in r.stderr, "HOS_NO_HANDOFF %r passes both ways" % no_handoff)
+
+        # HOS_MUTEX_TRACE, a fresh process for each value: two waits of about 20 ms, the variable flipped between them
+        for value, logs in ((None, 0), ("0", 0), ("1", 2), ("-1", 0), ("1x", 0), ("2147483648", 0), ("99999999999", 0)):
+            e = dict(env) if value is None else dict(env, HOS_MUTEX_TRACE=value)
+            r = subprocess.run([str(exe), "1", "trace"], env=e, capture_output=True, text=True, timeout=300)
+            waited = [line for line in r.stderr.splitlines() if ": waited " in line]
+            check(r.returncode == 0 and len(waited) == logs and all(w.endswith("held by holder") for w in waited),
+                  "HOS_MUTEX_TRACE %r: expected %d logged waits, each held by holder; got rc %d:\n%s"
+                  % (value, logs, r.returncode, r.stderr.strip()[-600:]))
 
         def broken(name, key, old, new, at, what, group):   # (group: the cases it runs, the ones that catch it)
             check(parts[key].count(old) == 1, "%s no longer has the line the broken variant '%s' changes" % (key, name))
