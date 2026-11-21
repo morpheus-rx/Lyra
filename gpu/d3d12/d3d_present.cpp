@@ -431,6 +431,7 @@ void present(const nvn_tex* t, const int crop[4]) {
                 };
         }
         const uint64_t gpu = cmd_flush();
+        pipes_remade(number);   // (here, with no list open: what drew with the pipelines put out of use ends at or before gpu)
         if (swap && !dev.lost) {
             const HRESULT hr = swap->Present(0, 0);
             if (hr != DXGI_STATUS_OCCLUDED) device_ok(hr, "IDXGISwapChain::Present");

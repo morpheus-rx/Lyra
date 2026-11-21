@@ -14,7 +14,8 @@ pipelines are made (mesh_pipes_ready, as fallback_pipelines_ready), and its list
 d3d_jobs.cpp is built whole with a logging stub and run for 0, 1, 3 and 8 workers: each job runs once, what it wrote is there
 once job_wait returns or job_done says so, a wait runs a job no worker has started on its own thread while every worker is
 busy, job_wait_for does not, one worker takes the jobs oldest first and an urgent one first of all, and with none a push runs
-its job at once. compute_pipe_ready and mesh_pipes_ready are cut out of d3d_draw.cpp and built with it, on jobs made to finish
+its job at once. The idle lane (job_push_idle): each of its works runs once, on a worker (with none, at once where it is
+pushed), kIdleMost at a time at most, behind a job queued after it, and the other workers take jobs meanwhile. compute_pipe_ready and mesh_pipes_ready are cut out of d3d_draw.cpp and built with it, on jobs made to finish
 quickly, slowly or never meanwhile. may_leave_out, mesh_role and the hold are cut out and run on programs, states and targets
 made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. The wiring is read from the sources: what
 the replay reads of a program or a pipeline only once it is made, and what marks a target drawn.
@@ -57,6 +58,7 @@ JOBS_HEADER = r"""
 #define GetCurrentThread() 0
 #define SetThreadPriority(t, p) ((void)(t), (void)(p))
 #define THREAD_PRIORITY_BELOW_NORMAL 0
+#define THREAD_PRIORITY_LOWEST 0
 #endif
 namespace d3d {
 inline void logf(const char* fmt, ...) {
@@ -235,6 +237,111 @@ int main() {
             CHECK(order == std::vector<int>({3, 1, 2}), "an urgent job runs ahead of the jobs queued before it");
         }
         job_wait(blocker);
+    }
+    // (4) the idle lane: each of its works runs once, on a worker (with none, at once where it is pushed), IDLE_MOST at a
+    // time at most
+    {
+        std::mutex m;
+        std::condition_variable cv;
+        int ran = 0, running = 0, most = 0;
+        bool here = false;
+        const int n = 12;
+        for (int i = 0; i < n; i++)
+            job_push_idle([&] {
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    most = std::max(most, ++running);
+                    here = here || std::this_thread::get_id() == main_id;
+                }
+                if (want > 0) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                std::lock_guard<std::mutex> lk(m);
+                running--;
+                ran++;
+                cv.notify_all();
+            });
+        std::unique_lock<std::mutex> lk(m);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return ran == n; }), "the idle lane ran %d of its %d", ran, n);
+        CHECK(most <= IDLE_MOST, "the idle lane ran %d at once (%d at most)", most, IDLE_MOST);
+        if (want == 0) CHECK(here, "with no workers the idle lane's work runs at once, where it is pushed");
+        else CHECK(!here, "the idle lane's work runs on the workers");
+    }
+    // (4b) one worker: a job runs ahead of the idle lane's work pushed before it
+    if (want == 1) {
+        std::mutex m;
+        std::condition_variable cv;
+        bool release = false, entered = false;
+        std::vector<int> order;
+        JobRef blocker = job_push([&] {
+            std::unique_lock<std::mutex> lk(m);
+            entered = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(m);
+            CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return entered; }), "the worker took the blocker");
+        }
+        job_push_idle([&] {
+            std::lock_guard<std::mutex> lk(m);
+            order.push_back(0);
+            cv.notify_all();
+        });
+        JobRef job = job_push([&] {
+            std::lock_guard<std::mutex> lk(m);
+            order.push_back(1);
+            cv.notify_all();
+        });
+        {
+            std::lock_guard<std::mutex> lk(m);
+            release = true;
+        }
+        cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(m);
+            CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return order.size() == 2; }), "the job and the idle work ran");
+            CHECK(order == std::vector<int>({1, 0}), "a job runs ahead of the idle lane's work pushed before it");
+        }
+        job_wait(blocker);
+        job_wait(job);
+    }
+    // (4c) more workers than the idle lane takes: while its work runs, the others take the jobs
+    if (want > IDLE_MOST) {
+        std::mutex m;
+        std::condition_variable cv;
+        bool release = false;
+        int entered = 0, left = 0;
+        for (int i = 0; i < IDLE_MOST + 1; i++)
+            job_push_idle([&] {
+                std::unique_lock<std::mutex> lk(m);
+                entered++;
+                cv.notify_all();
+                cv.wait(lk, [&] { return release; });
+                left++;
+                cv.notify_all();
+            });
+        {
+            std::unique_lock<std::mutex> lk(m);
+            CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return entered == IDLE_MOST; }), "the idle lane took %d",
+                  entered);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // (time for a worker to take one more, which it must not)
+        {
+            std::lock_guard<std::mutex> lk(m);
+            CHECK(entered == IDLE_MOST, "the idle lane ran %d at once with workers free (%d at most)", entered, IDLE_MOST);
+        }
+        std::atomic<bool> ran{false};
+        JobRef j = job_push([&ran] { ran = true; });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!job_done(j) && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(job_done(j) && ran, "a job runs on a free worker while the idle lane's work runs");
+        {
+            std::lock_guard<std::mutex> lk(m);
+            release = true;
+        }
+        cv.notify_all();
+        std::unique_lock<std::mutex> lk(m);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return left == IDLE_MOST + 1; }), "the idle lane's work ran (%d)",
+              left);
     }
     if (!fails) printf("ok: %d workers\n", want);
     fflush(stdout);
@@ -687,6 +794,10 @@ def main():
     draw_src = wiring(fails)
     internal = (D3D12 / "d3d_internal.h").read_text(encoding="utf-8")
     declarations = between(internal, "// ---- d3d_jobs.cpp: the workers ----", "// ---- d3d_present.cpp")
+    most = re.search(r"constexpr int kIdleMost = (\d+);", (D3D12 / "d3d_jobs.cpp").read_text(encoding="utf-8"))
+    if not most:
+        raise SystemExit("FAIL: d3d_jobs.cpp: no kIdleMost")
+    idle_most = int(most.group(1))
     rule = "\n".join(block(draw_src, marker) for marker in (
         "bool stage_writes_memory(const Stage& st) {", "bool targets_persistent(const DrawTargets& g) {",
         "bool may_leave_out(const DrawTargets& g, const Program& p) {"))
@@ -707,7 +818,7 @@ def main():
         (folder / "rule_test.cpp").write_text(RULE_HARNESS, encoding="utf-8")
         jobs_exe, pipes_exe, rule_exe = (folder / "d3d12_jobs_test.exe", folder / "d3d12_pipes_test.exe",
                                          folder / "d3d12_rule_test.exe")
-        common = [args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + str(folder)]
+        common = [args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + str(folder), "-DIDLE_MOST=%d" % idle_most]
         clean = {k: v for k, v in os.environ.items() if k not in ("RX_D3D12_PIPE_SKIP", "RX_D3D12_FALLBACK_DEPTH_HOLD")}
         if run(common + [str(folder / "jobs.cpp"), str(folder / "jobs_test.cpp"), "-o", str(jobs_exe)] + static):
             fails.append("the job pool does not build")

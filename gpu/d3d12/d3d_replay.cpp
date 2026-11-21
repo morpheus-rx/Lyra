@@ -388,7 +388,7 @@ void work_report() {
     const std::string rings = rings_line();   // (the window's, whether the line is logged or not)
     if (work.n[kWorkTranslate] || work.n[kWorkPipeline] || work.n[kWorkCompute] || work.n[kWorkCacheRead] ||
         work.n[kWorkWaitProgram] || work.n[kWorkWaitPipeline] || work.n[kWorkLeftPending] || work.n[kWorkLeftDispatch] ||
-        work.n[kWorkLeftMesh] || work.replay >= 1'000'000'000) {
+        work.n[kWorkLeftMesh] || work.n[kWorkStored] || work.n[kWorkRemade] || work.replay >= 1'000'000'000) {
         static const char* const names[kWorkN] = {"programs translated",  "pipelines made",    "compute pipelines made",
                                                   "waits for ring space", "storage snapshots", "storage buffers in place",
                                                   "texture uploads",      "ASTC decodes",
@@ -397,7 +397,8 @@ void work_report() {
                                                   "waits for translations", "waits for pipelines",
                                                   "draws left out while their program or pipeline was made",
                                                   "dispatches left out while their pipeline was made",
-                                                  "mesh draws left out while their pipelines were made"};
+                                                  "mesh draws left out while their pipelines were made",
+                                                  "pipelines from the store", "pipelines made again from their shaders"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,

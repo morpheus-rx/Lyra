@@ -41,6 +41,9 @@ bool draw_log_on();   // (RX_D3D12_LOG_DRAWS: the frame being logged is recorded
 /// that recorded that many draws
 void draw_log_present(int64_t number, int64_t frame_draws);
 void draws_frame_end();   // (at each present: the bounce's homes age)
+/// (replay_mu, at each present, no list open) The pipeline store's graphics pipelines made again from their shaders, in place
+/// of the ones its blobs made; those are let go once the GPU is past the work that drew with them (docs/d3d12.md section 3.7)
+void pipes_remade(int64_t present);
 /// (replay_mu; RX_D3D12_HOME_CHECK) the op stream writes [dst, dst + n) from the CPU (a clear, a copy, a uniform update): logged
 /// when it is over a home
 void homes_stream_write(uint64_t dst, uint64_t n, const char* what);

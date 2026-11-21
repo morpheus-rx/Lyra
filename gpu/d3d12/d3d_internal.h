@@ -490,11 +490,14 @@ void sampler_registration(int id, const nvn_samp_par* p);
 /// kWorkEmit and kWorkDxil are the parts of kWorkTranslate's time, a stage each: Eden's front end (which reads the bound state
 /// and guest memory), its SPIR-V, and Mesa's DXIL. Translations' back halves and pipelines are made on the workers
 /// (d3d_jobs.cpp): kWorkWaitProgram and kWorkWaitPipeline are the replay's waits for them, and kWorkLeftPending,
-/// kWorkLeftDispatch and kWorkLeftMesh count the draws, dispatches and mesh draws left out while theirs were made (no time)
+/// kWorkLeftDispatch and kWorkLeftMesh count the draws, dispatches and mesh draws left out while theirs were made (no time).
+/// kWorkStored: graphics and compute pipelines made from the pipeline store's blobs, which kWorkPipeline and kWorkCompute leave
+/// out (and the frame trace's pipelines_ms with them: the driver compiles nothing for them). kWorkRemade: the store's graphics
+/// pipelines made again from their shaders on the idle lane, which nothing waits for (out of pipelines_ms too)
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
     kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
-    kWorkLeftDispatch, kWorkLeftMesh, kWorkN
+    kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkN
 };
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
@@ -518,6 +521,20 @@ void send_if_long();
 int64_t drawn_unsent();   // (replay_mu) the draws and dispatches recorded since the open list was last sent
 int64_t work_clock();   // (steady) nanoseconds
 
+// ---- d3d_pipestore.cpp: the pipeline store (docs/d3d12.md section 3.7) ----
+/// A pipeline's key in the store: what made it, the same in every run (d3d_draw.cpp pipe_key)
+struct PipeKey {
+    uint64_t a = 0, b = 0;
+    bool operator==(const PipeKey& o) const { return a == o.a && b == o.b; }
+};
+/// (any thread) The driver's blob of the pipeline an earlier run made with key, into blob. false: the store has none (or is off)
+bool pipestore_find(const PipeKey& key, std::vector<uint8_t>& blob);
+/// (any thread) pso's blob kept for the next runs, under key: once, unless again (the driver refused the blob kept, which this
+/// one replaces)
+void pipestore_add(const PipeKey& key, ID3D12PipelineState* pso, bool again = false);
+/// (d3d_draw.cpp) The root signatures every pipeline is made with, as serialized, hashed: in the store's stamp
+uint64_t roots_hash();
+
 // ---- d3d_jobs.cpp: the workers ----
 /// Threads that make what draws need while the replay goes on: translations' back halves (SPIR-V, Mesa's DXIL) and pipelines
 /// (docs/d3d12.md section 3.6). A job runs once, on a worker or on the thread that waits for it first when no worker has
@@ -526,6 +543,9 @@ struct Job;
 using JobRef = std::shared_ptr<Job>;
 /// Queued, oldest first; urgent: ahead of the others (a dispatch's pipeline). Run at once with no workers
 JobRef job_push(std::function<void()> run, bool urgent = false);
+/// The idle lane: run on a worker when no job is queued, two at a time at most, at the lowest priority; nothing waits for it.
+/// Run at once with no workers
+void job_push_idle(std::function<void()> run);
 bool job_done(const JobRef& j);           // it has run: what it made can be read (null: a job of none, done)
 void job_wait(const JobRef& j);           // done when it returns: run here if no worker has started it
 bool job_wait_for(const JobRef& j, int ms);   // whether it is done within ms; never run here (jobs_wait_for)

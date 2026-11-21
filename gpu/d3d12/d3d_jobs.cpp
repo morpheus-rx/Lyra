@@ -7,6 +7,10 @@
 // worker has started it (taken out of the queue, as the Vulkan back end's jobs_wait does, gpu/vk/vk_jobs.cpp), so a wait never
 // waits behind the jobs queued before it. One a worker has started is waited for. job_wait_for waits a while and never runs one
 // here (the Vulkan back end's jobs_wait_for): what a dispatch that may be left out does.
+//
+// The idle lane (job_push_idle): work nothing waits for, which a worker takes only when no job is queued, kIdleMost of them at
+// a time, at the lowest priority: the graphics pipelines made again from their shaders after the pipeline store's blob made
+// them (docs/d3d12.md section 3.7), some of which the driver compiles for seconds.
 #include "d3d_internal.h"
 
 #include <algorithm>
@@ -29,6 +33,9 @@ std::condition_variable queued_cv;   // (jobs_mu) a job queued
 std::condition_variable done_cv;     // (jobs_mu) a job done
 std::deque<JobRef> queue;            // (jobs_mu) the jobs no thread has started, oldest first
 int workers = -1;                    // (jobs_mu) started at the first push
+std::deque<std::function<void()>> idle;   // (jobs_mu) the idle lane's work not started, oldest first
+int idle_running = 0;                     // (jobs_mu)
+constexpr int kIdleMost = 2;              // (the idle lane's work running at once: the other workers stay free for jobs)
 
 void run_here(Job& j) {
     j.run();
@@ -45,14 +52,33 @@ void worker() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
         JobRef j;
+        std::function<void()> low;
         {
             std::unique_lock<std::mutex> lk(jobs_mu);
-            queued_cv.wait(lk, [] { return !queue.empty(); });
-            j = std::move(queue.front());
-            queue.pop_front();
-            j->state.store(1, std::memory_order_relaxed);
+            queued_cv.wait(lk, [] { return !queue.empty() || (!idle.empty() && idle_running < kIdleMost); });
+            if (!queue.empty()) {
+                j = std::move(queue.front());
+                queue.pop_front();
+                j->state.store(1, std::memory_order_relaxed);
+            } else {
+                low = std::move(idle.front());
+                idle.pop_front();
+                idle_running++;
+            }
         }
-        run_here(*j);
+        if (j) {
+            run_here(*j);
+            continue;
+        }
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        low();
+        low = nullptr;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        {
+            std::lock_guard<std::mutex> g(jobs_mu);
+            idle_running--;
+        }
+        queued_cv.notify_one();   // (the next of the idle lane's, when no job is queued)
     }
 }
 
@@ -63,6 +89,14 @@ int workers_wanted() {
     return (int)std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
 }
 
+/// (jobs_mu held) The workers, started at the first push
+void workers_start() {
+    if (workers >= 0) return;
+    workers = workers_wanted();
+    for (int i = 0; i < workers; i++) std::thread(worker).detach();
+    logf("d3d12: %d workers make programs' DXIL and pipelines while the replay goes on (RX_D3D12_WORKERS)", workers);
+}
+
 }  // namespace
 
 JobRef job_push(std::function<void()> run, bool urgent) {
@@ -70,11 +104,7 @@ JobRef job_push(std::function<void()> run, bool urgent) {
     j->run = std::move(run);
     {
         std::lock_guard<std::mutex> g(jobs_mu);
-        if (workers < 0) {
-            workers = workers_wanted();
-            for (int i = 0; i < workers; i++) std::thread(worker).detach();
-            logf("d3d12: %d workers make programs' DXIL and pipelines while the replay goes on (RX_D3D12_WORKERS)", workers);
-        }
+        workers_start();
         if (workers > 0) {
             if (urgent) queue.push_front(j);   // (the next free worker's, ahead of the jobs queued before it)
             else queue.push_back(j);
@@ -85,6 +115,19 @@ JobRef job_push(std::function<void()> run, bool urgent) {
     }
     run_here(*j);   // (no workers: made here, now, as before them)
     return j;
+}
+
+void job_push_idle(std::function<void()> run) {
+    {
+        std::lock_guard<std::mutex> g(jobs_mu);
+        workers_start();
+        if (workers > 0) {
+            idle.push_back(std::move(run));
+            queued_cv.notify_one();
+            return;
+        }
+    }
+    run();   // (no workers: here, now)
 }
 
 bool job_done(const JobRef& j) {

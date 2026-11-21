@@ -42,6 +42,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -197,6 +198,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE view_cpu{}, samp_cpu{};
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{}, samp_gpu{};
 Ref<ID3D12RootSignature> root_graphics, root_compute;
 Ref<ID3D12RootSignature> root_mesh;   // (the native mesh shaders', with caps.mesh_shaders: make_root's third kind)
+uint64_t root_hashes[2];   // (make_root's: the graphics and the compute root signature's bytes hashed, for the pipeline store)
 Ref<ID3D12Resource> constants_buf;   // (the unset attributes' (0, 0, 0, 1), as float, unsigned and signed)
 D3D12_CPU_DESCRIPTOR_HANDLE null_rtv{};
 bool ready = false, given_up = false;
@@ -430,6 +432,7 @@ ID3D12RootSignature* make_root(bool compute, bool mesh = false) {
         logf("d3d12: draws: the %s root signature does not serialize: %s", kind, err ? (const char*)err->GetBufferPointer() : "?");
         return nullptr;
     }
+    if (!mesh) root_hashes[compute] = hash_bytes(blob->GetBufferPointer(), blob->GetBufferSize());
     ID3D12RootSignature* rs = nullptr;
     if (!device_ok(dev.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rs)),
                    "CreateRootSignature"))
@@ -2916,6 +2919,41 @@ struct Pipe {
 };
 std::unordered_map<uint64_t, std::unique_ptr<Pipe>> pipelines;   // (replay_mu) by state key
 
+// doc: docs/d3d12.md#37-the-pipeline-store
+// The store's graphics pipelines made again from their shaders on the idle lane: Intel's driver draws slower with a pipeline
+// its blob made (the B580's scene pass 4.3 ms, not 3.1). Each waits here for a present to put it in place (pipes_remade)
+struct Remade {
+    Pipe* pe;                    // (pipelines never lets one go)
+    ID3D12PipelineState* pso;    // (a reference, held)
+};
+std::mutex remade_mu;
+std::vector<Remade> remade;          // (remade_mu) made, not in place yet
+std::atomic<int> remakes_left{0};    // the store's graphics pipelines being made again or waiting here
+struct Retired {
+    uint64_t at;                 // (the fence value that ends the work that drew with it)
+    ID3D12PipelineState* pso;    // (a reference, held)
+};
+std::deque<Retired> retired;         // (replay_mu) the blobs' pipelines put out of use, oldest first
+
+/// (graphics_pipeline's job) pe, made from the store's blob: made again from its shaders (d) on the idle lane, nothing
+/// waiting, then put in place at a present
+void remake_later(Pipe* pe, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d, uint64_t pkey) {
+    remakes_left++;
+    job_push_idle([pe, d, pkey] {
+        ID3D12PipelineState* pso = nullptr;
+        const int64_t t0 = work_clock();
+        const HRESULT hr = dev.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));   // (not the store's blob again)
+        work_add(kWorkRemade, work_clock() - t0);
+        if (FAILED(hr) || !pso) {   // (the blob's stays)
+            remakes_left--;
+            return;
+        }
+        name_object(pso, "program %016llx", (unsigned long long)pkey);
+        std::lock_guard<std::mutex> g(remade_mu);
+        remade.push_back({pe, pso});
+    });
+}
+
 uint64_t fixed_key(const Fixed& f, uint64_t h) {
     h = hash_of(f.blend.AlphaToCoverageEnable, h);
     h = hash_of(f.blend.IndependentBlendEnable, h);
@@ -2936,6 +2974,105 @@ uint64_t fixed_key(const Fixed& f, uint64_t h) {
     h = hash_of(f.sample_mask, h);
     h = hash_of(f.topology_type, h);
     return hash_of(f.strip_cut, h);
+}
+
+// doc: docs/d3d12.md#37-the-pipeline-store
+/// A pipeline's key in the pipeline store: what made it, the same in every run. Each field of its description as a word of its
+/// own, not the bytes between them (padding); what a pointer points to (shaders, input elements, stream output entries, their
+/// names), not where it lies. Not the root signature (in the store's stamp: roots_hash) nor CachedPSO (what the store gives).
+/// Two hashes of all of it, from two seeds (tests/test_d3d12_pipeline_store.py)
+struct PipeKeyer {
+    PipeKey k{0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull};
+    explicit PipeKeyer(char kind) { val(kind); }
+    void bytes(const void* p, size_t n) {
+        val((uint64_t)n);
+        if (n) k.a = hash_bytes(p, n, k.a), k.b = hash_bytes(p, n, k.b ^ 0x3c6ef372fe94f82bull);
+    }
+    template <class T> void val(T v) {
+        static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= 8);
+        uint64_t w = 0;
+        std::memcpy(&w, &v, sizeof v);
+        k.a = hash_of(w, k.a), k.b = hash_of(w, k.b ^ 0x3c6ef372fe94f82bull);
+    }
+    void text(const char* t) { bytes(t, t ? strlen(t) : 0); }
+    void shader(const D3D12_SHADER_BYTECODE& s) { bytes(s.pShaderBytecode, s.pShaderBytecode ? s.BytecodeLength : 0); }
+};
+
+PipeKey pipe_key(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& d) {
+    PipeKeyer k('G');
+    for (const D3D12_SHADER_BYTECODE* s : {&d.VS, &d.PS, &d.DS, &d.HS, &d.GS}) k.shader(*s);
+    const D3D12_STREAM_OUTPUT_DESC& so = d.StreamOutput;
+    k.val(so.NumEntries);
+    for (UINT i = 0; so.pSODeclaration && i < so.NumEntries; i++) {
+        const D3D12_SO_DECLARATION_ENTRY& e = so.pSODeclaration[i];
+        k.val(e.Stream), k.text(e.SemanticName), k.val(e.SemanticIndex), k.val(e.StartComponent), k.val(e.ComponentCount);
+        k.val(e.OutputSlot);
+    }
+    k.val(so.NumStrides);
+    for (UINT i = 0; so.pBufferStrides && i < so.NumStrides; i++) k.val(so.pBufferStrides[i]);
+    k.val(so.RasterizedStream);
+    k.val(d.BlendState.AlphaToCoverageEnable), k.val(d.BlendState.IndependentBlendEnable);
+    for (const D3D12_RENDER_TARGET_BLEND_DESC& r : d.BlendState.RenderTarget) {
+        k.val(r.BlendEnable), k.val(r.LogicOpEnable), k.val(r.SrcBlend), k.val(r.DestBlend), k.val(r.BlendOp);
+        k.val(r.SrcBlendAlpha), k.val(r.DestBlendAlpha), k.val(r.BlendOpAlpha), k.val(r.LogicOp), k.val(r.RenderTargetWriteMask);
+    }
+    k.val(d.SampleMask);
+    const D3D12_RASTERIZER_DESC& r = d.RasterizerState;
+    k.val(r.FillMode), k.val(r.CullMode), k.val(r.FrontCounterClockwise), k.val(r.DepthBias), k.val(r.DepthBiasClamp);
+    k.val(r.SlopeScaledDepthBias), k.val(r.DepthClipEnable), k.val(r.MultisampleEnable), k.val(r.AntialiasedLineEnable);
+    k.val(r.ForcedSampleCount), k.val(r.ConservativeRaster);
+    const D3D12_DEPTH_STENCIL_DESC& z = d.DepthStencilState;
+    k.val(z.DepthEnable), k.val(z.DepthWriteMask), k.val(z.DepthFunc), k.val(z.StencilEnable), k.val(z.StencilReadMask);
+    k.val(z.StencilWriteMask);
+    for (const D3D12_DEPTH_STENCILOP_DESC* f : {&z.FrontFace, &z.BackFace})
+        k.val(f->StencilFailOp), k.val(f->StencilDepthFailOp), k.val(f->StencilPassOp), k.val(f->StencilFunc);
+    k.val(d.InputLayout.NumElements);
+    for (UINT i = 0; d.InputLayout.pInputElementDescs && i < d.InputLayout.NumElements; i++) {
+        const D3D12_INPUT_ELEMENT_DESC& e = d.InputLayout.pInputElementDescs[i];
+        k.text(e.SemanticName), k.val(e.SemanticIndex), k.val(e.Format), k.val(e.InputSlot), k.val(e.AlignedByteOffset);
+        k.val(e.InputSlotClass), k.val(e.InstanceDataStepRate);
+    }
+    k.val(d.IBStripCutValue), k.val(d.PrimitiveTopologyType), k.val(d.NumRenderTargets);
+    for (const DXGI_FORMAT f : d.RTVFormats) k.val(f);
+    k.val(d.DSVFormat), k.val(d.SampleDesc.Count), k.val(d.SampleDesc.Quality), k.val(d.NodeMask), k.val(d.Flags);
+    return k.k;
+}
+
+PipeKey pipe_key(const D3D12_COMPUTE_PIPELINE_STATE_DESC& d) {
+    PipeKeyer k('C');
+    k.shader(d.CS);
+    k.val(d.NodeMask), k.val(d.Flags);
+    return k.k;
+}
+
+/// A pipeline made on a worker: from the pipeline store's blob of it when it has one (CachedPSO: the driver compiles nothing),
+/// as before when it has none or the driver refuses it, and then kept in the store. stored: whether the store's blob made it
+template <class Desc>
+HRESULT make_pipeline(const Desc& d, Ref<ID3D12PipelineState>& out, bool* stored) {
+    const auto create = [&out](const Desc& c) {
+        if constexpr (std::is_same_v<Desc, D3D12_COMPUTE_PIPELINE_STATE_DESC>)
+            return dev.dev->CreateComputePipelineState(&c, IID_PPV_ARGS(out.put()));
+        else
+            return dev.dev->CreateGraphicsPipelineState(&c, IID_PPV_ARGS(out.put()));
+    };
+    *stored = false;
+    const PipeKey key = pipe_key(d);
+    std::vector<uint8_t> blob;
+    bool refused = false;
+    if (pipestore_find(key, blob)) {
+        Desc c = d;
+        c.CachedPSO = {blob.data(), blob.size()};
+        const HRESULT hr = create(c);
+        if (SUCCEEDED(hr)) return *stored = true, hr;
+        out.reset();
+        refused = true;
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("d3d12: the pipeline store: the driver refused a blob (%#lx): the pipeline is made again", (unsigned long)hr);
+    }
+    const HRESULT hr = create(d);
+    if (SUCCEEDED(hr)) pipestore_add(key, out.get(), refused);
+    return hr;
 }
 
 // doc: docs/d3d12.md#36-workers
@@ -2977,14 +3114,16 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
     const uint64_t pkey = p.key;
     pe->job = job_push([pe, d, pkey] {
         const int64_t t0 = work_clock();
-        const HRESULT hr = dev.dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pe->pso.put()));
+        bool stored = false;
+        const HRESULT hr = make_pipeline(d, pe->pso, &stored);
         const int64_t ns = work_clock() - t0;
         if (SUCCEEDED(hr)) name_object(pe->pso.get(), "program %016llx", (unsigned long long)pkey);
-        work_add(kWorkPipeline, ns);
+        work_add(stored ? kWorkStored : kWorkPipeline, ns);
         if (ns >= 250'000'000) {
             static std::atomic<int> told{0};
             if (told++ < 30) logf("d3d12: program %016llx's pipeline took %.0f ms to make", (unsigned long long)pkey, (double)ns / 1e6);
         }
+        if (stored && SUCCEEDED(hr)) remake_later(pe, d, pkey);   // (Intel's GPUs draw faster with one made from its shaders)
         if (FAILED(hr)) {
             pe->pso.reset();
             static std::atomic<int> told{0};
@@ -3018,9 +3157,10 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* f
     const int nvn_stage = st.nvn_stage;
     pe->job = job_push([pe, d, key, nvn_stage] {
         const int64_t t0 = work_clock();
-        const HRESULT hr = dev.dev->CreateComputePipelineState(&d, IID_PPV_ARGS(pe->pso.put()));
+        bool stored = false;
+        const HRESULT hr = make_pipeline(d, pe->pso, &stored);
         const int64_t ns = work_clock() - t0;
-        work_add(kWorkCompute, ns);
+        work_add(stored ? kWorkStored : kWorkCompute, ns);
         if (ns >= 250'000'000) {
             static std::atomic<int> told{0};
             if (told++ < 30)
@@ -3744,6 +3884,41 @@ Pipe* read_only_depth_pipe(const Program& p, const Fixed& fx, const InputLayout&
 }
 
 }  // namespace
+
+uint64_t roots_hash() { return hash_of(root_hashes, 0x510e527fade682d1ull); }
+
+// doc: docs/d3d12.md#37-the-pipeline-store
+void pipes_remade(int64_t present) {
+    const uint64_t done = dev.fence ? dev.fence->GetCompletedValue() : 0;
+    while (!retired.empty() && retired.front().at <= done) {
+        retired.front().pso->Release();
+        retired.pop_front();
+    }
+    std::vector<Remade> made;
+    {
+        std::lock_guard<std::mutex> g(remade_mu);
+        if (remade.empty()) return;
+        made.swap(remade);
+    }
+    int put = 0;
+    for (const Remade& r : made) {
+        if (!pipe_made(*r.pe)) {   // (made again before its first making's job had ended: at a later present)
+            std::lock_guard<std::mutex> g(remade_mu);
+            remade.push_back(r);
+            continue;
+        }
+        if (r.pe->pso.p) retired.push_back({dev.signaled, r.pe->pso.p});   // (every list that drew with it is executed)
+        r.pe->pso.p = r.pso;
+        put++;
+    }
+    static int64_t total, told_at = INT64_MIN / 2;
+    total += put;
+    if (put && remakes_left.fetch_sub(put) == put && present - told_at >= 1800) {   // (all in place: said 1,800 presents apart)
+        told_at = present;
+        logf("d3d12: the pipeline store: %lld of its graphics pipelines made again from their shaders and in place, at present "
+             "%lld", (long long)total, (long long)present);
+    }
+}
 
 void inplace_flush() {
     if (!inplace_tally.n) return;
