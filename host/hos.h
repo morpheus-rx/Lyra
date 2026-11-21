@@ -216,9 +216,9 @@ void hos_vcore_checkpoint(void);
    scripts/perf.py chain's critical path. kind: a wait that blocks begins / ends, a signal that can end one, a sleep begins /
    ends, a present. lr 0: the current guest context's. */
 enum { HOS_CHAIN_WAIT = 1, HOS_CHAIN_WOKE, HOS_CHAIN_SIGNAL, HOS_CHAIN_SLEEP, HOS_CHAIN_AWAKE, HOS_CHAIN_PRESENT };
-extern volatile int hos_chain_on;
+extern int hos_chain_on;   /* (an atomic: the recorder thread sets and clears it, a note at capacity clears it) */
 void hos_chain_note(int kind, uint64_t key, uint64_t lr);
-#define HOS_CHAIN(kind, key) do { if (__builtin_expect(hos_chain_on, 0)) hos_chain_note((kind), (key), 0); } while (0)
+#define HOS_CHAIN(kind, key) do { if (__builtin_expect(__atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED), 0)) hos_chain_note((kind), (key), 0); } while (0)
 void hos_vcore_yield(void);
 int hos_cv_sleep(void *cv, void *srw_lock, unsigned ms);   /* SleepConditionVariableSRW (exclusive) for guest threads */
 void hos_thread_boost(int level);

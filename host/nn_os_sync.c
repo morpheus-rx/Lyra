@@ -661,7 +661,7 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     if (trace_ms < 0) { const char *e = getenv("HOS_MUTEX_TRACE"); trace_ms = e ? atoi(e) : 0; }
     HosThread *holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
     const int64_t t0 = trace_ms && holder ? hos_now_ns() : 0;
-    const int chain = hos_chain_on;
+    const int chain = __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED);
 #ifdef TRACY_ENABLE
     HT_WAIT(tz, "mutex wait");
     HT_ZONE_TEXTF(tz, "%#llx, lr %#llx, held by %s", (unsigned long long)m->key, (unsigned long long)(c ? c->x[30] : 0),
@@ -941,7 +941,7 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
     if (try_only) return 0;
     const int64_t now = timeout_ns > 0 ? hos_now_ns() : 0;
     const int64_t deadline = timeout_ns > INT64_MAX - now ? INT64_MAX : now + timeout_ns;
-    const int chain = hos_chain_on;
+    const int chain = __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED);
 #ifdef TRACY_ENABLE
     HT_WAIT(tz, "event wait");
     HT_GUEST_TEXT(tz, e->key);
@@ -1169,7 +1169,7 @@ static void sema_init(uint64_t key, int initial, int max) {
     s->sem_max = max;
 }
 static void sema_acquire(Obj *s) {
-    const int chain = hos_chain_on && __atomic_load_n(&s->sem, __ATOMIC_RELAXED) <= 0;
+    const int chain = __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED) && __atomic_load_n(&s->sem, __ATOMIC_RELAXED) <= 0;
 #ifdef TRACY_ENABLE
     HT_WAIT_IF(tz, __atomic_load_n(&s->sem, __ATOMIC_RELAXED) <= 0, "semaphore wait");
     HT_GUEST_TEXT(tz, s->key);
@@ -1200,7 +1200,7 @@ static void sema_release(Obj *s, int n) {
 static int sema_acquire_for(Obj *s, int64_t ns) {
     const int64_t now = hos_now_ns();
     const int64_t deadline = ns <= 0 ? now : ns > INT64_MAX - now ? INT64_MAX : now + ns;   /* (a huge TimeSpan: no wrap) */
-    const int chain = ns > 0 && hos_chain_on && __atomic_load_n(&s->sem, __ATOMIC_RELAXED) <= 0;
+    const int chain = ns > 0 && __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED) && __atomic_load_n(&s->sem, __ATOMIC_RELAXED) <= 0;
     if (chain) hos_chain_note(HOS_CHAIN_WAIT, s->key, 0);
     AcquireSRWLockExclusive(&s->lk);
     while (s->sem <= 0 && wait_until(s, deadline) && hos_now_ns() < deadline) {}
@@ -1277,7 +1277,7 @@ extern void nvn_detached_pre_acquire(Ctx *c);
 static int queue_get_impl(Obj *q, uint64_t *out, int take, int64_t timeout_ns, int observe_idle) {
     int64_t deadline = timeout_ns > 0 ? hos_now_ns() + timeout_ns : 0;
     const int was_set = __atomic_load_n(&q->qlen, __ATOMIC_RELAXED) > 0;
-    const int chain = timeout_ns != 0 && !was_set && hos_chain_on;
+    const int chain = timeout_ns != 0 && !was_set && __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED);
 #ifdef TRACY_ENABLE
     HT_WAIT_IF(tz, timeout_ns != 0 && !was_set, "queue receive wait");
     HT_GUEST_TEXT(tz, q->key);
@@ -1479,7 +1479,7 @@ HLE(_ZN2nn2os21UnlinkMultiWaitHolderEPNS0_19MultiWaitHolderTypeE) {
 static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
     Obj *mw = obj(multiwait, K_MULTIWAIT);
     int64_t deadline = timeout_ns > 0 ? hos_now_ns() + timeout_ns : 0;
-    const int chain = timeout_ns != 0 && hos_chain_on;   /* (outside mw_lock: the scan's region calls nothing else) */
+    const int chain = timeout_ns != 0 && __atomic_load_n(&hos_chain_on, __ATOMIC_RELAXED);   /* (outside mw_lock: the scan's region calls nothing else) */
 #ifdef TRACY_ENABLE
     HT_WAIT_IF(tz, timeout_ns != 0, "WaitAny");
     HT_GUEST_TEXT(tz, multiwait);
