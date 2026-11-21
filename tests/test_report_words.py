@@ -1,14 +1,18 @@
 """CPU check of write-back runs cut around replay-owned report words.
 
-python -I -B tests/test_report_words.py [--cxx clang++]
+python -I -B tests/test_report_words.py [--cxx clang++]   (default: CXX, else the first of clang++, g++, c++ on PATH)
 """
 import argparse
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block   # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 # (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
 ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
@@ -18,7 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cxx', default='g++')
+    parser.add_argument('--cxx', default=os.environ.get('CXX') or next(
+        (c for c in ('clang++', 'g++', 'c++') if shutil.which(c)), 'c++'))
     parser.add_argument('--source', type=Path, default=ROOT / 'gpu/vk/vk_memory.cpp')
     args = parser.parse_args()
     text = args.source.read_text(encoding='utf-8')
@@ -32,16 +37,42 @@ def main():
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <vector>
+#include "vk_new.h"
+using mkwvk::NewNothrow;
 struct Pool { uint64_t lo; };
 struct VkBufferCopy { uint64_t srcOffset, dstOffset, size; };
 bool mirror_on() { return true; }   // (the pools here have mirrors: without, no word is noted, tests/test_mirror_bookkeeping.py)
 std::mutex cpu_words_mu;
 std::vector<uint64_t> cpu_words, cpu_words_recent, cpu_words_new;   // (the big and the recent sorted sets, and noted since: vk_memory.cpp)
 #define CHECK(ok) do { if (!(ok)) { std::fprintf(stderr, "failed line %d\n", __LINE__); std::exit(1); } } while (0)
+// (the commit limit, as the renderer's new_handler meets it (vk_new.h): refuse set, a nothrow new in a NewNothrow scope gets its
+// null at once and any other new stops the game. biggest: the largest block asked for since it was set to 0)
+bool refuse = false;
+size_t biggest = 0;
+void* allocate(size_t n, bool nothrow) {
+    if (refuse) {
+        if (nothrow && mkwvk::t_new_nothrow > 0) return nullptr;
+        std::fprintf(stderr, "stopped: an allocation refused outside a NewNothrow scope\n");
+        std::exit(1);
+    }
+    biggest = std::max(biggest, n);
+    return std::malloc(n ? n : 1);
+}
+void* operator new(size_t n) { if (void* p = allocate(n, false)) return p; throw std::bad_alloc(); }
+void* operator new[](size_t n) { if (void* p = allocate(n, false)) return p; throw std::bad_alloc(); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept { return allocate(n, true); }
+void* operator new[](size_t n, const std::nothrow_t&) noexcept { return allocate(n, true); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+void operator delete[](void* p, size_t) noexcept { std::free(p); }
 ''' + helper + r'''
+size_t index_slots() { return cpu_words_index.slot.size(); }
 // after a merge: both sets sorted with no repeats, no word in both, nothing left noted, and together exactly the words in want
 bool sets_hold(const std::set<uint64_t>& want) {
     if (!std::is_sorted(cpu_words.begin(), cpu_words.end()) || !std::is_sorted(cpu_words_recent.begin(), cpu_words_recent.end()))
@@ -119,8 +150,12 @@ void check_clear() {
     for (uint64_t i = 0; i < 3000; i++) cpu_words_recent.push_back(0x800000 + 8 * i);
     for (uint64_t i = 0; i < 600; i++) cpu_words_new.push_back(0x900000 + 8 * i);
     // (65600 words: merged first, the recent set staying recent (3600, under an eighth of 62000), then both forgotten)
+    biggest = 0;
     memory_cpu_owned(0xA00000, 16);
     CHECK(cpu_words.empty() && cpu_words_recent.empty() && cpu_words_new == (std::vector<uint64_t>{0xA00000, 0xA00008}));
+    // (the index: not grown past 1 MB (65536 words, half full) for words forgotten right after, and its table given back
+    // with the sets)
+    CHECK(biggest <= (1u << 20) && index_slots() == 0);
     // (the next merge: the index forgotten with the sets, so a word that was in them is kept again, as a new one)
     cpu_words_new.push_back(0x400000);
     cpu_words_merge();
@@ -167,6 +202,53 @@ void merge_matches_a_set() {
     }
     CHECK(!cpu_words.empty());   // (the recent set was promoted)
 }
+// fill: the sets and the index hold n words, merged a thousand at a time
+void fill(uint64_t n, std::set<uint64_t>& want) {
+    reset();
+    want.clear();
+    for (uint64_t i = 0; i < n; i++) {
+        cpu_words_new.push_back(0x1000000 + 8 * i), want.insert(0x1000000 + 8 * i);
+        if (cpu_words_new.size() == 1000) cpu_words_merge();
+    }
+    cpu_words_merge();
+    CHECK(sets_hold(want) && cpu_words_index.n == n);
+}
+// a batch of known words only, with the index exactly half full: nothing to add, so it does not grow
+void check_known_at_boundary() {
+    std::set<uint64_t> want;
+    fill(32768, want);
+    CHECK(index_slots() == 65536);
+    cpu_words_new = {0x1000000, 0x1000008, 0x1000000, 0x1000000 + 8 * 32767};
+    cpu_words_merge();
+    CHECK(index_slots() == 65536 && sets_hold(want));
+}
+// the index's bigger table refused (the commit limit) after words of the batch were found known and fresh: the whole batch
+// is merged without it, nothing stops, and the next merge has the index again
+void check_refused() {
+    std::set<uint64_t> want;
+    fill(32767, want);
+    CHECK(index_slots() == 65536);
+    cpu_words.reserve(70000), cpu_words_recent.reserve(70000);   // (the sets' own growth: not what this checks)
+    const uint64_t f1 = 0x3000000, f2 = 0x3000008, f3 = 0x2000000;
+    cpu_words_new = {0x1000000, f1, 0x1000008, f2, f3, f1, f2, 0x1000010};   // (f1 fills the index to half, f2 needs more)
+    want.insert({f1, f2, f3});
+    refuse = true;
+    cpu_words_merge();
+    refuse = false;
+    CHECK(sets_hold(want));
+    cpu_words_new = {0x4000000, f3, f1};
+    want.insert(0x4000000);
+    cpu_words_merge();
+    CHECK(sets_hold(want) && cpu_words_index.n == cpu_words.size() + cpu_words_recent.size());
+    // (and the first table of all refused: the word merged without one)
+    reset();
+    want = {0x5000000};
+    cpu_words_new = {0x5000000, 0x5000000};
+    refuse = true;
+    cpu_words_merge();
+    refuse = false;
+    CHECK(sets_hold(want));
+}
 int main() {
     merge_matches_a_set();
     check(20, 24, {16});        // run starts inside an owned word
@@ -190,6 +272,8 @@ int main() {
     check_promotion();
     check_clear();
     check_repeats();
+    check_known_at_boundary();
+    check_refused();
     std::puts("PASS: partial report-word overlaps excluded; every nonowned byte preserved; both sets cut, kept apart, promoted "
               "and forgotten as they should be");
 }
@@ -198,7 +282,8 @@ int main() {
         cpp = Path(tmp) / 'fixture.cpp'
         exe = Path(tmp) / 'fixture.exe'
         cpp.write_text(fixture, encoding='utf-8')
-        subprocess.run([args.cxx, '-std=c++20', '-include', ENV_ON_H, '-Wall', '-Wextra', '-Werror', str(cpp), '-o', str(exe)], check=True)
+        subprocess.run([args.cxx, '-std=c++20', '-include', ENV_ON_H, '-I', str(ROOT / 'gpu' / 'vk'), '-Wall', '-Wextra', '-Werror',
+                        str(cpp), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 
 
