@@ -414,13 +414,14 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
   `shaders/late_fix.comp`) is sealed when its part is submitted (`memory_recording_submitted`): its table is not
   changed after that. A CPU read of such a page (a replay read or a texture upload) needs that exact part done, never a
   logical value alone (`vk_recording_part_state`, 5 s at most; the fix's dispatch is followed by a host-read barrier),
-  then invalidates that page only. A fix not submitted yet, a part whose submit failed (every failed recording is noted:
-  it never runs, and its capture is the CPU's again), or a page that cannot be invalidated is copied again from guest
-  memory after its write-backs, as before the fix. A submitted fix whose part is not shown either way (the wait run
-  out) may still run on the GPU: its table and capture are left alone, the read gets a copy of guest memory taken after
-  the write-backs, and `late_fix_reap` gives the page back once the part is done. Only that capture buffer is kept
-  meanwhile (`late_fix_buffer_pending`): later ones still retire. `tests/test_late_fix_build.py`,
-  `tests/test_readback_part.py`.
+  then invalidates that page only. A fix not submitted yet is cancelled and the page copied again from guest memory after
+  its write-backs, as before the fix. A submitted fix is never read from guest memory, which may hold the game's later
+  writes: while its part is not shown done (the wait ran out or came back with an error, or its submit failed) or the
+  page cannot be invalidated, the read fails (`memory_read_as_submitted` false; `memory_as_submitted` nullptr, the
+  texture upload tried again later) and its table and capture are left alone. `late_fix_reap` gives the page back once
+  the part is done, and copies again from guest memory one whose submit failed (every failed recording is noted: it never
+  runs). Only such a capture buffer is kept meanwhile (`late_fix_buffer_pending`): later ones still retire.
+  `tests/test_late_fix_build.py`, `tests/test_readback_part.py`.
 - **CPU writes to mapped memory are flushed before GPU use:** texture staging slices (aligned to
   `nonCoherentAtomSize`), UI texture uploads, and each recording's streams. Mapped memory need not be coherent.
 - **Per-frame constants live in the recording's upload stream** (FSR's included), never in a ring sized by CPU frames.

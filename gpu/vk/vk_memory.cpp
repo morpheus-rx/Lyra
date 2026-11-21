@@ -1790,7 +1790,8 @@ inline SubmittedPage& submitted_page_for(uint64_t page) {   // (a page and its n
     return submitted_pages[(page + (page >> 5) * 13) & (kSubmittedPages - 1)];
 }
 
-const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot);   // (pools_mu held: the late pages' fix, below)
+// (pools_mu held: the late pages' fix, below. nullptr: the page cannot be read as submitted, and its read fails)
+const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot);
 bool late_defer_any();   // (pools_mu held: RX_VK_LATE_DEFER, below)
 void late_defer_cpu_read(uint32_t page, uint64_t gen, uint32_t slot, VmaAllocation alloc, uint8_t* map);
 namespace {
@@ -1818,7 +1819,8 @@ int submitted_read_unlocked(uint64_t gpu, void* dst, uint64_t n, uint64_t& guest
     }
     return host->gpu_read(gpu, dst, n) ? 2 : 0;
 }
-/// (pools_mu held) the pages of that read a capture holds, copied over what guest memory gave: how many
+/// (pools_mu held) the pages of that read a capture holds, copied over what guest memory gave: how many. -1: one of them
+/// cannot be read as submitted (late_fix_cpu_read), and the read failed
 int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {
     const uint64_t page0 = guest >> kPageShift, page1 = (guest + n - 1) >> kPageShift;
     int64_t from = 0;
@@ -1827,8 +1829,9 @@ int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {
         if (!e.gen || e.gen != page_gen(page)) continue;
         auto b = cap_bufs.find(e.gen);
         if (b == cap_bufs.end() || !b->second.map) continue;
-        // (the slot, or a copy of guest memory while the slot's repair may still run on the GPU: late_fix_cpu_read)
+        // (the slot, once its repair is final; else not read: late_fix_cpu_read)
         const uint8_t* bytes = late_fix_cpu_read((uint32_t)page, b->second.buffer, (uint8_t*)b->second.map + (uint64_t)e.slot * 4096);
+        if (!bytes) return -1;
         if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
         const uint64_t a = std::max(page << kPageShift, guest), z = std::min((page + 1) << kPageShift, guest + n);
         std::memcpy((uint8_t*)dst + (a - guest), bytes + (a - (page << kPageShift)), z - a);
@@ -1843,7 +1846,7 @@ int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {
     return from;
 }
 // Virtual neighbours can map to unrelated physical pages. The full live read has
-// already succeeded. Only overlay segments whose physical page has a current capture.
+// already succeeded. Only overlay segments whose physical page has a current capture (-1: as submitted_read_locked's).
 int64_t mapped_submitted_read_locked(uint64_t gpu, uint64_t guest, void* dst, uint64_t n) {
     if (gpu < (1ull << 40) || n <= 4096 - (gpu & 4095))
         return submitted_read_locked(guest, dst, n);
@@ -1852,8 +1855,11 @@ int64_t mapped_submitted_read_locked(uint64_t gpu, uint64_t guest, void* dst, ui
     for (uint64_t at = 0; at < n;) {
         const uint64_t bytes = std::min<uint64_t>(n - at, 4096 - ((gpu + at) & 4095));
         const uint64_t physical = at ? host->gpu_guest(gpu + at) : guest;
-        if (physical && physical < limit && bytes <= limit - physical)
-            from += submitted_read_locked(physical, static_cast<uint8_t*>(dst) + at, bytes);
+        if (physical && physical < limit && bytes <= limit - physical) {
+            const int64_t got = submitted_read_locked(physical, static_cast<uint8_t*>(dst) + at, bytes);
+            if (got < 0) return -1;
+            from += got;
+        }
         at += bytes;
     }
     return from;
@@ -1877,13 +1883,18 @@ bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
         std::lock_guard lk(pools_mu);
         from = mapped_submitted_read_locked(gpu, guest, dst, n);
     }
+    if (from < 0) {
+        std::memset(dst, 0, n);
+        return false;
+    }
     if (!from && live) std::memcpy(dst, live, n);
     submitted_read_counted(1, from);
     return true;
 }
 /// Several replay reads at once (a draw's uniform ranges, uniform_range): each as memory_read_as_submitted, with pools_mu
 /// taken once for all of them that need the captures, not once for each. The lock and its release were two thirds of a
-/// uniform snapshot's time on an Arc B580 (about 10,000 a frame in the Market, 4 a draw)
+/// uniform snapshot's time on an Arc B580 (about 10,000 a frame in the Market, 4 a draw). A read a capture cannot give as
+/// submitted gives zero, as memory_read_as_submitted's does
 void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count) {
     constexpr size_t kMost = 64;
     uint64_t guests[kMost];
@@ -1905,6 +1916,10 @@ void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count) {
             const size_t i = late[k];
             const auto& read = reads[i];
             const int64_t captured = mapped_submitted_read_locked(read.gpu, guests[i], read.dst, read.n);
+            if (captured < 0) {
+                std::memset(read.dst, 0, read.n);
+                continue;
+            }
             if (!captured && live[i]) late[missing++] = i;
             from += captured;
         }
@@ -1988,7 +2003,8 @@ const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t
             const auto b = cap_bufs.find(e.gen);
             if (b == cap_bufs.end() || !b->second.map) continue;
             uint8_t* slot = (uint8_t*)b->second.map + (uint64_t)e.slot * 4096;
-            const uint8_t* bytes = late_fix_cpu_read((uint32_t)page, b->second.buffer, slot);   // (the slot, or a copy of guest memory)
+            const uint8_t* bytes = late_fix_cpu_read((uint32_t)page, b->second.buffer, slot);   // (the slot, once its repair is final)
+            if (!bytes) return nullptr;
             if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);
             begin_overlay();
             const uint64_t a = std::max(page << 12, guest), z = std::min((page + 1) << 12, guest + n);
@@ -3313,16 +3329,27 @@ void late_fix_texture_publish(uint32_t page, const LatePage& lp) {
     std::memcpy(dst.b.get(), lp.slot, 4096);
 }
 
-// (pools_mu held) A capture page's pending repair is final before its bytes are read: what to read them from. A repair the GPU
-// has not read (its table not submitted) is cancelled, and the page copied again from guest memory once its write-backs are
-// done. A submitted repair waits for its exact recording, for at most kPartWaitGuard (a hang guard, logged once per part); when
-// its bytes cannot be made visible to the CPU, or its part's submit failed (it never runs: the slot is the CPU's again), the
-// page is copied again from guest memory, as it was before the repairs. One not shown either way may still be queued or run on
-// the GPU: its table, its capture's slot and its record are left as they are (late_fix_reap gives the page back), and the read
-// gets late_read_copy, guest memory once the page's write-backs are done.
+// (pools_mu held) A capture page's pending repair is final before its bytes are read: where to read them, or nullptr when they
+// cannot be read as submitted. A repair the GPU has not read (its table not submitted) is cancelled, and the page copied
+// again from guest memory once its write-backs are done. A submitted one is read from its slot once its exact part is shown
+// done (waited for kPartWaitGuard at most, a hang guard) and the page made visible to the CPU, never from guest memory,
+// which may already hold the game's later writes. Else (the wait ran out or came back with an error, the part's submit
+// failed, the page could not be made visible) the read fails: a replay read says the page was not read, a texture upload
+// keeps its image and is tried again (vk_texture.cpp guest_bytes). Its table, its capture's slot and its record are left
+// as they are, the GPU may still run it (late_fix_reap). A lost device ends the run (vk_recording_part_state)
 constexpr uint64_t kPartWaitGuard = 5000000000ull;   // (ns)
 uint64_t late_part_wait_failed = 0;   // (the last recording that ran past the guard: later reads only ask, not wait for it again)
-uint8_t late_read_copy[4096];   // (the page of the last read of a repair not shown done; pools_mu)
+void late_read_failed(RecPart part) {   // (a sealed repair's page not read: why, said once a cause)
+    static const char* const why[3] = {"its recording not done within the guard", "its recording's submit failed: it never runs",
+                                       "the device's error (its wait, or the page's invalidation)"};
+    static bool said[3];
+    const int k = part == RecPart::pending ? 0 : part == RecPart::failed ? 1 : 2;
+    if (said[k]) return;
+    said[k] = true;
+    logf("vk: a capture repair's page not read as submitted (%s; the guard %llu s): such reads fail, never served from guest "
+         "memory (a replay read says it was not read, a texture upload waits for its next try)", why[k],
+         (unsigned long long)(kPartWaitGuard / 1000000000ull));
+}
 const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) {
     if (late_pages.empty()) return slot;
     const auto it = late_pages.find(page);
@@ -3336,11 +3363,7 @@ const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) 
     if (part == RecPart::pending && sealed && lp.fix_part != late_part_wait_failed) {
         part = vk_recording_part_state(lp.fix_part, kPartWaitGuard);
         if (part == RecPart::done) st_lf_part_waits++;
-        else if (part == RecPart::pending) {
-            late_part_wait_failed = lp.fix_part;
-            logf("vk: a capture repair's recording did not finish within %llu s; its pages are read from guest memory until it has",
-                 (unsigned long long)(kPartWaitGuard / 1000000000ull));
-        }
+        else if (part == RecPart::pending) late_part_wait_failed = lp.fix_part;
     }
     if (sealed && part != RecPart::done) st_lf_part_fell++;
     const bool fixed = part == RecPart::done && invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096);
@@ -3348,11 +3371,9 @@ const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) 
         if (!lp.fix_value) st_lfx.rd_not_recorded++;
         else if (lp.fix_map) (lp.fix_part == rec_part() ? st_lfx.rd_this_part : st_lfx.rd_earlier_rec)++;
     }
-    if (sealed && part == RecPart::pending) {   // (the GPU may still read its table and write its slot: neither is touched, nor is it published)
-        vk_timeline_wait(lp.late_value);
-        guarded_copy(late_read_copy, (uint8_t*)host->guest_base() + ((uint64_t)page << kPageShift), 4096);
-        st_lf_cpu_reads++;
-        return late_read_copy;
+    if (sealed && !fixed) {   // (the GPU may still read its table and write its slot: neither is touched, nor is it published)
+        late_read_failed(part);
+        return nullptr;
     }
     if (!fixed) {
         if (!lp.fix_value) {
@@ -3534,8 +3555,8 @@ void late_fix_emit() {
         logf("vk: late pages' fix (600 recordings with one): of %lld captures with late pages %lld fixed (%.1f pages, %.1f fixes "
              "a capture), waited as before: %lld no pool, %lld no stamps or shadow yet, %lld stamps too new, %lld "
              "whole copies, %lld in place or unknown, %lld a page's earlier fix not recorded yet, %lld other; %lld read on the CPU first, %lld with no table, %lld pages whose shadow changed "
-             "first; stamps %zu blocks (%llu KB); of the reads on the CPU, %lld waited for an earlier part's fix, %lld copied the page "
-             "again instead (that part not waited for); the paths: reads on the CPU with the fix done %lld, of an earlier recording %lld, "
+             "first; stamps %zu blocks (%llu KB); of the reads on the CPU, %lld waited for an earlier part's fix, %lld not read "
+             "(that part not shown done); the paths: reads on the CPU with the fix done %lld, of an earlier recording %lld, "
              "not recorded yet %lld, of this part %lld; pages fixed from stamps %lld, from snapshots %lld; the shadows: %lld pages "
              "synced from captures, %lld made known by it, %lld left unknown because the replay or the collection wrote them since",
              (long long)st_lf_takes, (long long)st_lf_fixed, st_lf_fixed ? (double)st_lf_pages / st_lf_fixed : 0.0,

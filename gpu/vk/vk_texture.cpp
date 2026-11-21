@@ -1278,7 +1278,9 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
     return g;
 }
 
-/// The guest bytes [gpu, gpu + n) in host memory: in place when contiguous, else copied into scratch
+/// The guest bytes [gpu, gpu + n) in host memory: in place when contiguous, else copied into scratch. nullptr: a page of them
+/// a capture holds cannot be read as submitted (memory_as_submitted): the upload fails, its image keeping what it has, and
+/// marks nothing done, so it is tried again
 const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
     uint64_t avail = 0;
     const uint8_t* p = host->gpu_ptr(gpu, &avail);
@@ -1424,7 +1426,14 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         const uint64_t at = (uint64_t)layers[k] * layer_size + tail0;
         const uint64_t n = at < total ? std::min(tail, total - at) : 0;
         uint8_t* dest = s.data + k * stride;
-        if (n) std::memcpy(dest, guest_bytes(tex.gpu + at, n, scratch), n);
+        if (n) {
+            const uint8_t* src = guest_bytes(tex.gpu + at, n, scratch);
+            if (!src) {
+                astc_fail = "a page of its storage not readable as submitted yet";
+                return false;
+            }
+            std::memcpy(dest, src, n);
+        }
         if (n < tail) std::memset(dest + n, 0, tail - n);
     }
     flush_mapped_range(s.allocation, s.offset, staged);   // (encoded blocks read by the GPU decoder, not necessarily coherent)
@@ -2034,7 +2043,9 @@ bool reuse_upload(Texture& tex, uint64_t total) {
     astc_reuse::Hasher h;
     for (uint64_t at = 0; at < total; at += 64ull << 20) {
         const uint64_t n = std::min<uint64_t>(64ull << 20, total - at);
-        h.add(guest_bytes(tex.gpu + at, n, scratch), n);
+        const uint8_t* bytes = guest_bytes(tex.gpu + at, n, scratch);
+        if (!bytes) return false;   // (not readable as submitted: no hash, and the upload after fails too)
+        h.add(bytes, n);
     }
     tex.blocks_hash = h.h | 1;
     st_reuse_hash_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -2287,6 +2298,10 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 if (linear) {
                     const uint64_t row = (uint64_t)g.tw * src_bpb;
                     const uint8_t* src = guest_bytes(tex.gpu + src_off, (uint64_t)stride * (g.th - 1) + row, scratch);
+                    if (!src) {   // (not readable as submitted: as a staging failure, the binds queued before bound)
+                        texture_resident_flush(&tex);
+                        return false;
+                    }
                     for (uint32_t y = 0; y < g.th; y++) std::memcpy(blocks + y * row, src + (uint64_t)y * stride, row);
                 } else {
                     // (suyu's unswizzle reads the whole swizzled span without bounds checks: a span the storage
@@ -2306,6 +2321,10 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                     if (gather_parts) {
                     } else if (from < total && total - from >= need) {
                         src = guest_bytes(tex.gpu + from, need, scratch);
+                        if (!src) {   // (not readable as submitted: as a staging failure, the binds queued before bound)
+                            texture_resident_flush(&tex);
+                            return false;
+                        }
                     } else {
                         scratch.assign(need, 0);
                         if (from < total) host->gpu_read(tex.gpu + from, scratch.data(), total - from);
@@ -3590,7 +3609,8 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
             if (a < b) inner.push_back({a, b}), bytes += b - a;
         }
         const uint64_t gen = memory_generation();
-        if (!inner.empty() && upload(*tex, &inner)) {
+        if (!inner.empty()) {
+            if (!upload(*tex, &inner)) return tex;   // (not taken: upload_gen left, what the CPU wrote tried again at the next check)
             static int logged;
             if (logged++ < 20)
                 logf("vk: texture %#llx %ux%u x%u NVN %#x: %llu KB the CPU wrote after the GPU taken", (unsigned long long)tex->gpu,

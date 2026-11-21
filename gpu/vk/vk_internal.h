@@ -377,7 +377,8 @@ void memory_note_texture_upload(uint64_t guest, uint64_t size);
 /// Whether [guest, guest + n) has pages kept as a capture took them
 bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
-/// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
+/// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable, or when a
+/// page a capture holds cannot be read as submitted (a capture repair not shown done): that read gives zero
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n);
 struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
 void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count);   // (pools_mu once for all of them)
@@ -402,7 +403,8 @@ void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
-/// [guest, guest + n) as of the submit being replayed: live itself, or scratch holding it with the kept pages over it
+/// [guest, guest + n) as of the submit being replayed: live itself, or scratch holding it with the kept pages over it;
+/// nullptr when a page a capture holds cannot be read as submitted (a capture repair not shown done): nothing to upload now
 const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch);
 void memory_drop_shadow(uint64_t guest, uint64_t size);   // (a write the capture did not take: the copies go)
 /// (EvilBoyce) the newest submission value whose write-back reaches into [guest, guest + size) (0: none ever); *ever set
@@ -473,10 +475,11 @@ uint64_t vk_timeline_completed();
 /// (vk_replay.cpp) A capture repair's recording part (Recording::part) on the GPU: exact completion for capture bytes that are
 /// immutable once that part is sealed (memory_recording_submitted), not a guest-memory wait. done: its recording ran. failed:
 /// its submit failed, so it never runs (a later signal of the timeline passes its number). pending: not shown either way (no
-/// recordings' timeline, the part not known, the wait ran out or failed). timeout_ns 0 asks without waiting or flushing.
+/// recordings' timeline, the part not known, the wait ran out). error: its wait came back with an error (the part may still
+/// run; a lost device ends the run). timeout_ns 0 asks without waiting or flushing.
 /// vk_recording_parts_available: no submit of a recording has failed (new repairs are made only then)
 bool vk_recording_parts_available();
-enum class RecPart { done, failed, pending };
+enum class RecPart { done, failed, pending, error };
 RecPart vk_recording_part_state(uint64_t part, uint64_t timeout_ns);
 /// A future submission completion covering images retired during replay; zero: no safe value.
 uint64_t vk_retirement_value();

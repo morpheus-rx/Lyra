@@ -4527,8 +4527,9 @@ bool replay_render_thread_on() { return async_on(); }
 // depend on RX_VK_PER_QUEUE_FENCES: it needs the recordings' own timeline and the part known there. A recording whose submit
 // failed never runs (rec_failed: a later signal of that timeline passes its number, so it is asked again after the wait), and
 // one that ran is done whatever failed before or after it. A sealed part is put where the waiters find it at its submit, with
-// RX_VK_BATCH once held: waited for, 250 ms at most, as wait_recorded_part does. timeout_ns 0 (late_fix_reap, under pools_mu):
-// the timeline's value only, no wait for the part, no flush and no queue lock
+// RX_VK_BATCH once held: waited for, 250 ms at most, as wait_recorded_part does. A wait that comes back with an error is error
+// (the part may still run), one that comes back VK_ERROR_DEVICE_LOST ends the run (device_lost). timeout_ns 0 (late_fix_reap,
+// under pools_mu): the timeline's value only, no wait for the part, no flush and no queue lock
 bool vk_recording_parts_available() {
     return rec_timeline != VK_NULL_HANDLE && !rec_parts_failed.load(std::memory_order_acquire);
 }
@@ -4553,15 +4554,18 @@ RecPart vk_recording_part_state(uint64_t part, uint64_t timeout_ns) {
         if (rec_seq_failed(seq)) return RecPart::failed;
     }
     int ok = 0;
+    VkResult waited = VK_SUCCESS;
     if (!timeout_ns) {
         uint64_t reached = 0;
         ok = vkGetSemaphoreCounterValue(dev.device, rec_timeline, &reached) == VK_SUCCESS && reached >= seq;
     } else {
         wait_rec_seq(seq, timeout_ns, &ok);
+        waited = wait_rec_result;
+        if (waited == VK_ERROR_DEVICE_LOST) device_lost();
     }
     std::lock_guard mk(rec_map_mu);
     if (rec_seq_failed(seq)) return RecPart::failed;
-    return ok ? RecPart::done : RecPart::pending;
+    return ok ? RecPart::done : waited < 0 ? RecPart::error : RecPart::pending;
 }
 
 // Called while replaying, including workers joined before the next signal is issued.
