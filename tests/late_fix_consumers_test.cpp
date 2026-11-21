@@ -59,7 +59,7 @@ uint64_t next_buffer = 1;
 using Commands = std::vector<std::function<void()>>;
 Commands recording;
 std::map<uint64_t, Commands> submitted;
-std::unordered_set<uint64_t> completed_parts;
+std::unordered_set<uint64_t> completed_parts, failed_parts;
 std::vector<uint64_t> exact_waits;
 bool gpu_ordered = false;
 void logf(const char*, ...) {}
@@ -132,6 +132,13 @@ CapEntry cap_entry(uint64_t page) { const auto it = entries.find(page); return i
 uint64_t page_gen(uint64_t page) { const auto it = generations.find(page); return it == generations.end() ? 0 : it->second; }
 @CAPBUF@;
 std::map<uint64_t, CapBuf> cap_bufs;
+@CAPLIMITS@
+uint64_t cap_bytes = 0;
+void cap_buf_retire(std::map<uint64_t, CapBuf>::iterator it) {   // (vk_memory.cpp's, the buffer destroyed, not kept as a spare)
+    cap_bytes -= it->second.size;
+    destroy_buffer(it->second.buffer, it->second.alloc);
+    cap_bufs.erase(it);
+}
 struct SubmittedPage { uint64_t page = UINT64_MAX; uint64_t pgen = 0; uint64_t view = 0; };
 SubmittedPage submitted_page;
 SubmittedPage& submitted_page_for(uint64_t) { return submitted_page; }
@@ -310,8 +317,8 @@ void prefix() {
 
 void reset() {
     late_part_wait_failed = 0;
-    recording.clear(); submitted.clear(); completed_parts.clear(); exact_waits.clear();
-    retirement_pin = 10; stamp_bytes = 0;
+    recording.clear(); submitted.clear(); completed_parts.clear(); failed_parts.clear(); exact_waits.clear();
+    retirement_pin = 10; stamp_bytes = 0; cap_bytes = 0;
     cap_bufs.clear(); late_pages.clear(); late_fixes.clear(); late_built.clear(); entries.clear(); generations.clear();
     stamp_blocks.clear(); stamp_unfilled.clear(); dead_stamps.clear(); snap_pages.clear(); imported.clear();
     shadow.clear(); shadow_regions.clear(); late_shadow_pools.clear(); tex_merged.clear(); dead_shadows.clear(); stamp_pools.clear();
@@ -362,6 +369,13 @@ uint32_t read() {
     return value;
 }
 void reap() { std::lock_guard lk(pools_mu); late_fix_reap(); }
+// (a part's vkQueueSubmit2 failed with a recoverable error: its work never runs, and no new repairs are made after it)
+void fail_part(uint64_t part) { submitted.erase(part); failed_parts.insert(part); available = false; }
+// (take_capture's retirement of the captures it keeps, under pools_mu)
+void retire(uint64_t completed) {
+    std::lock_guard lk(pools_mu);
+@RETIRE@
+}
 int main() {
     // Repairs and stamp fills are emitted before anything copies out of the capture on the GPU, a write-back's or a mirror
     // sync's, and that copy reads the repaired capture.
@@ -467,15 +481,16 @@ int main() {
         std::memcpy(&retained, memory_as_submitted(4096, guest_memory.data() + 4096, 4, scratch), 4);
         CHECK(retained == value && memory_has_shadow(4096, 4));
     }
-    // A sealed repair whose exact recording is not put where waiters find it, times out, or cannot be shown done is not
-    // touched: the read gets a copy of guest memory, and the capture and the record stay for the reaper.
+    // A sealed repair whose exact recording is not put where waiters find it, or times out, is not touched: the read gets a
+    // copy of guest memory, and the capture and the record stay for the reaper. One whose submit failed never runs: its
+    // capture is the CPU's again, copied from guest memory and given back.
     for (int failure = 0; failure < 3; failure++) {
         reset(); auto capture = pending(); emit();
         if (failure == 0) memory_recording_submitted(100); else submit();
         if (failure == 1) wait_timeout = true;
-        if (failure == 2) available = false;
-        CHECK(read() == 55 && word(capture->cpu) == 7 && invalidations == 0 && whole_waits == 1 && guarded_copies == 1);
-        CHECK(late_pages.size() == 1);
+        if (failure == 2) fail_part(100);
+        CHECK(read() == 55 && invalidations == 0 && whole_waits == 1 && guarded_copies == 1);
+        CHECK(failure == 2 ? word(capture->cpu) == 55 && late_pages.empty() : word(capture->cpu) == 7 && late_pages.size() == 1);
     }
     reset(); auto invisible_capture = pending(); emit(); submit(); invalidate_fail = true;
     CHECK(read() == 55 && word(invisible_capture->cpu) == 55 && invalidations == 0 && guarded_copies == 1 && whole_waits == 1);
@@ -497,10 +512,14 @@ int main() {
     reset(); auto failed_capture = pending(); emit(); submit(); available = false; mem_completed = 30;
     reap();
     CHECK(word(failed_capture->cpu) == 7 && invalidations == 0 && late_pages.size() == 1);
+    // The reaper gives back a repair whose own part's submit failed: copied from guest memory, never invalidated.
+    reset(); failed_capture = pending(); emit(); submit(); fail_part(100); mem_completed = 30;
+    reap();
+    CHECK(word(failed_capture->cpu) == 55 && invalidations == 0 && late_pages.empty() && whole_waits == 1 && guarded_copies == 1);
     // Nor for a consumer: a later logical signal past the failed repair's value does not make the replay's read or a texture
     // upload take the unrepaired capture as repaired; what either gets is guest memory after the page's write-backs.
     for (bool texture : {false, true}) {
-        reset(); (void)pending(); emit(); submit(); available = false; mem_completed = 30;
+        reset(); (void)pending(); emit(); submit(); fail_part(100); mem_completed = 30;
         uint32_t value = 0;
         if (texture) {
             tex_merged.push_back({4096, 8192});
@@ -576,5 +595,25 @@ int main() {
     CHECK(dispatches == 2 && late_fixes.empty() && late_pages.at(1).fix_part == 101);
     submit(101); mem_rec_part = 102;
     CHECK(read() == 42 && word(capture->cpu) == 42 && exact_waits.back() == 101 && mem_completed == 9);
+    // Capture retirement stays bounded after a recording submit failure. The reaper gives back an unread repair on the oldest
+    // capture whose part's submit failed; one whose part is still pending pins only its own capture, and the later ones past
+    // the count and byte limits keep retiring.
+    for (bool failed : {true, false}) {
+        reset(); auto oldest = pending(); emit(); submit();
+        if (failed) fail_part(100);
+        cap_bytes = cap_bufs.at(1).size;
+        const uint64_t size = kCapBytesMax / 16;
+        for (uint64_t gen = 2; gen < 2 + 2 * kKeep; gen++) {
+            const VkBuffer buffer = make_buffer(4096);
+            cap_bufs.emplace(gen, CapBuf{20 + gen, buffer, buffers.at(buffer), size, buffers.at(buffer)->cpu.data()});
+            cap_bytes += size;
+            mem_completed = 20 + gen;
+            reap();
+            retire(mem_completed);
+            CHECK(cap_bufs.size() <= kKeep && cap_bytes <= kCapBytesMax);
+        }
+        CHECK(failed ? late_pages.empty() && word(oldest->cpu) == 55 && !oldest->alive
+                     : late_pages.size() == 1 && word(oldest->cpu) == 7 && cap_bufs.count(1) && oldest->alive);
+    }
     std::puts("PASS: capture prefix repair, immutable exact-part CPU/texture reads, cache visibility, fallback and lifetime semantics");
 }

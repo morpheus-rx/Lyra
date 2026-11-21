@@ -21,7 +21,8 @@ the test's own, with stand-ins for the buffers and the GPU's progress:
 
 Repair emission and CPU consumers additionally run production excerpts in late_fix_consumers_test.cpp. Its separated
 CPU/device caches and deferred queue catch stale capture bytes, mutable submitted tables, missing exact-part proof,
-missing host visibility, texture bypasses and the real wait/copy fallbacks.
+missing host visibility, texture bypasses and the real wait/copy fallbacks; with take_capture's retirement of the kept
+captures, a repair whose part's submit failed or is still pending must not stop the later captures retiring.
 
 late_fix_emit is read as text: a full_barrier(up) comes right before the fix's dispatch is bound (no command of the
 upload command buffer between them), as it can run several times in one recording, with shadow_sync_copy writing the
@@ -585,6 +586,10 @@ def main():
     consumer = consumer.replace('@PART_GUARD@', text[guard:text.index('const uint8_t* late_fix_cpu_read(', guard)])
     consumer = consumer.replace('@READ_HELPERS@', 'namespace {\n' + section(text, 'int submitted_read_unlocked(', 'bool memory_read_as_submitted('))
     consumer = consumer.replace('@RECPART@', section(text, 'uint64_t rec_part() {', 'void note_in_place_read('))
+    # (the kept captures' limits, and take_capture's retirement of them: a capture a repair still pins, late_fix_buffer_pending)
+    consumer = consumer.replace('@CAPLIMITS@', section(text, 'constexpr size_t kKeep', '// (retired buffers'))
+    take = block(text, 'bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed) {')
+    consumer = consumer.replace('@RETIRE@', section(take, '    // (captures past the last kKeep', '    uint64_t g = 0;'))
     env = {k: v for k, v in os.environ.items()
            if k != 'RX_VK_LATE_FIX'}
     # (these cases count a late page's own stamp block; the rest of its pool's, made ahead by default, are
