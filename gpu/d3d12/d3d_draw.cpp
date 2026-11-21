@@ -5501,10 +5501,11 @@ uint32_t batch_slots_made = 0;
 Ref<ID3D12Resource> batch_payload;
 uint64_t batch_payload_bytes = 0;
 
-/// RX_D3D12_MESH_BATCH=<n>: the mesh draws a batch holds at most (2 to kBatchSlots; 0 or 1: none batched), read once a list, so
-/// HOS_AB may flip it. None while a diagnosis wants each draw on its own: the draw log, RX_D3D12_MARKERS=2, RX_D3D12_SERIAL
+/// RX_D3D12_MESH_BATCH=<n>: the mesh draws a batch holds at most (2 to kBatchSlots, 4 unset; 0 or 1: none batched), read once
+/// a list, so HOS_AB may flip it. None while a diagnosis wants each draw on its own: the draw log, RX_D3D12_MARKERS=2,
+/// RX_D3D12_SERIAL
 uint32_t mesh_batch_most() {
-    static const int env = env_int("RX_D3D12_MESH_BATCH", 0);
+    static const int env = env_int("RX_D3D12_MESH_BATCH", 4);   // (8 drew no faster, with twice the records: docs/d3d12.md)
     static const bool serial = env_on("RX_D3D12_SERIAL");
     static uint64_t at = ~0ull;
     static uint32_t n = 0;
