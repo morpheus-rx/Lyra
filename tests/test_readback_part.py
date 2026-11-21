@@ -453,7 +453,7 @@ def main():
     # RX_VK_BATCH, handed to the recorder, or submitted; a failed submit of a recording is said before its waiters go on)
     body = block(submit, "void submit_recording(")
     seal = body.index("if (r.part) memory_recording_submitted(r.part);")
-    for publish in ("map_recording();", "return post_part_submit(", "pend.cbs.push_back(cb[i]);", "vkQueueSubmit2("):
+    for publish in ("map_recording();", "return post_part_submit(", "pend.cbs.push_back(cb[i]);", "submit_or_retry("):
         assert seal < body.index(publish), "submit_recording seals a part's capture repairs after " + publish
     part = block(replay, "void part_submit(const PartSubmit& s) {")
     failed = part.index("if (res != VK_SUCCESS && s.seq) rec_seqs_failed(s.seq, s.seq);")
