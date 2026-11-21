@@ -2155,10 +2155,10 @@ static void bind_handles(nvn_cmd *o, uint32_t op, int stage, int first, int n, c
 /* HOS_NVN_WATCH_TEX=<handle hex> (debugging): who binds that texture handle, as guest call chains (frame pointers),
    each new chain logged once (64 of them, then one line says new ones no longer are). Every texture bind tests
    watch_tex_want inline: ~0 until the first bind reads the switch, then the handle, or 0 when it is off (or wider than
-   the 32 bits compared). The walk reads only whole frames inside the recording thread's own guest stack
-   (hos_thread_stack, as svcQueryMemory bounds it) that are also mapped: a link into the heap, the image or another
-   thread's stack ends it. Threads recording at once: the switch is read once and the chains seen are looked up and
-   added under watch_tex_lock; the lines are logged outside it */
+   the 32 bits compared). The walk reads only whole frames inside the guest stack the bind's context runs on
+   (hos_ctx_stack: an nn::os fiber's own, else the recording thread's, as svcQueryMemory bounds it) that are also
+   mapped: a link into the heap, the image or another stack ends it. Threads recording at once: the switch is read once
+   and the chains seen are looked up and added under watch_tex_lock; the lines are logged outside it */
 static uint64_t watch_tex_want = ~0ull;
 static SRWLOCK watch_tex_lock = SRWLOCK_INIT;
 static __attribute__((noinline, cold)) void watch_tex_chains(Ctx *c, const uint64_t *h, int n);
@@ -2182,9 +2182,9 @@ static void watch_tex_chains(Ctx *c, const uint64_t *h, int n) {
     for (int i = 0; i < n; i++) {
         if ((h[i] & 0xFFFFFFFFull) != want) continue;
         uint64_t chain[8] = {c->x[30]}, fp = c->x[29], stk = 0, stk_n = 0;
-        if (hos_self()) hos_thread_stack(hos_self(), &stk, &stk_n);   /* (none: no frame is walked) */
+        hos_ctx_stack(c, &stk, &stk_n);   /* (none, with no guest thread: no frame is walked) */
         for (int k = 1; k < 8 && fp && !(fp & 7) && stk_n >= 16 && fp >= stk && fp - stk <= stk_n - 16 &&
-                        hos_mem_region(fp, 16); k++) {   /* (the whole frame in this thread's stack, and mapped) */
+                        hos_mem_region(fp, 16); k++) {   /* (the whole frame in the stack c runs on, and mapped) */
             const uint64_t next = G64(fp);
             chain[k] = G64(fp + 8);
             if (next <= fp) break;   /* (a caller's frame lies above: any other link ends the walk) */
