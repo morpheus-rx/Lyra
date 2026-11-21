@@ -133,6 +133,7 @@ std::string mode;   // (the run's switches: "whole", "nocache"; "flip": the host
 bool env_on(const char* name) {
     return (!strcmp(name, "RX_D3D12_WHOLE_CBUFS") && mode == "whole") || (!strcmp(name, "RX_D3D12_NO_BANK_CACHE") && mode == "nocache");
 }
+int env_int(const char*, int otherwise) { return otherwise; }   // (the run's other switches unset: RX_D3D12_MIRRORS' default)
 // The host (gpu/vk/vk_api.h): of version 0, no A/B, but in "flip", where its ab_value (HOS_AB, interface 36) answers
 // RX_D3D12_WHOLE_CBUFS with 1 and 0 by turns: a value a list as list_switches asks, each list asked once
 MkwVkHost host_table{};
