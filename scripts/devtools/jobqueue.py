@@ -37,6 +37,7 @@ job_queue.json into the development folder and leaves a link at their old places
 """
 import argparse
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -505,6 +506,7 @@ class Noise:
         self.load = 0.0
         self.strays = set()
         self.heat = []   # (at each sample, each card's (temperature, reasons): _watch_heat)
+        self.heat_record = None
 
     def sample(self):
         p = pressure("cpu", "some")
@@ -517,20 +519,19 @@ class Noise:
 
     def record(self):
         rec = {"cpu_pressure_max": round(self.cpu_pressure, 1), "load_max": round(self.load, 1), "builds_outside": len(self.strays)}
-        rec.update(gpu_heat(list(self.heat)) or {})
+        rec.update(self.heat_record or gpu_heat(list(self.heat)) or {})
         return rec
 
 
-# (a card at its temperature limit runs its clocks slower, so a timed run's frame rate follows the card's heat and not the
-# build it measures: the history says how hot the cards got and for how much of the run one was slowed for it)
+# (host NVIDIA cards may report thermal slowdown during a timed run; they need not be the rendering adapter)
 GPU_HEAT_EVERY = 5.0
 NVML_SLOWED_FOR_HEAT = 0x20 | 0x40   # (nvmlClocksThrottleReasonSwThermalSlowdown, ...HwThermalSlowdown)
 
 
 def nvml_reader():
     """NVIDIA's management library (nvml.dll, libnvidia-ml.so.1), loaded into this process: a function that reads each
-    card's temperature (C) and its clocks' reasons for running slower, as (temperature, reasons) pairs. None without
-    the library or a card. A read is two calls into the library: no process (nvidia-smi) is started beside the run"""
+    card's temperature (C) and its clocks' reasons for running slower, as (temperature, reasons) pairs. Returns the
+    reader and its shutdown function, or None without the library or a card. Missing readings are None."""
     name = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvml.dll") if common.WINDOWS \
         else "libnvidia-ml.so.1"
     try:
@@ -539,47 +540,154 @@ def nvml_reader():
         lib.nvmlDeviceGetHandleByIndex_v2.argtypes = [ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p)]
         lib.nvmlDeviceGetTemperature.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_uint)]
         lib.nvmlDeviceGetCurrentClocksThrottleReasons.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]
+        shutdown = lib.nvmlShutdown
+        if lib.nvmlInit_v2():
+            return None
+    except (OSError, AttributeError, ImportError):
+        return None
+    try:
         n = ctypes.c_uint()
-        if lib.nvmlInit_v2() or lib.nvmlDeviceGetCount_v2(ctypes.byref(n)):
+        if lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) or not n.value:
+            shutdown()
             return None
         cards = []
         for i in range(n.value):
             h = ctypes.c_void_p()
-            if not lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)):
-                cards.append(h)
-    except (OSError, AttributeError, ImportError):
+            cards.append(None if lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) else h)
+    except (OSError, AttributeError):
+        shutdown()
+        return None
+    except BaseException:
+        shutdown()
+        raise
+    if not any(h is not None for h in cards):
+        shutdown()
         return None
 
     def read():
         out = []
         for h in cards:
             t, why = ctypes.c_uint(), ctypes.c_ulonglong()
-            if not lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t)) and \
-                    not lib.nvmlDeviceGetCurrentClocksThrottleReasons(h, ctypes.byref(why)):
-                out.append((t.value, why.value))
+            temp = t.value if h is not None and not lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(t)) else None
+            reason = why.value if h is not None and not lib.nvmlDeviceGetCurrentClocksThrottleReasons(h, ctypes.byref(why)) else None
+            out.append((temp, reason))
         return out
-    return read if cards else None
+    return read, shutdown
 
 
 def gpu_heat(samples):
     """The cards' readings over a timed run (at each sample, each card's (temperature, reasons): nvml_reader): the
-    hottest a card was, how many samples had a reading and how many of those had a card slowed for heat (counts, not a
-    rounded share, so one slowed sample in a long run still shows). None with no reading (no card, no library)"""
+    hottest a card was, how many samples were taken, how many had a card slowed for heat, and how many had incomplete
+    readings. None with no samples (no card, no library)."""
     samples = [cards for cards in samples if cards]
     if not samples:
         return None
-    slowed = sum(1 for cards in samples if any(why & NVML_SLOWED_FOR_HEAT for _, why in cards))
-    return {"gpu_temp_max": max(t for cards in samples for t, _ in cards), "gpu_samples": len(samples),
-            "gpu_slowed_for_heat": slowed}
+    slowed = sum(1 for cards in samples if any(why is not None and why & NVML_SLOWED_FOR_HEAT for _, why in cards))
+    incomplete = sum(1 for cards in samples if any(t is None or why is None for t, why in cards))
+    temps = [t for cards in samples for t, _ in cards if t is not None]
+    rec = {"gpu_samples": len(samples), "gpu_slowed_for_heat": slowed}
+    if temps:
+        rec["gpu_temp_max"] = max(temps)
+    if incomplete:
+        rec["gpu_incomplete_samples"] = incomplete
+    return rec
 
 
 def _watch_heat(noise, stop):
-    """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise. Read in this process:
-    nothing is started while the run measures. The first reading is GPU_HEAT_EVERY seconds in: a shorter run has none,
-    and its history line no GPU fields"""
-    read = nvml_reader()
-    while read and not stop.wait(GPU_HEAT_EVERY):
-        noise.heat.append(read())
+    """Every GPU_HEAT_EVERY seconds while a timed run uses the GPU: the cards' heat into its noise. The first reading
+    is GPU_HEAT_EVERY seconds in: a shorter run has none, and its history line no GPU fields"""
+    reader = nvml_reader()
+    if reader:
+        read, shutdown = reader
+        try:
+            while not stop.wait(GPU_HEAT_EVERY):
+                noise.heat.append(read())
+        finally:
+            shutdown()
+
+
+class _HeatSamples:
+    """Publish complete aggregates in alternating slots; a killed reader cannot publish half a sample."""
+
+    def __init__(self, shared):
+        self.shared = shared
+        self.rec = {"gpu_samples": 0, "gpu_slowed_for_heat": 0}
+
+    def append(self, cards):
+        sample = gpu_heat([cards])
+        if not sample:
+            return
+        self.rec["gpu_samples"] += 1
+        self.rec["gpu_slowed_for_heat"] += sample["gpu_slowed_for_heat"]
+        self.rec["gpu_incomplete_samples"] = self.rec.get("gpu_incomplete_samples", 0) + sample.get("gpu_incomplete_samples", 0)
+        if "gpu_temp_max" in sample:
+            self.rec["gpu_temp_max"] = max(self.rec.get("gpu_temp_max", sample["gpu_temp_max"]), sample["gpu_temp_max"])
+        slot = 1 - self.shared[0]
+        start = 1 + 4 * slot
+        self.shared[start:start + 4] = [self.rec["gpu_samples"], self.rec["gpu_slowed_for_heat"],
+                                       self.rec.get("gpu_temp_max", -1), self.rec["gpu_incomplete_samples"]]
+        self.shared[0] = slot
+
+
+def _heat_worker(shared, control):
+    noise = Noise()
+    noise.heat = _HeatSamples(shared)
+    try:
+        _watch_heat(noise, _HeatStop(control))
+    finally:
+        control.close()
+
+
+class _HeatStop:
+    def __init__(self, control):
+        self.control = control
+
+    def wait(self, seconds):
+        return self.control.poll(seconds)
+
+
+class _HeatWatcher:
+    def __init__(self):
+        ctx = multiprocessing.get_context("spawn")
+        self.shared = ctx.Array("q", 9, lock=False)
+        receiver, self.control = ctx.Pipe(duplex=False)
+        self.process = ctx.Process(target=_heat_worker, args=(self.shared, receiver), daemon=True)
+        try:
+            self.process.start()
+        except BaseException:
+            self.control.close()
+            raise
+        finally:
+            receiver.close()
+
+    def stop(self, noise):
+        if self.process is None:
+            return
+        process = self.process
+        try:
+            self.control.send_bytes(b"stop")
+        except (BrokenPipeError, OSError):
+            pass
+        process.join(1)
+        if process.is_alive():
+            process.terminate()
+            process.join(1)
+        if process.is_alive():
+            process.kill()
+            process.join(1)
+        if process.is_alive():
+            raise RuntimeError("GPU heat worker did not stop")
+        start = 1 + 4 * self.shared[0]
+        count, slowed, temp, incomplete = self.shared[start:start + 4]
+        if count:
+            noise.heat_record = {"gpu_samples": count, "gpu_slowed_for_heat": slowed}
+            if temp >= 0:
+                noise.heat_record["gpu_temp_max"] = temp
+            if incomplete:
+                noise.heat_record["gpu_incomplete_samples"] = incomplete
+        self.control.close()
+        self.process = None
+        process.close()
 
 
 def say(text):
@@ -627,6 +735,7 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
           "cmd": " ".join(cmd), "cwd": cwd}
     lock = os.path.join(qdir, ".lock")
     said, last_idle, child, job = None, 0.0, None, None
+    stop, watchers, heat = threading.Event(), [], None
     noise = Noise()
     if cpu == "heavy":
         free = common.disk_free_gb(cwd)
@@ -684,7 +793,6 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
             props = ["-p", "MemorySwapMax=0"] if cpu == "quiet" and s["LONGSHOT_QUEUE_NO_SWAP"] != "0" else []
             run_cmd = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
                        "--unit=longshot-job-%s-%d" % (safe(name), me["pid"])] + props + ["--"] + run_cmd
-        stop = threading.Event()
         if common.WINDOWS:
             child = subprocess.Popen(run_cmd, cwd=cwd, env=env, creationflags=procs.CREATE_SUSPENDED)
             job = procs.win_job_start(child)
@@ -693,16 +801,21 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
         me.update(child=child.pid, child_start=procs.proc_start(child.pid))
         with common.Lock(lock):
             write_ticket(qdir, me)
-        if timing_cpus and not common.WINDOWS:
-            threading.Thread(target=_keep_apart, args=(s, qdir, me, child.pid, cpu, timing_cpus, other_cpus, noise, stop),
-                             daemon=True).start()
         if gpu and cpu == "quiet":
-            threading.Thread(target=_watch_heat, args=(noise, stop), daemon=True).start()
+            heat = _HeatWatcher()
+        if timing_cpus and not common.WINDOWS:
+            watchers.append(threading.Thread(target=_keep_apart, args=(s, qdir, me, child.pid, cpu, timing_cpus, other_cpus, noise, stop),
+                                             daemon=True))
+            watchers[-1].start()
         try:
             rc = child.wait()
+            end = time.time()
         finally:
             stop.set()
-        end = time.time()
+            if heat is not None:
+                heat.stop(noise)
+            for watcher in watchers:
+                watcher.join()
         rec = {"name": name, "mode": mode, "cmd": me["cmd"][:300], "cwd": me["cwd"], "queued": me["t"], "started": me["since"],
                "ended": end, "waited": round(me["waited"], 1), "ran": round(end - me["since"], 1), "status": rc}
         if cpu == "quiet":
@@ -710,11 +823,17 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None):
             if noise.strays or noise.cpu_pressure > 20:
                 say("%s: the PC was busy while it measured (%s): check the numbers" % (name, json.dumps(rec["noise"])))
             if rec["noise"].get("gpu_slowed_for_heat"):
-                say("%s: a GPU was slowed for heat while it measured (%s): its frame rate follows the card's temperature, "
+                say("%s: an NVIDIA adapter on the host reported thermal slowdown while it measured (%s): "
                     "check the numbers" % (name, json.dumps(rec["noise"])))
         history_append(s, rec)
         return rc
     finally:
+        stop.set()
+        if heat is not None:
+            heat.stop(noise)
+        for watcher in watchers:
+            if watcher.ident is not None:
+                watcher.join()
         ended = child is None or child.poll() is not None
         if not ended:
             child.terminate()

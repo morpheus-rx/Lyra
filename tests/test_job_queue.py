@@ -26,6 +26,7 @@ environment a job gets.
 python -I -B tests/test_job_queue.py
 """
 import contextlib
+import ctypes
 import json
 import io
 import os
@@ -375,6 +376,16 @@ class GpuHeat(unittest.TestCase):
     # 0x40 the hardware's, 0x1 idle, 0x4 the power cap)
     SAMPLES = [[(81, 0x0)], [(88, 0x20)], [(89, 0x40 | 0x4)], [(76, 0x1)], [(84, 0x4)], [(70, 0x8)]]
 
+    @staticmethod
+    def library():
+        lib = mock.Mock()
+        lib.nvmlInit_v2.return_value = 0
+        lib.nvmlDeviceGetCount_v2.side_effect = lambda n: setattr(n._obj, "value", 2) or 0
+        lib.nvmlDeviceGetHandleByIndex_v2.side_effect = lambda i, h: setattr(h._obj, "value", i + 1) or 0
+        lib.nvmlDeviceGetTemperature.side_effect = lambda h, sensor, t: setattr(t._obj, "value", 90) or 0
+        lib.nvmlDeviceGetCurrentClocksThrottleReasons.side_effect = lambda h, why: setattr(why._obj, "value", 0x20) or 0
+        return lib
+
     def test_samples(self):
         self.assertEqual(q.gpu_heat(self.SAMPLES), {"gpu_temp_max": 89, "gpu_samples": 6, "gpu_slowed_for_heat": 2})
         self.assertIsNone(q.gpu_heat([]))   # (no card read: nothing to say, which is not a cool GPU)
@@ -400,7 +411,8 @@ class GpuHeat(unittest.TestCase):
         # library nothing is read, and nothing waits)
         n, stop = q.Noise(), threading.Event()
         started = AssertionError("a process was started while a timed run measures")
-        with mock.patch.object(q, "nvml_reader", return_value=lambda: [(90, 0x20)]), \
+        lib = self.library()
+        with mock.patch.object(ctypes, "CDLL", return_value=lib), \
                 mock.patch.object(q, "GPU_HEAT_EVERY", 0.05), \
                 mock.patch.object(q.subprocess, "run", side_effect=started), \
                 mock.patch.object(q.subprocess, "Popen", side_effect=started):
@@ -412,12 +424,66 @@ class GpuHeat(unittest.TestCase):
             stop.set()
             t.join(30)
         self.assertFalse(t.is_alive())
+        self.assertTrue(n.heat)
+        self.assertTrue(all(cards == [(90, 0x20), (90, 0x20)] for cards in n.heat))
+        lib.nvmlShutdown.assert_called_once_with()
         self.assertEqual(n.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_samples=len(n.heat),
                                           gpu_slowed_for_heat=len(n.heat)))
         n = q.Noise()
         with mock.patch.object(q, "nvml_reader", return_value=None):
             q._watch_heat(n, threading.Event())
         self.assertEqual(n.heat, [])
+
+    def test_partial_card_readings(self):
+        lib = self.library()
+        lib.nvmlDeviceGetCurrentClocksThrottleReasons.side_effect = lambda h, why: 3 if h.value == 1 else 0
+        lib.nvmlDeviceGetTemperature.side_effect = lambda h, sensor, t: (setattr(t._obj, "value", 90) or 0) if h.value == 1 else 3
+        with mock.patch.object(ctypes, "CDLL", return_value=lib):
+            read, shutdown = q.nvml_reader()
+            try:
+                self.assertEqual(read(), [(90, None), (None, 0)])
+                self.assertEqual(q.gpu_heat([read()]), {"gpu_temp_max": 90, "gpu_samples": 1,
+                                                       "gpu_slowed_for_heat": 0, "gpu_incomplete_samples": 1})
+            finally:
+                shutdown()
+        lib.nvmlShutdown.assert_called_once_with()
+
+    def test_setup_shuts_down(self):
+        for failure in ("count", "empty", "handles"):
+            with self.subTest(failure=failure):
+                lib = self.library()
+                if failure == "count":
+                    lib.nvmlDeviceGetCount_v2.side_effect = lambda n: 1
+                elif failure == "empty":
+                    lib.nvmlDeviceGetCount_v2.side_effect = lambda n: 0
+                else:
+                    lib.nvmlDeviceGetHandleByIndex_v2.side_effect = lambda i, h: 1
+                with mock.patch.object(ctypes, "CDLL", return_value=lib):
+                    self.assertIsNone(q.nvml_reader())
+                lib.nvmlShutdown.assert_called_once_with()
+
+    def test_worker_stops_before_publishing(self):
+        ctx = mock.Mock()
+        shared = [0] * 9
+        receiver, sender = mock.Mock(), mock.Mock()
+        process = ctx.Process.return_value
+        ctx.Array.return_value = shared
+        ctx.Pipe.return_value = (receiver, sender)
+        process.is_alive.side_effect = [True, True, False]
+        with mock.patch.object(q.multiprocessing, "get_context", return_value=ctx):
+            watcher = q._HeatWatcher()
+        samples = q._HeatSamples(shared)
+        samples.append([(90, 0x20), (None, 0)])
+        noise = q.Noise()
+        watcher.stop(noise)
+        self.assertEqual(noise.record(), dict(q.Noise().record(), gpu_temp_max=90, gpu_samples=1,
+                                              gpu_slowed_for_heat=1, gpu_incomplete_samples=1))
+        self.assertEqual(process.join.call_args_list, [mock.call(1), mock.call(1), mock.call(1)])
+        process.terminate.assert_called_once_with()
+        process.kill.assert_called_once_with()
+        process.close.assert_called_once_with()
+        watcher.stop(noise)
+        sender.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

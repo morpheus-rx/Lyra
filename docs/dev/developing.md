@@ -172,10 +172,11 @@ screen, so a screenshot or a stream says which change it is (default: the job's 
 | `profile` | A profile recorded in the game | As `timing` |
 
 - **Measure with `timing`, run everything else with `shared`.** Keep each GPU job short: a long batch holds the queue.
-  A timed run's line in `dev.py queue history` says how busy the rest of the PC was and, on an NVIDIA card, how hot the
-  GPU got and in how many of the run's readings a card was slowed for heat (`gpu_temp_max`, `gpu_slowed_for_heat` of
-  `gpu_samples`; the run says so when it ends). The cards are read every 5 s from the run's start: a shorter run has no
-  reading. A card at its temperature limit sets the frame rate: compare two builds only between runs slowed alike.
+  A timed run's line in `dev.py queue history` says how busy the rest of the PC was and, for NVIDIA adapters on the host,
+  the maximum reported temperature and how many readings reported thermal slowdown (`gpu_temp_max`, `gpu_slowed_for_heat`
+  of `gpu_samples`; the run says so when it ends). `gpu_incomplete_samples` counts readings where any adapter's temperature
+  or slowdown reasons were unavailable, so a zero slowdown count need not mean all adapters were checked. The adapters are
+  read every 5 s from the run's start: a shorter run has no reading. They may not include the rendering adapter.
 - **Nothing on a RAM file system.** Builds, game folders, work folders and test output go on a disk, never in `/tmp` or
   another tmpfs. The queue moves a job's `TMPDIR` off tmpfs, and `dev.py`'s builds refuse such a folder.
 - **One base per commit of main**, shared in your development folder's `bases/` ([where dev data
