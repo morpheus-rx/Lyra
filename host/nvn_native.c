@@ -1574,16 +1574,9 @@ static void live_handle_remove(uint64_t h) {   /* (copy_lock held exclusively; b
 /* (longshot) The least `after` of the dead copies (UINT64_MAX: none): every AddControlMemory went through all of them under the
    exclusive lock, though none could go before the replay passed that one */
 static uint64_t dead_first = UINT64_MAX;
-/* (longshot) The calls of several recordings copying now (inline_recordings, HOS_NVN_CALL_RESERVE): such a call checks its
-   handles, makes its room, then copies them, and a copy it checked may be released meanwhile. A released copy is freed only
-   while none is copying; the next AddControlMemory or sweep frees what this one left. The seq_cst fences on both sides: either
-   the call's check sees the release (the handle is not live), or this sees the call */
-static int calls_copying;
 static void free_dead_copies(void) {   /* (copy_lock held) */
     const uint64_t done = rx_nvn_replayed();
     if (done < dead_first) return;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&calls_copying, __ATOMIC_RELAXED)) return;
     uint64_t first = UINT64_MAX;
     for (size_t i = 0; i < ndead;) {
         if (dead[i].after <= done) {
@@ -1862,9 +1855,9 @@ static void inline_recording(nvn_cmd *o, uint64_t h, size_t n) {
     copy_records(o, r, h, n);
 }
 /* (longshot) A call of several recordings checks them all and makes the caller's room for all of them first, then
-   copies each: one at a time, each one that did not fit grew the segment by doubling, a copy of all it held at each
-   step. The bytes recorded are the same (tests/test_nvn_call_reserve.py; a handle that is not live dies before any is
-   copied, which the game does not see). Not measured. Off unless HOS_NVN_CALL_RESERVE is set on: one at a time, as before */
+   checks each again and copies it: one at a time, each one that did not fit grew the segment by doubling, a copy of all it
+   held at each step. The bytes recorded are the same (tests/test_nvn_call_reserve.py; a handle that is not live dies
+   before any is copied, which the game does not see). Not measured in play yet. HOS_NVN_CALL_RESERVE=0: one at a time */
 static int call_reserve_on(void) {
     /* (read once, at the first call of several recordings. Threads recording at once can come first together: each
        reads the switch, and the first answer stored is the one every thread keeps; -1 until then) */
@@ -1872,7 +1865,7 @@ static int call_reserve_on(void) {
     int on = __atomic_load_n(&v, __ATOMIC_RELAXED);
     if (on < 0) {
         int unread = -1;
-        on = env_on("HOS_NVN_CALL_RESERVE");
+        on = env_on_or("HOS_NVN_CALL_RESERVE", 1);
         if (!__atomic_compare_exchange_n(&v, &unread, on, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) on = unread;
     }
     return on;
@@ -1880,14 +1873,12 @@ static int call_reserve_on(void) {
 #define CALL_AT_ONCE 64   /* (a call of more handles: one at a time) */
 static void inline_recordings(Ctx *c, nvn_cmd *o, const uint64_t *h, int n, const char *how) {
     if (n > 1 && n <= CALL_AT_ONCE && call_reserve_on()) {
-        /* the guest's array read once (what is checked is what is copied), and the handles checked kept from their check
-           to their copy (calls_copying: a copy released meanwhile is not freed) */
+        /* the guest's array read once (what is checked is what is copied); each handle checked again just before its copy,
+           as main does (a recording released while the room was made stops the call, and is never read after its free) */
         uint64_t hs[CALL_AT_ONCE];
         size_t size[CALL_AT_ONCE], all = 0;
         memcpy(hs, h, sizeof *hs * (size_t)n);
         InterlockedIncrement64(&calls_reserved);
-        __atomic_fetch_add(&calls_copying, 1, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (free_dead_copies' pair) */
         for (int i = 0; i < n; i++) {
             check_handle(hs[i]);
             size[i] = called_size(hs[i]);
@@ -1899,9 +1890,9 @@ static void inline_recordings(Ctx *c, nvn_cmd *o, const uint64_t *h, int n, cons
         if (all) cmd_reserve_rec(r, all);
         for (int i = 0; i < n; i++) {
             if (watching()) watch_handle_called(c, hs[i], how);
-            copy_records(o, r, hs[i], size[i]);
+            check_handle(hs[i]);
+            inline_recording(o, hs[i], called_size(hs[i]));   /* (its reserve returns at once: the room is there) */
         }
-        __atomic_fetch_sub(&calls_copying, 1, __ATOMIC_RELEASE);
         return;
     }
     for (int i = 0; i < n; i++) {
@@ -2320,7 +2311,7 @@ static void watch_draw(Ctx *c, int count) {
     const char *only = getenv("HOS_NVN_WATCH_DRAW_THREAD");   /* (only draws recorded on threads of that name) */
     if (only && (!hos_self() || !strstr(hos_thread_name(hos_self()), only))) return;
     if (InterlockedIncrement(&logged) > 60) return;
-    watch_draw_cmd = P(0);
+    __atomic_store_n(&watch_draw_cmd, P(0), __ATOMIC_RELAXED);
     char b[400];
     guest_chain(c, b, sizeof b);
     hos_log("nvn: draw of %d indices recorded from %s", count, b);
