@@ -147,6 +147,67 @@ something to tune away. These have all been measured and do not help:
 The way to a shorter frame is recording the geometry passes faster, because that is where the GPU outruns the render
 thread.
 
+#### Measured on a GPU-bound Windows PC: two frames ahead, and three more ways to fill the GPU's wait
+
+These runs are not of `main`: they were made on 2026-11-20 with a local performance branch (`exp/x86-asm-sync` at
+c8ca78b8, whose renderer is `main`'s from before the threads' rewrite, #1763: parts of `RX_VK_CHUNK` draws, the parallel
+replay `RX_VK_PARALLEL` still there). RTX 4060 (driver 610.88), i7-9700, Windows 11; Kokiri Forest with the camera
+turning, the scene at 3414x960 in a 2560x720 window, the render thread on, 30 s a run, the arms interleaved. The card was
+at its temperature limit (88 to 90 °C, 1,930 to 2,200 MHz; the driver counted it 85 to 90 % busy); runs that found it
+cooler (2,470 to 2,640 MHz) ran 59.8 to 61.9 frames a second, the default's and a changed one alike, so only runs at
+the same clock are compared. The run notes do not record the frame cap, the present mode or each run's clock beyond
+these ranges. The change itself (one hook in the frame wait in `vk_replay.cpp`, and a switch) was taken out again and
+is in no tree.
+
+On that branch the frame wait's fence was logged as the value just before the present's (fence 14, the last present
+15), not the present's own; this was seen on the old branch and is not checked against `main`. A wait for it was
+answered with the fence of the frame wait before it, a frame early (closed #916's idea).
+
+| What was changed | The game's waits, a frame | Frames a second |
+|---|---|---|
+| nothing | the frame wait 3.5 to 3.8 ms; 1,380 of 3,000 readbacks wait 0.06 ms each; room for a present at 1 or 2 of 600 | 53.9 to 55.1 (4 runs) |
+| the frame wait a frame early | the frame wait 0.1 to 1.1 ms; room for a present at 172 of 600, 9.2 ms each (2.6 ms a frame) | 50.8 to 54.3 (4 runs) |
+| and `RX_VK_PRESENTS_AHEAD=2` | the frame wait 0.1 to 0.7 ms; no wait for room; 2,480 to 2,560 of 3,000 readbacks wait 0.17 to 0.25 ms each | 53.4, 54.7, 54.9 |
+| and `RX_VK_READBACK_LATE=newest` | as above: the rule fires for no range, since a range's writer is no longer the newest submission | 54.9 |
+| and `RX_VK_READBACK_LATE=newest,c0,3980` | 1,010 to 1,180 of 3,000 readbacks wait 0.03 to 0.09 ms each; the frame wait back at 3.2 ms | 53.9, 54.6 |
+| the frame wait answered 1 to 3 submissions early within its frame | as nothing changed (2.6 to 3.7 ms): those values are done when the fence's own is | not recorded (one run each) |
+| answered 4 or 5 submissions early | the second row again (0.3 ms) | 53.6, 53.9 (54.2 by default; one run each) |
+
+Answering 4 or 5 submissions early shortened the wait as a frame early did, but it lets the game go before its
+frame's last recordings are done, and those read and write the game's memory (above): a shorter wait, not a safe
+release.
+
+The last two `RX_VK_READBACK_LATE` ranges are the ones that waited with the game ahead (`RX_VK_LOG_READBACK_RANGES=1`).
+With them read late the render thread's jobs took 17.6 to 17.9 ms of an 18.3 ms frame (10.0 to 10.3 by default), and
+the branch's frame log (one run each) showed brief darkening of the image for one frame, larger than any in the
+default runs. Which read caused it was not found: the row read both ranges late at once, and the readback code
+matches a pending range of either size.
+
+In these runs each wait taken away came back at the next place the game meets the GPU: the room for a present, then
+the readbacks of its results, then the frame wait itself two frames back. The frame-overlap log put 2.2 to 2.9 ms
+before each frame's first draws in every row and 0.9 ms between its later parts. Those are the log's GPU timestamp
+gaps, which take in the uploads that ran in them, and the window's copy has no timestamp, so how much of them is time
+with nothing to do was not split. The driver's 85 to 90 % busy is a separate reading: the gaps alone would put the card
+at about 79 to 83 % busy, so the two are not reconciled here.
+
+Frames a second, where a row had more than one run at the same clock: the frame wait a frame early (4 runs, 50.8 to
+54.3), with `RX_VK_PRESENTS_AHEAD=2` (3 runs, 53.4 to 54.9) and with the two late ranges (2 runs, 53.9 and 54.6)
+showed no clear gain over the default's 53.9 to 55.1 (4 runs). The rows with one run (`RX_VK_READBACK_LATE=newest`,
+answered 1 to 5 submissions early) did not gain in that run, which is all they show. Frame pacing was not measured.
+The last `RX_VK_READBACK_LATE` row reads the game's GPU results a frame late.
+
+The part size and the parallel replay, the other two ways tried to fill that wait, same PC and scene:
+
+- **The part size** (`RX_VK_CHUNK`, 240 then). The frame-overlap log's gaps before the first draws and between the
+  later parts: with 60, 1.7 to 2.0 ms and 1.3 ms (3.0 to 3.3 in all); at 240, 2.3 and 0.9 to 1.0 (3.2 to 3.3); with
+  480, 2.6 to 3.2 and 1.2 (3.8 to 4.4). So 60 moved some of the wait from the frame's start to its later parts with
+  about the same total, and 480 waited longer in both; the notes do not say at which clock each of these was logged.
+  Frames a second, one or two runs a size: at 2,640 to 2,690 MHz 120 ran 61.3 and 480 ran 59.1 where 240 ran 61.8 and
+  62.5; at 2,070 to 2,130 MHz 60 ran 53.6 and 54.6 where 120 ran 54.8. No size ran faster than the one it was paired
+  with; the runs are too few to say more.
+- **The parallel replay** (`RX_VK_PARALLEL=3` and `4`, one run each, since removed from `main`): 40.2 and 39.9 frames a
+  second where the default ran 56.7. The readbacks' waits grew: 145 of 3,000 waited 9.0 ms each for their write-back.
+
 ### What the log counts
 
 Every 600 presents, `vk: frame overlap (600 presents)` gives the GPU's idle time and upload time per frame, measured with GPU
