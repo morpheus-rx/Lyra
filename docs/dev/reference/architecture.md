@@ -419,9 +419,10 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
   writes: while its part is not shown done (the wait ran out or came back with an error, or its submit failed) or the
   page cannot be invalidated, the read fails (`memory_read_as_submitted` false; `memory_as_submitted` nullptr, the
   texture upload tried again later) and its table and capture are left alone. `late_fix_reap` gives the page back once
-  the part is done, and copies again from guest memory one whose submit failed (every failed recording is noted: it never
-  runs). Only such a capture buffer is kept meanwhile (`late_fix_buffer_pending`): later ones still retire.
-  `tests/test_late_fix_build.py`, `tests/test_readback_part.py`.
+  the part is done. One whose submit failed (every failed recording is noted: it never runs) or whose page cannot be
+  invalidated has nothing proven to give: nothing of it is published, and its record pins nothing, failing the page's
+  reads until its capture retires (`late_fix_buffer_gone`). Only a capture with a repair still pending is kept meanwhile
+  (`late_fix_buffer_pending`): later ones still retire. `tests/test_late_fix_build.py`, `tests/test_readback_part.py`.
 - **CPU writes to mapped memory are flushed before GPU use:** texture staging slices (aligned to
   `nonCoherentAtomSize`), UI texture uploads, and each recording's streams. Mapped memory need not be coherent.
 - **Per-frame constants live in the recording's upload stream** (FSR's included), never in a ring sized by CPU frames.

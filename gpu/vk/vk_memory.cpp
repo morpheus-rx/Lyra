@@ -3054,6 +3054,9 @@ struct LatePage {   // (a page with fixes: until they are done, a read of it on 
     VmaAllocation fix_alloc = nullptr;                      // (fix_map's table)
     uint64_t fix_part = 0, fix_end = 0;                     // (fix_part: the recording part it was recorded in; fix_end: the table's bytes up to its last fix)
     bool submitted = false;   // (submission seals the table: readers wait for its exact recording)
+    // (its part's submit failed (it never runs) or its page cannot be made visible to the CPU: nothing proven to read. Kept,
+    // pinning nothing, to fail the page's reads while its capture holds it; it goes with that capture, late_fix_buffer_gone)
+    bool failed = false;
 };
 std::unordered_map<uint32_t, LatePage> late_pages;
 // (pools_mu held; the slots all taken) the snapshots of pages not late for a whole copy in kSnapIdle recordings given back:
@@ -3336,7 +3339,9 @@ void late_fix_texture_publish(uint32_t page, const LatePage& lp) {
 // which may already hold the game's later writes. Else (the wait ran out or came back with an error, the part's submit
 // failed, the page could not be made visible) the read fails: a replay read says the page was not read, a texture upload
 // keeps its image and is tried again (vk_texture.cpp guest_bytes). Its table, its capture's slot and its record are left
-// as they are, the GPU may still run it (late_fix_reap). A lost device ends the run (vk_recording_part_state)
+// as they are, the GPU may still run it (late_fix_reap). One whose part's submit failed, or whose page could not be made
+// visible, is marked failed: its record then pins nothing and fails the page's reads without asking again, until its capture
+// goes (late_fix_buffer_gone). A lost device ends the run (vk_recording_part_state)
 constexpr uint64_t kPartWaitGuard = 5000000000ull;   // (ns)
 uint64_t late_part_wait_failed = 0;   // (the last recording that ran past the guard: later reads only ask, not wait for it again)
 void late_read_failed(RecPart part) {   // (a sealed repair's page not read: why, said once a cause)
@@ -3357,7 +3362,8 @@ const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) 
     const LatePage lp = it->second;
     const bool sealed = lp.submitted && lp.fix_value;
     // (a later logical signal passes fix_value even when this repair's own submit failed: only its exact part shows it done)
-    RecPart part = sealed && (lp.fix_value <= mem_completed || lp.fix_part == late_part_wait_failed)
+    RecPart part = lp.failed ? RecPart::failed
+                   : sealed && (lp.fix_value <= mem_completed || lp.fix_part == late_part_wait_failed)
                        ? vk_recording_part_state(lp.fix_part, 0) : RecPart::pending;
     if (part == RecPart::done) st_lfx.rd_fixed++;
     if (part == RecPart::pending && sealed && lp.fix_part != late_part_wait_failed) {
@@ -3372,7 +3378,8 @@ const uint8_t* late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot) 
         else if (lp.fix_map) (lp.fix_part == rec_part() ? st_lfx.rd_this_part : st_lfx.rd_earlier_rec)++;
     }
     if (sealed && !fixed) {   // (the GPU may still read its table and write its slot: neither is touched, nor is it published)
-        late_read_failed(part);
+        if (!lp.failed) late_read_failed(part);
+        if (part == RecPart::failed || part == RecPart::done) it->second.failed = true;   // (never runs, or never visible)
         return nullptr;
     }
     if (!fixed) {
@@ -3403,18 +3410,23 @@ void memory_recording_submitted(uint64_t part) {
 }
 
 namespace {
-bool late_fix_buffer_pending(VkBuffer buffer) {
+bool late_fix_buffer_pending(VkBuffer buffer) {   // (a failed repair pins nothing)
     for (const auto& [pg, lp] : late_pages)
-        if (lp.buffer == buffer) return true;
+        if (lp.buffer == buffer && !lp.failed) return true;
     return false;
+}
+// (a capture's buffer retired: the failed repairs' records of it go too, else they would fail the reads of the capture its
+// buffer is taken again for)
+void late_fix_buffer_gone(VkBuffer buffer) {
+    if (!late_pages.empty()) std::erase_if(late_pages, [buffer](const auto& e) { return e.second.buffer == buffer; });
 }
 } // namespace
 // (pools_mu held) the stamps given back and the fixes known done, let go
 void late_fix_reap() {
     bool deferred = false;
     for (auto it = late_pages.begin(); it != late_pages.end();) {
-        const LatePage& lp = it->second;
-        if (!lp.submitted || lp.fix_value > mem_completed) { ++it; continue; }
+        LatePage& lp = it->second;
+        if (lp.failed || !lp.submitted || lp.fix_value > mem_completed) { ++it; continue; }
         // (reaping must not discard the only noncoherent-cache invalidation obligation)
         // (logical and recording semaphore observations are not atomic. A zero-time miss is not an error or permission
         // to publish bytes: retain metadata and source pins; a real CPU consumer performs the checked completion wait)
@@ -3424,11 +3436,14 @@ void late_fix_reap() {
             ++it;
             continue;
         }
-        // (a part whose submit failed never ran: its slot is the CPU's again, copied once the page's write-backs are done)
-        if (part == RecPart::failed) vk_timeline_wait(lp.late_value);
-        if (part == RecPart::failed || !invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096)) {   // (not visible to the CPU: copied again from guest memory, as before the repairs)
-            guarded_copy(lp.slot, (uint8_t*)host->guest_base() + ((uint64_t)it->first << kPageShift), 4096);
-            flush_mapped_range(lp.alloc, lp.offset, 4096);
+        // (a part whose submit failed never runs, and a page the CPU cannot be shown has nothing proven to give: neither is
+        // published, nor copied again from guest memory, which may hold the game's later writes. Marked failed, it pins
+        // nothing and fails the page's reads while its capture holds it)
+        if (part == RecPart::failed || !invalidate_mapped_range_checked(lp.alloc, lp.offset, 4096)) {
+            late_read_failed(part);
+            lp.failed = true;
+            ++it;
+            continue;
         }
         late_fix_texture_publish(it->first, lp);
         it = late_pages.erase(it);
@@ -3685,11 +3700,16 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     cur_cap_value = value;
     cur_cap_gen = 0;
     // (captures past the last kKeep, or past the byte budget, retired once the work that read them is done. One a repair still
-    // pins (late_fix_buffer_pending: its part not shown done) is passed over, and the later ones go on retiring)
+    // pins (late_fix_buffer_pending: its part not shown done) is passed over, and the later ones go on retiring; a failed
+    // repair's record pins nothing and goes with its capture)
     for (auto it = cap_bufs.begin(); it != cap_bufs.end() && (cap_bufs.size() > kKeep || cap_bytes > kCapBytesMax);) {
         if (std::max(it->second.value, it->second.last_use) > completed) break;
-        if (late_fix_buffer_pending(it->second.buffer)) ++it;
-        else cap_buf_retire(it++);
+        if (late_fix_buffer_pending(it->second.buffer)) {
+            ++it;
+            continue;
+        }
+        late_fix_buffer_gone(it->second.buffer);
+        cap_buf_retire(it++);
     }
     uint64_t g = 0;
     if (!c->pages.empty()) {
