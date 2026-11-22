@@ -23,7 +23,8 @@ Vulkan and the FSR 3.1 backend, no GPU and no game:
     to the generated scene. The first sRGB fit afterwards starts without a prior sample;
   - the next present with no new copy (a menu, a movie: no gameplay upscale): the frame as it is, the HUD guessed, not last
     frame's picture;
-  - the picture destroyed or moved since the copy, or not the presented picture's size: the frame as it is;
+  - a reduced output at the presented crop's origin: capture and compare at the crop's own extent;
+  - the picture destroyed or moved since the copy, or an unmatched extent or origin: the frame as it is;
   - a picture not in the scene's formats (a movie's RGBA8), or FSR 3.1 not asked for: nothing copied.
 
     python -I -B tests/test_fsr3fi_hud_mask.py --headers <Vulkan-Headers/include> [--cxx g++]
@@ -95,7 +96,9 @@ bool make_pipe(Pipe& p, const uint32_t* code, size_t, std::initializer_list<VkDe
     p.pipe = handle<VkPipeline>(), p.layout = handle<VkPipelineLayout>(), p.set = handle<VkDescriptorSetLayout>();
     return ++made_pipes, true;
 }
-bool make_img(Img& i, uint32_t, uint32_t, VkFormat, VkImageUsageFlags) {
+std::vector<std::pair<uint32_t, uint32_t>> image_extents;
+bool make_img(Img& i, uint32_t w, uint32_t h, VkFormat, VkImageUsageFlags) {
+    image_extents.emplace_back(w, h);
     i.image = handle<VkImage>(), i.view = handle<VkImageView>();
     return ++made_images, true;
 }
@@ -333,6 +336,42 @@ int main() {
     framegen_hud_before(cmd, &picture, 0);
     hud_source(cmd, 1, 3840, 2160, 0, 0, 3840, 2160, false);
     CHECK(fsr3fi_frames(cmd, set, 1, 3840, 2160, ++sequence, false, t, slot, 1) == 1 && !fsr3fi::given.present);
+
+    // A 1152p output is cropped from the 1440p present texture. The gameplay upscale and HUD share the compact picture.
+    {
+        Texture reduced = picture;
+        reduced.width = 2048, reduced.height = 1152, reduced.image = handle<VkImage>(), reduced.gpu = 0x90000000;
+        alive.push_back({reduced.gpu, &reduced});
+        const size_t first_copy = copies.size(), first_alloc = image_extents.size();
+        framegen_hud_before(cmd, &reduced, 0);
+        CHECK(hud_source(cmd, 0, 2560, 1440, 0, 0, 2048, 1152, false));
+        CHECK(copies.size() == first_copy + 2);
+        for (size_t i = first_copy; i < copies.size(); ++i)
+            CHECK(copies[i].src == reduced.image && copies[i].w == 2048 && copies[i].h == 1152);
+        for (size_t i = first_alloc; i < image_extents.size(); ++i)
+            CHECK(image_extents[i].first == 2048 && image_extents[i].second == 1152);
+        CHECK(passes.back().pc[0] == 0 && passes.back().pc[1] == 0 && passes.back().w == 2048 && passes.back().h == 1152);
+        CHECK(fits.back().pc[4] == 0);
+        CHECK(fsr3fi_frames(cmd, set, 0, 2048, 1152, ++sequence, false, t, slot, 1) == 1);
+        CHECK(fsr3fi::given.present == fsr3fi::given.color && fsr3fi::given.color == passes.back().views[4]);
+
+        // Equal extent does not establish alignment with an offset crop. A rejected crop also invalidates its capture.
+        framegen_hud_before(cmd, &reduced, 0);
+        CHECK(!hud_source(cmd, 1, 2560, 1440, 16, 0, 2048, 1152, false));
+        CHECK(!hud_source(cmd, 1, 2560, 1440, 0, 0, 2048, 1152, false));
+        framegen_hud_before(cmd, &reduced, 0);
+        CHECK(!hud_source(cmd, 1, 2560, 1440, 0, 16, 2048, 1152, false));
+        framegen_hud_before(cmd, &reduced, 0);
+        CHECK(!hud_source(cmd, 1, 2560, 1440, 0, 0, 2048, 1151, false));
+
+        // A compact Native HDR picture still supplies only the PQ HUD mask.
+        const size_t fits_before = fits.size();
+        framegen_hud_before(cmd, &reduced, 0);
+        CHECK(hud_source(cmd, 1, 2560, 1440, 0, 0, 2048, 1152, true));
+        CHECK(fsr3fi_frames(cmd, set, 1, 2048, 1152, ++sequence, true, t, slot, 1) == 1);
+        CHECK(fsr3fi::given.hud_mask && fsr3fi::given.color == passes.back().views[3] && fits.size() == fits_before);
+        alive.pop_back();
+    }
 
     // (not the scene's formats: a movie's RGBA8 upscale is not copied; nor anything at another level)
     size_t n = copies.size();
