@@ -3185,11 +3185,69 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     return true;
 }
 
+// (RX_D3D12_TABLE_CENSUS=1, a diagnostic: nothing is taken again) How often a stage's tables come again, for whether they could
+// be taken again where they are in the view ring instead of written anew: the texture part (each register's handle, its
+// sampler's in it, and how the shader reads it) and the constant buffer part (each view's address and size), each against the
+// same stage's last, and against the tables of the last 256 lists (the view ring holds about 12 frames' tables). A texture let
+// go and another made at the same handle is not seen. rings_line's window
+struct TableCensus {
+    struct Seen {
+        uint64_t key = 0, at = 0;   // (at: flushes + 1 when last seen; 0: never)
+    };
+    int64_t stages = 0, srv = 0, srv_same = 0, srv_seen = 0, cbv = 0, cbv_same = 0, cbv_seen = 0, both = 0, both_same = 0,
+            both_seen = 0;
+    std::unordered_map<const Stage*, std::pair<uint64_t, uint64_t>> last;   // (a stage's last keys: textures, constant buffers)
+    std::vector<Seen> seen_srv = std::vector<Seen>(1 << 15), seen_cbv = std::vector<Seen>(1 << 15),
+                      seen_both = std::vector<Seen>(1 << 15);
+} tables_seen;
+
+bool table_census_on() {
+    static const bool on = [] {
+        const bool v = env_on("RX_D3D12_TABLE_CENSUS");
+        if (v)
+            logf("d3d12: RX_D3D12_TABLE_CENSUS: how often a stage's texture and constant buffer tables come again, counted (a "
+                 "diagnostic: each is still written)");
+        return v;
+    }();
+    return on;
+}
+
+/// (census) Whether key was seen in the last 256 lists; noted as seen now
+bool census_seen(std::vector<TableCensus::Seen>& t, uint64_t key) {
+    TableCensus::Seen& e = t[(key ^ key >> 29) & (t.size() - 1)];
+    const bool hit = e.at && e.key == key && flushes + 1 - e.at <= 256;
+    e.key = key, e.at = flushes + 1;
+    return hit;
+}
+
+void census_note(const Stage& st, bool has_srv, uint64_t srv_key, bool has_cbv, uint64_t cbv_key) {
+    tables_seen.stages++;
+    auto& last = tables_seen.last[&st];
+    if (has_srv) {
+        tables_seen.srv++;
+        tables_seen.srv_same += last.first == srv_key;
+        tables_seen.srv_seen += census_seen(tables_seen.seen_srv, srv_key);
+    }
+    if (has_cbv) {
+        tables_seen.cbv++;
+        tables_seen.cbv_same += last.second == cbv_key;
+        tables_seen.cbv_seen += census_seen(tables_seen.seen_cbv, cbv_key);
+    }
+    if (has_srv && has_cbv) {
+        tables_seen.both++;
+        tables_seen.both_same += last.first == srv_key && last.second == cbv_key;
+        tables_seen.both_seen += census_seen(tables_seen.seen_both, hash_of(cbv_key, srv_key));
+    }
+    last = {srv_key, cbv_key};
+}
+
 /// One stage's descriptors written: false when a ring has no room. When the sampler heap in use was full (samplers.resets
 /// moved), the tables taken before are in the heap left: the caller takes them again
 bool stage_tables(const State& s, const Stage& st, Tables* t) {
     const Shader::Info& info = st.info;
     for (int c = 0; c < kClasses; c++) t->n[c] = st.count[c];
+    const bool counted = table_census_on();
+    uint64_t srv_key = hash_of(st.count[kSrv], hash_of(st.count[kSampler], 0x5157ull)), cbv_key = hash_of(st.count[kCbv], 0xcb7ull);
     const uint64_t views_n = (uint64_t)t->n[kCbv] + t->n[kSrv] + t->n[kUav];
     if (views_n) {
         t->first = views.alloc(views_n, 1);
@@ -3210,6 +3268,7 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
             D3D12_GPU_VIRTUAL_ADDRESS va;
             uint32_t size;
             if (!constant_buffer(s, st, d.index + k, &va, &size)) return false;
+            if (counted) cbv_key = hash_of((uint64_t)va, hash_of((uint64_t)size << 32 | (reg + k), cbv_key));
             if (!va && d.index + k < info.constant_buffer_used_sizes.size() && info.constant_buffer_used_sizes[d.index + k]) {
                 static int told;   // (a constant buffer the stage reads and nothing binds: its view null)
                 if (told++ < 24)
@@ -3234,6 +3293,10 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         }
         for (uint32_t k = 0; k < d.count && reg + k < t->n[kSrv]; k++) {
             const uint32_t h = d.handle_is_pointer_word ? 0 : handle_of(s, st, d, k);
+            if (counted)
+                srv_key = hash_of((uint64_t)h << 32 | (uint64_t)(reg + k) << 8 | (uint64_t)d.type << 4 | (uint64_t)d.is_depth << 3 |
+                                      (uint64_t)d.is_multisample << 2 | (uint64_t)d.is_integer << 1 | (uint64_t)d.handle_is_pointer_word,
+                                  srv_key);
             const D3D12_CPU_DESCRIPTOR_HANDLE at = view_at(srv0 + reg + k);
             if (dlog) {   // (which descriptor, which register; and why none is bound when none is)
                 char b[120];
@@ -3320,6 +3383,7 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         }
     }
     if (!samps.empty()) t->samplers = sampler_table(samps.data(), (uint32_t)samps.size());
+    if (counted) census_note(st, t->n[kSrv] || t->n[kSampler], srv_key, t->n[kCbv] != 0, cbv_key);
     return true;
 }
 
@@ -4599,6 +4663,18 @@ std::string rings_line() {
     snprintf(b, sizeof b, " views made %lld, copied from the view cache %lld,", (long long)st_views_made, (long long)st_views_copied);
     s += b;
     st_views_made = st_views_copied = 0;
+    if (tables_seen.stages) {   // (RX_D3D12_TABLE_CENSUS)
+        const auto pct = [](int64_t n, int64_t of) { return of ? 100.0 * (double)n / (double)of : 0.0; };
+        snprintf(b, sizeof b, " stage tables %lld: textures in %lld (%.1f %% as the stage's last, %.1f %% seen in the last 256 lists),",
+                 (long long)tables_seen.stages, (long long)tables_seen.srv, pct(tables_seen.srv_same, tables_seen.srv), pct(tables_seen.srv_seen, tables_seen.srv));
+        s += b;
+        snprintf(b, sizeof b, " constant buffers in %lld (%.1f %%, %.1f %%), both in %lld (%.1f %%, %.1f %%),", (long long)tables_seen.cbv,
+                 pct(tables_seen.cbv_same, tables_seen.cbv), pct(tables_seen.cbv_seen, tables_seen.cbv), (long long)tables_seen.both,
+                 pct(tables_seen.both_same, tables_seen.both), pct(tables_seen.both_seen, tables_seen.both));
+        s += b;
+        tables_seen.stages = tables_seen.srv = tables_seen.srv_same = tables_seen.srv_seen = tables_seen.cbv = tables_seen.cbv_same = tables_seen.cbv_seen = 0;
+        tables_seen.both = tables_seen.both_same = tables_seen.both_seen = 0;
+    }
     snprintf(b, sizeof b, " driver banks %lld made, %lld kept (%lld made again the same),", (long long)st_banks_made,
              (long long)(st_banks_kept), (long long)st_banks_same);
     s += b;
