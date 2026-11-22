@@ -1770,9 +1770,10 @@ std::atomic<int64_t> st_native{0}, st_native_failed{0};
 
 // doc: docs/d3d12.md#36-workers
 /// (a mesh program's halves on the workers: the fallback's back half, translate_mesh_back, and the native one, mesh_native_back)
-/// The half that ends last keeps the program in the cache, whole: what the other one wrote is there for it (acq_rel)
+/// The half that ends last keeps the program in the cache, whole: what the other one wrote is there for it (acq_rel). Failed or
+/// not, as translate_back keeps a program; the preparation's failures not (a draw's state may translate them)
 void mesh_half_done(Program& p, std::atomic<int>& halves) {
-    if (halves.fetch_sub(1, std::memory_order_acq_rel) == 1) progcache_save(p);
+    if (halves.fetch_sub(1, std::memory_order_acq_rel) == 1 && !(p.prepared && p.failed)) progcache_save(p);
 }
 
 /// What a mesh program's native half takes to its worker (mesh_native_back): its task and mesh stages' IR, translated again from
@@ -1810,18 +1811,18 @@ void mesh_native_back(Program& p, NativeBack& nb) {
         p.mesh_native = std::move(made);
         st_native++;
         static std::atomic<int> told{0};
-        if (told++ < 40)
+        if (!p.prepared && told++ < 40)
             logf("d3d12: mesh program %016llx: native mesh shaders, %zu bytes of DXIL (%s)", (unsigned long long)p.key,
                  p.mesh_native.back().dxil.size(), p.mesh_task ? "amplification and mesh" : "mesh alone");
     } catch (const std::exception& e) {
         p.mesh_native.clear();
         st_native_failed++;
         static std::atomic<int> told{0};
-        if (told++ < 60)
+        if (!p.prepared && told++ < 60)
             logf("d3d12: mesh program %016llx: no native mesh shaders, the fallback draws it: %s", (unsigned long long)p.key,
                  e.what());
     }
-    work_add(kWorkTranslate, work_clock() - t0);
+    if (!p.prepared) work_add(kWorkTranslate, work_clock() - t0);   // (the preparation's time is not the game's)
     mesh_half_done(p, *nb.halves);   // (whole, by the last half: the fallback's stages and the native half, made or not)
 }
 
@@ -1933,14 +1934,17 @@ void translate_mesh_back(Program& p, MeshBack& b) {
                          dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
             }
         }
-        st_translated++;
+        if (!p.prepared) st_translated++;
     } catch (const std::exception& e) {
         p.failed = true;
-        static std::atomic<int> told{0};
-        if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
-        st_failed++;
+        if (!p.prepared) {
+            static std::atomic<int> told{0};
+            if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
+            st_failed++;
+        }
     }
     mesh_half_done(p, *b.halves);   // (whole, failed or not, as translate_back keeps a program)
+    if (p.prepared) return;   // (its time is not the game's: the preparation logs its own)
     const int64_t ns = b.front_ns + (work_clock() - t0);
     st_translate_ns += ns;
     work_add(kWorkTranslate, ns);
@@ -1958,7 +1962,8 @@ void translate_mesh_back(Program& p, MeshBack& b) {
 /// one a vertex; and the fragment stage. The made vertex stage writes only the generics the fragment stage reads, as trim_outputs
 /// leaves a vertex stage's (D3D12 links the two by their registers). Here, as translate_into: Eden's front end, the stages' info
 /// and the answers, and the native half's front end (mesh_native_front); the rest on a worker (translate_mesh_back, p.making). A
-/// front end that fails leaves p failed and no back half
+/// front end that fails leaves p failed and no back half; so does the preparation's program that asked a storage buffer
+/// question (prepare_program: left to play), before anything is pushed
 void translate_mesh_into(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const Code* fsc,
                          const uint8_t color_types[8]) {
     const int64_t t0 = work_clock();
@@ -2075,8 +2080,12 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
         p.mesh_prim = (int)mi.topology;
         p.workgroup[0] = mesh_ir.workgroup_size[0];
         if (questions) record_answers(p, s);
+        if (p.prepared && pointer_questions) {   // (left to play, nothing pushed: prepare_program says why)
+            p.failed = true;
+            return;
+        }
         static std::atomic<int> told{0};
-        if (told++ < 40)
+        if (!p.prepared && told++ < 40)
             logf("d3d12: mesh program %016llx: %s, %u threads, %u vertices and %u primitives at most (%s), %zu vertex and %zu "
                  "primitive lines, a payload of %u words",
                  (unsigned long long)p.key, task_ir ? "task and mesh" : "mesh alone", p.workgroup[0], mi.max_vertices,
@@ -2100,17 +2109,18 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 mesh_native_front(p, s, task, mesh, prim, regs, task_ir ? &task_ir->info.stores : nullptr, outputs, back->halves);
             } catch (const std::exception& e) {
                 static std::atomic<int> told_native{0};
-                if (told_native++ < 30)
+                if (!p.prepared && told_native++ < 30)
                     logf("d3d12: mesh program %016llx: no native mesh shaders, the fallback draws it: %s", (unsigned long long)p.key,
                          e.what());
             }
-        } else if (dev.caps.mesh_shaders && dxc_stamp()) {
+        } else if (!p.prepared && dev.caps.mesh_shaders && dxc_stamp()) {
             static std::atomic<int> told_fallback{0};
             if (told_fallback++ < 30)
                 logf("d3d12: mesh program %016llx: the fallback draws it (%s)", (unsigned long long)p.key, native_not);
         }
     } catch (const std::exception& e) {
         p.failed = true;
+        if (p.prepared) return;   // (prepare_program's: not the game's, and a draw's state may translate it)
         static std::atomic<int> told{0};
         if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         st_failed++;
@@ -2332,19 +2342,24 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
         if (by[st]) return Prepared::kNotOne;
         by[st] = &stages[i], ends[st] = end;
     }
-    if (by[6] || by[7]) return Prepared::kMesh;
-    const bool compute = by[5] != nullptr;
-    if (by[2] || by[3] || by[4] || (compute ? by[0] || by[1] : !by[0])) return Prepared::kNotOne;
+    const bool compute = by[5] != nullptr, mesh = by[7] != nullptr;   // (a mesh program: a mesh stage, a task stage if any)
+    if (by[2] || by[3] || by[4] || (by[6] && !mesh) || (compute ? by[0] || by[1] || mesh : mesh ? by[0] != nullptr : !by[0]))
+        return Prepared::kNotOne;
     const auto header_only = [&](int k) {   // (parse_code's: a graphics header and no code)
         uint32_t len = 0;
         std::memcpy(&len, by[k]->control + 0x38, 4);
         return len <= kAmpereHeader + 16;
     };
-    if (!compute && header_only(0)) return Prepared::kNotOne;
-    if (by[1] && header_only(1)) by[1] = nullptr;   // (a draw takes no fragment stage of it either: program_for)
+    if (mesh) {   // (a header alone is a mesh program's per-primitive map, which keys a draw's (program_for): the list has none)
+        for (const int k : {1, 6, 7})
+            if (by[k] && header_only(k)) return Prepared::kNotOne;
+    } else {
+        if (!compute && header_only(0)) return Prepared::kNotOne;
+        if (by[1] && header_only(1)) by[1] = nullptr;   // (a draw takes no fragment stage of it either: program_for)
+    }
     // (the key first, from the stages' heads, as a draw makes it: a program kept already is only looked up)
     Code head[8];
-    for (const int k : {0, 1, 5})
+    for (const int k : {0, 1, 5, 6, 7})
         if (by[k]) {
             head[k].stage = k;
             head[k].key = hash_bytes(by[k]->code, ends[k], hash_bytes(by[k]->control, kControlSize));
@@ -2352,7 +2367,7 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
         }
     uint32_t vattr[16]{};
     if (inputs) {   // (a variant only where it changes what the vertex stage reads: gpu/vk/vk_shader.cpp seed_program)
-        if (compute) return Prepared::kNoVariant;
+        if (compute || mesh) return Prepared::kNoVariant;
         const auto read = [&](size_t g) {
             const auto used = header_of(head[0]).vtg.InputGeneric(g);
             return used[0] || used[1] || used[2] || used[3];
@@ -2365,7 +2380,10 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
         if (inputs == 2) vattr[7] = vattr[6];
     }
     static const uint8_t float_outputs[8]{};   // (Shader::AttributeType::Float each)
-    const uint64_t key = compute ? head[5].key : graphics_key(head[0], by[1] ? &head[1] : nullptr, vattr, float_outputs);
+    const Code* fs_head = by[1] ? &head[1] : nullptr;
+    const uint64_t key = compute ? head[5].key
+                         : mesh  ? mesh_key(by[6] ? &head[6] : nullptr, head[7], fs_head, nullptr, float_outputs)
+                                 : graphics_key(head[0], fs_head, vattr, float_outputs);
     {
         std::lock_guard<std::mutex> lk(shader_mu);
         if (programs.count(key)) return Prepared::kKept;   // (this run's draws translated it, or read it in)
@@ -2373,7 +2391,7 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
     if (const int has = progcache_has(key)) return has > 0 ? Prepared::kKept : Prepared::kNoCache;
     // (parsed as codes_of parses a draw's)
     Code code[8];
-    for (const int k : {0, 1, 5})
+    for (const int k : {0, 1, 5, 6, 7})
         if (by[k]) {
             code[k] = parse_code(by[k]->control, std::vector<uint8_t>(by[k]->code, by[k]->code + ends[k]));
             if (!code[k].ok || code[k].header_only) return Prepared::kFailed;
@@ -2392,8 +2410,12 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
     bool asked = false;
     {
         const Blank b{compute ? by[5]->control : nullptr};
-        translate_into(*p, *blank, compute ? nullptr : &code[0], by[1] ? &code[1] : nullptr, compute ? &code[5] : nullptr,
-                       float_outputs);
+        if (mesh)
+            translate_mesh_into(*p, *blank, by[6] ? &code[6] : nullptr, code[7], nullptr, by[1] ? &code[1] : nullptr,
+                                float_outputs);
+        else
+            translate_into(*p, *blank, compute ? nullptr : &code[0], by[1] ? &code[1] : nullptr, compute ? &code[5] : nullptr,
+                           float_outputs);
         asked = pointer_questions != 0;
     }
     if (!p->making) return asked ? Prepared::kAsksState : Prepared::kFailed;

@@ -22,7 +22,7 @@ pushed), kIdleMost at a time at most, behind a job queued after it, and the othe
 quickly, slowly or never meanwhile. may_leave_out, mesh_role and the hold are cut out and run on programs, states and targets
 made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. mesh_half_done is cut out of
 d3d_shader.cpp and run on two threads, a half each, many times: the program is kept once, by the last, with both halves' work;
-with one half, once. The wiring is read from the sources: what the replay reads of a program or a pipeline only once it is
+with one half, once; a failure kept as failed, but not the preparation's. The wiring is read from the sources: what the replay reads of a program or a pipeline only once it is
 made, what a back half leaves alone, and what marks a target drawn.
 
     python -I -B tests/test_d3d12_workers.py [--cxx clang++]
@@ -699,7 +699,10 @@ HALVES_HARNESS = r"""
 #include <cstdio>
 #include <thread>
 
-struct Program { int fallback = 0, native = 0; };   // (what each half writes)
+struct Program {   // (what each half writes; whether the preparation translated it, and it failed)
+    int fallback = 0, native = 0;
+    bool prepared = false, failed = false;
+};
 static std::atomic<int> saves{0}, whole{0};
 void progcache_save(const Program& p) {   // (what the cache keeps: each save, and whether both halves' work was in it)
     saves++;
@@ -709,12 +712,28 @@ void progcache_save(const Program& p) {   // (what the cache keeps: each save, a
 
 int main() {
     int fails = 0;
-    {   // (no native half: the fallback's back half alone, as translate_mesh_into counts it)
+    for (int k = 0; k < 4; k++) {   // (no native half: the fallback's back half alone, as translate_mesh_into counts it)
+        saves = 0, whole = 0;
         Program p;
         std::atomic<int> halves{1};
         p.fallback = 1, p.native = 1;
+        p.prepared = k >= 2, p.failed = k & 1;
         mesh_half_done(p, halves);
-        if (saves != 1 || whole != 1) fprintf(stderr, "FAIL: a program of one half is kept once, whole\n"), fails++;
+        const int want = p.prepared && p.failed ? 0 : 1;   // (a failure kept as failed; the preparation's not kept)
+        if (saves != want || whole != want)
+            fprintf(stderr, "FAIL: a program of one half (%s, %s) kept %d times, not %d\n", p.prepared ? "prepared" : "a draw's",
+                    p.failed ? "failed" : "whole", saves.load(), want), fails++;
+    }
+    {   // (two halves, the preparation's, the fallback's failed: not kept by the native half that ends last)
+        saves = 0, whole = 0;
+        Program p;
+        p.prepared = true;
+        std::atomic<int> halves{2};
+        p.failed = true;
+        mesh_half_done(p, halves);
+        p.native = 1;
+        mesh_half_done(p, halves);
+        if (saves != 0) fprintf(stderr, "FAIL: a prepared program whose fallback failed was kept\n"), fails++;
     }
     for (int round = 0; round < 400 && !fails; round++) {   // (two halves on two threads, in either order)
         saves = 0, whole = 0;
@@ -739,7 +758,7 @@ int main() {
                     whole.load()), fails++;
     }
     if (fails) return 1;
-    printf("ok: a mesh program is kept once, whole, by the last of its halves\n");
+    printf("ok: a mesh program is kept once, whole, by the last of its halves (the preparation's failures not)\n");
     return 0;
 }
 """

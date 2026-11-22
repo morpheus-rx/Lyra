@@ -10,10 +10,11 @@
 // inputs and colour outputs, each texture as its stage reads it; a draw takes that variant while its textures answer the same
 // (still_valid), else translates its own. The game's skinned models read their bone indices as unsigned integers from vertex
 // attributes 6 and 7, so a vertex program that reads those is also made that way (as the Vulkan back end's seed_program). A
-// compute stage's c0 is laid out from its own control section, its buffer tables holding buffers' addresses as in play.
-// Left to play: a program whose translation asks whether any other constant-buffer word holds a storage buffer's address (the
-// bound state's answer, which a draw does not ask again), one that fails here (a draw's state may translate it), and the mesh
-// programs.
+// compute stage's c0 is laid out from its own control section, its buffer tables holding buffers' addresses as in play. A
+// mesh program is keyed as a draw of it with float colour outputs (no per-primitive map: the game's list has none), its two
+// halves let go once both are made. Left to play: a program whose translation asks whether any other constant-buffer word
+// holds a storage buffer's address (the bound state's answer, which a draw does not ask again), and one that fails here (a
+// draw's state may translate it).
 #include "d3d_prepare.h"
 
 #include <chrono>
@@ -70,7 +71,7 @@ struct Counts {
     size_t looked = 0;            // programs of the list looked at
     size_t queued = 0, kept = 0;  // variants translated here; variants the cache (or this run) had already
     size_t made = 0, unmade = 0;  // back halves done: whole (kept), failed (not kept)
-    size_t failed = 0, asks = 0, mesh = 0, odd = 0, bones = 0;
+    size_t failed = 0, asks = 0, mesh = 0, odd = 0, bones = 0;   // (mesh: mesh programs translated, of queued)
 };
 
 void run() {
@@ -91,34 +92,37 @@ void run() {
         return;
     }
     // (the compute programs first: a dispatch waits for its program's translation, where a draw whose program is still being
-    // made may be left out meanwhile (RX_D3D12_PIPE_SKIP): theirs are the waits play feels most)
+    // made may be left out meanwhile (RX_D3D12_PIPE_SKIP): theirs are the waits play feels most. Then the mesh programs, each
+    // the longest to translate, its draws left out meanwhile)
     std::vector<uint32_t> order;
     order.reserve(list.programs.size());
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < 3; pass++)
         for (uint32_t i = 0; i < (uint32_t)list.programs.size(); i++) {
-            bool compute = false;
-            for (const uint32_t k : list.programs[i]) compute |= list.stages[k].stage == 5;
-            if (compute == (pass == 0)) order.push_back(i);
+            bool compute = false, mesh = false;
+            for (const uint32_t k : list.programs[i]) compute |= list.stages[k].stage == 5, mesh |= list.stages[k].stage == 7;
+            if ((compute ? 0 : mesh ? 1 : 2) == pass) order.push_back(i);
         }
     logf("d3d12: the preparation: %zu programs of %zu stages in %s, each translated into the program cache unless it is kept "
          "already",
          list.programs.size(), list.stages.size(), path.c_str());
     Counts c;
     std::deque<std::unique_ptr<Program>> flight;
-    // (the back halves done let go, whichever end first; while more than most are in flight, a moment waited and they looked
-    // at again. Not the oldest waited for: the first run did, and a program a worker took seconds over held this thread while
-    // the other workers ran dry. job_wait_for, not program_wait: this thread's waits are not the replay's)
+    // (the back halves done let go, whichever end first: a mesh program's once its native half is made too, which writes into
+    // it; while more than most are in flight, a moment waited and they looked at again. Not the oldest waited for: the first
+    // run did, and a program a worker took seconds over held this thread while the other workers ran dry. job_wait_for, not
+    // program_wait: this thread's waits are not the replay's)
     const auto settle = [&](size_t most) {
         for (;;) {
             for (auto it = flight.begin(); it != flight.end();)
-                if (program_made(**it)) {
+                if (program_made(**it) && job_done((*it)->mesh_native_making)) {
                     (*it)->failed ? c.unmade++ : c.made++;
                     it = flight.erase(it);
                 } else {
                     ++it;
                 }
             if (flight.size() <= most) return;
-            (void)job_wait_for(flight.front()->making, 2);
+            const Program& oldest = *flight.front();
+            (void)job_wait_for(program_made(oldest) ? oldest.mesh_native_making : oldest.making, 2);
         }
     };
     std::vector<uint8_t> bytes[8];
@@ -145,11 +149,10 @@ void run() {
             const Prepared r = prepare_program(stages, prog.size(), inputs, &p);
             if (r == Prepared::kNoVariant) break;   // (2 reads attribute 7 as well as 6: none past a variant that is not)
             switch (r) {
-            case Prepared::kQueued: c.queued++, c.bones += inputs != 0, flight.push_back(std::move(p)); break;
+            case Prepared::kQueued: c.queued++, c.bones += inputs != 0, c.mesh += p->mesh, flight.push_back(std::move(p)); break;
             case Prepared::kKept: c.kept++; break;
             case Prepared::kFailed: c.failed++; break;
             case Prepared::kAsksState: c.asks++; break;
-            case Prepared::kMesh: c.mesh++; break;
             case Prepared::kNotOne: c.odd++; break;
             case Prepared::kNoCache: stopped = true; break;
             case Prepared::kNoVariant: break;
@@ -162,7 +165,7 @@ void run() {
             told_at = seconds();
             logf("d3d12: the preparation: %zu of %zu programs looked at, %zu variants translated (%zu of them for bone "
                  "indices), %zu kept already, %zu left to play; %.0f s",
-                 c.looked, list.programs.size(), c.queued, c.bones, c.kept, c.failed + c.asks + c.mesh, told_at);
+                 c.looked, list.programs.size(), c.queued, c.bones, c.kept, c.failed + c.asks, told_at);
         }
     }
     settle(0);
@@ -172,10 +175,10 @@ void run() {
         return;
     }
     logf("d3d12: the preparation: done in %.0f s: of %zu programs, %zu variants translated into the program cache (%zu for "
-         "bone indices; %zu failed in their back half, not kept), %zu kept already; left to play: %zu that ask whether a "
-         "constant-buffer word is a storage buffer's address, %zu that fail with nothing bound, %zu mesh programs; %zu not as "
-         "the game's",
-         seconds(), list.programs.size(), c.made + c.unmade, c.bones, c.unmade, c.kept, c.asks, c.failed, c.mesh, c.odd);
+         "bone indices, %zu mesh programs; %zu failed in their back half, not kept), %zu kept already; left to play: %zu that "
+         "ask whether a constant-buffer word is a storage buffer's address, %zu that fail with nothing bound; %zu not as the "
+         "game's",
+         seconds(), list.programs.size(), c.made + c.unmade, c.bones, c.mesh, c.unmade, c.kept, c.asks, c.failed, c.odd);
 }
 
 }  // namespace
