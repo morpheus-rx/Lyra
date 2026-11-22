@@ -6256,7 +6256,10 @@ bool probe_ready(uint32_t family) {
         for (int s = 0; s < kProbeSlots; s++) {
             for (int k = 0; k < 2; k++) {   // (each a reset of its query and a timestamp once all before it is done)
                 VkCommandBuffer& cb = k ? probe.after[s] : probe.before[s];
-                if (vkAllocateCommandBuffers(dev.device, &ai, &cb) != VK_SUCCESS) return false;
+                if (vkAllocateCommandBuffers(dev.device, &ai, &cb) != VK_SUCCESS) {
+                    logf("vk: present probe: its command buffer %d not made: off", 2 * s + k);
+                    return false;
+                }
                 VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                 (::vkx::vkBeginCommandBuffer)(cb, &bi);
                 (::vkx::vkCmdResetQueryPool)(cb, probe.pool, 2 * s + k, 1);
@@ -6264,8 +6267,10 @@ bool probe_ready(uint32_t family) {
                 (::vkx::vkEndCommandBuffer)(cb);
             }
             if (vkCreateFence(dev.device, &fi, nullptr, &probe.fb[s]) != VK_SUCCESS ||
-                vkCreateFence(dev.device, &fi, nullptr, &probe.fa[s]) != VK_SUCCESS)
+                vkCreateFence(dev.device, &fi, nullptr, &probe.fa[s]) != VK_SUCCESS) {
+                logf("vk: present probe: its fences for slot %d not made: off", s);
                 return false;
+            }
             probe.free.push_back(s);
         }
         const char* path = getenv("RX_VK_PRESENT_PROBE");
