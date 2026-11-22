@@ -512,8 +512,8 @@ uint32_t vmap_generation();   // changes with every mapping of a virtual pool's 
 // ---- d3d_replay.cpp: the op stream, the fences, the queues' waits ----
 extern std::mutex replay_mu;   // submits, presents and CPU signals, one at a time (the Vulkan back end's sync_order_mu)
 void replay_start();           // its threads (start)
-// (replay_mu) While one lives, its thread runs on the core the host keeps from the game's threads (RX_D3D12_REPLAY_PIN); the
-// outermost one pins, nested ones count
+// (replay_mu) While one lives, with RX_D3D12_REPLAY_PIN=1, its thread runs on the core the host keeps from the game's threads;
+// the outermost one pins, nested ones count
 struct ReplayPin {
     ReplayPin();
     ~ReplayPin();

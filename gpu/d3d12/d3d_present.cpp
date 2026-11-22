@@ -447,7 +447,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         std::unique_lock<std::mutex> lk(replay_mu);
         const int64_t locked_at = work_clock();
         work_add(kWorkPresentLock, locked_at - lock_at);
-        ReplayPin pin;      // (the frame's last replays and the present on the replay's core, as the Vulkan back end's)
+        ReplayPin pin;      // (RX_D3D12_REPLAY_PIN=1: the frame's last replays and the present on the replay's core)
         present_hold(lk);   // (as the Vulkan back end: a queue stopped at a wait is waited for, then goes on at a present)
         const uint64_t value = push_value();
         present_anchor();

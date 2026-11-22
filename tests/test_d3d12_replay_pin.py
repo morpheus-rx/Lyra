@@ -7,12 +7,13 @@ game, no GPU):
     processors the thread had; a pin inside another (a present's drain inside its own) changes nothing, and the outermost
     one's end puts them back;
   - the log says once where the replay runs;
-  - with RX_D3D12_REPLAY_PIN=0, side 1 of HOS_AB=RX_D3D12_REPLAY_PIN=0 or no reserved core (none, or a host without
-    reserved_cpus) the thread's processors are left alone; a pin made on one side of the A/B is put back on the other;
+  - the pin is off unless RX_D3D12_REPLAY_PIN=1: unset or 0, the thread's processors are left alone and the log says
+    nothing; set, side 1 of HOS_AB=RX_D3D12_REPLAY_PIN=0 or no reserved core (none, or a host without reserved_cpus)
+    leaves them alone too; a pin made on one side of the A/B is put back on the other;
   - a pin the system refused (processors outside the process's) puts nothing back;
   - a host older than version 36 is not asked for the A/B's value.
-Broken variants (the nested pin pinning again, no putting back, the switch not read, putting back after a refused pin,
-the processors put back kept for the next pin) must fail.
+Broken variants (the nested pin pinning again, no putting back, the switch not read, the pin on unless set, putting back
+after a refused pin, the processors put back kept for the next pin) must fail.
 And read from the sources: run() (every queue's replay: a submit, a CPU signal's replay on the watcher, a present's or a
 fence wait's drain) and present() (under replay_mu, before its hold and drain, its pin gone before XeLL's sleep) pin;
 the back end's threads (the watcher, the retire thread, the workers, the preparation) are named with the prefix the host's
@@ -175,14 +176,14 @@ int main(int argc, char** argv) {
         }
         CHECK(thread_mask == 0x3ff && affinity_calls == 15);
     }
-    if (mode == "none" || mode == "nohost" || mode == "off") {
+    if (mode == "none" || mode == "nohost" || mode == "off" || mode == "unset") {
         for (int i = 0; i < 3; i++) {
             ReplayPin p;
             ReplayPin q;
             CHECK(thread_mask == 0x3ff);
         }
         CHECK(affinity_calls == 0 && thread_mask == 0x3ff);
-        if (mode != "off") CHECK(logged.empty());
+        CHECK(logged.empty());   // (no word of a core it does not run on)
     }
     printf("replay pin %s: %s\n", mode.c_str(), failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
@@ -193,12 +194,13 @@ int main(int argc, char** argv) {
 BROKEN = [
     ("the pin inside another pins again", "pin", "if (pin_depth++) return;", "pin_depth++;"),
     ("the thread's processors not put back", "unpin", "SetThreadAffinityMask(GetCurrentThread(), pin_prev), ", ""),
-    ("the switch not read", "pin", "if (m && pin_on())", "if (m && (pin_on() || true))"),
+    ("the switch not read", "pin", "if (!pin_on()) return;", "(void)pin_on();"),
+    ("the pin on unless set", "on", 'env_int("RX_D3D12_REPLAY_PIN", 0)', 'env_int("RX_D3D12_REPLAY_PIN", 1)'),
     ("put back after a refused pin", "unpin", "if (pin_prev) SetThreadAffinityMask", "SetThreadAffinityMask"),
     ("the processors put back kept for the next pin", "unpin", ", pin_prev = 0;", ";"),
 ]
 
-MODES = ("main", "none", "nohost", "old", "off")
+MODES = ("main", "none", "nohost", "old", "off", "unset")   # (the switch 1 in the first four)
 
 
 def in_order(text, marks, where):
@@ -255,8 +257,8 @@ def run(cxx, parts, tmp, name):
     failed, out = [], ""
     for mode in MODES:
         env = {k: v for k, v in os.environ.items() if k != "RX_D3D12_REPLAY_PIN"}
-        if mode == "off":
-            env["RX_D3D12_REPLAY_PIN"] = "0"
+        if mode != "unset":
+            env["RX_D3D12_REPLAY_PIN"] = "0" if mode == "off" else "1"
         r = subprocess.run([str(exe), mode], capture_output=True, text=True, env=env)
         out += r.stdout + r.stderr
         if r.returncode:
@@ -296,7 +298,8 @@ def main():
     for p in problems:
         print("FAIL: " + p)
     if not problems:
-        print("ok: the replay runs on the reserved core while it replays, its thread's own processors put back after; "
+        print("ok: with RX_D3D12_REPLAY_PIN=1 (off unless set) the replay runs on the reserved core while it replays, its "
+              "thread's own processors put back after; "
               "the back end's threads named for the sampler; %d broken variants fail" % len(BROKEN))
     return 1 if problems else 0
 
