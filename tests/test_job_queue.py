@@ -102,6 +102,22 @@ class Rules(unittest.TestCase):
         with mock.patch.object(q, "meminfo", return_value=info), mock.patch.object(q, "pressure", return_value=0.0):
             self.assertIsNone(q.memory_short(s))
 
+    def test_the_floor_follows_the_mode_and_the_pc(self):
+        # (8 GiB: a light check at 2.5 GiB free, a game waits for 3.2; 15.5 GiB: a game at 7 GiB free starts at 6.2;
+        # 32 GiB: a game waits for its 10)
+        s = dict(q.DEFAULTS)
+        cases = [(8, 2.5, "light", None), (8, 2.5, "timing", "waits for 3.2"),
+                 (15.5, 7, "timing", None), (32, 9, "timing", "waits for 10.0")]
+        for total, free, mode, want in cases:
+            info = {"MemTotal": int(total * 1024 ** 3), "MemAvailable": int(free * 1024 ** 3),
+                    "SwapTotal": 0, "SwapFree": 0}
+            with mock.patch.object(q, "meminfo", return_value=info), mock.patch.object(q, "pressure", return_value=0.0):
+                why = q.memory_short(s, mode)
+            if want is None:
+                self.assertIsNone(why, (total, free, mode))
+            else:
+                self.assertIn(want, why, (total, free, mode))
+
     def test_timing_without_gpu_and_groups(self):
         ts = [T(1, "build-time", "timing-cpu", "active"), T(2, "shots", "shared", t=1), T(3, "fps", "timing", t=2)]
         self.assertIsNone(q.blocker(ts[1], ts, 10, SLOTS))

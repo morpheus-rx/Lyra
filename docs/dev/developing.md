@@ -187,6 +187,11 @@ screen, so a screenshot or a stream says which change it is (default: the job's 
 | `timing-cpu` | A measured build | GPU runs on the other CPUs |
 | `profile` | A profile recorded in the game | As `timing` |
 
+A job waits for free memory: a 2 GB base plus what its mode needs (2 GB more for a build, 4 for `timing-cpu`, 8 for a game
+or `timing`), capped at 40% of the PC's RAM. That lets an 8 GiB PC and a loaded 15.5 GiB PC run a light check, while a
+game run waits for its 8-12 GB. Raise `LONGSHOT_QUEUE_MIN_FREE_GB` in `config/job_queue.json` on a PC with more RAM for
+more headroom; lower it only with a reason.
+
 - **Measure with `timing`, run everything else with `shared`.** Keep each GPU job short: a long batch holds the queue.
 - **A timed run says when the PC was busy.** While it measures, the queue samples every 2 s what the run's own processes
   stalled on (CPU, memory and disk: its job's cgroup), the other CPUs' use, builds outside the queue and jobs beside it.

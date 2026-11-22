@@ -27,7 +27,8 @@ A job gets LONGSHOT_JOB, LONGSHOT_JOB_NAME and LONGSHOT_JOB_MODE, never an OOT_,
 build's and the game's switches: a variable naming the job would change what every job builds or runs); TMPDIR moved off a RAM file
 system; for the GPU modes its own NVIDIA shader cache folder (LONGSHOT_QUEUE_NV_CACHE); on Linux its own systemd scope (the
 OOM killer stops that job, not your terminal) and CPU affinity while a timed run measures. Every job also waits for memory
-(LONGSHOT_QUEUE_MIN_FREE_GB, _MAX_PRESSURE, _MAX_SWAP_GB), and a timed run for builds outside the queue. While a timed run
+(LONGSHOT_QUEUE_MIN_FREE_GB, 2 by default plus the mode's need, capped at 40% of RAM; _MAX_PRESSURE, _MAX_SWAP_GB), and a
+timed run for builds outside the queue. While a timed run
 measures, the queue samples every 2 s what its processes stalled on (Noise: CPU, memory and disk, its job's cgroup's PSI),
 the swapping, the other CPUs' use, builds outside the queue, jobs beside it); `--noise FILE` writes the samples as JSON lines, and the
 history keeps their summary and says to run it again when it was noisy (NOISY).
@@ -73,6 +74,11 @@ MEASURING = ("timing", "timing-cpu", "profile")
 # the PC's; the other CPUs' mean use (%). The swap rate is kept but judges nothing: a game holding 18 GB it can't swap
 # (MemorySwapMax=0) pushes the rest of a 32 GB PC into swap at 100 MB/s while its own stalls stay at 0.05 %)
 NOISY = {"cpu_pressure_max": 20.0, "memory_stall_max": 1.0, "io_stall_max": 10.0, "other_cpus_busy": 50.0}
+# (a job's free-memory floor: the base (LONGSHOT_QUEUE_MIN_FREE_GB) plus what its mode needs, capped at a share of the
+# PC's RAM. A flat 10 GiB blocked an 8 GiB PC and a loaded 15.5 GiB PC; a game run peaks at 8-12 GiB, so it still asks
+# for 10 where the PC has it. The cap leaves the rest to the OS, the desktop and the job's own growth)
+FREE_GB = {"light": 0, "build": 2, "shared": 8, "gpu": 8, "timing": 8, "timing-cpu": 4, "profile": 8}
+FREE_SHARE = 0.4
 # (what a job's own variables must never start with: the build's and the game's switches)
 BUILD_SWITCH_PREFIXES = ("A64_", "OOT_", "RX_")
 DEFAULTS = {
@@ -83,7 +89,9 @@ DEFAULTS = {
     "LONGSHOT_QUEUE_BUILD_SLOTS_MAX": "2",
     "LONGSHOT_QUEUE_ROOMY_GB": "14",
     "LONGSHOT_QUEUE_LIGHT_SLOTS": "4",
-    "LONGSHOT_QUEUE_MIN_FREE_GB": "6",
+    # (the base floor: a light job needs this much free; each mode adds FREE_GB, capped at FREE_SHARE of the PC's RAM.
+    # 10 flat blocked an 8 GiB PC and a loaded 15.5 GiB PC)
+    "LONGSHOT_QUEUE_MIN_FREE_GB": "2",
     "LONGSHOT_QUEUE_MAX_PRESSURE": "10",
     "LONGSHOT_QUEUE_MAX_SWAP_GB": "32",
     "LONGSHOT_QUEUE_MIN_DISK_GB": "40",
@@ -347,15 +355,22 @@ def pressure(kind="memory", line="full", cgroup=None):
     return None
 
 
-def memory_short(s):
+def memory_short(s, mode="light"):
     """Why a job should wait for memory, or None"""
     info = meminfo()
     if not info:
         return None
     free = info.get("MemAvailable", 0) / common.GB
+    total = info.get("MemTotal", 0) / common.GB
+    base = number(s, "LONGSHOT_QUEUE_MIN_FREE_GB")
+    need = 0.0
+    if base > 0:   # (0 disables the memory gate, as before)
+        need = base + FREE_GB.get(mode, 0)
+        if total > 0:
+            need = min(need, max(2.0, total * FREE_SHARE))
     swap = (info.get("SwapTotal", 0) - info.get("SwapFree", 0)) / common.GB
-    if free < number(s, "LONGSHOT_QUEUE_MIN_FREE_GB"):
-        return "memory: %.1f GB free (waits for %.0f)" % (free, number(s, "LONGSHOT_QUEUE_MIN_FREE_GB"))
+    if free < need:
+        return "memory: %.1f GB free (waits for %.1f)" % (free, need)
     p = pressure()
     if p is not None and p > number(s, "LONGSHOT_QUEUE_MAX_PRESSURE"):
         return "memory: thrashing, %.0f%% of the last 10 s stalled on it (waits under %.0f%%)" % (
@@ -840,7 +855,7 @@ def run(name, mode, cmd, environ=None, s=None, cwd=None, desc=None, noise_file=N
                         if strays:
                             why = "waits for a build outside the queue (pid %d: %s)" % (strays[0], " ".join(procs.argv_of(strays[0])[:3]))
                     if why is None:
-                        why = memory_short(s)
+                        why = memory_short(s, mode)
                     if why is None:
                         me.update(state="active", since=time.time(), waited=time.time() - me["t"])
                         write_ticket(qdir, me)
