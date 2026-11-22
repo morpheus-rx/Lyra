@@ -5654,8 +5654,10 @@ bool mesh_batch_join(MeshMember& x, uint32_t most, uint64_t payload) {
 }
 // ---------------------------------------------------------------- the native mesh shaders (docs/d3d12.md section 7)
 
-// (replay_mu) the native mesh draws' indirect command signature: the push block's first task workgroup, then DispatchMesh's
-// counts, 16 bytes a draw in a slot of the indirect ring; and the two 1s an indirect draw's y and z are copied from
+// (replay_mu) the native mesh draws' indirect command signature: DispatchMesh's counts alone, in a slot of the indirect ring;
+// and the two 1s an indirect draw's y and z are copied from. No root argument: on the B580 a mesh draw's signature that sets
+// one (the push block's first task workgroup, as it did) hangs the GPU once the mesh stage reads a constant buffer
+// (docs/d3d12.md section 7.1)
 Ref<ID3D12CommandSignature> mesh_signature;
 Ref<ID3D12Resource> mesh_ones;
 uint64_t mesh_root_at = ~0ull;
@@ -5671,17 +5673,13 @@ bool mesh_native_ready() {
     if (!device_ok(mesh_ones->Map(0, &none, reinterpret_cast<void**>(&w)), "Map (the native mesh draws' ones)")) return false;
     w[0] = w[1] = 1;
     mesh_ones->Unmap(0, nullptr);
-    D3D12_INDIRECT_ARGUMENT_DESC a[2]{};
-    a[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    a[0].Constant.RootParameterIndex = 0;   // (the push block)
-    a[0].Constant.DestOffsetIn32BitValues = Shader::Backend::SPIRV::MESH_FIRST_PUSH_OFFSET / 4;
-    a[0].Constant.Num32BitValuesToSet = 1;
-    a[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+    D3D12_INDIRECT_ARGUMENT_DESC a{};
+    a.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
     D3D12_COMMAND_SIGNATURE_DESC d{};
-    d.ByteStride = 16;
-    d.NumArgumentDescs = 2;
-    d.pArgumentDescs = a;
-    if (!device_ok(dev.dev->CreateCommandSignature(&d, root_mesh.get(), IID_PPV_ARGS(mesh_signature.put())),
+    d.ByteStride = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+    d.NumArgumentDescs = 1;
+    d.pArgumentDescs = &a;
+    if (!device_ok(dev.dev->CreateCommandSignature(&d, nullptr, IID_PPV_ARGS(mesh_signature.put())),   // (no root argument: none)
                    "CreateCommandSignature (the native mesh draws)")) {
         debug_messages();
         return false;
@@ -5775,11 +5773,15 @@ ID3D12GraphicsCommandList6* list6(ID3D12GraphicsCommandList* l) {
 // doc: docs/d3d12.md#71-native-mesh-shaders
 /// A mesh draw by its program's native half: its amplification stage (if any) and mesh stage as D3D12's, the fallback's fragment
 /// stage after them. 1: drawn. 0: not, the fallback draws it (its pipeline is being made or was refused, more workgroups than
-/// DispatchMesh takes). -1: left out (left counts why). args, arg_off: an indirect draw's {count, first}, opened in place
+/// DispatchMesh takes, an indirect draw with a task stage). -1: left out (left counts why). args, arg_off: an indirect draw's
+/// {count, first}, opened in place
 int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, const Program& p, const DrawTargets& tg,
                     const Fixed& fx, ID3D12Resource* args, uint64_t arg_off) {
     using namespace Shader::Backend::SPIRV;
     const bool indirect = m.kind != 0;
+    // (a task stage reads the draw's first task workgroup from the push block; an indirect draw's is in its arguments, on the
+    // GPU, and only a root argument in the command signature could set it from there, which hangs the B580: the fallback's)
+    if (indirect && p.mesh_task) return 0;
     const uint32_t groups = indirect ? 0u : (uint32_t)std::max(m.y, 0);
     if (!indirect && !groups) return 1;   // (nothing to draw)
     if (groups > 65535 || !mesh_native_ready()) return 0;
@@ -5816,22 +5818,22 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
         if (!pipe_made(*rp) || !rp->pso) return 0;
         pso = rp->pso.get();
     }
-    l = cmd();   // (the take may have sent the list on its way)
+    l = cmd();   // (the take may have sent the list on its way; a mesh batch waiting is recorded first)
     if (!l || !(l6 = list6(l))) return left(st_other, "no command list"), -1;
+    const bool aside = diag_aside("the native mesh shaders");   // (RX_D3D12_GPU_TIMES: a row of their own, on the open list)
     set_heaps(l);
     uint32_t push[kPushWords];
     push_block(p, tg.width, tg.height, push);
     const uint32_t first = indirect ? 0u : (uint32_t)std::max(m.x, 0);
     std::memcpy(reinterpret_cast<uint8_t*>(push) + MESH_FIRST_PUSH_OFFSET, &first, 4);
     uint64_t slot = 0;
-    if (indirect) {   // (its {count, first} as {first, count, 1, 1}: the push block's first task workgroup, DispatchMesh's counts)
+    if (indirect) {   // (its {count, first} as {count, 1, 1}, DispatchMesh's counts: a mesh stage alone reads no first workgroup)
         live_source(m.indirect, 8, &args, &arg_off);
         slot = indirect_slot();
         buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
-        l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off + 4, 4);
-        l->CopyBufferRegion(indirect_args.get(), slot + 4, args, arg_off, 4);
-        l->CopyBufferRegion(indirect_args.get(), slot + 8, mesh_ones.get(), 0, 8), list_copied();
+        l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off, 4);
+        l->CopyBufferRegion(indirect_args.get(), slot + 4, mesh_ones.get(), 0, 8), list_copied();
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         buffer_use(l, args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
@@ -5865,6 +5867,7 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     if (indirect) l->ExecuteIndirect(mesh_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
     else l6->DispatchMesh(groups, 1, 1);
     serial_barrier(l);
+    if (aside) diag_aside_end();
     st_drawn++;
     st_mesh_native++;
     return 1;
@@ -6056,7 +6059,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))
         return left_pending("its list's colour draw is left out", kWorkLeftMesh);
     // its native half where it has one and its pipeline is made (docs/d3d12.md section 7); the fallback's below otherwise
-    // (RX_D3D12_MESH_NATIVE=1: off until no native mesh program hangs the B580, docs/d3d12.md section 11)
+    // (RX_D3D12_MESH_NATIVE=1: off until it is measured against the fallback, docs/d3d12.md section 11)
     static const bool native_on = env_on("RX_D3D12_MESH_NATIVE");
     if (native_on && job_done(p->mesh_native_making) && !p->mesh_native.empty()) {
         const int native = mesh_native_one(s, depth, m, *p, tg, fx, args, arg_off);
