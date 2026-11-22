@@ -375,22 +375,32 @@ uint64_t target_bytes = 0;   // (replay_mu) the targets' VRAM
 uint64_t targets_now = 0;    // (replay_mu) the presents counted (textures_frame): a target's age
 uint64_t found_gen = 1;      // (replay_mu) a render target made or let go, or a texture let go: what texture_srv found goes (TexFound)
 
+// doc: docs/d3d12.md#88-a-render-targets-levels
+/// (target_for) The texture a render target was made for, asked again: its description, its levels too (0 counted as 1), as the
+/// Vulkan back end keys its images (gpu/vk/vk_texture.cpp). OoT draws its depth of field's chain of 3 levels where a texture of
+/// its shape but 1 or 2 levels was drawn: taken for that one's target, its last levels were left out (target_view)
 bool same(const nvn_texdesc& a, const nvn_texdesc& b) {
     return a.target == b.target && a.format == b.format && a.width == b.width && a.height == b.height && a.depth == b.depth &&
-           std::max(a.samples, 1) == std::max(b.samples, 1);
+           std::max(a.samples, 1) == std::max(b.samples, 1) && std::max(1u, a.levels) == std::max(1u, b.levels);
 }
 
-/// The render target that holds a sampled texture's texels: the newest at its address of its size, samples and format family (and
-/// 3D when it is)
+/// The render target that holds a sampled texture's texels: at its address, of its size, samples and format family (and 3D when
+/// it is), the newest of its levels; of none of its levels, the newest of the others
 Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {
     const auto it = targets.find(t->gpu);
     if (it == targets.end()) return nullptr;
     const bool volume = t->d.target == NVN_TEXTURE_TARGET_3D;
+    const uint32_t levels = std::max(1u, t->d.levels);
     Target* best = nullptr;
-    for (auto& x : it->second)
-        if (x->d.width == t->d.width && x->d.height == t->d.height && std::max(x->d.samples, 1) == std::max(t->d.samples, 1) &&
-            family(x->format) == fam && (x->d.target == NVN_TEXTURE_TARGET_3D) == volume && (!best || x->used > best->used))
-            best = x.get();
+    bool best_levels = false;   // (best is of its levels)
+    for (auto& x : it->second) {
+        if (x->d.width != t->d.width || x->d.height != t->d.height || std::max(x->d.samples, 1) != std::max(t->d.samples, 1) ||
+            family(x->format) != fam || (x->d.target == NVN_TEXTURE_TARGET_3D) != volume)
+            continue;
+        const bool its_levels = std::max(1u, x->d.levels) == levels;
+        if (!best || (its_levels && !best_levels) || (its_levels == best_levels && x->used > best->used))
+            best = x.get(), best_levels = its_levels;
+    }
     if (best) best->used_present = targets_now;
     return best;
 }
