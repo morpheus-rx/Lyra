@@ -15,6 +15,8 @@ with the website's settings-page fix), when #2383's Dynamic resolution row repla
 pictured rows.
 
 Source review against `34f862d293f9b99b14e2fd53ac5b7e0948d6e7e0`: `gpu/vk/vk_framegen.h` gives `framegen_record` the game's present time and wait, for frame generation's pacing. It does not change the pictured Graphics controls or the guide, so the existing image is retained. No new capture was made.
+
+Source review against `706d3c76035d4b0bcd344870cbf6561c52583349`: `gpu/vk/menu/framegen.cpp`, `gpu/vk/menu_restart.h`, `gpu/vk/vk_framegen.h`, `gpu/vk/vk_menu.cpp`, `gpu/vk/vk_menu.h` and `gpu/vk/device_policy.h` let the Frame generation row take a restart where the replay's queue's global priority follows it, which is decided only when a device is made. The capture makes none and shows the compiled defaults (Frame generation Off), and the row's label, values and help are unchanged. They do not change the pictured Graphics controls, so the existing image is retained; the guide's table says when the row applies after a restart. No new capture was made.
 The [fullscreen-monitor source review](source-review-fullscreen-monitor.md) records the nightly 680 comparison and
 historical rc.8 comparisons. Earlier images remain in repository history.
 
