@@ -2263,20 +2263,21 @@ uint64_t translator_stamp() {
 #endif
     };
     add(words, sizeof words);
-    // (and every switch the recompiler may read: gpu/vk's translation switches are RX_VK_ and EDEN_ ones, which the Vulkan back
-    // end's stamp names one by one; here all of them, sorted, but those of kNotTranslation, which no translation reads: with
-    // them in, a run with the frame trace on made the cache again, and the next one without it again. Intel XeSS's choose the
-    // upscaler (d3d_options.cpp, d3d_xess.cpp): a run with XeSS asked for made it again too)
-    static const char* const kNotTranslation[] = {"RX_VK_FRAME_TRACE=", "RX_VK_PASS_TIMING=", "RX_VK_SLOW_LOG=",
-                                                  "RX_VK_PRECOMPILE=", "RX_VK_XESS=", "RX_VK_XESS_DIR="};
-    std::vector<std::string> told;
-    for (char** e = _environ; e && *e; e++)
-        if ((!strncmp(*e, "RX_VK_", 6) || !strncmp(*e, "EDEN_", 5)) &&
-            std::none_of(std::begin(kNotTranslation), std::end(kNotTranslation),
-                         [&](const char* n) { return !strncmp(*e, n, strlen(n)); }))
-            told.push_back(*e);
-    std::sort(told.begin(), told.end());
-    for (const std::string& t : told) add(t.c_str(), t.size() + 1);
+    // (and the value of every switch of gpu/vk's the translation reads: the RX_VK_ and EDEN_ ones the translator's sources and the
+    // stamped files read, named one by one as the Vulkan back end's stamp names them; tests/test_d3d12_program_cache.py checks the
+    // list against the sources. Not every RX_VK_ one set: the DLL builds the menu, the FPS counter and the performance summary
+    // from gpu/vk, which read 30 more, and a run with one of them (the frame trace, XeSS, RX_VK_PERF_INTERVAL) made the cache
+    // again, then the next one without it again)
+    static const char* const kTranslation[] = {
+        "EDEN_F32_ADD_TRACK", "EDEN_NX2_GM_COMPETING", "EDEN_NX2_GM_INLINE", "EDEN_NX2_GM_LEGACY", "EDEN_NX2_GM_NATIVE",
+        "EDEN_NX2_GM_SPLIT", "EDEN_NX2_LOCAL_ZERO", "EDEN_NX2_TENSOR", "EDEN_NX2_UNDEF_ZERO", "RX_VK_BLOCK_PROBE",
+        "RX_VK_FOLLOW_STORES", "RX_VK_GP_TABLE", "RX_VK_GP_TEST", "RX_VK_LOG_BRX", "RX_VK_MARKERS_V205", "RX_VK_MESH_FIRST",
+        "RX_VK_MISS_LOG", "RX_VK_NAN_GUARD", "RX_VK_PTR_DIAG", "RX_VK_TASK_CAP"};
+    for (const char* name : kTranslation)
+        if (const char* v = getenv(name)) {
+            const std::string told = std::string(name) + "=" + v;
+            add(told.c_str(), told.size() + 1);
+        }
     return h ? h : 1;
 #endif
 }
