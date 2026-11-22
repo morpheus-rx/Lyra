@@ -573,6 +573,21 @@ int times_every;   // (RX_D3D12_GPU_TIMES) presents a report covers; 0: no timer
 // draws' sum more than the passes'. Their names begin "draw: "; the passes' report leaves them out
 bool draw_times;
 int64_t draw_prev = -1;   // (the open pass's last timestamp on the open list; -1: none)
+// (RX_D3D12_GPU_TIMES=<presents>,places) each list by its place in its frame (its first list 0, the frame by the presents
+// before its recording): the time the replay took to record it since the list before was sent, the GPU's idle before it,
+// whether the GPU began it as it was sent (it waited for the replay) or how long after (it was behind, busy with the lists
+// before), its time on the GPU, and the pass it began with most often. Where the GPU waits, a faster replay shortens the
+// frame; where it is behind, only less GPU work does
+constexpr int kPlaces = 40;   // (the last holds every place from it on)
+struct Place {
+    uint64_t lists = 0, gap_ticks = 0, busy_ticks = 0, waited = 0;
+    double behind_ms = 0, record_ms = 0;
+    std::unordered_map<uint32_t, uint32_t> first;   // (the pass it began with: how often)
+};
+bool place_times;
+std::vector<Place> places;
+int64_t place_frame = -1;
+int place_next = 0;
 
 /// The pass the replay is in: draws to one set of targets, dispatches, copies, or the present's copy
 struct PassNow {
@@ -762,6 +777,25 @@ void pass_begin(Pass kind, uint64_t key, const std::string& name) {
     if (l) now_begin(l);
 }
 
+/// (place_times) a list's times by its place in its frame: a, b its first and last timestamps (before idle's prev_end and
+/// prev_sent move on to it)
+void place_note(const ListTimes& t, uint64_t a, uint64_t b) {
+    if (t.frame != place_frame) place_frame = t.frame, place_next = 0;
+    Place& p = places[std::min(place_next++, kPlaces - 1)];
+    p.lists++;
+    if (b >= a) p.busy_ticks += b - a;
+    if (idle.prev_end && a >= idle.prev_end) p.gap_ticks += a - idle.prev_end;
+    if (idle.cpu_per_tick > 0) {
+        const double per_ms = idle.cpu_per_tick * (double)ticks_per_s / 1000.0;
+        const double began_ms =
+            ((double)idle.cal_cpu + ((double)a - (double)idle.cal_gpu) * idle.cpu_per_tick - (double)t.sent) / per_ms;
+        if (began_ms < kWaitedMs) p.waited++;
+        else p.behind_ms += began_ms;
+        if (idle.prev_sent) p.record_ms += (double)(t.sent - idle.prev_sent) / per_ms;
+    }
+    p.first[t.spans.size() > 1 ? t.spans[1].name : 0]++;
+}
+
 /// The lists whose fence value passed: their times summed into the window
 void times_read() {
     if (!query_map || waiting.empty()) return;
@@ -782,6 +816,7 @@ void times_read() {
         // (the gap before it: the list's own span is its first)
         if (!t.spans.empty() && t.spans[0].name == 0) {
             const uint64_t a = query_map[t.spans[0].q0 % kQueries], b = query_map[t.spans[0].q1 % kQueries];
+            if (place_times) place_note(t, a, b);
             if (idle.prev_end && a >= idle.prev_end && idle.cpu_per_tick > 0) {
                 const uint64_t gap = a - idle.prev_end;
                 const double began_ms = ((double)idle.cal_cpu + ((double)a - (double)idle.cal_gpu) * idle.cpu_per_tick -
@@ -907,6 +942,21 @@ void times_report() {
     idle.gaps = idle.ticks = idle.waited = idle.waited_ticks = idle.frame_first_ticks = idle.waited_stopped = idle.went_on = 0;
     idle.waited_record_ms = idle.waited_stopped_ms = idle.went_on_before_ms = idle.went_on_after_ms = idle.waited_running_ms = 0;
     std::fill(idle.before.begin(), idle.before.end(), Sum{});
+    for (int i = 0; i < (int)places.size(); i++) {   // (place_times: each list by its place in its frame)
+        Place& p = places[i];
+        if (p.lists && p.lists * 2 >= (uint64_t)window_frames) {
+            uint32_t top = 0, top_n = 0;
+            for (const auto& [name, count] : p.first)
+                if (count > top_n) top = name, top_n = count;
+            const double n = (double)p.lists, behind = (double)(p.lists - p.waited);
+            logf("d3d12: GPU times by place %d%s, in %.0f%% of frames: recorded in %.2f ms since the list before was sent; the "
+                 "GPU idle %.2f ms before it; begun as sent in %.0f%%, else %.2f ms after (the GPU behind); %.2f ms on the GPU; "
+                 "first %s (%.0f%%)", i, i == kPlaces - 1 ? "+" : "", 100.0 * n / f, p.record_ms / n, (double)p.gap_ticks * ms / n,
+                 100.0 * (double)p.waited / n, behind > 0 ? p.behind_ms / behind : 0.0, (double)p.busy_ticks * ms / n,
+                 top && top < names.size() ? names[top].c_str() : "(no pass)", 100.0 * (double)top_n / n);
+        }
+        p = Place{};
+    }
     idle_calibrate();
     std::fill(sums.begin(), sums.end(), Sum{});
     window_frames = 0, window_first = window_last = -1, dropped = 0;
@@ -917,6 +967,8 @@ void timers_make() {
     if (!times_every) return;
     const char* e = getenv("RX_D3D12_GPU_TIMES");
     draw_times = e && strstr(e, ",draws");
+    place_times = e && strstr(e, ",places");
+    if (place_times) places.resize(kPlaces);
     D3D12_QUERY_HEAP_DESC qd{};
     qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
     qd.Count = kQueries;
@@ -943,7 +995,8 @@ void timers_make() {
     name_object(query_heap.get(), "GPU times: timestamps");
     name_object(query_read.get(), "GPU times: their readback");
     logf("d3d12: RX_D3D12_GPU_TIMES: the passes are timed%s, a report every %d presents (timestamps at %llu Hz)",
-         draw_times ? ", each draw too" : "", times_every, (unsigned long long)ticks_per_s);
+         draw_times ? ", each draw too" : place_times ? ", each list by its place in its frame" : "", times_every,
+         (unsigned long long)ticks_per_s);
     idle_calibrate();
 }
 

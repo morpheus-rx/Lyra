@@ -51,6 +51,12 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   or storage buffer in a pool in system memory, across PCIe) and by program, the 24 longest, each with its draws a frame
   and its time a draw. A timestamp waits for what came before it, so each draw is timed with the pipeline drained:
   the draws' times rank them, and their sum is more than the passes'. A clear between two draws counts in the second.
+- **`RX_D3D12_GPU_TIMES=<presents>,places`:** each command list by its place in its frame (`GPU times by place`, after the
+  idle line; the first list after a present is place 0, the 40th and later are summed in one). For each place most frames
+  have: how long the replay took to record it since the list before was sent, the GPU's idle before it, how often the GPU
+  began it as it was sent (it waited for the replay) and otherwise how long after (it was behind, busy with the lists
+  before), its time on the GPU, and the pass it began with most often. Where the GPU waits, a faster replay shortens the
+  frame; where it is behind, only less GPU work does.
 - **The GPU's idle between lists** (`GPU idle between lists`, after each report of `RX_D3D12_GPU_TIMES`): the gaps from
   one command list's last timestamp to the next's first, each list's submit put on the GPU's clock with
   `GetClockCalibration`. A list the GPU began within 0.25 ms of its submit found it idle: the GPU waited for the replay to
