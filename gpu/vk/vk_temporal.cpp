@@ -97,6 +97,7 @@
 namespace mkwvk {
 
 namespace ur = upscaler_rows;
+void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);   // (vk_draw.cpp, RX_VK_CHECKPOINTS)
 
 namespace {
 int env_switch(const char* name) {   // (-1: unset)
@@ -1718,6 +1719,9 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
                       VK_ACCESS_2_TRANSFER_READ_BIT);   // (the scene's colour, depth, and actor buffers, written before)
+    // (longshot, issue 2205) markers of their own for the chain's passes, the evaluate and the output: in a device-lost
+    // report they read as the network's draw (key) otherwise, its marker the last one before them
+    checkpoint_mark(cmd, key, 'p');
     prep();
     stage_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
@@ -1753,6 +1757,7 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
         logf("vk: upscaler: the scene's camera: near %.3f, far %.1f, vertical field of view %.1f degrees", cam.near_z,
              cam.far_z, cam.fov_y * 57.29578f);
     }
+    checkpoint_mark(cmd, key, 'e');
     if (!engine.e->evaluate(cmd, f)) {
         if (engine.e->retry || (engine.e->retry_evaluation && engine.e->retry_evaluation())) {
             s.last_frame = 0;
@@ -1762,6 +1767,7 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
         engine.failed = true;
         return false;   // (the network writes its output over whatever the evaluation did)
     }
+    checkpoint_mark(cmd, key, 'o');
     {
         const int32_t opc[2] = {(int32_t)ow, (int32_t)oh};
         const VkDescriptorImageInfo info[2] = {{native ? s.linear : s.point, s.output.view, VK_IMAGE_LAYOUT_GENERAL},

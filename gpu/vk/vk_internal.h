@@ -334,7 +334,8 @@ void checkpoints_report();
 void buffer_markers_init();
 void coopmat_init();   // vk_coopmat.cpp (once the device is made)
 /// A marker of another kind of GPU work (m: mirror sync, b: write-back, u: texture upload, g: GPU unswizzle; key: its
-/// pool or texture), RX_VK_CHECKPOINTS
+/// pool or texture; p, e, o: a temporal upscaler's input passes, evaluate and output pass, key the network's program),
+/// RX_VK_CHECKPOINTS
 void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);
 
 void memory_pool_created(uint64_t gpu, uint64_t size);
