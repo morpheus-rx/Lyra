@@ -218,6 +218,7 @@ UINT view_step = 0, samp_step = 0;
 D3D12_CPU_DESCRIPTOR_HANDLE view_cpu{}, samp_cpu{};
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{}, samp_gpu{};
 Ref<ID3D12RootSignature> root_graphics, root_compute;
+std::atomic<ID3D12RootSignature*> early_root{nullptr};   // (root_compute once setup made it: pipelines_early's, on the workers)
 Ref<ID3D12RootSignature> root_mesh;   // (the native mesh shaders', with caps.mesh_shaders: make_root's third kind)
 uint64_t root_hashes[2];   // (make_root's: the graphics and the compute root signature's bytes hashed, for the pipeline store)
 Ref<ID3D12Resource> constants_buf;   // (the unset attributes' (0, 0, 0, 1), as float, unsigned and signed)
@@ -798,6 +799,7 @@ bool setup() {
     root_graphics.p = make_root(false);
     root_compute.p = make_root(true);
     if (!root_graphics || !root_compute) return false;
+    early_root.store(root_compute.get(), std::memory_order_release);   // (pipelines_early's, on the workers)
     if (dev.caps.mesh_shaders) root_mesh.p = make_root(false, true);   // (none: the fallback draws every mesh program)
 
     if (!rtv_heap.alloc(&null_rtv)) return false;
@@ -3540,16 +3542,19 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
 std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;   // (replay_mu)
 
 // doc: docs/d3d12.md#36-workers
-/// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log),
-/// of a made program; made on a worker (urgent: ahead of the jobs queued, a dispatch's). fresh: whether this call started it
-Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {
-    if (fresh) *fresh = false;
-    if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
-    if (fresh) *fresh = true;
+// A compute program's pipeline started by the worker that translated it, as its translation ends (pipelines_early), for the
+// dispatch that asks for it later (stage_pipeline takes it). At a load the dispatch started it, waited 50 ms for it and was left
+// out while the driver compiled it: 45 of them at the save's first load with the caches cold, 0.5 to 4.5 s each
+std::mutex early_mu;
+std::unordered_map<const Stage*, std::unique_ptr<Pipe>> early_pipes;   // (early_mu)
+
+/// A compute stage's pipeline made on a worker (urgent: ahead of the jobs queued) with root signature root, from the stage's
+/// DXIL (made: any thread may ask). The Pipe is kept for ever: its job writes it
+std::unique_ptr<Pipe> compute_pipe_make(const Stage& st, ID3D12RootSignature* root, uint64_t key, bool urgent) {
     auto made = std::make_unique<Pipe>();
     Pipe* pe = made.get();
     D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-    d.pRootSignature = root_compute.get();
+    d.pRootSignature = root;
     d.CS = {st.dxil.data(), st.dxil.size()};
     const int nvn_stage = st.nvn_stage;
     pe->job = job_push([pe, d, key, nvn_stage] {
@@ -3575,8 +3580,37 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* f
             }
         }
     }, urgent);
+    return made;
+}
+
+/// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log),
+/// of a made program; made on a worker (urgent: ahead of the jobs queued, a dispatch's). fresh: whether this call started it
+/// (one pipelines_early started is not)
+Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {
+    if (fresh) *fresh = false;
+    if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
+    std::unique_ptr<Pipe> made;
+    {
+        std::lock_guard<std::mutex> g(early_mu);
+        if (const auto it = early_pipes.find(&st); it != early_pipes.end()) made = std::move(it->second), early_pipes.erase(it);
+    }
+    if (!made) {
+        if (fresh) *fresh = true;
+        made = compute_pipe_make(st, root_compute.get(), key, urgent);
+    }
+    Pipe* pe = made.get();
     compute_pipelines.emplace(&st, std::move(made));
     return pe;
+}
+
+void pipelines_early(const Program& p) {
+    static const bool on = env_int("RX_D3D12_COMPUTE_EARLY", 1) != 0;
+    ID3D12RootSignature* root = early_root.load(std::memory_order_acquire);
+    if (!on || !root || !p.compute || p.failed || p.prepared || p.stages.empty()) return;
+    std::unique_ptr<Pipe> pe = compute_pipe_make(p.stages[0], root, p.key, false);   // (behind the translations queued)
+    std::lock_guard<std::mutex> g(early_mu);
+    if (!early_pipes.try_emplace(&p.stages[0], std::move(pe)).second)
+        (void)pe.release();   // (never: a program is translated once, so its stage is new here; and its job writes the Pipe)
 }
 
 /// A dispatch's: ahead of the jobs queued (a dispatch is a pass over the scene, the Vulkan back end's first lane)

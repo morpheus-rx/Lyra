@@ -1020,18 +1020,18 @@ def wiring(fails, bodies, draw, store, internal, present):
                              "another's blob; key it, or say in NOT_KEYED why not" % (cut, name, member))
     # The workers' jobs make their pipelines with make_pipeline and count those from the store apart
     for marker, kind, create in (("Pipe* graphics_pipeline(", "kWorkPipeline", "CreateGraphicsPipelineState"),
-                                 ("Pipe* stage_pipeline(", "kWorkCompute", "CreateComputePipelineState")):
+                                 ("std::unique_ptr<Pipe> compute_pipe_make(", "kWorkCompute", "CreateComputePipelineState")):
         cut = block(draw, marker, DRAW)
         for want in ("make_pipeline(d, pe->pso, &stored)", "work_add(stored ? kWorkStored : %s, ns)" % kind):
             if want not in cut:
-                fails.append("%s's job: no %s" % (marker.split("(")[0][5:], want))
+                fails.append("%s's job: no %s" % (marker.split("(")[0].split()[-1], want))
         if create in cut:
-            fails.append("%s's job calls %s itself, not through make_pipeline" % (marker.split("(")[0][5:], create))
+            fails.append("%s's job calls %s itself, not through make_pipeline" % (marker.split("(")[0].split()[-1], create))
     # The store's graphics pipelines made again (Intel's GPUs draw slower with the blob's), put in place with no list open
     if "if (stored && SUCCEEDED(hr)) remake_later(pe, d, pkey);" not in block(draw, "Pipe* graphics_pipeline(", DRAW):
         fails.append("graphics_pipeline's job does not make the store's pipelines again (remake_later)")
-    if "remake_later" in block(draw, "Pipe* stage_pipeline(", DRAW):
-        fails.append("stage_pipeline's job makes the store's compute pipelines again: they run as fast from the blob")
+    if "remake_later" in block(draw, "std::unique_ptr<Pipe> compute_pipe_make(", DRAW):
+        fails.append("compute_pipe_make's job makes the store's compute pipelines again: they run as fast from the blob")
     if not re.search(r"= cmd_flush\(\);\n\s*pipes_remade\(number\);", present):
         fails.append("d3d_present.cpp: pipes_remade is not called right after the present's cmd_flush (no list open): a list "
                      "still open could draw with a pipeline let go")

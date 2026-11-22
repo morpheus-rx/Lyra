@@ -836,13 +836,14 @@ def wiring(fails):
                 fails.append("%s: reads %s, which a program being made does not have yet (mesh_one asks it first)"
                              % (marker.split("(")[0].split()[-1], read))
     # the pipelines: made on the workers, with nothing of the draw's by reference; a dispatch's ahead of the rest
-    for marker in ("Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,",
-                   "Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {"):
+    make_marker = "std::unique_ptr<Pipe> compute_pipe_make(const Stage& st, ID3D12RootSignature* root, uint64_t key, bool urgent) {"
+    for marker in ("Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,", make_marker):
         body = block(draw_src, marker)
         if "job_push([pe, d, " not in body or "job_push([&" in body:
             fails.append("%s: made on a worker from copies (no capture by reference)" % marker.split("(")[0])
     stage = block(draw_src, "Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {")
-    if "}, urgent);" not in stage or "if (fresh) *fresh = true;" not in stage:
+    if ("}, urgent);" not in block(draw_src, make_marker) or "if (fresh) *fresh = true;" not in stage
+            or "compute_pipe_make(st, root_compute.get(), key, urgent)" not in stage):
         fails.append("stage_pipeline: pushed urgent when asked, and says when it started the pipeline")
     if "return stage_pipeline(p.stages[0], p.key, true, fresh);" not in block(draw_src, "Pipe* compute_pipeline(const Program& p, bool* fresh) {"):
         fails.append("compute_pipeline: a dispatch's pipeline ahead of the jobs queued")

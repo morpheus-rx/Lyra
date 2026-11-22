@@ -85,6 +85,9 @@ struct Program {
 bool program_made(const Program& p);
 /// Done when it returns (its back half made here if no worker has started it): the replay's wait counted in kWorkWaitProgram
 void program_wait(const Program& p);
+/// (d3d_draw.cpp; translate_back, as a program's translation ends, before program_made says so) A compute program's pipeline
+/// started then, for the dispatch that asks for it later. RX_D3D12_COMPUTE_EARLY=0: that dispatch starts it
+void pipelines_early(const Program& p);
 
 /// The program variant for the bound state, translated now if it is new (null: none bound, or it does not translate).
 /// color_types: the render targets' Shader::AttributeType (Float, SignedInt, UnsignedInt), for the fragment outputs

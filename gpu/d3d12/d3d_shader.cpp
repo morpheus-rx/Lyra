@@ -1714,6 +1714,7 @@ void translate_back(Program& p, Back& b) {
             st_failed++;
         }
     }
+    pipelines_early(p);   // (a compute program's pipeline, for its dispatch, before the program is kept)
     // (whole, failed or not, as the front end's failures are; the preparation's failures not: a draw's state may translate them)
     if (!(p.prepared && p.failed)) progcache_save(p);
     if (p.prepared) return;   // (its time is not the game's: the preparation logs its own)
