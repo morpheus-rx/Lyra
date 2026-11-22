@@ -197,6 +197,21 @@ prompts below. The guide's text does not list the tabs.
 Not claimed: a website build or a rendered-page inspection, Windows, a live Vulkan frame, any other tab or row of the menu (only
 the first Graphics view is published), or a render with the toolchain the previous PNG recorded.
 
+## Source review through a2dc53859 (2026-11-22)
+
+Retain the illustrative Graphics image. The picture shows the initial Graphics rows and Quality preset help; those labels,
+order and help remain in the menu and the guide still describes opening and navigating it. The new Simulated turf row
+is later in the Graphics list, below Grass distance, and opens a separate page. It can change the scrollbar's extent;
+the image is not a pixel-exact rendering of the current menu. The guide documents the new page separately.
+
+Compared with the previous recorded sources, `vk_menu.cpp` adds that page and its navigation, changes Controls Sprint
+reset behavior and startup-bar drawing; `vk_menu.h`, `menu/sprint.cpp`, `menu_i18n.h` and `vk_api.h` change Sprint
+defaults, help or comments, and `menu/reshade.cpp` adds help to a different Graphics row. `rx_nvn.h` changes static
+assert spelling, `device_policy.h` adds a texture policy, and `vk_internal.h` and `vk_texture.h` add declarations.
+None changes the pictured rows or selected help. The reviewed inputs now include the new simulated-turf module and
+headers, and the source fingerprints advance; capture provenance and the image remain unchanged. This is a source
+and image review, not a fresh render, pixel comparison, website preview or gameplay check.
+
 ## Retention after #1678, #1701, #919, #902 and #1502 (2026-11-19)
 
 Retained by comparison, not by recapture. `scripts/check_guide_screenshots.py --review-sources` printed lines for `settings-graphics.png` against main `1013b4347`, and again as main moved to `abd4894a6`, after the recapture above was made on `1055077d6`: `vk_menu.cpp`, `vk_menu.h`, `upscaler_rows.h` and `vk_temporal.h` (#1678, DLAA before the bloom), `vk_internal.h` (#1701, #919 and #902, declarations) and `vk_api.h` (#1502, a comment). #1678 adds a row to the Graphics tab, "DLAA before the bloom", which the menu lists only with NVIDIA DLSS chosen where it runs; the fixture's `dlss_why()` is `DLSS_NOT_BUILT`, so the first Graphics view has the same rows. The helper's render of `1013b4347` differs from the published picture in 444 of 921,600 pixels, x 1184 to 1261, y 25 to 35: the version text ("v3.0.0-rc.8 dev"), nothing else; the helper's dependency list is unchanged (77 files). The fixture also frees the logo's texture before its read error is thrown; the helper renders `2f1c0c9c1` with it to a PNG byte-identical to the published one.

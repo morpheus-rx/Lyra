@@ -93,9 +93,11 @@ function readModuleRows(text) {
     const fields = designated(text.slice(open, initEnd));
     const place = text.slice(initEnd, callEnd).match(/menu::(?:after|before)\("([^"]+)"\)/)?.[1] || null;
     step.lastIndex = callEnd;
+    const helpField = fields.help || '';
+    const helpConstant = /^\w+$/.test(helpField) ? text.match(new RegExp(`constexpr char ${helpField}\\[\\]\\s*=\\s*([^;]+);`))?.[1] : '';
     rows.push({ page, heading: false, key: cString(fields.key || '') || '', name: cString(fields.label || '') || '',
-      value: fields.value || 'nullptr', help: cString(fields.help || '') || '', restart: fields.restart === 'true',
-      moduleShown: 'shown' in fields, kind: fields.kind, activate: fields.on_activate, text: fields.text || '',
+      value: fields.value || 'nullptr', help: cString(helpField) || cString(helpConstant || '') || '', restart: fields.restart === 'true',
+      moduleShown: 'shown' in fields, kind: fields.kind, opens: cString(fields.opens || ''), activate: fields.on_activate, text: fields.text || '',
       hint: fields.hint || '', section, place });
   }
   return rows;
@@ -261,7 +263,9 @@ export function readGraphicsSettings(page, menu) {
        (row.key === 'reshade_rescan' && row.name === 'Rescan ReShade presets' && row.activate === 'MENU_HOOK(scan_presets)'));
     const reshadeFile = row.key === 'reshade_user_pick' && row.name === 'User preset file' && row.value === '&user_pick' &&
       row.text === 'MENU_HOOK(filename)';
-    if (!row.value.startsWith('&opts.') && !row.textField && !row.monitorSelector && !hudReset && !reshadeAction && !reshadeFile)
+    const turfPage = row.key === '@Simulated turf' && row.name === 'Simulated turf' && row.value === 'nullptr' &&
+      row.kind === 'menu::Kind::Page' && row.opens === 'sim_turf_settings';
+    if (!row.value.startsWith('&opts.') && !row.textField && !row.monitorSelector && !hudReset && !reshadeAction && !reshadeFile && !turfPage)
       throw new Error(`table/menu graphics coverage mismatch at ${row.name}`);
     if (row.section !== groups.at(-1).section) {
       if (!titles.has(row.section) || groups.some(group => group.section === row.section)) throw new Error(`table/menu graphics order mismatch at ${row.name}`);

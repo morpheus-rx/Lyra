@@ -96,6 +96,14 @@ test('registered text fields retain their choices and restart requirements; unkn
   assert.throws(() => readGraphicsSettings(wrongRestart, menu), /restart mismatch at Custom output size/);
 });
 
+test('Simulated turf links to its registered page and uses its menu help', () => {
+  const setting = readGraphicsSettings(page, menu).flatMap(group => group.settings)
+    .find(setting => setting.name === 'Simulated turf');
+  assert.match(setting.summary, /broad field grass/);
+  assert.throws(() => readGraphicsSettings(page, menu.replace('.opens = "sim_turf_settings"', '.opens = "other"')),
+    /coverage mismatch at Simulated turf/);
+});
+
 test('all Graphics rows follow the source sections and preserve the table\'s choices/defaults', () => {
   const groups = readGraphicsSettings(page, menu).filter(group => group.tab === 'Graphics');
   const settings = groups.flatMap(group => group.settings);
