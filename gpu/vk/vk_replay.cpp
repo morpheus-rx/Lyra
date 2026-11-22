@@ -6358,6 +6358,27 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
     probe.cv.notify_one();
     return res;
 }
+/// Whether present_out's presents are probed, in the log: a line when that changes, 5 s after the line before at the soonest,
+/// with the presents of each kind since then. Only present_commit's are (a fixed multiplier's sets presented ahead);
+/// present_image's go to the presenter thread first (present_image_mu held)
+void probe_note(bool probed) {
+    if (!probe_on() || (probe.tried && !probe.file)) return;   // (off, or not made: its own line said so)
+    static int last = -1;
+    static uint64_t count[2] = {};
+    static std::chrono::steady_clock::time_point line_at;
+    const auto now = std::chrono::steady_clock::now();
+    if (int(probed) != last && (last < 0 || now - line_at >= std::chrono::seconds(5))) {
+        char since[96] = "";
+        if (last >= 0)
+            std::snprintf(since, sizeof since, "; since the line before, %llu probed and %llu not", (unsigned long long)count[1],
+                          (unsigned long long)count[0]);
+        logf("vk: present probe: the presents %s%s", probed ? "probed (a fixed multiplier's sets presented ahead)"
+                                                            : "not probed (handed to the presenter thread: frame generation off, "
+                                                              "or its sets not presented ahead)", since);
+        last = probed, count[0] = count[1] = 0, line_at = now;
+    }
+    count[probed]++;
+}
 }  // namespace
 // doc: docs/dev/reference/architecture.md#frame-generations-presents (rule 4: a frame slot per frame of both sets)
 /// (longshot) The frame slots present_image uses while frame generation runs, for the sets a swapchain is made for
@@ -7031,6 +7052,7 @@ static bool present_out(uint32_t index, std::unique_lock<decltype(dev.present_mu
         frame = make_output_trial_frame(trial, dev.swapchain_generation, fifo_shown ? OutputPath::FifoShown : OutputPath::Unavailable);
     }
     if (hand_off) {
+        probe_note(false);   // (RX_VK_PRESENT_PROBE: not probed, in the log)
         const uint64_t reflex_id = pi.pNext ? static_cast<const VkPresentIdKHR*>(pi.pNext)->pPresentIds[0] : 0;
         if (reflex_id) reflex_present_handed_off();
         // (AMD Anti-Lag 2: snapshot the frame index now before the next input stage advances it; presenter_loop fires PRESENT right before vkQueuePresentKHR; skip the lock when unavailable)
@@ -7066,6 +7088,7 @@ static bool present_out(uint32_t index, std::unique_lock<decltype(dev.present_mu
     const int64_t present_t0 = fps_breakdown_on() ? fps_clock() : 0;
     // (RX_VK_PRESENT_PROBE: with the probe's two timestamps around it)
     const bool probed = probe_ready(dev.present_queue_supported ? dev.present_family : dev.queue_family);
+    probe_note(probed);
     if (dev.present_queue_supported) {
         qk.unlock();
         std::lock_guard pq(dev.present_queue_mu);
