@@ -135,6 +135,8 @@ bool job_done(const JobRef& j) {
     return !j || j->state.load(std::memory_order_acquire) == 2;
 }
 
+static thread_local int ran_in_wait = 0;   // (job_wait running the job it waits for on this thread)
+
 void job_wait(const JobRef& j) {
     if (job_done(j)) return;
     std::unique_lock<std::mutex> lk(jobs_mu);
@@ -143,11 +145,15 @@ void job_wait(const JobRef& j) {
         if (at != queue.end()) queue.erase(at);
         j->state.store(1, std::memory_order_relaxed);
         lk.unlock();
+        ran_in_wait++;
         run_here(*j);
+        ran_in_wait--;
         return;
     }
     done_cv.wait(lk, [&] { return j->state.load(std::memory_order_relaxed) == 2; });
 }
+
+bool job_run_in_wait() { return ran_in_wait > 0; }
 
 bool job_wait_for(const JobRef& j, int ms) {
     if (job_done(j)) return true;

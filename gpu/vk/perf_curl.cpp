@@ -31,11 +31,7 @@ bool find_curl(std::filesystem::path& out) {
     wchar_t dir[MAX_PATH];
     const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
     if (!n || n >= MAX_PATH) return false;
-    const int len = WideCharToMultiByte(CP_UTF8, 0, dir, n, nullptr, 0, nullptr, nullptr);
-    if (len <= 0) return false;
-    std::string utf8(len, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, dir, n, utf8.data(), len, nullptr, nullptr);
-    out = std::filesystem::u8path(utf8 + "\\curl.exe");
+    out = std::filesystem::path(std::wstring(dir, n)) / L"curl.exe";   // (a Windows path is wide already)
     std::error_code ec;
     return std::filesystem::exists(out, ec) && !ec;
 #else

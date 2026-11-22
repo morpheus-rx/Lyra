@@ -165,6 +165,7 @@ bool swap_make(UINT w, UINT h) {
         dev.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         waitable = nullptr;
         sw_w = w, sw_h = h;
+        menu_swapchain_made();
         return buffers_get();
     }
     d.Flags = swap_flags(false);
@@ -177,6 +178,7 @@ bool swap_make(UINT w, UINT h) {
     swap->SetMaximumFrameLatency(2);
     waitable = swap->GetFrameLatencyWaitableObject();
     sw_w = w, sw_h = h;
+    menu_swapchain_made();
     return buffers_get();
 }
 
@@ -188,6 +190,7 @@ bool swap_resize(UINT w, UINT h, DXGI_FORMAT f) {
         return false;
     sw_w = w, sw_h = h, sw_format = f;
     logf("d3d12: the swapchain's buffers are %ux%u now (DXGI format %d)", w, h, (int)f);
+    menu_swapchain_made();
     return buffers_get();
 }
 

@@ -1187,17 +1187,21 @@ int64_t work_clock() {
 }
 
 void work_add(Work kind, int64_t ns, int64_t amount) {
+    const bool in_place = pin_depth && !job_run_in_wait();   // (inside a run, not a job run in a wait: WorkTotals in_replay)
     std::lock_guard<std::mutex> g(work_mu);
     work.ns[kind] += ns, work.n[kind]++, work.amount[kind] += amount;
     work.longest[kind] = std::max(work.longest[kind], ns);
     work_sums.ns[kind] += ns, work_sums.n[kind]++, work_sums.amount[kind] += amount;
+    if (in_place) work_sums.in_replay[kind] += ns;
 }
 
 void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount) {
+    const bool in_place = pin_depth && !job_run_in_wait();
     std::lock_guard<std::mutex> g(work_mu);
     work.ns[kind] += ns, work.n[kind] += n, work.amount[kind] += amount;
     work.longest[kind] = std::max(work.longest[kind], longest);
     work_sums.ns[kind] += ns, work_sums.n[kind] += n, work_sums.amount[kind] += amount;
+    if (in_place) work_sums.in_replay[kind] += ns;
 }
 
 WorkTotals work_totals() {

@@ -1178,6 +1178,7 @@ uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
 uint64_t tex_now = 0;     // (replay_mu) the presents counted: a texture's age
 std::unordered_set<uint64_t> tex_gone;   // (replay_mu) the keys' hashes of textures the budget let go: those made again are counted
 int64_t st_evicted = 0, st_evicted_bytes = 0, st_remade = 0;
+std::atomic<int64_t> st_frame_ns{0};   // (textures_frame's time: the performance summary's tex_frame_ms)
 
 /// A texture a draw, a copy or an upload takes, in the frame that ends at the next present
 void tex_used(Tex* x) { x->used_frame = tex_now; }
@@ -2333,7 +2334,14 @@ void targets_dead(uint64_t now, uint64_t done, const uint64_t signaled_at[64]) {
 /// game's memory go: one the GPU copied into is kept (its texels are nowhere else), and a texture taken again is uploaded again.
 /// Unbounded, Zora's River took 17 GB of a 12 GB card's VRAM (10.8 GB allowed): the driver paged, ~12 fps, and the device was
 /// lost in a draw. RX_D3D12_TEXTURE_BUDGET_MB=<n>: that budget (0: none)
+int64_t textures_frame_ns() { return st_frame_ns.load(std::memory_order_relaxed); }
+int64_t textures_evicted() { return st_evicted; }
+
 void textures_frame(int64_t present) {
+    struct Timed {
+        int64_t t0 = work_clock();
+        ~Timed() { st_frame_ns.fetch_add(work_clock() - t0, std::memory_order_relaxed); }
+    } timed;
     tex_now = targets_now = (uint64_t)std::max<int64_t>(present, 0);
     // (the timeline's value at each of the last 64 presents: what a texture last taken in the frame before one needs the GPU past)
     static uint64_t signaled_at[64];

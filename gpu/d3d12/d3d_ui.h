@@ -27,6 +27,9 @@ void menu_window_known();
 /// buffer cleared), its frame counted for the FPS counter
 void menu_frame(ID3D12Resource* buffer, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format, uint32_t w, uint32_t h,
                 uint32_t picture_w, uint32_t picture_h);
+/// (d3d_present.cpp, the swapchain made or its buffers resized) counted, as the Vulkan back end counts its swapchains made: the
+/// performance summary's swapchain_recreated
+void menu_swapchain_made();
 /// (d3d_present.cpp) The game's window (null: none)
 HWND present_window();
 

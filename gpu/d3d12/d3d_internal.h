@@ -363,6 +363,8 @@ void texture_stats(int64_t* textures, int64_t* uploads, int64_t* upload_mb, int6
                    int64_t* copies_skipped);
 /// (replay_mu, after each present, its list sent) the sampled textures held to their budget of VRAM: those unused longest go
 void textures_frame(int64_t present);
+int64_t textures_frame_ns();   // (any thread) textures_frame's time, all of it
+int64_t textures_evicted();    // (any thread) the textures the budget let go
 std::string textures_line();   // (replay_mu) the sampled textures held, their VRAM, those let go and made again
 /// (replay_mu) the render targets held and their VRAM: those not used lately, those an address's newer target took over from, the
 /// dead ones let go, and the sizes that hold the most
@@ -573,6 +575,9 @@ struct WorkTotals {
     /// cycles, QueryThreadCycleTime, over the time stamp counter's, times the run's time); the runs' time begun on a core of a
     /// kind slower than the CPU's fastest (a hybrid CPU's efficiency cores); the runs' time on the watcher
     int64_t runs = 0, replay_cpu = 0, replay_slow = 0, replay_watcher = 0;
+    /// each kind's time on the replaying thread inside its runs (run's ReplayPin), less a job it ran in a wait for it (the wait
+    /// counts that): the work done in place, the performance summary's (d3d_menu.cpp)
+    int64_t in_replay[kWorkN]{};
 };
 WorkTotals work_totals();
 /// (d3d_present.cpp frame_trace_open, once) the replay's runs measured for the frame trace from now on: WorkTotals' run detail
@@ -617,6 +622,7 @@ void job_push_idle(std::function<void()> run);
 bool job_done(const JobRef& j);           // it has run: what it made can be read (null: a job of none, done)
 void job_wait(const JobRef& j);           // done when it returns: run here if no worker has started it
 bool job_wait_for(const JobRef& j, int ms);   // whether it is done within ms; never run here (jobs_wait_for)
+bool job_run_in_wait();                   // this thread runs a job it waits for (job_wait's): its work is the wait's
 int job_workers();                        // the workers started (-1: none yet, the first push starts them)
 
 // ---- d3d_present.cpp: the swapchain, the window, shots ----

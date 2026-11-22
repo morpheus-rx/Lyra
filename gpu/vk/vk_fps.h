@@ -31,6 +31,14 @@ void perf_frame(const fps_stats::Frame& f, double translate_wait_ms, int64_t pip
 void perf_event(int event);
 /// (perf_report.cpp) the last summary at once, with that event (-1 none: the window closed; a lost device: the process ends next)
 void perf_report_final(int event);
+/// The renderer a performance summary names (perf_report.cpp read_machine), the back end's own: vk_main.cpp's Vulkan,
+/// gpu/d3d12's Direct3D 12. released: a release has this back end. A summary from one that none has is a development
+/// build's, whatever the game folder's release (the relay's release label)
+struct PerfRenderer {
+    const char* name;
+    bool released;
+};
+PerfRenderer perf_renderer();
 
 int64_t fps_clock();   // (ns, the clock the frames are stamped with)
 /// At the game's present (vk_replay.cpp present), on the thread that presents: the frame since the last one, into the ring

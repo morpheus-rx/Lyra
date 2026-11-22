@@ -2,6 +2,7 @@
 // docs/d3d12.md, sections 6 and 10. The debug layer, DRED, markers and the capture tools are d3d_diag.cpp's.
 #include "d3d_internal.h"
 
+#include "../vk/perf_report.h"   // (a lost device's event: the performance summary's last)
 #include "../vk/vk_fps.h"   // (the FPS counter's Breakdown: its GPU waits and GPU time)
 
 #include <algorithm>
@@ -83,6 +84,9 @@ bool device_ok(HRESULT hr, const char* what) {
                  (unsigned long)hr, (unsigned long)why);
             dred_report();
             if (host && host->log_flush) host->log_flush();
+            // (the performance summary's last, with the lost device, once: nothing more is drawn, so nothing more is measured)
+            mkwvk::perf_report_final(mkwvk::perf_report::kDeviceLost);
+            mkwvk::perf_measure.store(false, std::memory_order_relaxed);
         }
         return false;
     }

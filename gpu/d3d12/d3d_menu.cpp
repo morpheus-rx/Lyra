@@ -26,7 +26,9 @@
 #include "vk_menu.h"
 #include "vk_paths.h"
 #include "vk_reflex.h"
+#include "perf_report.h"
 #include "reshade/fx_runtime.h"
+#include "status_line.h"
 #include "vk_state.h"
 #include "vk_temporal.h"
 #include "vk_texture.h"
@@ -43,6 +45,10 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+
+namespace d3d {
+void shader_stats(int64_t* translated, int64_t* failed);   // (d3d_shader.h's: the programs translated, those that failed)
+}
 
 namespace mkwvk {
 
@@ -72,10 +78,30 @@ std::string options_path() {
     return "";
 }
 HWND app_window() { return d3d::present_window(); }
+/// The driver as its maker numbers it, from the user-mode driver's Windows version a.b.c.d (d3d_device.cpp): NVIDIA's 581.57 out
+/// of 32.0.15.8157 (the last five digits of c and d), Intel's 101.9175 out of 32.0.101.9175 (c.d), others' c.d. After the
+/// maker's name, as the Vulkan back end's driver names itself (NVIDIA 581.57, Intel Corporation 101.9175): the performance
+/// summary's driver label, which the relay cuts to its first major.minor after the words (32.0 would be every driver). A
+/// version not of four numbers: as it is
+std::string driver_label(uint32_t vendor, const std::string& version) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char end = 0;
+    const char* who = vendor == 0x10de ? "NVIDIA" : vendor == 0x8086 ? "Intel Corporation" : vendor == 0x1002 ? "AMD" : "";
+    char out[96];
+    if (sscanf(version.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &end) != 4 || c > 99999 || d > 99999)
+        snprintf(out, sizeof out, "%s%s%s", who, *who ? " " : "", version.c_str());
+    else if (vendor == 0x10de) {
+        const unsigned n = (c % 10) * 10000 + d;   // (32.0.15.8157: 58157, 581.57)
+        snprintf(out, sizeof out, "NVIDIA %u.%02u", n / 100, n % 100);
+    } else {
+        snprintf(out, sizeof out, "%s%s%u.%u", who, *who ? " " : "", c, d);
+    }
+    return out;
+}
+/// (the log, the bug report, the performance summary) the driver as its maker numbers it, then Windows' version of it
 std::string driver_text() {
-    const uint32_t v = d3d::dev.vendor;
-    const char* who = v == 0x8086 ? "Intel " : v == 0x10de ? "NVIDIA " : v == 0x1002 ? "AMD " : "";
-    return std::string(who) + d3d::dev.driver + " (Direct3D 12)";
+    return driver_label(d3d::dev.vendor, d3d::dev.driver) + " (" + (d3d::dev.driver.empty() ? "?" : d3d::dev.driver) +
+           ", Direct3D 12)";
 }
 std::string device_name_text() { return d3d::dev.name; }
 std::string device_report_text() { return d3d::dev.name + ", " + driver_text(); }
@@ -182,10 +208,22 @@ int64_t slot_wait_ns() {
 int64_t gpu_time_ns() { return d3d::gpu_time_total(); }   // (vk_fps.cpp's: the GPU time, d3d_device.cpp's timestamps)
 
 // ---- the FPS counter's measurements are vk_fps.cpp's, built in: its frames at this back end's present (d3d_api.cpp), its clock
-// the one the menu stamps its lines with (prof_now). The launcher's performance summary (perf_report.cpp) is not built here ----
-std::atomic<bool> perf_measure{false};
-bool perf_report_init() { return false; }
-void perf_frame(const fps_stats::Frame&, double, int64_t) {}
+// the one the menu stamps its lines with (prof_now). The launcher's performance summary (perf_report.cpp, the Send performance
+// statistics tick) is built in too: it takes the frames, the replay's phases (d3d::perf_phases) and what is answered here ----
+PerfRenderer perf_renderer() { return {"Direct3D 12", false}; }   // (no release has this back end: a development build's)
+bool framegen_on() { return d3d::xefg_making(); }   // (XeSS-FG making frames: the summary's frame generation)
+bool shaders_preparing() { return false; }   // (no start-up screen: RX_D3D12_PREPARE's preparation runs beside the game)
+void shader_stats(int64_t* translated, int64_t* failed) { d3d::shader_stats(translated, failed); }
+/// The replay's translations in place: Eden's front ends on the replaying thread (kWorkFront inside its runs, a job run in a wait
+/// for it left out: that wait counts it), what a draw's program cost it besides its waits for the workers (draw_stats3), as the
+/// Vulkan back end's program_pick translating in place
+double shader_translate_wait_ms() { return (double)d3d::work_totals().in_replay[d3d::kWorkFront] / 1e6; }
+int64_t texture_readback_wait_ns() { return 0; }   // (no read-backs: the GPU's writes are in guest memory already)
+int64_t memory_late_wait_ns() { return 0; }        // (no mirror whose write-backs a submit waits for)
+int64_t texture_frame_ns() { return d3d::textures_frame_ns(); }   // (each present's texture budget, trims and compaction)
+uint64_t texture_destroy_generation() { return (uint64_t)d3d::textures_evicted(); }   // (the textures the budget let go)
+bool vram_usage_now(uint64_t* used, uint64_t* budget) { return vram_usage(used, budget, nullptr); }
+void take_shown_samples(double& sum_ms, int64_t& count) { sum_ms = 0, count = 0; }   // (no presentation clock here)
 
 // ---- the Vulkan back end's engines: none here, each as a build without it says ----
 bool dlss_built() { return false; }
@@ -289,6 +327,9 @@ void menu_start() {
     const bool uma = dev.dev && SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
     p.deviceType = uma ? VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU : VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     mkwvk::dev.memory_budget = true;
+    // (the performance summary's present mode: the swapchain's Present(0, 0) in the flip model shows the newest frame at the
+    // display's refresh, never torn, waiting for none: Vulkan's mailbox)
+    mkwvk::dev.swap_mode = VK_PRESENT_MODE_MAILBOX_KHR;
     mkwvk::gpu_device_names = {dev.name};
     mkwvk::gpu_device_cards = {{dev.vendor, dev.device_id}};
     mkwvk::menu_init();
@@ -329,10 +370,40 @@ void menu_window_known() {
     mkwvk::menu_auto_for_gpu(p, hw);
 }
 
+void menu_swapchain_made() { mkwvk::dev.swapchain_generation++; }
+
+/// (menu_frame, each present) The replay's phases as the Vulkan back end's prof_ns names them, from this back end's timing
+/// (work_totals), for the performance summary's phases and the waits it blames a slow frame on (perf_report.cpp perf_frame):
+/// the submits' replay, the present, the texture uploads, the programs picked in place (front ends and the program cache's
+/// reads), the memory work at the submits (the CPU's writes collected, the pools opened) and the waits for ring space and a
+/// list's slot. The draws, descriptors, texture lookups, commands and dispatches are not timed here: 0, as the pipelines,
+/// made on the workers (the replay's waits for them are draw_stats3's, as the Vulkan back end's for its pipelines built
+/// behind). And every 60 presents what the driver allows: crossing it is the summary's vram_over_budget, and a line
+void perf_phases() {
+    const WorkTotals w = work_totals();
+    int64_t* p = mkwvk::prof_ns;
+    p[mkwvk::PROF_SUBMIT] = w.replay;
+    p[mkwvk::PROF_PRESENT] = w.ns[kWorkPresent];
+    p[mkwvk::PROF_UPLOAD] = w.ns[kWorkUpload];
+    p[mkwvk::PROF_PROGRAM] = w.in_replay[kWorkFront] + w.in_replay[kWorkCacheRead];
+    p[mkwvk::PROF_MEMSYNC] = w.ns[kWorkCollect] + w.ns[kWorkPoolOpen];
+    p[mkwvk::PROF_SLOTWAIT] = w.ns[kWorkRingWait] + w.ns[kWorkSlotWait];
+    namespace sl = mkwvk::status_line;
+    static int64_t presents = 0;
+    static bool over = false;
+    if (++presents % sl::kCheckEvery) return;
+    uint64_t used = 0, allowed = 0;
+    if (mkwvk::vram_usage(&used, &allowed, nullptr) && sl::crossed(over, used, allowed)) {
+        mkwvk::perf_event(mkwvk::perf_report::kVramOverBudget);
+        logf("d3d12: over the driver's video-memory allowance (%.1f of %.1f GB)", sl::gb(used), sl::gb(allowed));
+    }
+}
+
 void menu_frame(ID3D12Resource* buffer, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format, uint32_t w, uint32_t h,
                 uint32_t picture_w, uint32_t picture_h) {
     mkwvk::dev.swap_extent = {w, h};   // (the mouse's place on the buffer: menu_tick maps the window's pixels to it)
     mkwvk::prof_ns[mkwvk::PROF_QSUBMIT] = submit_ns();   // (the FPS counter's Dev line Submits: ExecuteCommandLists' time)
+    perf_phases();
     if (picture_w && picture_h) {
         mkwvk::menu_note_present_sizes(picture_w, picture_h, w, h);
         mkwvk::menu_note_frame(true);

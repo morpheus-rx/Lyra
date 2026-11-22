@@ -184,3 +184,7 @@ const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     d3d::prepare_start();    // (RX_D3D12_PREPARE=1: the shader list translated into the program cache, the game going on)
     return &d3d::table;
 }
+
+// The window is being closed or the game quit (host/rx_backend.c rx_close_asked, before the process ends): the performance
+// summary's last (perf_report.cpp), as the Vulkan back end's mkwvk_close_asked writes it. Looked up by name
+extern "C" __declspec(dllexport) void mkwvk_close_asked(void) { mkwvk::perf_report_final(-1); }

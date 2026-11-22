@@ -46,7 +46,7 @@ bool shaders_preparing();  // (vk_main.cpp: the start-up screen's shader prepara
 namespace {
 
 namespace pr = perf_report;
-static_assert(PROF_COUNT == pr::kPhases, "perf_report's phases must name the renderer's PROF_* in the same order");
+static_assert((int)PROF_COUNT == (int)pr::kPhases, "perf_report's phases must name the renderer's PROF_* in the same order");
 namespace fs = fps_stats;
 
 double period = pr::kPeriodDefault;   // (seconds of play between summaries: RX_VK_PERF_INTERVAL, perf_report_init)
@@ -106,15 +106,9 @@ double ram_used_gb() {
     return 0;
 }
 
-double vram_total_gb() {
-    if (!dev.physical) return 0;
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(dev.physical, &mp);
-    uint64_t most = 0;
-    for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
-        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) most = std::max<uint64_t>(most, mp.memoryHeaps[i].size);
-    return most / 1073741824.0;
-}
+/// The card's video memory as the back end that draws counts it (device_vram_bytes: Vulkan's largest device-local heap,
+/// Direct3D 12's dedicated video memory)
+double vram_total_gb() { return device_vram_bytes() / 1073741824.0; }
 
 const char* upscaler_name(int v) {
     // (upscaler_rows.h's order: GAME .. XESS_AA)
@@ -127,8 +121,9 @@ const char* preset_name(int v) {
     return v >= 0 && v < 6 ? t[v] : "Auto";
 }
 
-/// The machine, once: the GPU and its driver from Vulkan, the rest from the Bug report's system line (vk_bug_report.cpp
-/// system_text: "<cpu> (<n> threads), <ram> GB, <os> (<kernel>)...")
+/// The machine, once: the renderer, the GPU and its driver from the back end that draws (perf_renderer, dev.props,
+/// driver_text), the rest from the Bug report's system line (vk_bug_report.cpp system_text: "<cpu> (<n> threads), <ram> GB,
+/// <os> (<kernel>)...")
 void read_machine(const char* version) {
     const std::string full = version ? version : "";
     machine.version = full.substr(0, full.find(" ("));   // ("<version> (source <hash>)": the version)
@@ -137,7 +132,9 @@ void read_machine(const char* version) {
         const size_t from = at + 8, end = full.find(')', from);
         game_source = end == std::string::npos ? full.substr(from) : full.substr(from, end - from);
     }
-    machine.release = pr::is_release(machine.version, game_source, stamp_source);
+    const PerfRenderer renderer = perf_renderer();
+    machine.renderer = renderer.name;
+    machine.release = renderer.released && pr::is_release(machine.version, game_source, stamp_source);
     machine.gpu = dev.props.deviceName;
     machine.driver = driver_text();
     machine.vram_gb = vram_total_gb();

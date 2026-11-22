@@ -142,6 +142,7 @@ std::string driver_text() {
 }
 
 std::string device_name_text() { return std::string(dev.props.deviceName, strnlen(dev.props.deviceName, sizeof dev.props.deviceName)); }
+PerfRenderer perf_renderer() { return {"Vulkan", true}; }   // (vk_fps.h: the renderer the performance summary names)
 
 /// (longshot) Milliseconds on the steady clock: the log's last line and the preparation's watchdog
 int64_t steady_ms() {
