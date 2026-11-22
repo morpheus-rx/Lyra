@@ -20,8 +20,10 @@ d3d_shader.h's Stage and Program:
 Read from the sources: that Shader::Info's members but INFO_CONTAINERS are plain data (its bytes are written as they lie, an
 address of this run in them none); that every member of Stage and Program is in the records but the key and this run's
 pipelines; program_for's wiring; and the stamp (translator_stamp, gpu/d3d12/build.py STAMPED): the translator's sources, what
-it is told of the GPU and the environment, and each switch it reads in the stamp, or the cache off while it is set; the
-RX_VK_ switches it leaves out (the frame trace's, kNotTranslation) read by none of the translator's sources.
+it is told of the GPU and the environment, and each switch it reads in the stamp, or the cache off while it is set; and
+the RX_VK_ and EDEN_ switches it takes (kTranslation) exactly the ones the translator's sources read. The DLL builds the
+menu, the FPS counter and the performance summary from gpu/vk too, which read RX_VK_ switches of their own: a stamp that
+took every RX_VK_ switch set made the cache again for a run with one of them (RX_VK_PERF_INTERVAL, the summaries' period).
 
     python -I -B tests/test_d3d12_program_cache.py [--cxx clang++]
 """
@@ -628,8 +630,8 @@ def wiring(fails):
     if "if (!m.convert) return 0;" not in stamp:
         fails.append("translator_stamp: 0 with no Mesa")
     for word in ("LONGSHOT_D3D12_SHADER_STAMP", "m.version", "m.file", "dev.vendor", "host->depth_minus_w()",
-                 "sizeof(Shader::Info)", "sizeof(Program)", "sizeof(Stage)", "_LIBCPP_VERSION", "_environ",
-                 "!strncmp(*e, \"RX_VK_\", 6) || !strncmp(*e, \"EDEN_\", 5)", "std::sort(told.begin(), told.end());"):
+                 "sizeof(Shader::Info)", "sizeof(Program)", "sizeof(Stage)", "_LIBCPP_VERSION",
+                 "for (const char* name : kTranslation)"):
         if word not in stamp:
             fails.append("translator_stamp: %s in the stamp" % word)
     outside = src.replace(stamp, "")
@@ -642,15 +644,29 @@ def wiring(fails):
             fails.append("translator_stamp: translator_init sets %s: put it in the stamp" % setting)
     # every switch the stamped sources and the translator read: in the stamp, turning the cache off, or not the translation's
     stamped_sources = [D3D12 / n for n in sorted(STAMPED) if n.endswith(".cpp")]
-    # (the RX_VK_ switches the stamp leaves out, kNotTranslation: none of them read by the translator or the stamped sources)
-    kept_out = re.search(r"kNotTranslation\[\] = \{([^}]*)\}", stamp)
-    kept_out = re.findall(r"\"(\w+)=\"", kept_out.group(1)) if kept_out else []
-    if not kept_out or "std::none_of(std::begin(kNotTranslation), std::end(kNotTranslation)" not in stamp:
-        fails.append("translator_stamp: the RX_VK_ switches no translation reads (kNotTranslation) left out of it")
+    # (gpu/vk's RX_VK_ and EDEN_ switches the stamp takes, kTranslation: those the translator and the stamped sources read, no
+    # more, no fewer. Every one set was taken before: the menu's, the FPS counter's and the performance summary's, which no
+    # translation reads, made the cache again)
     reads = env_reads(stamped_sources + TRANSLATOR)
-    for name in kept_out:
-        if name in reads:
-            fails.append("translator_stamp: %s is left out of the stamp, and %s reads it" % (name, reads[name]))
+    if re.search(r"strncmp\(\*e, \"(?:RX_VK_|EDEN_)\"", stamp):
+        fails.append("translator_stamp takes every RX_VK_ and EDEN_ switch set, whatever reads it: a run with "
+                     "RX_VK_PERF_INTERVAL (gpu/vk/perf_report.cpp, the performance summaries' period) made the program cache "
+                     "again. Name the translation's one by one (kTranslation), as the Vulkan back end's stamp does")
+    taken = re.search(r"kTranslation\[\] = \{([^}]*)\}", stamp)
+    taken = re.findall(r"\"(\w+)\"", taken.group(1)) if taken else []
+    if not taken:
+        fails.append("translator_stamp: the translation's RX_VK_ and EDEN_ switches named one by one (kTranslation)")
+    elif taken != sorted(taken):
+        fails.append("translator_stamp: kTranslation in order")
+    wanted = sorted(n for n in reads if n.startswith(("RX_VK_", "EDEN_")))
+    for name in wanted:
+        if taken and name not in taken:
+            fails.append("translator_stamp: %s reads %s: put it in kTranslation" % (reads[name], name))
+    for name in taken:
+        if name not in reads:
+            fails.append("translator_stamp: kTranslation names %s, which no translator source reads" % name)
+    if taken and "getenv(name)" not in stamp:
+        fails.append("translator_stamp: each kTranslation switch's value read (getenv(name))")
     for name, where in sorted(reads.items()):
         if name in off or name in NOT_TRANSLATION or name.startswith(("RX_VK_", "EDEN_")):
             continue
