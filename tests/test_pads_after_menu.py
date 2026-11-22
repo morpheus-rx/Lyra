@@ -84,7 +84,6 @@ static LONG hud_bind_generation;
 static uint64_t oc_consumed_pads;
 static volatile LONG pad_count_now;
 static int sprint_now;   /* (Sprint's gamepad input, read with the pads: tests/test_sprint.py) */
-enum { SPRINT_KEY = 1, SPRINT_PAD = 2, SPRINT_L3 = 4 };   /* (nn_hid.c's: L3, the gamepad input held is the left stick's press) */
 static int sprint_read(void) { return sprint_now; }
 """
 
@@ -166,6 +165,9 @@ def main():
         block(api, "enum { HOS_SW_A") + ";", block(api, "enum { HOS_PAD_SOUTH") + ";",
         block(api, "enum { HOS_KEY_MOVE_UP") + ";",
         re.search(r"^enum \{ HOS_PAD_TOUCHPAD = \d+ \};", api, re.M).group(0),
+        # (#2038 added SPRINT_L3: the test's hand-copied enum had only SPRINT_PAD, so the cut pad_sprint_down did not
+        #  compile. Cut nn_hid.c's own, as the HOS_ ones come from vk_api.h, so the next constant cannot drift again)
+        block(hid, "enum { SPRINT_KEY = 1") + ";",
         PRELUDE,
         block(hid, "static const signed char pad_default[HOS_SW_N] =") + ";",
         block(hid, "static void stick_max("), block(hid, "static uint64_t hud_pad_mask("),
