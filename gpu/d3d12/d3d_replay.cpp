@@ -463,7 +463,8 @@ void work_report() {
                                                   "presents' waits for the replay's lock", "presents under the lock",
                                                   "menu frames", "presents' ends", "collections of the CPU's writes",
                                                   "pools opened in place", "looks ahead of a wait for a translation",
-                                                  "programs found being translated ahead"};
+                                                  "programs found being translated ahead",
+                                                  "stages that took the same SPIR-V's DXIL (waits for it)"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,

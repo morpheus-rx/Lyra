@@ -62,6 +62,7 @@ NOT_TRANSLATION = {
     "RX_D3D12_BLOCKS_NAN": "it patches only while RX_D3D12_BLOCKS is set, which turns the cache off",
     "RX_D3D12_NO_PROGRAM_CACHE": "the cache's own switch",
     "RX_D3D12_LOCKED_LOOKUPS": "it takes the registrations' lock for each lookup: the answers are the same",
+    "RX_D3D12_DXIL_MEMO": "a stage takes the DXIL Mesa made of the same SPIR-V earlier in the run: the same DXIL",
 }
 # Switches the stamped sources read whose value the stamp holds: the reader it calls for it, and that reader's first line
 IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd() {"),

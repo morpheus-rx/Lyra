@@ -562,12 +562,14 @@ void sampler_registration(int id, const nvn_samp_par* p);
 /// pipelines made again from their shaders on the idle lane, which nothing waits for (out of pipelines_ms too). kWorkPoolOpen:
 /// the game's memory pools opened in place (d3d_memory.cpp open_pool, amount their bytes), refused ones too. kWorkAhead: the
 /// replay's looks along the op stream ahead of a wait for a translation (d3d_replay.cpp translate_ahead), and kWorkAheadMaking
-/// counts the programs it found being translated (its own started among them; no time)
+/// counts the programs it found being translated (its own started among them; no time). kWorkDxilSame: the stages that took
+/// the DXIL Mesa made of the same SPIR-V and stage in this run (d3d_shader.cpp to_dxil's memo), its time their waits for one
+/// being made on another thread, amount its bytes
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
     kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
     kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkSlotWait, kWorkSend, kWorkPresentLock, kWorkPresent,
-    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkPoolOpen, kWorkAhead, kWorkAheadMaking, kWorkN
+    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkPoolOpen, kWorkAhead, kWorkAheadMaking, kWorkDxilSame, kWorkN
 };
 inline bool work_is_count(int k) {
     return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh || k == kWorkAheadMaking;

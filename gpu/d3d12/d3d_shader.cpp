@@ -13,6 +13,7 @@
 #include <atomic>
 #include <bitset>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -804,10 +805,98 @@ void mesa_log(void* priv, const char* msg) {
 
 bool dxil_binds_given(Stage& st, std::string& why);
 
-/// SPIR-V to DXIL, the hash set to the BYPASS value; the stage's register facts from the DXIL's own description
+// doc: docs/d3d12.md#36-workers
+/// A stage's SPIR-V that Mesa converted in this run, or is converting, and the DXIL it made. Mesa's DXIL depends on the SPIR-V
+/// and the stage alone (to_dxil's settings are the run's: the shader model is the device's), and programs share stages (a
+/// fragment stage behind several vertex stages): a stage whose SPIR-V was converted takes that DXIL, and one being converted on
+/// another thread (translate_ahead starts programs that share stages side by side) is waited for, not converted again
+struct DxilMemo {
+    std::vector<uint32_t> spirv;
+    dxil_spirv_shader_stage stage = DXIL_SPIRV_SHADER_COMPUTE;
+    std::vector<uint8_t> dxil;       // (the BYPASS hash set)
+    bool runtime_data = false;       // (Mesa's metadata's)
+    bool done = false, ok = false;   // (memo_mu; dxil and runtime_data are written before done, and not after)
+};
+std::mutex memo_mu;
+std::condition_variable memo_cv;
+std::unordered_multimap<uint64_t, std::shared_ptr<DxilMemo>> memo;   // (memo_mu; by the SPIR-V's hash)
+size_t memo_bytes = 0;                                                // (memo_mu: its SPIR-V's and DXIL's)
+constexpr size_t kMemoBytes = (size_t)96 << 20;                       // (past it the memo starts again: a load's stages fit)
+
+/// (to_dxil) The memo's entry for this SPIR-V and stage once it is made (one being made waited for: *waited its time). Null
+/// when there is none: *mine is then a new entry this thread converts for, which the others with this SPIR-V wait for. Null
+/// also when the conversion waited for failed (no entry kept): this thread converts alone
+std::shared_ptr<DxilMemo> memo_find(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, uint64_t h,
+                                    std::shared_ptr<DxilMemo>* mine, int64_t* waited) {
+    std::unique_lock<std::mutex> g(memo_mu);
+    for (auto [i, end] = memo.equal_range(h); i != end; ++i) {
+        if (i->second->stage != stage || i->second->spirv != spirv) continue;
+        const std::shared_ptr<DxilMemo> e = i->second;   // (the memo may change while this waits)
+        if (!e->done) {
+            const int64_t t0 = work_clock();
+            memo_cv.wait(g, [&] { return e->done; });
+            *waited = work_clock() - t0;
+        }
+        return e->ok ? e : nullptr;
+    }
+    if (memo_bytes > kMemoBytes) memo.clear(), memo_bytes = 0;
+    *mine = std::make_shared<DxilMemo>();
+    (*mine)->spirv = spirv;
+    (*mine)->stage = stage;
+    memo.emplace(h, *mine);
+    memo_bytes += spirv.size() * 4;
+    return nullptr;
+}
+
+/// (to_dxil, however it ends: a return or a throw) The entry this thread converted for, done: kept with the DXIL keep() had,
+/// else (the conversion failed) out of the memo. The threads waiting for it go on
+struct MemoFill {
+    std::shared_ptr<DxilMemo> e;
+    uint64_t h = 0;
+    bool kept = false;
+    void keep(const Stage& st) {
+        if (!e) return;
+        e->dxil = st.dxil;
+        e->runtime_data = st.runtime_data;
+        kept = true;
+    }
+    ~MemoFill() {
+        if (!e) return;
+        {
+            std::lock_guard<std::mutex> g(memo_mu);
+            e->done = true;
+            e->ok = kept;
+            if (kept)
+                memo_bytes += e->dxil.size();
+            else
+                for (auto [i, end] = memo.equal_range(h); i != end; ++i)
+                    if (i->second == e) {
+                        memo.erase(i);
+                        memo_bytes -= e->spirv.size() * 4;
+                        break;
+                    }
+        }
+        memo_cv.notify_all();
+    }
+};
+
+/// SPIR-V to DXIL, the hash set to the BYPASS value; the stage's register facts from the DXIL's own description. Mesa converts
+/// each SPIR-V and stage once a run (the memo above; RX_D3D12_DXIL_MEMO=0: each time)
 bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, Stage& st, std::string& why) {
     const Mesa& m = mesa();
     if (!m.convert) return why = "no spirv_to_dxil.dll", false;
+    static const bool memo_on = env_int("RX_D3D12_DXIL_MEMO", 1) != 0;
+    MemoFill fill;
+    if (memo_on) {
+        fill.h = hash_bytes(spirv.data(), spirv.size() * 4);
+        int64_t waited = 0;
+        if (const std::shared_ptr<DxilMemo> same = memo_find(spirv, stage, fill.h, &fill.e, &waited)) {
+            st.dxil = same->dxil;
+            st.runtime_data = same->runtime_data;
+            work_add(kWorkDxilSame, waited, (int64_t)st.dxil.size());
+            return dxil_binds_given(st, why);
+        }
+    }
     dxil_spirv_runtime_conf conf{};
     conf.runtime_data_cbv = {kRuntimeSpace, 0};
     conf.push_constant_cbv = {kPushSpace, 0};
@@ -833,6 +922,7 @@ bool to_dxil(const std::vector<uint32_t>& spirv, dxil_spirv_shader_stage stage, 
     m.release(&obj);
     if (st.dxil.size() < 32 || memcmp(st.dxil.data(), "DXBC", 4)) return why = "spirv_to_dxil made no DXIL container", false;
     std::memset(st.dxil.data() + 4, 1, 16);   // (the BYPASS hash: docs/d3d12.md section 3.5)
+    fill.keep(st);
     return dxil_binds_given(st, why);
 }
 
