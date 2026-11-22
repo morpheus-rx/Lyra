@@ -97,6 +97,9 @@ namespace d3d {
 int64_t steady_now;   // (the fixture's steady clock: work_report's window)
 int64_t work_clock() { return steady_now; }
 void inplace_flush() {}
+// (work_add's: whether a kind's time was spent inside a replay run, WorkTotals in_replay; none here)
+int pin_depth = 0;
+bool job_run_in_wait() { return false; }
 std::string rings_line() { return std::string(); }
 int reports;
 void log_long(const std::string&) { reports++; }
@@ -453,7 +456,7 @@ def main():
     replay = REPLAY.read_text(encoding="utf-8")
     present = PRESENT.read_text(encoding="utf-8")
     cuts = {
-        "work": "\n".join([block(internal, "enum Work {") + ";", between(internal, "inline bool work_is_count(int k)", "\n"),
+        "work": "\n".join([block(internal, "enum Work {") + ";", block(internal, "inline bool work_is_count(int k) {"),
                            block(internal, "struct WorkTotals {") + ";"]),
         "replay": "\n".join([between(replay, "enum OpKind {", "\n"),
                              between(replay, "std::mutex work_mu;", "void work_ran(int64_t ns, const RunDetail& d) {"),
