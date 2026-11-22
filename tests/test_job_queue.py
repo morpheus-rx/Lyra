@@ -4,6 +4,9 @@ environment a job gets.
 - A timed run and a build never run at the same time, whichever came first; a job never starts ahead of a waiting one it
   would hold up (a build behind a queued timed run waits; a shared game run behind a queued exclusive one waits).
 - A timed run that uses no GPU lets shared game runs go beside it; timed runs of one group go one at a time.
+- A job waits for a free-memory floor that follows its mode: a 2 GB base (LONGSHOT_QUEUE_MIN_FREE_GB) plus what the mode
+  needs, capped at 40% of the PC's RAM (FREE_GB in scripts/devtools/jobqueue.py), so a light check can start on an 8 GiB
+  PC while a game waits for its 8-12 GB.
 - Priorities and aging (another version's tickets may carry one): a low ticket that waited an hour is at normal's level,
   never above high.
 - A job's environment never gains an OOT_, RX_ or A64_ variable (switches a build reads: a variable naming the job would
@@ -91,6 +94,13 @@ class Rules(unittest.TestCase):
         ts = [T(1, "g", "gpu", "active"), T(2, "checks", "light", t=1), T(3, "b", "build", t=2)]
         self.assertIsNone(q.blocker(ts[1], ts, 10, SLOTS))
         self.assertIsNone(q.blocker(ts[2], ts, 10, SLOTS))
+
+    def test_a_light_job_starts_on_a_loaded_8_gib_pc(self):
+        # (an 8 GiB PC with 2.5 GiB free can run a light check; a flat 10 GiB floor blocked every job there)
+        info = {"MemTotal": 8 * 1024 ** 3, "MemAvailable": 2.5 * 1024 ** 3, "SwapTotal": 0, "SwapFree": 0}
+        s = dict(q.DEFAULTS)
+        with mock.patch.object(q, "meminfo", return_value=info), mock.patch.object(q, "pressure", return_value=0.0):
+            self.assertIsNone(q.memory_short(s))
 
     def test_timing_without_gpu_and_groups(self):
         ts = [T(1, "build-time", "timing-cpu", "active"), T(2, "shots", "shared", t=1), T(3, "fps", "timing", t=2)]
