@@ -244,6 +244,11 @@ bool sampler_of(int id, nvn_samp_par* p) {
     return true;
 }
 uint64_t registrations_generation() { return reg_gen.load(); }
+/// A texture id's registrations so far (0: never registered), as texture_of compares its copy's: what a memo of what the id
+/// answers keeps beside it (RX_D3D12_MEMOS)
+uint32_t texture_version(int id) {
+    return id >= 0 && id < kTexIds ? tex_versions[id].load(std::memory_order_acquire) : 0;
+}
 uint64_t sampler_generation() { return samp_gen.load(); }
 
 uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_end) {

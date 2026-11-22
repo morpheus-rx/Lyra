@@ -45,7 +45,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TEXTURE = ROOT / "gpu" / "d3d12" / "d3d_texture.cpp"
 DRAW = ROOT / "gpu" / "d3d12" / "d3d_draw.cpp"
 INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
-TEXTURE_SRV = "bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {"
+TEXTURE_SRV = ("bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at, "
+               "int id,\n                 uint32_t version) {")
 BIND_TARGETS = "void bind_targets(ID3D12GraphicsCommandList* l, const State& s, const DrawTargets& g,"
 # (each route: its marker, the call that takes its draw's tables, and the bind of its targets)
 ROUTES = [
@@ -71,6 +72,7 @@ const DrawTargets& bound_as(const DrawTargets& g, uint8_t, DrawTargets*) { retur
 
 HARNESS = r"""
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -299,6 +301,7 @@ struct Tex {
     SrvCache srvs;
 };
 std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
+std::atomic<int> memos_now{0};   // (d3d_draw.cpp's RX_D3D12_MEMOS: texture_srv's memo by texture id, off: no id is given here)
 @@FOUND@@
 Tex* tex_make(const nvn_tex*, const SampleFormat&, std::unique_ptr<Tex>&) { return nullptr; }
 void tex_used(Tex*) {}
@@ -315,6 +318,7 @@ void count_barriers(BarrierKind, int64_t) {}   // (the barriers counted for the 
 @@DRAW_TARGETS@@;
 @@BOUND@@
 @@COLOUR@@
+@@TEXTURE_SRV_DECL@@;   // (d3d_internal.h's, its defaults: texture_view gives the id and version, the RGB9E5 call neither)
 @@TEXTURE_SRV@@
 @@BIND_TARGETS@@
 
@@ -630,6 +634,7 @@ def main():
                  ("@@DRAW_TARGETS@@", block(draw, "struct DrawTargets {")),
                  ("@@BOUND@@", block(draw, "struct BoundTargets {") + " bound_targets;"),
                  ("@@COLOUR@@", colour), ("@@COUNT_FEEDBACK@@", count),
+                 ("@@TEXTURE_SRV_DECL@@", between(internal, "bool texture_srv(", ";")),
                  ("@@TEXTURE_SRV@@", block(tex, TEXTURE_SRV)), ("@@BIND_TARGETS@@", bind_targets)):
         code = code.replace(k, v)
     static = ["-static"] if os.name == "nt" else []   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)

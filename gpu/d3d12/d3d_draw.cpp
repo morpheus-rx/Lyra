@@ -48,6 +48,9 @@
 #include <unordered_set>
 
 namespace d3d {
+
+std::atomic<int> memos_now{7};   // (RX_D3D12_MEMOS: list_switches)
+
 namespace {
 
 constexpr uint32_t kRuntimeWords = 12;            // (dxil_spirv_vertex_runtime_data: 36 bytes; the compute one: 28)
@@ -284,6 +287,7 @@ struct ListSwitches {
     int send_idle = 0;           // (RX_D3D12_SEND_IDLE=n: the list sent once it holds n draws while the GPU is idle; 0 never)
     int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
                                  // draw reads the table alone, push_block)
+    int memos = 7;               // (RX_D3D12_MEMOS: memos_now)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
@@ -293,6 +297,7 @@ const ListSwitches& list_switches() {
     static const bool keep = env_on("RX_D3D12_KEEP_LIVE");
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
+    static const int memos = env_int("RX_D3D12_MEMOS", 7) & 7;
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -307,6 +312,8 @@ const ListSwitches& list_switches() {
         w.keep_live = ab ? host->ab_value("RX_D3D12_KEEP_LIVE", keep) != 0 : keep;
         w.send_idle = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_IDLE", idle)) : idle;
         w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
+        w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 7;
+        memos_now.store(w.memos, std::memory_order_relaxed);
     }
     return w;
 }
@@ -1121,11 +1128,13 @@ bool texture_view(const State&, uint32_t h, const Shader::TextureDescriptor& d, 
     nvn_tex t;
     nvn_view v;
     bool has_view = false;
-    if (!texture_of((int)(h & 0xFFFFF), &t, &v, &has_view)) {
+    const int id = (int)(h & 0xFFFFF);
+    const uint32_t version = texture_version(id);   // (before the copy: a registration after it makes the memo's next look a miss)
+    if (!texture_of(id, &t, &v, &has_view)) {
         if (dlog) *dlog += " tex ?;";
         return false;
     }
-    const bool ok = texture_srv(&t, has_view ? &v : nullptr, srv_dimension(d.type, d.is_multisample), at);
+    const bool ok = texture_srv(&t, has_view ? &v : nullptr, srv_dimension(d.type, d.is_multisample), at, dlog ? -1 : id, version);
     if (dlog) {
         char b[128];
         snprintf(b, sizeof b, " tex %#llx %ux%u fmt %#x%s %s;", (unsigned long long)t.gpu, t.d.width, t.d.height, (unsigned)t.d.format,
@@ -4752,6 +4761,14 @@ std::string rings_line() {
     snprintf(b, sizeof b, " views made %lld, copied from the view cache %lld,", (long long)st_views_made, (long long)st_views_copied);
     s += b;
     st_views_made = st_views_copied = 0;
+    {   // (RX_D3D12_MEMOS)
+        int64_t m[4], v[2];
+        memo_counts(m);
+        srv_memo_counts(v);
+        snprintf(b, sizeof b, " memos (%d): programs %lld of %lld, answers %lld of %lld, views %lld of %lld,", memos_now.load(),
+                 (long long)m[0], (long long)m[1], (long long)m[2], (long long)m[3], (long long)v[0], (long long)v[1]);
+        s += b;
+    }
     if (tables_seen.stages) {   // (RX_D3D12_TABLE_CENSUS)
         const auto pct = [](int64_t n, int64_t of) { return of ? 100.0 * (double)n / (double)of : 0.0; };
         snprintf(b, sizeof b, " stage tables %lld: textures in %lld (%.1f %% as the stage's last, %.1f %% seen in the last 256 lists),",

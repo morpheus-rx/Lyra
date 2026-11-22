@@ -95,6 +95,7 @@ int64_t drawn_at_send = 0;
 
 // ---- the open list's send (cmd_flush: its end, then rings_flushed)
 uint64_t flushes = 0;
+std::atomic<int> memos_now{7};   // (d3d_draw.cpp's: list_switches sets it)
 uint64_t cmd_flush() {
     draws_list_closing(&open_list);
     flushes++;

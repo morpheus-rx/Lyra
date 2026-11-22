@@ -93,6 +93,8 @@ void pipelines_early(const Program& p);
 /// The program variant for the bound state, translated now if it is new (null: none bound, or it does not translate).
 /// color_types: the render targets' Shader::AttributeType (Float, SignedInt, UnsignedInt), for the fragment outputs
 const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]);
+/// (rings_line) RX_D3D12_MEMOS' counts since the last call: programs found in the memo, asked; answers found, asked
+void memo_counts(int64_t out[4]);
 void program_released(const nvn_prog* p);
 /// A compute program of the back end's own from its SPIR-V (gpu/vk/shaders): registers by class as the game's stages get them,
 /// from 0 in each class's space (a combined texture's sampler at its texture's number), the push block as theirs

@@ -15,7 +15,11 @@ those lookups took 4.9 % of the replay threads' time on the CPU, most of it wait
     texture), and a target taken is marked used at this present;
   - 40,000 textures, more than the table that keeps what was found has room for, taken twice: each gets its own;
   - render targets made (target_for) and let go (target_free) and textures let go (textures_frame) are the maps' only
-    changes, and each makes what was found go (found_gen).
+    changes, and each makes what was found go (found_gen);
+  - with RX_D3D12_MEMOS' bit 4 (texture_srv keeps what each texture id found, while the id's registration and found_gen
+    stand): the 30,000 takes again by texture id, ids registered anew now and then, each take still getting what the maps
+    hold; an id registered anew as another texture gets that one; two ids in one memo slot each get their own. The memo cut
+    with its found_gen, its version or its id unchecked fails.
 
     python -I -B tests/test_d3d12_texture_found.py [--cxx clang++]
 """
@@ -33,7 +37,15 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 TEXTURE = ROOT / "gpu" / "d3d12" / "d3d_texture.cpp"
-TEXTURE_SRV = "bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {"
+INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
+TEXTURE_SRV = ("bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at, "
+               "int id,\n                 uint32_t version) {")
+# (RX_D3D12_MEMOS: the memo's checks, each taken out in turn: the check must fail without it)
+MEMO_BROKEN = [
+    ("found_gen unchecked", "memo->gen == found_gen", "true"),
+    ("registration's version unchecked", "memo->version == version", "true"),
+    ("id unchecked", "memo->id == id", "true"),
+]
 CHANGES = [   # (the functions that change the maps, what each changes, and what makes what was found go)
     ("Target* target_for(const nvn_tex* t) {", "targets[", "a render target made"),
     ("void target_free(Target* y) {", "targets.erase(", "a render target let go"),
@@ -42,6 +54,7 @@ CHANGES = [   # (the functions that change the maps, what each changes, and what
 
 HARNESS = r"""
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -177,6 +190,7 @@ struct Tex {
     SrvCache srvs;
 };
 Counted<Key, std::unique_ptr<Tex>, KeyHash> sampled;
+std::atomic<int> memos_now{0};   // (d3d_draw.cpp's RX_D3D12_MEMOS: 4 texture_srv's memo by texture id)
 @@FOUND@@
 std::vector<std::unique_ptr<ID3D12Resource>> resources;
 ID3D12Resource* new_resource() {
@@ -195,6 +209,7 @@ void transition(ID3D12Resource*, D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_ST
 // ---- gpu/d3d12/d3d_texture.cpp, cut
 @@KEY_OF@@
 @@TARGET_SAMPLED@@
+@@TEXTURE_SRV_DECL@@;   // (d3d_internal.h's, its defaults: texture_view gives the id and version, the RGB9E5 call neither)
 @@TEXTURE_SRV@@
 
 // ---- the checks
@@ -203,9 +218,9 @@ nvn_tex tex_at(uint64_t gpu, uint32_t w, uint32_t h, int format) {
     t.gpu = gpu, t.d.width = w, t.d.height = h, t.d.format = format, t.L.size = (uint64_t)w * h * 8;
     return t;
 }
-void take(const nvn_tex& t) {
+void take(const nvn_tex& t, int id = -1, uint32_t version = 0) {   // (an id: texture_view's, the memo asked)
     given = nullptr;
-    texture_srv(&t, nullptr, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_CPU_DESCRIPTOR_HANDLE{0x1000});
+    texture_srv(&t, nullptr, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_CPU_DESCRIPTOR_HANDLE{0x1000}, id, version);
 }
 // (the maps' changes, each as the source makes it: what was found goes. Those let go are kept here, not freed: what was found
 // of one, kept past it, then gives its resource, not freed memory)
@@ -283,8 +298,9 @@ void again() {   // (24 textures, each alone at its address, and 4 render target
     printf("28 textures taken 100 times each: looked up %ld times (at each take: %ld)\n", n, each);
 }
 
-void model() {   // (30,000 takes of 64 textures at 24 addresses, the maps changing now and then)
+void model(bool by_id) {   // (30,000 takes of 64 textures at 24 addresses, the maps changing now and then)
     std::mt19937 rng(9001);
+    std::vector<uint32_t> versions(64, 1);   // (by_id: each texture's id is its index, registered anew now and then)
     const auto chance = [&](int per_mille) { return (int)(rng() % 1000) < per_mille; };
     std::vector<nvn_tex> ts;
     const uint32_t shapes[3][2] = {{256, 256}, {512, 512}, {1920, 1080}};
@@ -321,9 +337,25 @@ void model() {   // (30,000 takes of 64 textures at 24 addresses, the maps chang
         }
         if (chance(30)) targets_now++;
         if (chance(100)) near = (int)(rng() % ts.size());
-        const nvn_tex& t = ts[chance(800) ? (near + rng() % 6) % ts.size() : rng() % ts.size()];
-        take(t);
-        took("30,000 takes", i, t);
+        if (by_id && chance(20)) versions[rng() % ts.size()]++;   // (registered anew, as it was)
+        const size_t k = chance(800) ? (near + rng() % 6) % ts.size() : rng() % ts.size();
+        const nvn_tex& t = ts[k];
+        if (by_id) take(t, (int)k, versions[k]);
+        else take(t);
+        took(by_id ? "30,000 takes by texture id, the memo on" : "30,000 takes", i, t);
+    }
+}
+
+void rebind() {   // (the memo: an id registered anew as another texture; two ids in one slot of the memo)
+    // (each alone at an address of its own, past model's: kept by the memo, as tex_found keeps it)
+    const nvn_tex a = tex_at(0x90000000ull, 256, 256, NVN_FORMAT_RGBA8), b = tex_at(0x91000000ull, 128, 128, NVN_FORMAT_RGBA16F);
+    const nvn_tex c = tex_at(0x92000000ull, 64, 64, NVN_FORMAT_RGBA8);
+    for (int round = 0; round < 3; round++) {
+        take(a, 7, 1), took("id 7 as its first texture", round, a);
+        take(b, 7, 2), took("id 7 registered anew as another texture", round, b);
+        take(a, 7, 3), took("id 7 registered anew as the first again", round, a);
+        take(c, 7 + 4096, 3), took("an id in id 7's slot of the memo, at its version", round, c);
+        take(a, 7, 3), took("id 7 after an id in its slot", round, a);
     }
 }
 
@@ -337,8 +369,11 @@ void crowd() {   // (40,000 textures, more than the table keeps, taken twice: ea
 
 int main() {
     d3d::again();
-    d3d::model();
+    d3d::model(false);
     d3d::crowd();
+    d3d::memos_now = 4;
+    d3d::model(true);
+    d3d::rebind();
     if (d3d::bad) return 1;
     printf("PASS: a texture taken again is not looked up again, and each take gets what the maps hold for it\n");
     return 0;
@@ -380,24 +415,51 @@ def main():
     args = p.parse_args()
     src = TEXTURE.read_text(encoding="utf-8")
     found = between(src, "struct TexFound {", "uint64_t tex_bytes = 0;") if "struct TexFound {" in src else ""
-    code = HARNESS
-    for k, v in (("@@KEY@@", block(src, "struct Key {")), ("@@KEY_HASH@@", block(src, "struct KeyHash {")), ("@@FOUND@@", found),
-                 ("@@KEY_OF@@", block(src, "Key key_of(const nvn_tex* t, DXGI_FORMAT fam) {")),
-                 ("@@TARGET_SAMPLED@@", block(src, "Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {")),
-                 ("@@TEXTURE_SRV@@", block(src, TEXTURE_SRV))):
-        code = code.replace(k, v)
+    srv = block(src, TEXTURE_SRV)
+    declared = between(INTERNAL.read_text(encoding="utf-8"), "bool texture_srv(", ";")
+
+    def code_of(texture_srv):
+        code = HARNESS
+        for k, v in (("@@KEY@@", block(src, "struct Key {")), ("@@KEY_HASH@@", block(src, "struct KeyHash {")),
+                     ("@@FOUND@@", found), ("@@KEY_OF@@", block(src, "Key key_of(const nvn_tex* t, DXGI_FORMAT fam) {")),
+                     ("@@TARGET_SAMPLED@@", block(src, "Target* target_sampled(const nvn_tex* t, DXGI_FORMAT fam) {")),
+                     ("@@TEXTURE_SRV_DECL@@", declared), ("@@TEXTURE_SRV@@", texture_srv)):
+            code = code.replace(k, v)
+        return code
+
     static = ["-static"] if os.name == "nt" else []   # (-static: llvm-mingw's C++ runtime is a DLL off PATH)
     with tempfile.TemporaryDirectory(prefix="d3d12-texture-found-") as temporary:
         folder = Path(temporary)
-        (folder / "texture_found_test.cpp").write_text(code, encoding="utf-8")
-        exe = folder / "d3d12_texture_found_test.exe"
-        if run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                "-Wno-missing-field-initializers", str(folder / "texture_found_test.cpp"), "-o", str(exe)] + static):
+
+        def build(name, code, quiet=False):
+            (folder / (name + ".cpp")).write_text(code, encoding="utf-8")
+            exe = folder / (name + ".exe")
+            command = [args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+                       "-Wno-unused-parameter", "-Wno-missing-field-initializers", str(folder / (name + ".cpp")), "-o",
+                       str(exe)] + static
+            if quiet:
+                return exe if subprocess.run(command, capture_output=True, timeout=300).returncode == 0 else None
+            return exe if run(command) == 0 else None
+
+        exe = build("texture_found_test", code_of(srv))
+        if not exe:
             print("FAIL: texture_srv does not build")
             return 1
         if run([str(exe)]):
             print("FAIL: a texture taken again is looked up again, or a take gets another than the maps hold for it")
             return 1
+        for k, (what, check, instead) in enumerate(MEMO_BROKEN):
+            if srv.count(check) != 1:
+                print("FAIL: texture_srv's memo has %d of %r (%s): one" % (srv.count(check), check, what))
+                return 1
+            broken = build("broken_%d" % k, code_of(srv.replace(check, instead)), quiet=True)
+            if not broken:
+                print("FAIL: texture_srv with its memo's %s does not build" % what)
+                return 1
+            if subprocess.run([str(broken)], capture_output=True, timeout=300).returncode == 0:
+                print("FAIL: texture_srv's memo with its %s passes: the check does not catch it" % what)
+                return 1
+            print("ok: the memo with its %s fails" % what)
     if not changes_tell(src):
         return 1
     print("PASS: texture_srv keeps what it found while the maps stand, and each take gets what they hold for it")

@@ -345,7 +345,11 @@ uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a pres
 /// (replay_mu) An SRV at `at` of the texture a draw samples, in the shader's dimension: the render target at its address when there
 /// is one of its size and format family, else a texture of its own, uploaded from guest memory when new or written since. false:
 /// none (a null view goes there)
-bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at);
+/// id, version: the texture id and its registration's version (texture_version) t and v are of, when a draw's handle names them:
+/// what RX_D3D12_MEMOS & 4 keeps what was found by
+bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at, int id = -1,
+                 uint32_t version = 0);
+void srv_memo_counts(int64_t out[2]);   // (replay_mu, rings_line) texture_srv's memo since the last call: found, asked
 /// (replay_mu) An SRV at `at` of a depth target's depth (its first level and layer: the R32_FLOAT or R24_UNORM_X8 view of its
 /// format), the target left in a shader resource state until a draw binds it again. false: not a depth target it can view
 bool depth_srv(Target* t, D3D12_CPU_DESCRIPTOR_HANDLE at);
@@ -431,6 +435,11 @@ bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view);
 bool sampler_of(int id, nvn_samp_par* p);
 bool lookups_locked();   // (RX_D3D12_LOCKED_LOOKUPS=1: texture_of, sampler_of and inplace_buffer take their locks each time)
 uint64_t registrations_generation();   // changes whenever a texture id may resolve to another texture
+uint32_t texture_version(int id);      // a texture id's registrations so far: changes whenever it may resolve to another
+/// RX_D3D12_MEMOS, as the replay's list has it (d3d_draw.cpp list_switches sets it at each list; HOS_AB may flip it): 1
+/// program_for's memo of the programs asked for, 2 texture_answer's of each texture id's answer, 4 texture_srv's of what each
+/// texture id found; 7 (all) unless set
+extern std::atomic<int> memos_now;
 uint64_t sampler_generation();         // changes whenever a sampler id may resolve to other parameters
 /// The bound compute program's storage buffer table in c0 (its offset; count and where its c0 layout ends)
 uint32_t compute_ssbo_table(const State& s, uint32_t* count, uint32_t* layout_end);

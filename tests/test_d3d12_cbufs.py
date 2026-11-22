@@ -104,6 +104,7 @@ struct Stage {
 std::vector<uint8_t> ring(64u << 20);
 constexpr uint64_t kRingVa = 0x100000000ull;
 uint64_t ring_at = 0, flushes = 0;
+std::atomic<int> memos_now{7};   // (d3d_draw.cpp's: list_switches sets it)
 bool ring_full = false;
 struct Taken {
     uint64_t list, at, n;

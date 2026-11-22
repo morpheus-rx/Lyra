@@ -358,6 +358,10 @@ WIRED = {
     # (the bounce's homes live past a list sent on the way, read once a command list (list_switches) at the list's end
     # (draws_list_closing): tests/test_d3d12_keep_live.py)
     "RX_D3D12_KEEP_LIVE": "gpu/d3d12/d3d_draw.cpp",
+    # (the memos of what draws looked up before, read once a command list (list_switches), which sets memos_now for
+    # program_for, texture_answer and texture_srv: a memo flipped off is only not asked; what it kept stays valid, each
+    # entry checked by what it was kept under)
+    "RX_D3D12_MEMOS": "gpu/d3d12/d3d_draw.cpp",
     # (the Direct3D 12 back end's mesh batches: read once a command list (mesh_batch_most), and a batch waiting is recorded
     # before its list is sent, so each batch is made under one value: tests/test_d3d12_mesh_batch.py)
     "RX_D3D12_MESH_BATCH": "gpu/d3d12/d3d_draw.cpp",

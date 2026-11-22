@@ -208,8 +208,33 @@ bool handle_is_integer(uint32_t handle) {
     if (!handle || !texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view)) return false;
     return format_is_integer(has_view && v.set_format ? v.format : t.d.format);
 }
+std::atomic<int64_t> st_answers_memo{0}, st_answers_asked{0};   // (RX_D3D12_MEMOS & 2: rings_line's window, memo_counts)
 uint8_t texture_answer(uint32_t handle) {
-    return handle ? (uint8_t)((uint8_t)handle_texture_type(handle) | (handle_is_integer(handle) ? 0x80 : 0)) : 0xFF;
+    if (!handle) return 0xFF;
+    const auto answer = [handle] {
+        return (uint8_t)((uint8_t)handle_texture_type(handle) | (handle_is_integer(handle) ? 0x80 : 0));
+    };
+    if (!(memos_now.load(std::memory_order_relaxed) & 2) || lookups_locked()) return answer();
+    // (RX_D3D12_MEMOS & 2) A thread's answers by texture id while the id's registration stays (texture_version): the answer is
+    // its registration's (its target and format, or its view's), which texture_of copied out twice for each
+    struct Seen {
+        int id = -1;
+        uint32_t version = 0;
+        uint8_t answer = 0;
+    };
+    constexpr int kSeen = 4096;   // (direct-mapped by id)
+    thread_local std::unique_ptr<Seen[]> seen;
+    if (!seen) seen.reset(new Seen[kSeen]);
+    const int id = (int)(handle & 0xFFFFF);
+    const uint32_t version = texture_version(id);   // (read first: a registration after it makes the next look a miss)
+    Seen& e = seen[id & (kSeen - 1)];
+    st_answers_asked.fetch_add(1, std::memory_order_relaxed);
+    if (e.id == id && e.version == version) {
+        st_answers_memo.fetch_add(1, std::memory_order_relaxed);
+        return e.answer;
+    }
+    e.id = id, e.version = version, e.answer = answer();
+    return e.answer;
 }
 
 // (prepare_program's thread, while it translates a program of the shader list: nothing is bound, so what the state answers is
@@ -971,6 +996,38 @@ bool dxil_binds_given(Stage& st, std::string& why) {
 std::mutex shader_mu;
 std::unordered_map<uint64_t, std::vector<Code>> codes;                          // by program serial
 std::unordered_map<uint64_t, std::vector<std::unique_ptr<Program>>> programs;   // by key
+
+// (a thread's: program_for, RX_D3D12_MEMOS & 1) The programs it asked for last, a slot each by the serial's hash: the key's
+// variants, and what the key is made of beside the program's code: the vertex attributes (a graphics program's) and the colour
+// targets' types (a graphics or a mesh program's), each compared whole. A serial is one program's for good (host new_serial)
+// and `programs` keeps each key's vector (nothing is erased from it), so the same program asked again with the same attributes
+// and types skips its codes, its key and the map; its variants are asked as a miss asks them
+struct Asked {
+    uint64_t serial = 0;
+    std::vector<std::unique_ptr<Program>>* variants = nullptr;
+    uint32_t vattr[16]{};
+    uint8_t ct[8]{};
+    uint8_t kind = 0;   // (1 compute, 2 mesh, 3 graphics)
+};
+constexpr size_t kAsked = 512;
+std::atomic<int64_t> st_programs_memo{0}, st_programs_asked{0};   // (rings_line's window, memo_counts)
+Asked* asked_slot(uint64_t serial) {
+    thread_local std::unique_ptr<Asked[]> asked;
+    if (!asked) asked.reset(new Asked[kAsked]);
+    return &asked[(serial * 0x9E3779B97F4A7C15ull) >> 55];
+}
+bool asked_same(const Asked& a, const State& s, bool compute, const uint8_t ct[8]) {
+    if (a.serial != s.prog.serial || !a.variants) return false;
+    if (compute) return a.kind == 1;
+    if (!ct || std::memcmp(a.ct, ct, sizeof a.ct)) return false;
+    return a.kind == 2 || (a.kind == 3 && !std::memcmp(a.vattr, s.vattr, sizeof a.vattr));
+}
+void asked_keep(Asked& a, const State& s, uint8_t kind, const uint8_t ct[8], std::vector<std::unique_ptr<Program>>* variants) {
+    a.serial = s.prog.serial, a.variants = variants, a.kind = kind;
+    std::memcpy(a.vattr, s.vattr, sizeof a.vattr);
+    if (ct) std::memcpy(a.ct, ct, sizeof a.ct);
+    else std::memset(a.ct, 0, sizeof a.ct), a.variants = kind == 1 ? variants : nullptr;
+}
 std::atomic<int64_t> st_translated{0}, st_failed{0}, st_translate_ns{0};
 
 const std::vector<Code>& codes_of(const State& s) {
@@ -2398,6 +2455,18 @@ uint64_t translator_stamp() {
 const Program* program_for(const State& s, bool compute, const uint8_t color_types[8]) {
     if (!s.has_prog) return nullptr;
     std::lock_guard<std::mutex> lk(shader_mu);
+    Asked* const asked = memos_now.load(std::memory_order_relaxed) & 1 ? asked_slot(s.prog.serial) : nullptr;
+    if (asked) {
+        st_programs_asked.fetch_add(1, std::memory_order_relaxed);
+        if (asked_same(*asked, s, compute, color_types)) {
+            st_programs_memo.fetch_add(1, std::memory_order_relaxed);
+            for (auto& p : *asked->variants) {
+                if (program_made(*p) && p->failed) return nullptr;
+                if (still_valid(s, *p)) return p.get();
+            }
+            // (none of them for this state: translated below, as a miss does)
+        }
+    }
     const std::vector<Code>& cs = codes_of(s);
     const Code* stage_code[8]{};
     const Code* prim = nullptr;   // (a mesh program's per-primitive output map)
@@ -2409,6 +2478,7 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
         const uint64_t key = mesh_key(stage_code[6], *stage_code[7], stage_code[1], prim, color_types);
         auto& variants = programs[key];
         if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
+        if (asked) asked_keep(*asked, s, 2, color_types, &variants);
         for (auto& p : variants) {
             if (program_made(*p) && p->failed) return nullptr;   // (one a worker still makes: its answers and info are there)
             if (still_valid(s, *p)) return p.get();
@@ -2427,6 +2497,7 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     const uint64_t key = compute ? stage_code[5]->key : graphics_key(*stage_code[0], stage_code[1], s.vattr, color_types);
     auto& variants = programs[key];
     if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
+    if (asked) asked_keep(*asked, s, compute ? 1 : 3, color_types, &variants);
     for (auto& p : variants) {
         if (program_made(*p) && p->failed) return nullptr;   // (one a worker still makes: its answers and info are there)
         if (still_valid(s, *p)) return p.get();
@@ -2441,6 +2512,11 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
     // (failed is the worker's while it makes the back half: the callers look once program_made says so)
     Program* made = variants.back().get();
     return made->making || !made->failed ? made : nullptr;
+}
+
+void memo_counts(int64_t out[4]) {
+    out[0] = st_programs_memo.exchange(0), out[1] = st_programs_asked.exchange(0);
+    out[2] = st_answers_memo.exchange(0), out[3] = st_answers_asked.exchange(0);
 }
 
 // doc: docs/d3d12.md#35-signing-and-the-cache

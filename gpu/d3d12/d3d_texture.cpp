@@ -1186,6 +1186,21 @@ struct TexFound {
 };
 constexpr size_t kTexFound = 16384;   // (by the key's hash: the ~3000 textures the market holds share about one slot in six)
 TexFound tex_found[kTexFound];
+/// (replay_mu, RX_D3D12_MEMOS & 4) What texture_srv found for a texture id (texture_view's), a slot each by the id, while the id's
+/// registration stays (texture_version: the same texture and view) and found_gen stands (what tex_found holds stands): the
+/// texture's formats and mapping, and its render target or texture
+struct SrvMemo {
+    int id = -1;
+    uint32_t version = 0;
+    uint64_t gen = 0;
+    SampleFormat tf, vf;
+    UINT map = 0;
+    Target* rt = nullptr;
+    Tex* tex = nullptr;
+};
+constexpr int kSrvMemo = 4096;
+std::unique_ptr<SrvMemo[]> srv_memo;
+int64_t st_srv_memo = 0, st_srv_asked = 0;   // (replay_mu: rings_line's window, srv_memo_counts)
 uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
 uint64_t tex_now = 0;     // (replay_mu) the presents counted: a texture's age
 std::unordered_set<uint64_t> tex_gone;   // (replay_mu) the keys' hashes of textures the budget let go: those made again are counted
@@ -1836,7 +1851,13 @@ void refused(const char* why, const nvn_tex* t, D3D12_SRV_DIMENSION dim) {
 
 }  // namespace
 
-bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+void srv_memo_counts(int64_t out[2]) {
+    out[0] = st_srv_memo, out[1] = st_srv_asked;
+    st_srv_memo = st_srv_asked = 0;
+}
+
+bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D3D12_CPU_DESCRIPTOR_HANDLE at, int id,
+                 uint32_t version) {
     if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER || dev.lost) return false;
     if (t->d.format == NVN_FORMAT_RGB9E5F) {   // (what a shader stored as RGB9E5 is kept in an R11G11B10F target: texture_uav)
         nvn_tex kept = *t;
@@ -1856,27 +1877,53 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
             return false;
         }
     }
-    const SampleFormat tf = sample_format(t->d.format);
-    if (tf.view == DXGI_FORMAT_UNKNOWN) {
-        static uint8_t seen[256];
-        if (t->d.format >= 0 && t->d.format < 256 && seen[t->d.format]++ < 1)
-            logf("d3d12: NVN format %#x has no DXGI format here: its textures are not sampled", t->d.format);
-        st_refused++;
-        return false;
+    // (RX_D3D12_MEMOS & 4) what the id found while its registration and what was found stand: the slot's formats, mapping and
+    // target or texture, its key and tex_found's slot not looked at
+    SrvMemo* memo = nullptr;
+    if (id >= 0 && memos_now.load(std::memory_order_relaxed) & 4) {
+        if (!srv_memo) srv_memo.reset(new SrvMemo[kSrvMemo]);
+        memo = &srv_memo[id & (kSrvMemo - 1)];
+        st_srv_asked++;
     }
-    // (a view in another format of the family: that format; one outside it, the texture's own)
-    SampleFormat vf = v && v->set_format ? sample_format(v->format) : tf;
-    if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;
-    const UINT map = mapping(t->d, v, vf);
-    const Key key = key_of(t, tf.res);
-    TexFound& found = tex_found[KeyHash{}(key) & (kTexFound - 1)];
-    const bool known = found.gen == found_gen && found.key == key;
-    Target* rt = known ? found.rt : target_sampled(t, tf.res);
+    const bool hit = memo && memo->id == id && memo->version == version && memo->gen == found_gen;
+    SampleFormat tf, vf;
+    UINT map = 0;
+    Key key{};   // (a miss's: a hit is known, its texture or target in hand)
+    TexFound* found = nullptr;
+    bool known = true;
+    Target* rt = nullptr;
+    if (hit) {
+        st_srv_memo++;
+        tf = memo->tf, vf = memo->vf, map = memo->map, known = true, rt = memo->rt;
+    } else {
+        tf = sample_format(t->d.format);
+        if (tf.view == DXGI_FORMAT_UNKNOWN) {
+            static uint8_t seen[256];
+            if (t->d.format >= 0 && t->d.format < 256 && seen[t->d.format]++ < 1)
+                logf("d3d12: NVN format %#x has no DXGI format here: its textures are not sampled", t->d.format);
+            st_refused++;
+            return false;
+        }
+        // (a view in another format of the family: that format; one outside it, the texture's own)
+        vf = v && v->set_format ? sample_format(v->format) : tf;
+        if (vf.view == DXGI_FORMAT_UNKNOWN || family(vf.view) != tf.res) vf = tf;
+        map = mapping(t->d, v, vf);
+        key = key_of(t, tf.res);
+        found = &tex_found[KeyHash{}(key) & (kTexFound - 1)];
+        known = found->gen == found_gen && found->key == key;
+        rt = known ? found->rt : target_sampled(t, tf.res);
+    }
+    // (kept for the id once tex_found keeps it: what it found stands until found_gen moves)
+    const auto remember = [&](Target* r, Tex* x) {
+        if (memo && !hit) *memo = {id, version, found_gen, tf, vf, map, r, x};
+    };
     if (known && rt) rt->used_present = targets_now;   // (target_sampled's mark of a use)
     if (rt) {
         if (!known) {   // (the only target at its address: no other is newer)
             const auto it = targets.find(t->gpu);
-            if (it != targets.end() && it->second.size() == 1) found = {key, nullptr, rt, found_gen};
+            if (it != targets.end() && it->second.size() == 1) *found = {key, nullptr, rt, found_gen}, remember(rt, nullptr);
+        } else {
+            remember(rt, nullptr);
         }
         target_refresh(rt, t, tf);
         uint32_t level0, nlevels;   // (only the levels it samples: another may be drawn into meanwhile, the next of a chain)
@@ -1891,7 +1938,8 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         refused("a render target there", t, dim);
         return false;
     }
-    Tex* x = known ? found.tex : nullptr;
+    Tex* x = hit ? memo->tex : known ? found->tex : nullptr;
+    if (x && !hit) remember(nullptr, x);
     if (!x) {
         bool alone = true;   // (no render target at its address)
         if (const auto it = targets.find(t->gpu); it != targets.end() && !it->second.empty()) {
@@ -1910,7 +1958,7 @@ bool texture_srv(const nvn_tex* t, const nvn_view* v, D3D12_SRV_DIMENSION dim, D
         }
         auto& slot = sampled[key];
         x = slot ? slot.get() : tex_make(t, tf, slot);
-        if (x && alone) found = {key, x, nullptr, found_gen};
+        if (x && alone) *found = {key, x, nullptr, found_gen}, remember(nullptr, x);
     }
     if (!x || !x->res) return false;
     tex_used(x);
