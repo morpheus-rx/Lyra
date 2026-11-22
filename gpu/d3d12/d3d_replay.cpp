@@ -23,6 +23,7 @@
 #include <intrin.h>   // (__rdtsc: RunDetail)
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace d3d {
 
@@ -461,7 +462,8 @@ void work_report() {
                                                   "waits for a command list's slot", "command lists sent",
                                                   "presents' waits for the replay's lock", "presents under the lock",
                                                   "menu frames", "presents' ends", "collections of the CPU's writes",
-                                                  "pools opened in place"};
+                                                  "pools opened in place", "looks ahead of a wait for a translation",
+                                                  "programs found being translated ahead"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
@@ -704,6 +706,14 @@ void op(Queue& q, Pending& p, const nvn_op_hdr* h) {
     }
 }
 
+// (replay_mu) The op the replay runs (set around op() in replay): its queue, its submit, the submit's recording and the offset of
+// the op after it, where translate_ahead reads on from. No queue outside an op
+struct ReplayAt {
+    Queue* q = nullptr;
+    const Pending* p = nullptr;
+    size_t at = 0, next = 0;
+} replay_at;
+
 // A submit replayed from where it stopped; false when it stops at a wait that does not hold. force: the first wait goes by
 bool replay(Queue& q, Pending& p, bool force) {
     for (; p.at < p.handles.size(); p.at++, p.off = 0) {
@@ -738,7 +748,9 @@ bool replay(Queue& q, Pending& p, bool force) {
                     q.stopped_at = 0;
                 }
             } else {
+                replay_at = {&q, &p, p.at, off + h->size};
                 op(q, p, h);
+                replay_at = {};
                 send_if_long();
             }
             off += h->size;
@@ -1009,7 +1021,95 @@ CoreKinds core_kinds() {
 std::atomic<bool> run_detail{false};
 thread_local bool on_watcher = false;
 
+// (replay_mu) Where translate_ahead read up to: the queue, the place of the next op it reads (its submit's value, the submit's
+// recording, the offset in it) and the state the replay will have there. Read on from there while the replay is before it
+struct Ahead {
+    const Queue* q = nullptr;
+    uint64_t value = 0;
+    size_t at = 0, off = 0;
+    State s;
+    uint8_t types[8]{};   // (the draws' colour types there: the targets' formats)
+};
+std::unique_ptr<Ahead> ahead;   // (made at the first look: a State is 20 KB)
+
+/// Whether a place in a queue's op stream (a submit's value, its recording, an offset) comes before another
+bool before(uint64_t value, size_t at, size_t off, uint64_t value2, size_t at2, size_t off2) {
+    return value != value2 ? value < value2 : at != at2 ? at < at2 : off < off2;
+}
+
 }  // namespace
+
+// doc: docs/d3d12.md#36-workers
+// At a load whose targets hold no earlier picture, every draw waits for its program (d3d_draw.cpp may_leave_out), and each waited
+// for its own in turn as the replay came to it: the save's first load with the program cache cold held one frame 15.9 s, 269
+// waits for translations 12.1 s of it, with the workers' DXIL conversions one at a time. Read on here, the op stream's later
+// draws' and dispatches' programs are started at the first wait, their front ends on this thread and their back halves queued
+// in the order the replay wants them; the workers make them side by side while the replay waits for each in turn. The state is
+// the replay's as it will be there (the bindings and fixed-function state, bind; the targets' formats): a program the op stream
+// will not draw that way (a uniform update the look did not apply changed a texture's answer) is translated once more where the
+// replay draws it, as before. A look stops after kAheadNs of this thread's time, and the next wait reads on from there
+void translate_ahead() {
+    static const bool on = env_int("RX_D3D12_TRANSLATE_AHEAD", 1) != 0;
+    if (!on || !replay_at.q || !replay_at.p) return;
+    constexpr int64_t kAheadNs = 1'000'000'000;
+    Queue& q = *replay_at.q;
+    const Pending& now = *replay_at.p;
+    if (!ahead) ahead = std::make_unique<Ahead>();
+    Ahead& a = *ahead;
+    if (a.q != &q || !before(now.value, replay_at.at, replay_at.next, a.value, a.at, a.off)) {   // (from here: the replay's)
+        a.q = &q, a.value = now.value, a.at = replay_at.at, a.off = replay_at.next;
+        a.s = q.s;
+        colour_types(q.color, q.depth, a.types);
+    }
+    const int64_t t0 = work_clock();
+    int64_t ops = 0, wants = 0;
+    std::unordered_set<const void*> making;
+    bool stop = false;
+    for (const Pending& p : q.pending) {
+        if (p.value < a.value) continue;
+        if (p.value > a.value) a.value = p.value, a.at = 0, a.off = 0;
+        for (; a.at < p.handles.size(); a.at++, a.off = 0) {
+            const uint8_t* rec = reinterpret_cast<const uint8_t*>((uintptr_t)p.handles[a.at]);
+            if (!rec) continue;
+            for (;;) {
+                const nvn_op_hdr* h = reinterpret_cast<const nvn_op_hdr*>(rec + a.off);
+                if (h->op == NOP_END || h->size < sizeof(nvn_op_hdr)) break;
+                switch (h->op) {
+                case NOP_SET_RT:
+                    if (const auto* rt = payload<nvn_p_set_rt>(h)) colour_types_ahead(*rt, a.types);
+                    break;
+                case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_MESH:   // (an indirect draw is left out: M3)
+                case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT: {
+                    const bool compute = h->op == NOP_DISPATCH || h->op == NOP_DISPATCH_INDIRECT;
+                    if (!a.s.has_prog || (!compute && a.s.raster_discard)) break;
+                    wants++;
+                    if (const void* m = program_ahead(a.s, compute, a.types)) making.insert(m);
+                    stop = work_clock() - t0 >= kAheadNs;
+                    break;
+                }
+                default:
+                    bind(a.s, h);   // (the bindings and fixed-function state; what is not state, nothing)
+                    break;
+                }
+                a.off += h->size;
+                ops++;
+                if (stop) break;
+            }
+            if (stop) break;
+        }
+        if (stop) break;
+    }
+    if (!ops) return;   // (nothing submitted since the look before: no look)
+    const int64_t took = work_clock() - t0;
+    work_add(kWorkAhead, took);
+    work_add_n(kWorkAheadMaking, (int64_t)making.size(), 0, 0, 0);
+    static int told = 0;
+    if (told < 20 && making.size() > 1) {
+        told++;
+        logf("d3d12: read on %lld ops past a wait for a translation: %lld draws and dispatches, %zu programs being translated "
+             "(%.0f ms%s)", (long long)ops, (long long)wants, making.size(), (double)took / 1e6, stop ? ", stopped there" : "");
+    }
+}
 
 RunDetail::RunDetail() {
     if (!run_detail.load(std::memory_order_relaxed)) return;

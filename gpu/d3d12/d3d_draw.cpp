@@ -4691,6 +4691,41 @@ uint8_t* ring_upload(uint64_t n, uint64_t align, ID3D12Resource** buffer, uint64
     return upload_cpu + at;
 }
 
+// doc: docs/d3d12.md#36-workers
+/// (replay_mu) The replay's wait for a program's translation (program_wait), the programs the op stream asks for after this op
+/// started first (d3d_replay.cpp translate_ahead): the workers make them while this one is waited for, where each was made in
+/// turn as the replay came to its draw
+static void program_wait_ahead(const Program& p) {
+    if (program_made(p)) return;
+    translate_ahead();
+    program_wait(p);
+}
+
+void colour_types(const Attachment color[8], const Attachment& depth, uint8_t types[8]) {
+    DrawTargets tg;
+    draw_targets(color, depth, &tg);
+    std::memcpy(types, tg.types, 8);
+}
+
+void colour_types_ahead(const nvn_p_set_rt& rt, uint8_t types[8]) {
+    for (int i = 0; i < 8; i++) {
+        types[i] = 0;
+        if (i >= rt.n || !rt.color[i]) continue;
+        const nvn_view* v = rt.has_cview[i] ? &rt.cview[i] : nullptr;
+        bool twice = false;   // (a view at two slots: the later one left unattached, as draw_targets has it)
+        for (int j = 0; j < i && !twice; j++)
+            twice = rt.color[j] == rt.color[i] && rt.has_cview[j] == rt.has_cview[i] && (!v || !std::memcmp(&rt.cview[j], v, sizeof *v));
+        const DXGI_FORMAT f = twice ? DXGI_FORMAT_UNKNOWN : colour_format(rt.color[i], v);
+        if (f != DXGI_FORMAT_UNKNOWN) types[i] = color_type(f);
+    }
+}
+
+const void* program_ahead(const State& s, bool compute, const uint8_t types[8]) {
+    const uint8_t none[8]{};
+    const Program* p = program_for(s, compute, compute ? none : types);
+    return p && !program_made(*p) ? p : nullptr;
+}
+
 static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {
     if (!s.has_prog || a.count <= 0 || a.instances <= 0) return left(st_other, "no program, or nothing to draw");
     if (!setup()) return left(st_other, "the draws' setup failed");
@@ -4712,7 +4747,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     };
     if (!program_made(*p)) {
         if (skippable()) return left_pending("its program is being translated");
-        program_wait(*p);
+        program_wait_ahead(*p);
     }
     if (p->failed) return left(st_no_program, "its program does not translate");
     // (RX_D3D12_MARKERS=3:<key>: the draw log's text of this program's draws alone, for its marks)
@@ -5706,7 +5741,7 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     // (its program waited for, as the Vulkan back end's: a dispatch left out is work never done again. Its pipeline, made by
     // the driver's compiler (2 s on one here), only briefly: the dispatch is left out while it is made, as the Vulkan back
     // end's is (a pass over the scene, it shows a frame later). RX_D3D12_COMPUTE_WAIT=1: waited for too)
-    if (p) program_wait(*p), dispatch_key = p->key, log_global_memory(*p);
+    if (p) program_wait_ahead(*p), dispatch_key = p->key, log_global_memory(*p);
     const bool translated = p && !p->failed && p->compute && !p->stages.empty();
     bool fresh = false;
     Pipe* pipe = translated ? compute_pipeline(*p, &fresh) : nullptr;
@@ -6519,7 +6554,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
             if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);
             return left_pending("its program is being translated", kWorkLeftMesh);
         }
-        program_wait(*p);
+        program_wait_ahead(*p);
     }
     if (p->failed) {   // (a list held for it let go: its colour draw never draws, and before it was held none was)
         if (role == MeshRole::Colour) mesh_list_hold(m.indirect, false);

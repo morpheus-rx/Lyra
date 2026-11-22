@@ -404,7 +404,9 @@ def main():
         "uint32_t read32(uint64_t gpu) {",
         "uint32_t event_value(uint64_t gpu) {",
         "bool wait_holds(const nvn_p_wait_event& w) {"))
-    queues = "\n".join(block(src, marker) for marker in (
+    # (the replay's place, which replay sets around each op: tests/test_d3d12_translate_ahead.py)
+    queues = between(src, "struct ReplayAt {", "\n// A submit replayed from where it stopped") + "\n".join(
+        block(src, marker) for marker in (
         "bool replay(Queue& q, Pending& p, bool force) {",
         "void retired_ready(Retire* r, uint64_t gpu) {",
         "void stopped_update() {",

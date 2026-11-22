@@ -299,6 +299,10 @@ struct Attachment {
 /// The view of a render target for an NVN view of it: another format of its family (an sRGB view of a UNORM target encodes what
 /// is drawn), some of its layers, or another level; its own, the whole first level, for none. Each other view is made once
 Attachment target_view(Target* t, const nvn_view* v);
+/// The format a colour attachment of a texture through a view would draw in (target_for's and target_view's choice), with no
+/// target or view made: UNKNOWN for a depth format, one with no render target, or none. For draws the replay has not reached yet
+/// (d3d_replay.cpp translate_ahead)
+DXGI_FORMAT colour_format(const nvn_tex* t, const nvn_view* v);
 /// The read-only twin of a depth attachment's view (made once; null: none), for a draw that samples its depth target: D3D12
 /// samples a depth target and tests against it at once only through a read-only view, the target in DEPTH_READ and a shader
 /// resource state (kDepthSampled), not bound writable in DEPTH_WRITE as it is sampled (docs/d3d12.md section 8.2)
@@ -556,14 +560,18 @@ void sampler_registration(int id, const nvn_samp_par* p);
 /// kWorkStored: graphics and compute pipelines made from the pipeline store's blobs, which kWorkPipeline and kWorkCompute leave
 /// out (and the frame trace's pipelines_ms with them: the driver compiles nothing for them). kWorkRemade: the store's graphics
 /// pipelines made again from their shaders on the idle lane, which nothing waits for (out of pipelines_ms too). kWorkPoolOpen:
-/// the game's memory pools opened in place (d3d_memory.cpp open_pool, amount their bytes), refused ones too
+/// the game's memory pools opened in place (d3d_memory.cpp open_pool, amount their bytes), refused ones too. kWorkAhead: the
+/// replay's looks along the op stream ahead of a wait for a translation (d3d_replay.cpp translate_ahead), and kWorkAheadMaking
+/// counts the programs it found being translated (its own started among them; no time)
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
     kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
     kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkSlotWait, kWorkSend, kWorkPresentLock, kWorkPresent,
-    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkPoolOpen, kWorkN
+    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkPoolOpen, kWorkAhead, kWorkAheadMaking, kWorkN
 };
-inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
+inline bool work_is_count(int k) {
+    return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh || k == kWorkAheadMaking;
+}
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
 void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount);   // (n of them at once)
 /// Each kind's sums since the start (its time, count and amount) and the replay's runs' time: the frame trace takes their
@@ -591,6 +599,10 @@ std::string rings_line();
 /// the GPU runs a long submit's work while the rest of it is recorded. Sent only at each submit's end, the GPU waited for the
 /// whole of it and then the CPU for the GPU: at the save, 41 ms of recording and 45 ms of GPU work a frame, in turn
 void send_if_long();
+/// (replay_mu; d3d_replay.cpp) A draw, a mesh draw or a dispatch the replay runs waits for its program's translation: the op
+/// stream after it is read on, and each later draw's and dispatch's program not translated is started now, so that the workers
+/// make them side by side while the replay waits. Nothing outside an op the replay runs. RX_D3D12_TRANSLATE_AHEAD=0: nothing
+void translate_ahead();
 int64_t drawn_unsent();   // (replay_mu) the draws and dispatches recorded since the open list was last sent
 int64_t work_clock();   // (steady) nanoseconds
 

@@ -784,7 +784,7 @@ def wiring(fails):
     # draw_one: the program and the pipeline read once made; left out meanwhile only when may_leave_out says so
     draw = block(draw_src, "static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {")
     order(draw, ["const Program* p = program_for(s, false, tg.types);", "if (!program_made(*p)) {",
-                 "if (skippable()) return left_pending(", "program_wait(*p);", "if (p->failed) return left(",
+                 "if (skippable()) return left_pending(", "program_wait_ahead(*p);", "if (p->failed) return left(",
                  "input_layout(s, p->vertex_inputs, &il);", "Pipe* pipe = graphics_pipeline(", "if (!pipe_made(*pipe)) {",
                  "if (skippable()) return left_pending(", "pipe_wait(*pipe);", "ID3D12PipelineState* pso = pipe->pso.get();"],
           fails, "draw_one: its program, then its pipeline, each waited for unless the draw may be left out, and read once made")
@@ -794,7 +794,7 @@ def wiring(fails):
         fails.append("draw_one: left out for a program or pipeline being made in two places only")
     # dispatch_one: waits for its program, then for its pipeline only as compute_pipe_ready says, and reads it once made
     disp = block(draw_src, "static bool dispatch_one(const State& s, uint64_t indirect = 0) {")
-    order(disp, ["const Program* p = program_for(s, true, no_types);", "program_wait(*p)", "!p->failed",
+    order(disp, ["const Program* p = program_for(s, true, no_types);", "program_wait_ahead(*p)", "!p->failed",
                  "Pipe* pipe = translated ? compute_pipeline(*p, &fresh) : nullptr;",
                  'static const bool compute_wait = env_on("RX_D3D12_COMPUTE_WAIT");',
                  "if (pipe && !compute_pipe_ready(*pipe, fresh, compute_wait))",
@@ -818,7 +818,7 @@ def wiring(fails):
     order(mesh, ["const Program* p = program_for(s, false, tg.types);",
                  "const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);", "if (!program_made(*p)) {",
                  "if (may_leave_out(tg, *p)) {", "if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);",
-                 'return left_pending("its program is being translated", kWorkLeftMesh);', "program_wait(*p);",
+                 'return left_pending("its program is being translated", kWorkLeftMesh);', "program_wait_ahead(*p);",
                  "if (p->failed) {", "if (mesh_native_on()) {", "Pipe* pipe = graphics_pipeline("],
           fails, "mesh_one: its program waited for unless the draw may be left out, and read once made")
     made_at = mesh.find("if (!program_made(*p)) {")
