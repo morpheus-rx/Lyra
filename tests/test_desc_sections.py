@@ -9,13 +9,16 @@ must be what building it again would give, so:
   - compiled and run, cut out of the source: the rules for which descriptors can be kept (desc_handle_in_c2,
     desc_ssbo_in_c0, desc_sections_of: texel buffers, written images and storage buffers, tables, other banks and every stage
     but 0-4 left out, the answer kept only for a program that is ready), the two checks against what a section was made from
-    (desc_tex_kept, desc_ssbo_kept: each part of the record moved alone fails them), and the refresh (DescWriter's
-    can_refresh_uniforms, refresh_uniform_descriptors: only the uniform buffers resolved again, in the build's order, every
-    write and every other info left where it was);
+    (desc_tex_kept, desc_ssbo_kept: each part of the record moved alone fails them; a texture that went, on a page taken away
+    after destroy_later's generation moved, fails the check without being read; one evicted and made again over the same
+    memory, alike in all else, fails it on the generation alone), and the refresh (DescWriter's can_refresh_uniforms,
+    refresh_uniform_descriptors: only the uniform buffers resolved again, in the build's order, every write and every other
+    info left where it was);
   - the two switches' readers, cut out and run in fresh processes: unset, 0, off, false, no, 1, on and another value, each
     twice, set the other way after the first read; RX_VK_DESC_SECTIONS off with each per-binding diagnostic set;
   - read from the source: the words the rules rely on come from the stage's own bindings alone (vk_bank.cpp
-    driver_bank_word), draw() keeps a section only over the build that was bound, for the same program, in the same
+    driver_bank_word), a texture leaves the texture table only after destroy_later moved the destroy generation
+    (vk_texture.cpp), draw() keeps a section only over the build that was bound, for the same program, in the same
     recording, never for the mesh fallback or in a frame dump, build_descriptors takes nothing on trust, leaves a kept
     section's record alone, looks nothing up for a kept section, and binds a virtual pool's storage buffer again; the rows
     in gpu/vk/switches.def.
@@ -47,6 +50,19 @@ FIXTURE = r"""
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+#include <csignal>
+#include <new>
+#ifdef _WIN32
+#ifdef _WIN64
+#define PAGE_API
+#else
+#define PAGE_API __stdcall
+#endif
+extern "C" __declspec(dllimport) void* PAGE_API VirtualAlloc(void*, std::size_t, unsigned long, unsigned long);
+extern "C" __declspec(dllimport) int PAGE_API VirtualProtect(void*, std::size_t, unsigned long, unsigned long*);
+#else
+#include <sys/mman.h>
+#endif
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 #define TLS_OBJECT(name, ...) __VA_ARGS__& name() { static thread_local __VA_ARGS__ o; return o; }
 
@@ -256,6 +272,78 @@ void tex_kept() {
     fresh(), versions[5]++;
     CHECK(desc_tex_kept(s, stages, 7, g_destroy, false));
 }
+
+// (a texture on a page of its own, which a case takes away when the texture goes: the address stays reserved, so nothing
+// else is put there, and reading it ends the run with the message below)
+void* page_new() {
+#ifdef _WIN32
+    void* p = VirtualAlloc(nullptr, 4096, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+#else
+    void* p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) p = nullptr;
+#endif
+    CHECK(p);
+    return p;
+}
+void page_gone(void* p) {
+#ifdef _WIN32
+    unsigned long was = 0;
+    CHECK(VirtualProtect(p, 4096, 0x01 /* PAGE_NOACCESS */, &was));
+#else
+    CHECK(mprotect(p, 4096, PROT_NONE) == 0);
+#endif
+}
+extern "C" void read_a_texture_that_went(int) {
+    std::fputs("FAIL: desc_tex_kept read a texture that went (its Texture* read before, or without, the destroy generation's "
+               "check)\n", stderr);
+    std::_Exit(1);
+}
+// (a texture that went while a kept section's record held it (issue 1126): destroy_later moves the destroy generation, then
+// the texture table lets the Texture go. Nothing else the record holds moved: the check must fail on the generation, whether
+// the draw read it before the texture went or after, and never read the Texture)
+void tex_gone() {
+    NvnState s;
+    for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = 100 + k;
+    std::signal(SIGSEGV, read_a_texture_that_went);
+    for (bool slotgen : {true, false})
+        for (bool after : {false, true}) {
+            g_destroy = 10, g_samp = 20, g_epoch = 40, versions[3] = 1, versions[5] = 2;
+            texs[0].gpu_written = false, texs[1].gpu_written = true;
+            void* page = page_new();
+            const Texture* t = new (page) Texture{true};
+            made(s);
+            desc_tex_seen().push_back({t, t->gpu_written});
+            CHECK(desc_tex_kept(s, 1u, 7, g_destroy, slotgen));   // (while it stands: kept, the pointer read)
+            const uint64_t before = g_destroy;
+            g_destroy++;      // (destroy_later)
+            page_gone(page);  // (then the Texture freed: unique_ptr's erase from the texture table)
+            CHECK(!desc_tex_kept(s, 1u, 7, after ? g_destroy : before, slotgen));
+        }
+    std::signal(SIGSEGV, SIG_DFL);
+}
+// (an eviction whose memory is made into another texture at once: the same address, as written by the GPU as the one that
+// went, no slot version moved and no stage bound anew. Only the destroy generation tells the two apart, so the check must fail
+// on it)
+void tex_reused() {
+    NvnState s;
+    for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = 100 + k;
+    for (bool slotgen : {true, false})
+        for (bool written : {false, true}) {
+            g_destroy = 10, g_samp = 20, g_epoch = 40, versions[3] = 1, versions[5] = 2;
+            texs[0].gpu_written = false, texs[1].gpu_written = true;
+            alignas(Texture) unsigned char memory[sizeof(Texture)];
+            Texture* t = new (memory) Texture{written};
+            made(s);
+            desc_tex_seen().push_back({t, t->gpu_written});
+            const uint64_t before = g_destroy;
+            CHECK(desc_tex_kept(s, 1u, 7, before, slotgen));
+            t->~Texture();   // (evicted: destroy_later, then freed)
+            const Texture* again = new (memory) Texture{written};   // (made again in the same memory)
+            CHECK(again == t && desc_tex_kept(s, 1u, 7, before, slotgen));   // (all but the generation as it was: not told apart)
+            g_destroy++;   // (the generation destroy_later moved)
+            CHECK(!desc_tex_kept(s, 1u, 7, before, slotgen) && !desc_tex_kept(s, 1u, 7, g_destroy, slotgen));
+        }
+}
 void ssbo_kept() {
     const uint32_t stages = 1u << 1 | 1u << 4;
     NvnState s;
@@ -351,6 +439,8 @@ void refresh() {
 int main() {
     sections_of();
     tex_kept();
+    tex_gone();
+    tex_reused();
     ssbo_kept();
     refresh();
     std::printf("ok: the sections' rules, their checks and the refresh, as cut from the source\n");
@@ -471,6 +561,19 @@ def main():
     need("s.tex_gen[b.stage] = s.bind_gen;" in replay and "if (h.op == NOP_BIND_SSBO) s.ssbo_gen[b.stage] = s.bind_gen;" in replay
          and "for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = s.bind_gen;" in replay,
          "a binding of textures, samplers, images or storage buffers (or a new pool) does not move its stage's generation")
+
+    texture = (vk / "vk_texture.cpp").read_text(encoding="utf-8")
+    later = block(texture, "void destroy_later(Texture& tex, uint64_t completed) {")
+    need(later.split("{", 1)[1].lstrip().startswith("destroy_gen++;") and
+         "return destroy_gen;" in block(texture, "uint64_t texture_destroy_generation() {"),
+         "destroy_later does not move the destroy generation before anything else (what a section's texture pointers rely on)")
+    erases = [m.start() for m in re.finditer(r"\btextures\.erase\(", texture)]
+    need(erases and not re.search(r"\btextures\.(clear|extract|swap)\(|\btextures = ", texture),
+         "the texture table lets textures go other than by erase")
+    for at in erases:
+        need("destroy_later(" in texture[texture.rfind("\n}\n", 0, at):at],
+             "a texture leaves the texture table with no destroy_later before it in its function (vk_texture.cpp line %d): "
+             "a section's texture pointer could outlive it with the destroy generation unmoved" % (texture.count("\n", 0, at) + 1))
 
     # ---- draw(): when a section may be kept ----
     draw = block(src, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {")
