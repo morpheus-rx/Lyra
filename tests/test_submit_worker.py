@@ -1,5 +1,5 @@
 """RX_VK_SUBMIT_WORKER (gpu/vk/vk_replay.cpp): the submit worker, a thread of its own (mkw_vk submit) that sends the submits the
-replay holds, on by default (RX_VK_SUBMIT_WORKER=0: off). No game or GPU required.
+replay holds, off by default (an attempt: RX_VK_SUBMIT_WORKER=1 turns it on). No game or GPU required.
 
 Compiles the source's own worker (its state, thread, kick, start, the Reflex split, batch_on and the close's stop), with
 queue_flush_locked, queue_flush_for and queue_flush_poll, against a fake queue (vkQueueSubmit2 records each command buffer in the
@@ -12,8 +12,8 @@ order it reached the queue), each case in a fresh process:
     nothing is split with the worker off;
   - a thread that cannot be started (std::thread's std::system_error injected): no worker, nothing held, submits not held
     (batch_on false);
-  - off: the switch =0, RADV (GCN or not), RX_VK_BATCH set, batched submits, the recorder thread, RX_VK_GPU_TIMELINE,
-    RX_VK_BENCH, no batches' timeline: never started, and batch_on false;
+  - off: the switch unset (its default) or =0, RADV (GCN or not), RX_VK_BATCH set, batched submits, the recorder thread,
+    RX_VK_GPU_TIMELINE, RX_VK_BENCH, no batches' timeline: never started, and batch_on false (every other case sets it =1);
   - stop: asleep, it stops and is joined at once, and a kick after it says no worker; the stop leaves no worker behind
     (submit_worker_on and batch_on false: the replaying thread submits directly again); with a submit held while the queue's
     lock is busy, the stop waits for it, and what is held after the stop goes out with the close's flush, once, in order; a
@@ -260,7 +260,7 @@ int run(const std::string& c) {
         submit_worker_start();
         CHECK(!submit_worker_on() && !submit_worker_kick());
         if (w != "batched") CHECK(!batch_on());
-        if (w != "switch") CHECK(logged("is off with"));
+        if (w != "switch" && w != "switch0") CHECK(logged("is off with"));
         return 0;
     }
     if (c == "stop-asleep") {
@@ -389,8 +389,8 @@ int main(int argc, char** argv) {
 """
 
 CASES = (("wake", 0, ""), ("reflex", 0, ""), ("reflex-off", 0, ""), ("spawn-fails", 0, ""),
-         ("off-switch", 0, ""), ("off-radv", 0, ""), ("off-gcn", 0, ""), ("off-batch-set", 0, ""), ("off-batched", 0, ""),
-         ("off-recorder", 0, ""), ("off-timeline", 0, ""), ("off-bench", 0, ""), ("off-no-batch-tl", 0, ""),
+         ("off-switch", 0, ""), ("off-switch0", 0, ""), ("off-radv", 0, ""), ("off-gcn", 0, ""), ("off-batch-set", 0, ""),
+         ("off-batched", 0, ""), ("off-recorder", 0, ""), ("off-timeline", 0, ""), ("off-bench", 0, ""), ("off-no-batch-tl", 0, ""),
          ("stop-asleep", 0, ""), ("stop-pending", 0, ""), ("stop-resets", 0, ""), ("stop-stuck", 0, ""), ("start-twice", 0, ""),
          ("fail-worker", 5, "FATAL"), ("lost-worker", 4, "device_lost"), ("fail-off", 0, ""), ("poll", 0, ""), ("poll-off", 0, ""))
 
@@ -417,7 +417,7 @@ int main(int, char** argv) {
     return 0;
 }
 """
-ON_UNLESS_OFF = ((None, 1), ("", 0), ("0", 0), ("1", 1), ("2", 1), ("off", 0), ("no", 0))
+OFF_UNLESS_ON = ((None, 0), ("", 0), ("0", 0), ("1", 1), ("2", 1), ("off", 0), ("no", 0))
 
 
 def need(ok, why):
@@ -467,8 +467,10 @@ def check_worker(cxx, temp, replay):
     fails = []
     for case, code, says in CASES:
         env = {k: v for k, v in os.environ.items() if k.upper() not in (NAME, "RX_VK_BENCH", "RX_VK_BATCH_POLL_US")}
-        if case == "off-switch":   # (every other case runs with the switch unset: its default, on)
+        if case == "off-switch0":   # (off-switch: unset, its default, off; every other case runs with it on, =1)
             env[NAME] = "0"
+        elif case != "off-switch":
+            env[NAME] = "1"
         if case == "off-bench":
             env["RX_VK_BENCH"] = "1"
         try:
@@ -488,7 +490,7 @@ def check_switch_read(cxx, temp, replay):
     environment, twice (a repeat); the variable flipped after the first read must not change the answer"""
     exe = build(cxx, temp, "switch", SWITCH_MAIN.replace("@FN@", block(replay, "bool submit_worker_switch() {"))
                 .replace("@CALL@", "submit_worker_switch()"))
-    for value, want in ON_UNLESS_OFF:
+    for value, want in OFF_UNLESS_ON:
         env = {k: v for k, v in os.environ.items() if k.upper() != NAME}
         if value is not None:
             env[NAME] = value
@@ -497,7 +499,7 @@ def check_switch_read(cxx, temp, replay):
             need(not r.returncode and r.stdout.split() == [str(want), str(want)],
                  "%s=%r: read %s, want %d at both reads (fresh process, read once) %s" % (NAME, value, r.stdout.split(), want,
                                                                                          r.stderr.strip()))
-    print("PASS: %s read once: %s" % (NAME, ", ".join("unset" if v is None else repr(v) for v, _ in ON_UNLESS_OFF)))
+    print("PASS: %s read once: %s" % (NAME, ", ".join("unset" if v is None else repr(v) for v, _ in OFF_UNLESS_ON)))
 
 
 def check_wiring(replay, main_cpp):

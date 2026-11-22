@@ -380,7 +380,7 @@ bool batch_gpu_idle() {
     uint64_t done = 0;
     return vkGetSemaphoreCounterValue(dev.device, batch_tl, &done) == VK_SUCCESS && done >= batch_flushed;
 }
-// ---- (longshot, RX_VK_SUBMIT_WORKER) the submit worker: on unless =0; decided once, at the replay's start ----
+// ---- (longshot, RX_VK_SUBMIT_WORKER) the submit worker: an attempt, off unless =1; decided once, at the replay's start ----
 // Where submits are neither batched (RX_VK_BATCH) nor the recorder thread's (RX_VK_RECORDER=thread: its own part_submit sends each
 // part, main's form of the same hand-off), a recording's vkQueueSubmit2 is not made by the thread that replays it: the submit is
 // held as a batched one is (batch_on), and a thread of its own, mkw_vk submit, sends what is held at once (submit_worker_main),
@@ -413,9 +413,10 @@ thread_local bool t_submit_worker = false;
 std::atomic<int64_t> sw_submit_ns{0}, sw_submits{0};
 int64_t sw_reason_ns[FR_COUNT];   // (each flush reason's time from the oldest held submit to its vkQueueSubmit2; dev.present_mu)
 bool submit_worker_on() { return submit_worker_started.load(std::memory_order_acquire); }
-/// RX_VK_SUBMIT_WORKER, read once (submit_worker_start: the replay's start, one thread): on unless set off
+/// RX_VK_SUBMIT_WORKER, read once (submit_worker_start: the replay's start, one thread): off unless set on (an attempt: not
+/// measured in play yet)
 bool submit_worker_switch() {
-    static const bool v = env_on_or("RX_VK_SUBMIT_WORKER", 1);
+    static const bool v = env_on_or("RX_VK_SUBMIT_WORKER", 0);
     return v;
 }
 void submit_worker_main() {
@@ -479,8 +480,8 @@ void submit_worker_start() {
         return;
     }
     submit_worker_started.store(true, std::memory_order_release);
-    logf("vk: a recording's queue submit is made by the submit thread, mkw_vk submit (RX_VK_SUBMIT_WORKER=0: by the thread "
-         "that replays it)");
+    logf("vk: a recording's queue submit is made by the submit thread, mkw_vk submit (RX_VK_SUBMIT_WORKER=1, an attempt; unset "
+         "or 0: by the thread that replays it)");
 }
 bool batch_on() {
     static const bool on = [] {
