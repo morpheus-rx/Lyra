@@ -16,8 +16,8 @@ may_leave_out says, which counts the task and mesh stages' writes too, its list 
 
 d3d_jobs.cpp is built whole with a logging stub and run for 0, 1, 3 and 8 workers: each job runs once, what it wrote is there
 once job_wait returns or job_done says so, a wait runs a job no worker has started on its own thread while every worker is
-busy, job_wait_for does not, one worker takes the jobs oldest first and an urgent one first of all, and with none a push runs
-its job at once. The idle lane (job_push_idle): each of its works runs once, on a worker (with none, at once where it is
+busy, job_wait_for does not, one worker takes the jobs oldest first, an urgent one first of all and one hurried (job_hurry)
+ahead of those queued before it, and with none a push runs its job at once. The idle lane (job_push_idle): each of its works runs once, on a worker (with none, at once where it is
 pushed), kIdleMost at a time at most, behind a job queued after it, and the other workers take jobs meanwhile. compute_pipe_ready and mesh_pipes_ready are cut out of d3d_draw.cpp and built with it, on jobs made to finish
 quickly, slowly or never meanwhile. may_leave_out, mesh_role and the hold are cut out and run on programs, states and targets
 made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. mesh_half_done is cut out of
@@ -103,6 +103,7 @@ int main() {
     const int want = env_int("RX_D3D12_WORKERS", -1);
     CHECK(job_done(nullptr), "a null job is done");
     job_wait(nullptr);
+    job_hurry(nullptr);
     CHECK(job_workers() == -1, "no workers before the first push");
     const std::thread::id main_id = std::this_thread::get_id();
     // (1) each job runs once, and what it wrote is there once a wait returns or job_done says so; waits taken at random
@@ -187,6 +188,8 @@ int main() {
         int ran_z = 0;
         JobRef z = job_push([&ran_z] { ran_z++; });
         CHECK(job_wait_for(z, 0) && ran_z == 1, "with no workers job_wait_for finds the job done (run at its push)");
+        job_hurry(z);
+        CHECK(job_done(z) && ran_z == 1, "with no workers job_hurry leaves a job run at its push as it is");
     }
     // (3) one worker: oldest first (watched with job_done, which never runs a job here as a wait would)
     if (want == 1) {
@@ -243,6 +246,52 @@ int main() {
             CHECK(order == std::vector<int>({3, 1, 2}), "an urgent job runs ahead of the jobs queued before it");
         }
         job_wait(blocker);
+        // (3c) a job hurried (job_hurry) goes ahead of those queued before it, as an urgent one; the running one and a done
+        // one are left as they are
+        {
+            std::lock_guard<std::mutex> lk(m);
+            release = false, entered = false;
+        }
+        JobRef holder = job_push([&] {
+            std::unique_lock<std::mutex> lk(m);
+            entered = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+        {
+            std::unique_lock<std::mutex> lk(m);
+            CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return entered; }), "the worker took the second blocker");
+            order.clear();
+        }
+        std::vector<JobRef> queued;
+        for (int i : {1, 2, 3, 4})
+            queued.push_back(job_push([&m, &order, i] {
+                std::lock_guard<std::mutex> lk(m);
+                order.push_back(i);
+            }));
+        job_hurry(queued[2]);
+        job_hurry(queued[2]);   // (again: first still)
+        job_hurry(holder);      // (running: as it is)
+        CHECK(!job_done(holder), "job_hurry does not run the job it hurries");
+        {
+            std::lock_guard<std::mutex> lk(m);
+            release = true;
+        }
+        cv.notify_all();
+        const auto until3 = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (!(job_done(queued[0]) && job_done(queued[1]) && job_done(queued[2]) && job_done(queued[3])) &&
+               std::chrono::steady_clock::now() < until3)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        {
+            std::lock_guard<std::mutex> lk(m);
+            CHECK(order == std::vector<int>({3, 1, 2, 4}), "a job hurried runs ahead of the jobs queued before it, once");
+        }
+        job_hurry(queued[0]);   // (done: nothing)
+        job_wait(holder);
+        {
+            std::lock_guard<std::mutex> lk(m);
+            CHECK(order.size() == 4, "a job hurried after it ran does not run again");
+        }
     }
     // (4) the idle lane: each of its works runs once, on a worker (with none, at once where it is pushed), IDLE_MOST at a
     // time at most

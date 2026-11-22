@@ -6,7 +6,8 @@
 // A job runs once: on a worker, oldest first (an urgent one ahead of the rest), or on the thread that waits for it while no
 // worker has started it (taken out of the queue, as the Vulkan back end's jobs_wait does, gpu/vk/vk_jobs.cpp), so a wait never
 // waits behind the jobs queued before it. One a worker has started is waited for. job_wait_for waits a while and never runs one
-// here (the Vulkan back end's jobs_wait_for): what a dispatch that may be left out does.
+// here (the Vulkan back end's jobs_wait_for): what a dispatch that may be left out does. job_hurry moves a job no worker has
+// started ahead of the rest, as an urgent one: a dispatch's pipeline started early, behind the translations queued.
 //
 // The idle lane (job_push_idle): work nothing waits for, which a worker takes only when no job is queued, kIdleMost of them at
 // a time, at the lowest priority: the graphics pipelines made again from their shaders after the pipeline store's blob made
@@ -159,6 +160,16 @@ bool job_wait_for(const JobRef& j, int ms) {
     if (job_done(j)) return true;
     std::unique_lock<std::mutex> lk(jobs_mu);
     return done_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return j->state.load(std::memory_order_relaxed) == 2; });
+}
+
+void job_hurry(const JobRef& j) {
+    if (job_done(j)) return;
+    std::lock_guard<std::mutex> g(jobs_mu);
+    if (j->state.load(std::memory_order_relaxed) != 0) return;   // (a worker or a wait has it)
+    const auto at = std::find(queue.begin(), queue.end(), j);
+    if (at == queue.end() || at == queue.begin()) return;
+    queue.erase(at);
+    queue.push_front(j);   // (the next free worker's, as an urgent push)
 }
 
 int job_workers() {

@@ -3545,7 +3545,7 @@ std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;   // 
 // A compute program's pipeline (a mesh program's task and mesh stages' too) started by the worker that translated it, as its
 // translation ends (pipelines_early), for the dispatch or mesh draw that asks for it later (stage_pipeline takes it). At a load
 // the dispatch started it, waited 50 ms for it and was left out while the driver compiled it: 45 of them at the save's first
-// load with the caches cold, 0.5 to 4.5 s each
+// load with the caches cold, 0.5 to 4.5 s each. One not made when it is asked for is the asker's as if it had started it
 std::mutex early_mu;
 std::unordered_map<const Stage*, std::unique_ptr<Pipe>> early_pipes;   // (early_mu)
 
@@ -3585,8 +3585,9 @@ std::unique_ptr<Pipe> compute_pipe_make(const Stage& st, ID3D12RootSignature* ro
 }
 
 /// A compute stage's pipeline: a compute program's, or a mesh program's task or mesh stage (key: its program's, for the log),
-/// of a made program; made on a worker (urgent: ahead of the jobs queued, a dispatch's). fresh: whether this call started it
-/// (one pipelines_early started is not)
+/// of a made program; made on a worker (urgent: ahead of the jobs queued, a dispatch's). fresh: whether the caller waits for it
+/// as the one that started it (compute_pipe_ready's 50 ms): this call started it, or took one pipelines_early started that is
+/// not made yet, whose job then goes ahead of the jobs queued when urgent, as the caller's own would have
 Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* fresh = nullptr) {
     if (fresh) *fresh = false;
     if (const auto it = compute_pipelines.find(&st); it != compute_pipelines.end()) return it->second.get();
@@ -3598,6 +3599,9 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* f
     if (!made) {
         if (fresh) *fresh = true;
         made = compute_pipe_make(st, root_compute.get(), key, urgent);
+    } else if (!job_done(made->job)) {   // (behind the translations queued: 21 dispatches of a cold load were left out so)
+        if (fresh) *fresh = true;
+        if (urgent) job_hurry(made->job);
     }
     Pipe* pe = made.get();
     compute_pipelines.emplace(&st, std::move(made));

@@ -636,6 +636,7 @@ void job_push_idle(std::function<void()> run);
 bool job_done(const JobRef& j);           // it has run: what it made can be read (null: a job of none, done)
 void job_wait(const JobRef& j);           // done when it returns: run here if no worker has started it
 bool job_wait_for(const JobRef& j, int ms);   // whether it is done within ms; never run here (jobs_wait_for)
+void job_hurry(const JobRef& j);          // ahead of the jobs queued, as an urgent one, if no thread has started it
 bool job_run_in_wait();                   // this thread runs a job it waits for (job_wait's): its work is the wait's
 int job_workers();                        // the workers started (-1: none yet, the first push starts them)
 
