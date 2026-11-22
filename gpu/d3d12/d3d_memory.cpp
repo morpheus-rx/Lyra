@@ -302,7 +302,13 @@ void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {
             const uint64_t a0 = std::max(c0, w.base), a1 = std::min(c1, w.base + w.bytes);
             if (a0 >= a1) continue;
             const uint64_t first = w.first + ((a0 - w.base) >> 12), count = (a1 - a0 + 0xFFF) >> 12;
-            for (uint64_t i = 0; i < count; i++) t[first + i] = (uint64_t)h << 32 | (a0 - c + (i << 12));
+            uint64_t* const shadow = page_table_shadow();   // (RX_D3D12_MIRROR_PAGES: its twin's, made from these)
+            for (uint64_t i = 0; i < count; i++) {
+                const uint64_t e = (uint64_t)h << 32 | (a0 - c + (i << 12));
+                t[first + i] = e;
+                if (shadow) shadow[first + i] = e;
+            }
+            mirror_pages_range(a0, a1);
         }
     }
 }

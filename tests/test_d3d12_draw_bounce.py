@@ -51,6 +51,13 @@ static void logf(const char*, ...) {}
 static uint64_t flushes = 0, copied_at = ~0ull;
 static bool mesh_batch_pending = false;   // (d3d_draw.cpp's mesh batches: none here; tests/test_d3d12_mesh_batch.py has them)
 static int64_t st_splits = 0, st_splits_bare = 0;
+// (a list sent on the way and RX_D3D12_KEEP_LIVE: off here, every list's end sends the copies back as before;
+// tests/test_d3d12_keep_live.py has them)
+static bool on_the_way = false;
+static int64_t st_lists_on_the_way = 0, st_kept_live = 0;
+struct OnTheWay { OnTheWay() {} };
+struct ListSwitches { bool keep_live = false; };
+static const ListSwitches& list_switches() { static const ListSwitches w; return w; }
 static struct {
     uint64_t resets = 0;
 } samplers;

@@ -127,6 +127,9 @@ void home_trace(const char*, ...) {}
 bool traced(uint64_t, uint64_t) { return false; }
 bool mirrors_wanted() { return false; }
 void mirror_mark(uint64_t, uint64_t) {}
+// (the marks: a live copy going back written, a storage buffer a stage may store through; tests/test_d3d12_mirrors.py)
+void mark_back(uint64_t, uint64_t) {}
+void mark_view(const Stage&, const Shader::StorageBufferDescriptor&, uint32_t, uint64_t, uint64_t, uint64_t) {}
 bool diag_aside(const char*) { return false; }
 void diag_aside_end() {}
 int64_t live_back_bytes = 0;

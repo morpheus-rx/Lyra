@@ -80,6 +80,7 @@ bool traced(uint64_t, uint64_t) { return false; }
 void home_trace(const char*, ...) {}
 bool mirrors_wanted() { return false; }   // (the VRAM mirrors, RX_D3D12_MIRRORS: off here; tests/test_d3d12_mirrors.py has them)
 void mirror_mark(uint64_t, uint64_t) {}
+void mark_back(uint64_t, uint64_t) {}   // (a live copy going back written, marked: tests/test_d3d12_mirrors.py)
 // (the homes' comparison on the GPU, its shadows and RX_D3D12_BACK_CENSUS: none here, each copy goes back whole)
 void back_census(ID3D12GraphicsCommandList*, const LiveRange&) {}
 void back_diffs(ID3D12GraphicsCommandList*, const std::vector<LiveRange>&, std::vector<uint8_t>&) {}
@@ -103,6 +104,7 @@ struct {
 } samplers;
 uint64_t copied_at = ~0ull;
 int64_t st_splits = 0, st_splits_bare = 0;
+struct OnTheWay { OnTheWay() {} };   // (a list sent on the way, RX_D3D12_KEEP_LIVE: tests/test_d3d12_keep_live.py)
 bool mesh_batch_pending = false;   // (d3d_draw.cpp's mesh batches: none here; tests/test_d3d12_mesh_batch.py has them)
 
 %(rule)s

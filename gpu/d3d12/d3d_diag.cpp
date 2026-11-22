@@ -567,6 +567,12 @@ void name_object(ID3D12Object* o, const char* fmt, ...) {
 namespace {
 
 int times_every;   // (RX_D3D12_GPU_TIMES) presents a report covers; 0: no timers
+// (RX_D3D12_GPU_TIMES=<presents>,draws) each draw timed too, from the pass's timestamp before it (its first, or the last draw's)
+// to one after it, summed by program and by where it reads: a report of its own. A timestamp waits for what came before it
+// to finish, so each draw is timed with the pipeline drained: its time is more than its share of an untimed pass, and the
+// draws' sum more than the passes'. Their names begin "draw: "; the passes' report leaves them out
+bool draw_times;
+int64_t draw_prev = -1;   // (the open pass's last timestamp on the open list; -1: none)
 
 /// The pass the replay is in: draws to one set of targets, dispatches, copies, or the present's copy
 struct PassNow {
@@ -686,9 +692,11 @@ void event_begin(ID3D12GraphicsCommandList* l, const std::wstring& text) {
 void now_begin(ID3D12GraphicsCommandList* l) {
     if (markers) event_begin(l, now.label), now.event_open = true;
     if (times_every) now.stamp = stamp(l);
+    draw_prev = now.stamp;
 }
 
 void now_end(ID3D12GraphicsCommandList* l) {
+    draw_prev = -1;
     if (now.event_open) l->EndEvent(), now.event_open = false;
     if (now.stamp >= 0) {
         const int64_t q1 = stamp(l);
@@ -820,13 +828,47 @@ void times_read() {
     }
 }
 
+/// (draw_times) a span of one draw's, not a pass's
+bool draw_name(uint32_t i) {
+    return names[i].compare(0, 6, "draw: ") == 0;
+}
+
+/// (draw_times) the draws' report: their time by where they read, then by program
+void draw_times_report(const std::vector<uint32_t>& drawn, double f, double ms) {
+    std::vector<uint32_t> where, programs;
+    uint64_t all = 0, count = 0;
+    for (const uint32_t i : drawn) {
+        if (names[i].compare(0, 14, "draw: program ") == 0) programs.push_back(i), all += sums[i].ticks, count += sums[i].count;
+        else where.push_back(i);
+    }
+    if (!count) return;
+    const auto longest = [](uint32_t a, uint32_t b) { return sums[a].ticks > sums[b].ticks; };
+    std::sort(where.begin(), where.end(), longest);
+    std::sort(programs.begin(), programs.end(), longest);
+    logf("d3d12: GPU times of the draws, each timed alone (the pipeline drained before it: more than its share of an untimed "
+         "pass): %.2f ms a frame in %.1f draws, %.1f us a draw. By where they read:", (double)all * ms / f, (double)count / f,
+         (double)all * ms * 1000.0 / (double)count);
+    const auto row = [&](uint32_t i) {
+        const Sum& s = sums[i];
+        logf("d3d12:   %7.3f ms %5.1f%%  x%-7.1f %7.1f us  %s", (double)s.ticks * ms / f, 100.0 * (double)s.ticks / (double)all,
+             (double)s.count / f, (double)s.ticks * ms * 1000.0 / (double)s.count, names[i].c_str() + 6);
+    };
+    for (const uint32_t i : where) row(i);
+    logf("d3d12: GPU times of the draws by program, the %zu longest of %zu:", std::min<size_t>(programs.size(), 24),
+         programs.size());
+    for (size_t k = 0; k < programs.size() && k < 24; k++) row(programs[k]);
+}
+
 void times_report() {
     if (!window_frames || !ticks_per_s) return;
     const double f = (double)window_frames, ms = 1000.0 / (double)ticks_per_s;
-    std::vector<uint32_t> order;
+    std::vector<uint32_t> order, drawn;
     uint64_t passes = 0, pass_count = 0;
-    for (uint32_t i = 1; i < sums.size(); i++)
-        if (sums[i].count) order.push_back(i), passes += sums[i].ticks, pass_count += sums[i].count;
+    for (uint32_t i = 1; i < sums.size(); i++) {
+        if (!sums[i].count) continue;
+        if (draw_name(i)) drawn.push_back(i);
+        else order.push_back(i), passes += sums[i].ticks, pass_count += sums[i].count;
+    }
     std::sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) { return sums[a].ticks > sums[b].ticks; });
     const Sum lists = sums.empty() ? Sum{} : sums[0];
     logf("d3d12: GPU times, frames %lld-%lld (%lld): %.2f ms a frame in command lists (%.1f lists), %.2f ms in passes (%.1f "
@@ -838,6 +880,7 @@ void times_report() {
         logf("d3d12:   %7.3f ms %5.1f%%  x%-5.1f %s", (double)s.ticks * ms / f, passes ? 100.0 * (double)s.ticks / (double)passes : 0.0,
              (double)s.count / f, names[order[i]].c_str());
     }
+    if (draw_times) draw_times_report(drawn, f, ms);
     if (idle.gaps) {   // (the GPU's idle between the lists)
         std::vector<uint32_t> by;
         for (uint32_t i = 0; i < idle.before.size(); i++)
@@ -872,6 +915,8 @@ void times_report() {
 void timers_make() {
     times_every = std::max(0, env_int("RX_D3D12_GPU_TIMES", 0));
     if (!times_every) return;
+    const char* e = getenv("RX_D3D12_GPU_TIMES");
+    draw_times = e && strstr(e, ",draws");
     D3D12_QUERY_HEAP_DESC qd{};
     qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
     qd.Count = kQueries;
@@ -897,8 +942,8 @@ void timers_make() {
     query_map = static_cast<const uint64_t*>(p);
     name_object(query_heap.get(), "GPU times: timestamps");
     name_object(query_read.get(), "GPU times: their readback");
-    logf("d3d12: RX_D3D12_GPU_TIMES: the passes are timed, a report every %d presents (timestamps at %llu Hz)", times_every,
-         (unsigned long long)ticks_per_s);
+    logf("d3d12: RX_D3D12_GPU_TIMES: the passes are timed%s, a report every %d presents (timestamps at %llu Hz)",
+         draw_times ? ", each draw too" : "", times_every, (unsigned long long)ticks_per_s);
     idle_calibrate();
 }
 
@@ -989,6 +1034,24 @@ bool diag_aside(const char* what) {
     for (const char* c = what; *c; c++) k = (k ^ (uint8_t)*c) * 0x100000001b3ull;
     pass_begin(Pass::copies, k, what);
     return true;
+}
+
+void diag_draw_done(ID3D12GraphicsCommandList* l, uint64_t key, bool copied, int64_t sysmem) {
+    if (!draw_times || now.kind != Pass::draws || draw_prev < 0) return;
+    const int64_t q = stamp(l);
+    if (q < 0) {
+        draw_prev = -1;   // (the ring full: none of this pass's later draws, which would take this one's time too)
+        return;
+    }
+    char b[48];
+    snprintf(b, sizeof b, "draw: program %016llx", (unsigned long long)key);
+    const Span s{name_id(b), (uint64_t)draw_prev, (uint64_t)q};
+    open_list.spans.push_back(s);
+    static const uint32_t where[3] = {name_id("draw: geometry copied into the upload ring"),
+                                      name_id("draw: geometry in place, each pool read through its VRAM mirror"),
+                                      name_id("draw: geometry or a storage buffer read in a pool in system memory")};
+    open_list.spans.push_back({where[sysmem > 0 ? 2 : copied ? 0 : 1], s.q0, s.q1});
+    draw_prev = q;
 }
 
 void diag_aside_end() {

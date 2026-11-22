@@ -1,6 +1,8 @@
 """The Direct3D 12 back end's switches HOS_AB may flip within a run (gpu/d3d12/d3d_draw.cpp list_switches):
 RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIRRORS, asked of the host's A/B
-(MkwVkHost.ab_value, interface 36, host/hos_ab.c) once a command list; send_if_long, which sends the open list by the count the list was given; and the upload
+(MkwVkHost.ab_value, interface 36, host/hos_ab.c) once a command list (and after them the marks' switches,
+RX_D3D12_KEEP_LIVE and RX_D3D12_SEND_IDLE, their normal values only: what they do is tests/test_d3d12_mirrors.py's and
+test_d3d12_keep_live.py's); send_if_long, which sends the open list by the count the list was given; and the upload
 rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, ring_upload, rings_flushed and the Ring).
 
 Those are cut out of the source, with the real env_on and env_int (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
@@ -93,6 +95,8 @@ int host_ab_value(const char* name, int normal) {
 // ---- the open list and its send (cmd_flush: rings_flushed with the list's fence value), the draws counted
 std::atomic<int64_t> st_drawn{0};
 int64_t drawn_at_send = 0;
+struct OnTheWay { OnTheWay() {} };   // (a list sent on the way, RX_D3D12_KEEP_LIVE: tests/test_d3d12_keep_live.py)
+int64_t st_idle_sends = 0;   // (RX_D3D12_SEND_IDLE's sends: off here, tests/test_d3d12_keep_live.py)
 struct ID3D12GraphicsCommandList {};
 ID3D12GraphicsCommandList open_list;
 ID3D12GraphicsCommandList* cmd_open() { return &open_list; }
@@ -118,6 +122,7 @@ struct Fence {
 struct Device {
     bool lost = false;
     Fence* fence = nullptr;
+    uint64_t signaled = 0;   // (send_if_long's RX_D3D12_SEND_IDLE: off here)
 };
 Fence fence_table;
 Device dev{false, &fence_table};
@@ -235,22 +240,27 @@ int main(int argc, char** argv) {
     CHECK(sw(env_whole, env_every, env_vram, env_mirrors), "side 0: %%s, not the environment's %%d, %%d, %%d and %%d", now(),
           env_whole, env_every, env_vram, env_mirrors);
     if (live)
-        CHECK(asked.size() == 4 && asked[0].name == "RX_D3D12_WHOLE_CBUFS" && asked[0].normal == env_whole &&
+        CHECK(asked.size() == 9 && asked[0].name == "RX_D3D12_WHOLE_CBUFS" && asked[0].normal == env_whole &&
                   asked[1].name == "RX_D3D12_SEND_EVERY" && asked[1].normal == env_every &&
                   asked[2].name == "RX_D3D12_UPLOAD_VRAM" && asked[2].normal == env_vram &&
-                  asked[3].name == "RX_D3D12_MIRRORS" && asked[3].normal == env_mirrors,
+                  asked[3].name == "RX_D3D12_MIRRORS" && asked[3].normal == env_mirrors &&
+                  asked[4].name == "RX_D3D12_POINTER_MARKS" && asked[4].normal == 0 &&
+                  asked[5].name == "RX_D3D12_STORE_MARKS" && asked[5].normal == 1 &&
+                  asked[6].name == "RX_D3D12_BACK_MARKS" && asked[6].normal == 1 &&
+                  asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == 0 &&
+                  asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == 0,
               "the host asked %%zu times, not for each switch with the environment's value as the normal one", asked.size());
     else
         CHECK(asked.empty(), "a host of version %%u, ab_value %%s, asked %%zu times", host_table.version,
               host_table.ab_value ? "set" : "none", asked.size());
     for (int i = 0; i < 10; i++) list_switches();
-    CHECK(asked.size() == (live ? 4u : 0u), "the host asked again within the list: %%zu times", asked.size());
+    CHECK(asked.size() == (live ? 9u : 0u), "the host asked again within the list: %%zu times", asked.size());
     // (side 1 within the list: nothing changes until the next)
     side = 1;
     CHECK(sw(env_whole, env_every, env_vram, env_mirrors), "the side flipped within a list changed its values: %%s", now());
     flushes++;
     CHECK(live ? sw(true, 0, true, true) : sw(env_whole, env_every, env_vram, env_mirrors), "side 1, the next list: %%s", now());
-    CHECK(asked.size() == (live ? 8u : 0u) && (!live || (asked[4].list == 1 && asked[7].list == 1)),
+    CHECK(asked.size() == (live ? 18u : 0u) && (!live || (asked[9].list == 1 && asked[17].list == 1)),
           "the next list: the host asked %%zu times in all", asked.size());
     ab_every = -7, flushes++;
     CHECK(list_switches().send_every == (live ? 0 : env_every), "a count of -7 from the host: %%d", list_switches().send_every);
@@ -324,8 +334,10 @@ BROKEN = [
      'host->ab_value("RX_D3D12_SEND_EVERY", 128)'),
     ("a negative count from the host kept", "list_switches", 'std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every))',
      'host->ab_value("RX_D3D12_SEND_EVERY", every)'),
-    ("send_if_long reading the environment once", "send_if_long", "const int64_t every = list_switches().send_every;",
-     'static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;'),
+    ("send_if_long reading the environment once", "send_if_long",
+     "const bool due = w.send_every && held >= w.send_every;",
+     'static const int64_t every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;'
+     "\n    const bool due = every && held >= every;"),
     ("RX_D3D12_UPLOAD_VRAM from the environment only", "list_switches",
      'w.upload_vram = ab ? host->ab_value("RX_D3D12_UPLOAD_VRAM", vram) != 0 : vram;', "w.upload_vram = vram;"),
     ("RX_D3D12_UPLOAD_VRAM with another switch's normal value", "list_switches", 'host->ab_value("RX_D3D12_UPLOAD_VRAM", vram)',
@@ -334,8 +346,8 @@ BROKEN = [
      'w.mirrors = ab ? host->ab_value("RX_D3D12_MIRRORS", mirror) != 0 : mirror;', "w.mirrors = mirror;"),
     ("RX_D3D12_MIRRORS with another switch's normal value", "list_switches", 'host->ab_value("RX_D3D12_MIRRORS", mirror)',
      'host->ab_value("RX_D3D12_MIRRORS", vram)'),
-    ("RX_D3D12_MIRRORS off unless set", "list_switches", 'static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0;',
-     'static const bool mirror = env_on("RX_D3D12_MIRRORS");'),
+    ("RX_D3D12_MIRRORS off unless set", "list_switches", 'static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0,',
+     'static const bool mirror = env_on("RX_D3D12_MIRRORS"),'),
     ("no ring in VRAM for HOS_AB", "wanted", WANTED_AB, "(ab && false)"),
     ("the ring in VRAM never taken", "upload_take", TAKE_VRAM, "const bool vram = false;"),
     ("the ring in VRAM taken where none was made", "upload_take", TAKE_VRAM, "const bool vram = list_switches().upload_vram;"),

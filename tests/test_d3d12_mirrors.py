@@ -12,8 +12,10 @@ stand-in device that makes buffers in system memory, with a timeline the GPU pas
 each submit's collection, GPU work writing a few buffers (marked as recorded, then written in place) and reads at random,
 lists that take mirrors or not, a present every few submits. The game frees the second pool at submit 1200 and makes it
 again at the same start at 2000 (inplace_current: the same buffer): meanwhile its memory holds other data, which no
-collection sees, and no read reaches it. It checks:
+collection sees, and no read reaches it. From submit 100 two pools are a pointer table's (RX_D3D12_POINTER_MARKS: marked
+apart, never written), and each list keeps their marks or not. It checks:
   - every read that takes a mirror finds there the bytes its pool has, and only in a list that takes mirrors; thousands do;
+  - a read over a pointer table's pool takes a mirror only in a list that leaves those marks out, and hundreds do;
   - the freed pool's mirror is given up, its buffer released only once the GPU passed every list that read it, and made
     again when the pool is back;
   - with no GPU upload heaps, no mirror is made and every read stays in place;
@@ -22,16 +24,19 @@ collection sees, and no read reaches it. It checks:
   - RX_D3D12_MIRROR_AUDIT=1 logs a write the collections missed (bytes changed under a mirror with no page marked written)
     and nothing in a run with none, the CPU's writes not yet collected at a present and the freed pool's included; and
     says whose it was:
-    guest memory changed with no write found, or the mirror changed since the CPU wrote it (GPU work wrote it).
+    guest memory changed with no write found, or the mirror changed since the CPU wrote it (GPU work wrote it); and a store
+    through a pointer table's pool (what RX_D3D12_POINTER_MARKS=0 bets against) is such a missed write, said to be there.
 And the wiring is read from the source: each collection copies into the mirrors (homes_collected), each present makes them
 (draws_frame_end), a draw's geometry and a read-only storage buffer ask mirror_read, a storage buffer a stage may store
-through (written, or any of a stage that stores global memory) is marked before its view and only another may take a mirror,
+through (written, or any of a stage that stores global memory) is marked before its view and only another may take a mirror
+(but a pointer table's pool in a list that leaves those marks out, which any stage takes there, as Vulkan binds them),
 a program's such storage buffers are marked before any of its views (live_prepare), and a live copy going back is marked
-(live_back).
+(live_back); a pointer table's pools are told apart by their descriptor and marked apart (mark_view).
 Then broken variants must fail: the CPU's writes never copied in, a collection read from the wrong generation, GPU work's
 pages never marked, a mark short of its last page, a wider mark stopped by a narrower one, gpu_wrote blind to a mark that
 starts inside the read or to the one the read starts in, a mirror's marks looked at once only, a read redirected whatever
-the list's switch, a mirror filled from the wrong place, mirrors made without GPU upload heaps, the cap ignored, an audit
+the list's switch, a pointer table's pools' marks ignored, kept whatever the list's switch, left out of a mirror's marks or
+taken for GPU work's own, an audit blind to a pointer table's pool, a mirror filled from the wrong place, mirrors made without GPU upload heaps, the cap ignored, an audit
 that never logs, one that never reads the mirrors back, a freed pool's mirror kept, one released while the GPU may read it,
 its room never given back, and a pool made again never mirrored again.
 
@@ -182,6 +187,7 @@ void logf(const char* f, ...) {
     va_end(a);
     logged.push_back(b);
 }
+void log_long(const std::string& s) { logged.push_back(s); }   // (d3d_device.cpp: a line past a kilobyte in pieces)
 template <class... A>
 void name_object(ID3D12Resource*, const char*, A...) {}
 enum Work { kWorkCollect };   // (d3d_internal.h's: the collections' time, the frame trace's collect_ms)
@@ -189,6 +195,9 @@ void work_add(Work, int64_t, int64_t) {}
 @env@
 struct ListSwitches {
     bool mirrors = false;
+    bool pointer_marks = true;
+    bool store_marks = true;
+    bool back_marks = true;
 };
 ListSwitches open_list;   // (the open list's switches)
 const ListSwitches& list_switches() { return open_list; }
@@ -238,6 +247,11 @@ namespace {
 @since@
 @runs@
 
+// ---- the page table's twin over the mirrors (RX_D3D12_MIRROR_PAGES): none here
+void mirror_pages_range(uint64_t, uint64_t) {}
+struct Mirror;
+void mirror_pages_mirror(ID3D12Resource*, const Mirror&, bool) {}
+
 // ---- the mirrors, as the source has them
 @mirrors@
 }  // namespace d3d
@@ -262,6 +276,7 @@ int main(int argc, char** argv) {
     const uint64_t ranges[4][2] = {{0x100000, 0x180000}, {0x200000, 0x300000}, {0x300000, 0x340000}, {0x400000, 0x800000}};
     for (int i = 0; i < 4; i++) pools[i].lo = ranges[i][0], pools[i].hi = ranges[i][1];
     const uint64_t quiet = 0x338000;   // (a page of pool 2)
+    const uint64_t quiet3 = 0x6f0000;   // (a page of pool 3, a pointer table's: the store through it goes there)
     // the buffers GPU work writes, as the game's few: some each submit
     const uint64_t gpu_buffers[5][2] = {{0x110000, 0x110400}, {0x2ff000, 0x300000}, {0x301234, 0x305678}, {0x400000, 0x480000},
                                         {0x7fff00, 0x800000}};
@@ -279,12 +294,13 @@ int main(int argc, char** argv) {
         int w;
         uint64_t lo, hi;
         pick(w, lo, hi, rng() % 4 ? 300 : 9000);
-        if (lo < quiet + 4096 && quiet < hi) return;
+        if ((lo < quiet + 4096 && quiet < hi) || (lo < quiet3 + 4096 && quiet3 < hi)) return;
         for (uint64_t a = lo; a < hi; a++) guest[a] = (uint8_t)rng();
         if (watch)
             for (uint64_t p = lo >> 12; p <= (hi - 1) >> 12; p++) (alive[w] ? watched : pending).insert((uint32_t)p);
     };
-    int64_t reads = 0, taken = 0, gpu_writes = 0;
+    int64_t reads = 0, taken = 0, gpu_writes = 0, pointer_taken = 0;
+    std::set<int> pointer_pools;   // (the pools a pointer table names: marked apart, whole)
     bool missed_made = false;
     if (run == "cap") {   // (the second pool mirrored first: the whole room, which the others get once it is given up)
         int64_t n = 0;
@@ -311,18 +327,29 @@ int main(int argc, char** argv) {
         for (int i = (int)(rng() % 4); i > 0; i--) cpu_write(true);
         memory_collect_written();   // (the submit's start)
         open_list.mirrors = rng() % 5 != 0;
+        open_list.pointer_marks = run == "audit-pointer" || rng() % 3 != 0;   // (the audit's: kept, so only it looks there)
         for (int op = (int)(rng() % 24); op > 0; op--) {
             if (rng() % 6 == 0) {   // (GPU work: marked as it is recorded, then written in place)
+                if (submit >= 100 && rng() % 4 == 0) {   // (a stage that binds a pointer table's pools: marked apart, not written)
+                    const int w = rng() % 2 ? 2 : 3;
+                    pointer_mark(pools[w].lo, pools[w].hi);
+                    pointer_pools.insert(w);
+                    continue;
+                }
                 const uint64_t* b = gpu_buffers[rng() % 5];
                 if (b == gpu_buffers[2] && submit < 1000) continue;   // (one that GPU work starts writing late: a mirror marked after it was read)
                 uint64_t lo = b[0] + rng() % 64, hi = std::max(lo + 4, b[1] - rng() % 64);
                 if (rng() % 64 == 0) {   // (now and then somewhere else, over or past what is marked)
                     int w;
                     pick(w, lo, hi, 6000);
-                    if ((lo < quiet + 4096 && quiet < hi) || !alive[w]) continue;
+                    if ((lo < quiet + 4096 && quiet < hi) || (lo < quiet3 + 4096 && quiet3 < hi) || !alive[w]) continue;
                 }
                 if (!alive[1] && lo < pools[1].hi && pools[1].lo < hi) continue;   // (no GPU work in the freed pool)
-                mirror_mark(lo, hi);
+                const int set = (int)(rng() % 3);   // (whose mark: a written storage buffer's, a stage's that stores global
+                                                    // memory, a live copy's that went back)
+                if (set == 0) mirror_mark(lo, hi);
+                else if (set == 1) store_mark(lo, hi);
+                else back_mark(lo, hi);
                 for (uint64_t a = lo; a < hi; a++) guest[a] = (uint8_t)rng();
                 gpu_writes++;
                 continue;
@@ -334,6 +361,11 @@ int main(int argc, char** argv) {
             int64_t n = 0;
             ID3D12Resource* r = mirror_read(&pools[w], pools[w].lo, pools[w].hi, lo, hi, &n);
             reads++;
+            if (r != &pools[w] && pointer_pools.count(w)) {   // (over a pointer table's pool, all of it marked apart)
+                check(!open_list.pointer_marks, "a read over a pointer table's pool took a mirror in a list that keeps those marks",
+                      (long long)lo);
+                pointer_taken++;
+            }
             if (r == &pools[w]) {
                 check(n == 0, "a read in place counted as taking a mirror", (long long)lo);
                 continue;
@@ -344,7 +376,8 @@ int main(int argc, char** argv) {
             check(open_list.mirrors, "a read took a mirror in a list that takes none", (long long)lo);
             check(r->bytes.size() == pools[w].hi - pools[w].lo, "a mirror of another size than its pool",
                   (long long)r->bytes.size());
-            if (missed_made && lo < quiet + 4096 && quiet < hi) continue;   // (the write no one saw: the audit's)
+            if (missed_made && ((lo < quiet + 4096 && quiet < hi) || (lo < quiet3 + 4096 && quiet3 < hi)))
+                continue;   // (the write no one saw: the audit's)
             if (r->bytes.size() == pools[w].hi - pools[w].lo)
                 check(!std::memcmp(r->bytes.data() + (lo - pools[w].lo), guest.data() + lo, hi - lo),
                       "a read took a mirror that differs from its pool", (long long)lo, (long long)(hi - lo));
@@ -352,6 +385,10 @@ int main(int argc, char** argv) {
         if (rng() % 3 == 0) cpu_write(true);   // (written after the collection: collected at the next submit)
         if (run == "audit-miss" && submit == 1500 && !missed_made) {   // (a write the watch never saw)
             guest[quiet + 100] ^= 0x5A;
+            missed_made = true;
+        }
+        if (run == "audit-pointer" && submit == 1500 && !missed_made) {   // (a store through a pointer table's pool, in place)
+            guest[quiet3 + 100] ^= 0x5A;
             missed_made = true;
         }
         if (run == "audit-gpu" && submit >= 1500 && !missed_made)   // (GPU work writing the mirror, not its pool)
@@ -382,8 +419,13 @@ int main(int argc, char** argv) {
         const auto it = mirrors.find(&pools[3]);
         check(it == mirrors.end() || !it->second.buf.get(), "a pool larger than the cap mirrored");
     } else {
-        check(taken > 10000, "too few reads took a mirror", (long long)taken, (long long)reads);
+        // (audit-pointer: the lists all keep the pointer tables' marks, so the reads over those two pools stay in place)
+        check(taken > (run == "audit-pointer" ? 5000 : 10000), "too few reads took a mirror", (long long)taken,
+              (long long)reads);
         check(made == 0x80000 + 0x100000 + 0x40000 + 0x400000, "not every pool read mirrored", (long long)made);
+        if (run != "audit-pointer")
+            check(pointer_taken > 100, "too few reads over a pointer table's pool took a mirror in lists that leave those marks out",
+                  (long long)pointer_taken);
     }
     if (run == "audit-clean")
         check(misses == 0 && by_gpu == 0, "the audit found a missed write or a changed mirror in a run with none", (long long)misses,
@@ -391,6 +433,10 @@ int main(int argc, char** argv) {
     if (run == "audit-miss")
         check(misses >= 1 && by_guest == misses && !by_gpu, "the audit missed the write the watch never saw, or took it for GPU work's",
               (long long)misses, (long long)by_guest);
+    if (run == "audit-pointer")
+        check(missed_made && misses >= 1 && logs("in a pointer table's pool") >= 1 && !by_gpu,
+              "the audit missed a store through a pointer table's pool, or did not say it was there", (long long)misses,
+              (long long)by_gpu);
     if (run == "audit-gpu")
         check(missed_made && by_gpu >= 1 && misses == 0, "the audit missed GPU work's write into a mirror, or took it for a missed "
               "write of guest memory's", (long long)misses, (long long)by_gpu);
@@ -398,7 +444,8 @@ int main(int argc, char** argv) {
     if (fake.heaps && run != "off") check(releases >= 1, "no mirror given up", (long long)releases);
     check(early == 0, "a mirror given up released while the GPU may still read it", (long long)early);
     if (bad) return 1;
-    std::printf("ok: %lld reads, %lld from mirrors, %lld GPU writes, %lld bytes of mirrors\n", (long long)reads, (long long)taken,
+    std::printf("ok: %lld reads, %lld from mirrors (%lld over a pointer table's pool), %lld GPU writes, %lld bytes of mirrors\n",
+                (long long)reads, (long long)taken, (long long)pointer_taken,
                 (long long)gpu_writes, (long long)made);
     return 0;
 }
@@ -415,6 +462,7 @@ RUNS = [   # (GPU upload heaps, the run, the environment)
     (1, "audit-clean", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
     (1, "audit-miss", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
     (1, "audit-gpu", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+    (1, "audit-pointer", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
 ]
 
 BROKEN = [
@@ -424,15 +472,32 @@ BROKEN = [
      "(void)a, mst.synced += (int64_t)(b - a);"),
     ("a collection read from the wrong generation", "memory_written_runs(m.lo, m.hi - m.lo, before, &runs);",
      "memory_written_runs(m.lo, m.hi - m.lo, before + 1, &runs);"),
-    ("GPU work's pages never marked", "if (!mirrors_wanted() || lo >= hi) return;\n    lo &= ~0xFFFull",
-     "return;\n    lo &= ~0xFFFull"),
+    ("GPU work's pages never marked", "if (!mirrors_wanted() || lo >= hi) return 0;\n    const uint64_t added = mark_pages(gpu_pages",
+     "return 0;\n    const uint64_t added = mark_pages(gpu_pages"),
     ("a mark short of its last page", "hi = (hi + 0xFFF) & ~0xFFFull;", "hi = hi & ~0xFFFull;"),
-    ("a wider mark stopped by a narrower one", "if (before->second >= hi) return;", "if (before->second >= lo) return;"),
+    ("a wider mark stopped by a narrower one", "if (before->second >= hi) return 0;", "if (before->second >= lo) return 0;"),
     ("gpu_wrote blind to a mark that starts inside the read", "return it != gpu_pages.end() && it->first < hi;", "return false;"),
     ("gpu_wrote blind to the mark the read starts in",
      "if (it != gpu_pages.begin() && std::prev(it)->second > lo) return true;\n", ""),
-    ("a mirror's marks looked at once only", "if (m.marks != marks_gen) m.marked", "if (m.marks == 0) m.marked"),
+    ("a mirror's marks looked at once only", "if (m.marks != marks_gen)\n        m.marked",
+     "if (m.marks == 0)\n        m.marked"),
     ("a read redirected whatever the list's switch", "    if (!list_switches().mirrors) return pool;\n", ""),
+    ("a stage's that stores global memory marks ignored",
+     "    if (list_switches().store_marks && marked_in(store_pages, lo, hi)) return true;\n", ""),
+    ("a live copy's that went back marks ignored",
+     "    if (list_switches().back_marks && marked_in(back_pages, lo, hi)) return true;\n", ""),
+    ("a mirror's marks blind to the live copies that went back",
+     "marked_in(store_pages, lo, hi) || marked_in(back_pages, lo, hi);", "marked_in(store_pages, lo, hi);"),
+    ("a pointer table's pools' marks ignored",
+     "    if (list_switches().pointer_marks && marked_in(pointer_pages, lo, hi)) return true;\n", ""),
+    ("a pointer table's pools' marks kept whatever the list's switch",
+     "if (list_switches().pointer_marks && marked_in(pointer_pages, lo, hi))", "if (marked_in(pointer_pages, lo, hi))"),
+    ("a mirror's marks blind to a pointer table's pools",
+     "m.marked = gpu_marked(m.lo, m.hi) || marked_in(pointer_pages, m.lo, m.hi)", "m.marked = gpu_marked(m.lo, m.hi)"),
+    ("a pointer table's pools' marks taken for GPU work's own", "const uint64_t added = mark_pages(pointer_pages, lo, hi);",
+     "const uint64_t added = mark_pages(gpu_pages, lo, hi);"),
+    ("an audit blind to a pointer table's pool", "if (!known(m, p) || gpu_marked(p, p + 4096) ||",
+     "if (!known(m, p) || gpu_wrote(p, p + 4096) ||"),
     ("a mirror filled from the wrong place", "std::memcpy(m.cpu + (a - m.lo), g + a, b - a);",
      "std::memcpy(m.cpu + (a - m.lo), g + a + 16, b - a - 16);"),
     ("mirrors made without GPU upload heaps", "if (!heap || !g) return;", "if ((!heap && false) || !g) return;"),
@@ -449,6 +514,8 @@ BROKEN = [
 ]
 
 # the wiring, read from the source: (where, what must be there, why)
+MARK_VIEW = ("void mark_view(const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k, uint64_t lo, uint64_t hi, "
+             "uint64_t key) {")
 WIRING = [
     ("void homes_collected(uint32_t before) {", "    mirrors_collected(before);", "each collection copies into the mirrors"),
     ("void draws_frame_end() {", "    mirrors_make();", "each present makes the mirrors wanted"),
@@ -456,14 +523,25 @@ WIRING = [
      "a draw's indices and vertices ask mirror_read for their own range"),
     ("bool storage_view(", "const bool stored = d.is_written || st.info.stores_global_memory;",
      "a stage that stores global memory may store through any storage buffer it binds"),
-    ("bool storage_view(", "if (mirrors_wanted() && viewed == in && !stored)\n"
+    ("bool storage_view(", "if (mirrors_wanted() && viewed == in && (!stored || gpu_pool))\n"
      "                if (ID3D12Resource* m = mirror_read(in, base - offset, base + avail, base, end, &mst.ssbo); m != in) {",
-     "only a storage buffer in place no stage may store through asks mirror_read"),
+     "only a storage buffer in place no stage may store through asks mirror_read, or a pointer table's pool in a list that "
+     "leaves those marks out"),
+    ("bool storage_view(", "const bool gpu_pool = d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3 && "
+     "!list_switches().pointer_marks;", "a pointer table's pool is the GPU's only in a list that leaves those marks out"),
     ("void live_prepare(", "if (!d.is_written && !st.info.stores_global_memory) continue;",
      "a program's storage buffers it may store through are marked, a stage that stores global memory's all of them"),
-    ("void live_prepare(", "if (inplace_range(s, st, d, k, &lo, &hi)) mirror_mark(lo, hi);",
+    ("void live_prepare(", "if (inplace_range(s, st, d, k, &lo, &hi)) mark_view(st, d, k, lo, hi, p.key);",
      "a program's written storage buffers are marked before its views"),
-    ("void live_back(", "if (r.dirty) mirror_mark(r.lo, r.hi);", "a live copy going back is marked"),
+    ("void live_back(", "if (r.dirty) mark_back(r.lo, r.hi);", "a live copy going back is marked"),
+    ("void mark_back(uint64_t lo, uint64_t hi) {", "mark_count(kReadGeometry, kMarkBack, back_mark(lo, hi));",
+     "a live copy going back is marked as GPU work's own, apart"),
+    (MARK_VIEW, "const bool pointers = d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3, "
+     "stores = st.info.stores_global_memory;",
+     "a pointer table's pools are told by their descriptor (c0+0x880, three entries)"),
+    (MARK_VIEW, "const uint64_t added = pointers ? pointer_mark(lo, hi) : stores ? store_mark(lo, hi) : mirror_mark(lo, hi);",
+     "a pointer table's pools are marked apart, a stage's that stores global memory apart, every other storage buffer as GPU "
+     "work's own"),
 ]
 
 
@@ -516,14 +594,17 @@ def main():
         if what not in body:
             failed.append("the wiring: %s (%r is not in %s)" % (why, what.strip()[:100], where))
     view = block(draw, "bool storage_view(")
-    mark, ask = view.find("if (mirrors_wanted() && stored) mirror_mark(base, end);"), view.find("mirror_read(")
+    mark, ask = view.find("if (mirrors_wanted() && stored) mark_view(st, d, k, base, end, 0);"), view.find("mirror_read(")
     if mark < 0 or ask < 0 or mark > ask:
         failed.append("the wiring: a storage buffer a stage may store through is marked before a view may take a mirror")
     prepare = block(draw, "void live_prepare(")
-    if prepare.find("mirror_mark(lo, hi)") < 0 or prepare.find("mirror_mark(lo, hi)") > prepare.find("const bool takes"):
+    marking = prepare.find("mark_view(st, d, k, lo, hi, p.key)")
+    if marking < 0 or marking > prepare.find("const bool takes"):
         failed.append("the wiring: live_prepare marks the program's written storage buffers first")
     mirrors = between(draw, "struct Mirror {", "/// Whether the mirrors are made and kept") + "\n".join(
-        block(draw, m) for m in ("bool mirrors_wanted() {", "void mirror_mark(uint64_t lo, uint64_t hi) {",
+        block(draw, m) for m in ("bool mirrors_wanted() {", "uint64_t mirror_mark(uint64_t lo, uint64_t hi) {",
+                                 "uint64_t pointer_mark(uint64_t lo, uint64_t hi) {", "uint64_t store_mark(uint64_t lo, uint64_t hi) {",
+                                 "uint64_t back_mark(uint64_t lo, uint64_t hi) {",
                                  "bool gpu_wrote(uint64_t lo, uint64_t hi) {", "ID3D12Resource* mirror_read(",
                                  "void mirrors_collected(uint32_t before) {", "void mirrors_audit() {", "void mirrors_make() {"))
     cuts = {

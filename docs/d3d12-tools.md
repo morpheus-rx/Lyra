@@ -45,6 +45,12 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   own, `the bounce: copies into VRAM` and `the bounce: copies back to the pools`. In Castle Town's market, 23.4 ms a
   frame in about 588 passes at 21 fps: the GPU is busy half of each frame, and the replay's CPU holds the rest
   ([d3d12.md](d3d12.md) §10.1).
+- **`RX_D3D12_GPU_TIMES=<presents>,draws`:** each draw timed too, from its pass's timestamp before it (the pass's first,
+  or the draw before's) to one after it (`diag_draw_done`). The report goes on with the draws' time a frame by where
+  they read (their geometry copied into the upload ring; in place, each pool through its VRAM mirror; or some geometry
+  or storage buffer in a pool in system memory, across PCIe) and by program, the 24 longest, each with its draws a frame
+  and its time a draw. A timestamp waits for what came before it, so each draw is timed with the pipeline drained:
+  the draws' times rank them, and their sum is more than the passes'. A clear between two draws counts in the second.
 - **The GPU's idle between lists** (`GPU idle between lists`, after each report of `RX_D3D12_GPU_TIMES`): the gaps from
   one command list's last timestamp to the next's first, each list's submit put on the GPU's clock with
   `GetClockCalibration`. A list the GPU began within 0.25 ms of its submit found it idle: the GPU waited for the replay to
@@ -152,10 +158,15 @@ buffer its own compare-exchange loop ([d3d12.md](d3d12.md) §3.4); the program c
 
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
-switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM` and `RX_D3D12_MIRRORS` take part: each is
+switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM`, `RX_D3D12_MIRRORS`, the marks'
+`RX_D3D12_POINTER_MARKS`, `RX_D3D12_STORE_MARKS` and `RX_D3D12_BACK_MARKS`, `RX_D3D12_KEEP_LIVE` and `RX_D3D12_SEND_IDLE`
+take part: each is
 read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value.
+`RX_D3D12_MIRROR_PAGES` too, read once a command list (`mirror_pages_on`).
 `RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and
-`RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). With
+`RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). So do
+`RX_D3D12_MESH_BATCH` and `RX_D3D12_MESH_NATIVE`, read once a command list (`mesh_batch_most`, `mesh_native_on`; the
+native halves are translated either way, their pipelines made at their first native draw). With
 `RX_D3D12_GPU_TIMES` (§2.1), periods of 20 s put most of its reports inside one side.
 
 `scripts/dev.py ab` cannot drive this back end yet: it skips the title screen with the options file's Skip title screen
@@ -437,7 +448,7 @@ between two submits, the next one still being recorded.
 
 | Not seen | Would it matter? | The cheapest way to see it |
 |---|---|---|
-| The time of each program's draws and dispatches in the game. Passes are timed; a PIX timing capture times each call but names none (§5.1); RenderDoc's times are the replay's, over 13 times the game's. | Yes, where the GPU holds the frame: the GPU's 19 to 27 ms a frame on the route are in 550 to 1050 passes, and which programs cost them is not known. | Timestamps around each draw of the draw log's frame: `RX_D3D12_GPU_TIMES`' queries, at a finer grain. Not built, about an hour. Or the markers in WinPixEventRuntime's format, which a timing capture names: not built. |
+| The time of each program's draws and dispatches in the game. Passes are timed; a PIX timing capture times each call but names none (§5.1); RenderDoc's times are the replay's, over 13 times the game's. | Yes, where the GPU holds the frame: the GPU's 19 to 27 ms a frame on the route are in 550 to 1050 passes, and which programs cost them is not known. | Each draw timed, summed by program and by where it reads: `RX_D3D12_GPU_TIMES=<presents>,draws` (§2.1), built 2026-11-22. Or the markers in WinPixEventRuntime's format, which a timing capture names: not built. |
 | Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | The loading's 1358s are fixed, and it validates without error ([d3d12.md](d3d12.md) §8.5, 2026-11-20). A newer debug layer (the Agility SDK's) might reach play: not tried. |
 | Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Capture and compare again (§6.3): the loading's 1358s are fixed ([d3d12.md](d3d12.md) §8.5), and the draws that sample the target they write are counted in the replay's line (at the loading, three programs in the 1920x1080, 960x540 and 480x270 images). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
 | Why a program is slow on the B580: occupancy, stalls, caches, bandwidth. | Not until the costly draws are known. | Intel's counters (PIX's Intel plugin, or Intel GPA, not installed). RenderDoc has none on Intel. |

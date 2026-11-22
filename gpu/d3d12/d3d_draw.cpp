@@ -70,13 +70,15 @@ constexpr UINT kTables = 4;                       // per stage: CBV, SRV, UAV, s
 // bits. Slots 1 and 2: the mesh draws' records and payload buffers, which their stages reach through pointers too. Slot 3: guest
 // memory's page table, whose pointer the push block holds: Eden's shaders follow a pointer no bound buffer holds through it. From
 // slot 4, the views its entries point into, of the pools opened in place (page_view). After them, RX_D3D12_BLOCKS's counts,
-// the sets of three views the homes are compared through as they go back (back_diffs: kDiffSets, taken in turn), and a mesh
-// batch's: each slot's records, then the batch's payloads (RX_D3D12_MESH_BATCH, mesh_batch_emit)
+// the sets of three views the homes are compared through as they go back (back_diffs: kDiffSets, taken in turn), a mesh
+// batch's: each slot's records, then the batch's payloads (RX_D3D12_MESH_BATCH, mesh_batch_emit), and the page table's twin over
+// the VRAM mirrors (RX_D3D12_MIRROR_PAGES) with the mirrors' views its entries point into, one a pool view of a pool with a mirror
 constexpr uint64_t kRecordsView = 1, kPayloadView = 2, kPagesView = 3, kPoolViews = 4, kPoolViewsMax = 8192;
 constexpr uint64_t kBlocksView = kPoolViews + kPoolViewsMax, kProbeView = kBlocksView + 1;
 constexpr uint64_t kDiffViews = kProbeView + 1, kDiffSets = 2048;
 constexpr uint64_t kBatchViews = kDiffViews + 3 * kDiffSets, kBatchSlots = 16;
-constexpr uint64_t kReservedViews = kBatchViews + kBatchSlots + 1;
+constexpr uint64_t kMirrorPagesView = kBatchViews + kBatchSlots + 1, kMirrorViews = kMirrorPagesView + 1, kMirrorViewsMax = 4096;
+constexpr uint64_t kReservedViews = kMirrorViews + kMirrorViewsMax;
 constexpr uint64_t kBlocksMax = 65536;   // (RX_D3D12_BLOCKS: the blocks counted, a word each, and the wave widths: kBlocksCounted)
 
 // (8 bytes at a time, each mixed in with MurmurHash3's two multiplies: the keys of the pipelines and the sampler tables, which
@@ -178,6 +180,22 @@ int copy_stress() {
 Ref<ID3D12Resource> pages_buf;     // (guest memory's page table, in the GPU upload heap: the CPU writes its entries)
 uint64_t* pages_cpu = nullptr;
 uint64_t pool_views_used = 0;      // (of kPoolViewsMax)
+// (RX_D3D12_MIRROR_PAGES) the page table's twin, in the GPU upload heap: a page's entry is the page table's, but into its pool's
+// VRAM mirror where the pool has one and no GPU work wrote the page (mirror_pages_range). With it, the page table's entries as the
+// CPU wrote them (the GPU upload heap is write-combined: slow to read back), and each pool view's buffer and range (page_view)
+// with its mirror's view, when there is one. A draw's push block points at the twin when its list's switch is on (push_block)
+Ref<ID3D12Resource> mirror_pages_buf;
+uint64_t* mirror_pages_cpu = nullptr;
+std::vector<uint64_t> pages_shadow;
+struct PoolView {
+    ID3D12Resource* buf = nullptr;
+    uint64_t offset = 0, bytes = 0;
+    uint64_t mirror = 0;   // (the view slot of the same bytes of the pool's mirror; 0: none)
+};
+std::vector<PoolView> pool_views;   // (by slot - kPoolViews)
+std::vector<uint64_t> mirror_views_free;   // (slots from kMirrorViews no entry points into)
+std::vector<std::pair<uint64_t, uint64_t>> mirror_views_dying;   // (a slot given up, free once the GPU passed this timeline value)
+uint64_t mirror_views_made = 0;   // (of kMirrorViewsMax)
 // (RX_D3D12_BLOCKS: the counts the patched shader adds to, at view slot kBlocksView; and their copies before and after the draw
 // log's frame's first dispatch of the program, which draw_log_after reads once the GPU ran it)
 Ref<ID3D12Resource> blocks_buf, blocks_seen;
@@ -209,9 +227,28 @@ uint64_t flushes = 0;          // (sends of the open list: the heaps and root si
 uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
 uint64_t copied_at = ~0ull;    // (the flushes count of the list a copy was recorded on since its last draw: copy_split)
 int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent before a draw for a copy, of draws with no global memory)
+// (replay_mu) The open list is being sent on the way (OnTheWay: copy_split, send_if_long), at no submit's end, stop at a wait or
+// present: nothing waits for its fence, and the CPU writes nothing the next list reads before it is recorded
+// (draws_list_closing, RX_D3D12_KEEP_LIVE)
+bool on_the_way = false;
+// (rings_line's window) lists sent on the way, the homes kept live past them (RX_D3D12_KEEP_LIVE), the draws' geometry over a
+// live copy (copied from guest memory: geometry_in_place)
+int64_t st_lists_on_the_way = 0, st_kept_live = 0, st_geo_live = 0;
+int64_t st_idle_sends = 0;   // (rings_line's window: lists sent on the way for an idle GPU, RX_D3D12_SEND_IDLE)
+struct OnTheWay {
+    OnTheWay() { on_the_way = true; }
+    ~OnTheWay() { on_the_way = false; }
+    OnTheWay(const OnTheWay&) = delete;
+    OnTheWay& operator=(const OnTheWay&) = delete;
+};
 
 std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{0}, st_sampler_resets{0}, st_stubbed{0};
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
+// (rings_line's window) why a mesh draw went past its native half with RX_D3D12_MESH_NATIVE on (mesh_one): its native half being
+// translated, none (no DXC, or refused), an indirect draw with a task stage, more workgroups than DispatchMesh takes, its
+// pipeline being made or refused
+enum NativeMiss { kMissMaking, kMissNoHalf, kMissIndirectTask, kMissGroups, kMissPipeline, kNativeMisses };
+int64_t st_native_miss[kNativeMisses]{};
 // (rings_line's window) mesh batches recorded, their members, why each ended (mesh_batch_emit); the mesh draws the fallback drew
 // on their own while batches were on, for a stage that writes memory or targets in other states
 enum BatchEnd { kEndOther, kEndTargets, kEndFull, kEndPayload, kBatchEnds };
@@ -220,20 +257,31 @@ std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeli
 int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
 
 /// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
-/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIRRORS. A list's draws all see
-/// one value, so what it keeps for its later draws (BankCache, CbufCopy: nothing past the list) is made under one. The
-/// environment's values with no A/B, in its warm-up and on side 0, and from a host older than version 36
+/// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM, RX_D3D12_MIRRORS,
+/// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS and RX_D3D12_KEEP_LIVE. A list's draws all see one value, so
+/// what it keeps for
+/// its later draws (BankCache, CbufCopy: nothing
+/// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host older
+/// than version 36
 struct ListSwitches {
     uint64_t list = ~0ull;
     bool whole_cbufs = false;
     int send_every = 256;
     bool upload_vram = false;
     bool mirrors = true;   // (RX_D3D12_MIRRORS, on unless =0: where its reads go, mirror_read)
+    bool pointer_marks = false;  // (RX_D3D12_POINTER_MARKS=1: the pointer tables' pools' marks, gpu_wrote)
+    bool store_marks = true;     // (RX_D3D12_STORE_MARKS, a diagnosis, on unless =0: the marks of stages that store global memory)
+    bool back_marks = true;      // (RX_D3D12_BACK_MARKS, a diagnosis, on unless =0: the marks of live copies going back written)
+    bool keep_live = false;      // (RX_D3D12_KEEP_LIVE=1: the bounce's homes live past the list when it is sent on the way)
+    int send_idle = 0;           // (RX_D3D12_SEND_IDLE=n: the list sent once it holds n draws while the GPU is idle; 0 never)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
     static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;
-    static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0;
+    static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0, pointers = env_int("RX_D3D12_POINTER_MARKS", 0) != 0;
+    static const bool stores = env_int("RX_D3D12_STORE_MARKS", 1) != 0, backs = env_int("RX_D3D12_BACK_MARKS", 1) != 0;
+    static const bool keep = env_on("RX_D3D12_KEEP_LIVE");
+    static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", 0));
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -242,13 +290,49 @@ const ListSwitches& list_switches() {
         w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
         w.upload_vram = ab ? host->ab_value("RX_D3D12_UPLOAD_VRAM", vram) != 0 : vram;
         w.mirrors = ab ? host->ab_value("RX_D3D12_MIRRORS", mirror) != 0 : mirror;
+        w.pointer_marks = ab ? host->ab_value("RX_D3D12_POINTER_MARKS", pointers) != 0 : pointers;
+        w.store_marks = ab ? host->ab_value("RX_D3D12_STORE_MARKS", stores) != 0 : stores;
+        w.back_marks = ab ? host->ab_value("RX_D3D12_BACK_MARKS", backs) != 0 : backs;
+        w.keep_live = ab ? host->ab_value("RX_D3D12_KEEP_LIVE", keep) != 0 : keep;
+        w.send_idle = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_IDLE", idle)) : idle;
     }
     return w;
 }
 
 // (the VRAM mirrors: below)
 bool mirrors_wanted();
-void mirror_mark(uint64_t lo, uint64_t hi);   // (guest memory GPU work writes: reads over it stay in place)
+
+/// Whether setup makes the page table's twin over the VRAM mirrors (RX_D3D12_MIRROR_PAGES): the switch on (unless =0), or HOS_AB
+/// flipping it, with the mirrors wanted. Never when shaders may store through the page table (RX_VK_FOLLOW_STORES): a store into a
+/// mirror would not reach guest memory
+bool mirror_pages_wanted() {
+    static const bool v = [] {
+        const char* ab = getenv("HOS_AB");
+        const bool w = (env_int("RX_D3D12_MIRROR_PAGES", 1) != 0 || (ab && !strncmp(ab, "RX_D3D12_MIRROR_PAGES=", 22))) &&
+                       !env_on("RX_VK_FOLLOW_STORES") && mirrors_wanted();
+        return w;
+    }();
+    return v;
+}
+
+/// On unless RX_D3D12_MIRROR_PAGES=0: a draw's pointers that no bound buffer holds are followed through the page table's twin,
+/// into the VRAM mirrors where their pages have them (measured, docs/d3d12.md section 5.2). Read once a list, so HOS_AB may flip
+/// it; the twin is kept either way, and on a list whose RX_D3D12_MIRRORS is off the page table is read
+bool mirror_pages_on() {
+    static const bool env = env_int("RX_D3D12_MIRROR_PAGES", 1) != 0;
+    static uint64_t at = ~0ull;
+    static bool on = false;
+    if (at != flushes) {
+        at = flushes;
+        const bool ab = host->version >= 36 && host->ab_value;
+        on = mirror_pages_cpu && list_switches().mirrors && (ab ? host->ab_value("RX_D3D12_MIRROR_PAGES", env) != 0 : env);
+    }
+    return on;
+}
+uint64_t mirror_mark(uint64_t lo, uint64_t hi);   // (guest memory GPU work writes: reads over it stay in place)
+void mark_back(uint64_t lo, uint64_t hi);         // (a live copy going back written: back_mark, counted)
+// (a storage buffer a stage may store through, marked before a view reads a mirror: mirror_mark, or pointer_mark)
+void mark_view(const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k, uint64_t lo, uint64_t hi, uint64_t key);
 void mirrors_collected(uint32_t before);      // (the CPU's writes a collection found, copied in)
 
 /// Whether setup makes the upload ring in VRAM, RX_D3D12_UPLOAD_VRAM's: the switch on, or HOS_AB flipping it (its text starts
@@ -620,6 +704,21 @@ bool setup() {
             dev.dev->CreateUnorderedAccessView(pages_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kPagesView * view_step});
             logf("d3d12: draws: guest memory's page table made (%llu MB): shaders follow pointers into the pools opened in place",
                  (unsigned long long)(pd.Width >> 20));
+            if (mirror_pages_wanted() &&
+                SUCCEEDED(dev.dev->CreateCommittedResource(&gp, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(mirror_pages_buf.put()))) &&
+                SUCCEEDED(mirror_pages_buf->Map(0, &none, reinterpret_cast<void**>(&mirror_pages_cpu)))) {
+                name_object(mirror_pages_buf.get(), "guest memory's page table, over the VRAM mirrors");
+                dev.dev->CreateUnorderedAccessView(mirror_pages_buf.get(), nullptr, &u,
+                                                   {view_cpu.ptr + (SIZE_T)kMirrorPagesView * view_step});
+                pages_shadow.assign(mkwvk::kPageTableEntries, 0);
+                logf("d3d12: RX_D3D12_MIRROR_PAGES: the page table's twin made (%llu MB): pointers no bound buffer holds read the "
+                     "VRAM mirrors where their pages have one and no GPU work wrote them",
+                     (unsigned long long)(pd.Width >> 20));
+            } else if (mirror_pages_wanted()) {
+                mirror_pages_buf.reset(), mirror_pages_cpu = nullptr;
+                logf("d3d12: RX_D3D12_MIRROR_PAGES: the page table's twin was not made: pointers read the pools");
+            }
         } else {
             pages_buf.reset(), pages_cpu = nullptr;
             logf("d3d12: draws: no page table of guest memory: pointers in no bound buffer read 0");
@@ -1585,7 +1684,7 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
     if (dirty) {
         if (mirrors_wanted())   // (the VRAM mirrors: what goes back is GPU work's)
             for (const LiveRange& r : out)
-                if (r.dirty) mirror_mark(r.lo, r.hi);
+                if (r.dirty) mark_back(r.lo, r.hi);
         diag_aside("the bounce: copies back to the pools");
         for (const LiveRange& r : out)
             if (r.dirty) back_census(l, r);
@@ -2131,7 +2230,7 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
                 if (!d.is_written && !st.info.stores_global_memory) continue;   // (as storage_view: what it may store through)
                 for (uint32_t k = 0; k < std::min(std::max(1u, d.count), 64u); k++) {
                     uint64_t lo = 0, hi = 0;
-                    if (inplace_range(s, st, d, k, &lo, &hi)) mirror_mark(lo, hi);
+                    if (inplace_range(s, st, d, k, &lo, &hi)) mark_view(st, d, k, lo, hi, p.key);
                 }
             }
         };
@@ -2229,7 +2328,7 @@ struct Mirror {
     uint8_t* cpu = nullptr;    // (buf, mapped)
     uint64_t lo = 0, hi = 0;   // (the guest range its pool's buffer holds, from the buffer's start)
     uint64_t marks = 0;        // (marks_gen when `marked` was found)
-    bool marked = false;       // (GPU work writes a page of it)
+    bool marked = false;       // (a mark of either set is over a page of it)
     bool wanted = true;        // (a read asked for it while it had none: made at a present with room for it)
     bool refused = false;      // (refused for room, counted once: made once there is room)
     bool failed = false;       // (the device did not make it: never asked again)
@@ -2238,10 +2337,55 @@ struct Mirror {
 };
 std::unordered_map<ID3D12Resource*, Mirror> mirrors;   // (replay_mu) a pool's buffer -> its mirror
 std::map<uint64_t, uint64_t> gpu_pages;   // (replay_mu) the guest memory GPU work writes, in 4 KB pages: disjoint, lo -> hi
-uint64_t marks_gen = 1;                   // (replay_mu) moved on each time gpu_pages grows
+// (replay_mu) the whole pools the pointer tables (c0+0x880, d3d_bank.cpp pointer_table) of stages that may store through them
+// name, marked apart as gpu_pages are: unless RX_D3D12_POINTER_MARKS=1 a list takes the mirrors over them, as Vulkan binds those
+// pools, the GPU's (vk_draw.cpp: bare, not written back)
+std::map<uint64_t, uint64_t> pointer_pages;
+// (replay_mu, RX_D3D12_STORE_MARKS: a diagnosis) the storage buffers and table entries a stage that stores global memory binds
+// (each counts as written: translate_program.cpp AddNVNStorageBuffers), marked apart as gpu_pages are: =0 leaves them out of
+// where a list's reads go, which may then read a mirror older than what GPU work wrote there. What exact marks would buy
+std::map<uint64_t, uint64_t> store_pages;
+// (replay_mu, RX_D3D12_BACK_MARKS: a diagnosis) the ranges of the live copies that went back written (live_back), marked apart
+// as gpu_pages are: =0 leaves them out of where a list's reads go, which may then read a mirror older than what went back. What
+// sending them back to the mirrors too would buy
+std::map<uint64_t, uint64_t> back_pages;
+uint64_t marks_gen = 1;                   // (replay_mu) moved on each time a set of marks grows
 struct {
     int64_t made = 0, refused = 0, synced = 0, geo = 0, ssbo = 0, kept = 0, dropped = 0;   // (since mirrors_line's last line)
 } mst;   // (replay_mu)
+int64_t sysmem_reads = 0;   // (replay_mu) reads of geometry and storage buffers left in the pools in system memory, ever (diag_draw_done)
+// (replay_mu; mirrors_make's line every 600 presents) the census of the reads: draws' geometry read in place, and the storage
+// buffers each kind of stage binds in place, by where each went: its pool's mirror, a copy in VRAM (a live copy, the bounce),
+// or its pool for one of seven reasons (the stage writes it, the stage stores global memory, a stage that writes it marked a
+// page of it, only a live copy that went back marked it, only a pointer table's pool is marked over it, only a stage that stores
+// global memory marked it, or no mirror there: none yet, refused, or the list's switch off)
+enum ReadKind { kReadGeometry, kReadGraphics, kReadCompute, kReadMesh, kReadKinds };
+enum ReadWhere {
+    kInMirror, kInCopy, kInPlaceWritten, kInPlaceStores, kInPlaceMarked, kInPlaceBackMarks, kInPlacePointers, kInPlaceStoreMarks,
+    kInPlaceNoMirror, kReadWheres
+};
+struct ReadCount {
+    int64_t n = 0;
+    uint64_t bytes = 0;
+};
+struct {
+    ReadCount reads[kReadKinds][kReadWheres];
+} read_counts;
+void read_census(int kind, int where, uint64_t bytes) {
+    ReadCount& c = read_counts.reads[kind][where];
+    c.n++, c.bytes += bytes;
+}
+// (replay_mu; mirrors_make's line every 600 presents) the census of the marks: the bytes each added, by the kind of stage and
+// why: a storage buffer the stage writes, of a stage that stores no global memory (its own stores); one a stage that stores
+// global memory binds, which those stores may reach; a table's entry; a pointer table's whole pool; a live copy going back
+// (kind kReadGeometry: no stage)
+enum MarkCause { kMarkWritten, kMarkStores, kMarkTable, kMarkPointers, kMarkBack, kMarkCauses };
+struct {
+    uint64_t bytes[kReadKinds][kMarkCauses]{}, ever[kReadKinds][kMarkCauses]{};
+} mark_counts;
+void mark_count(int kind, int cause, uint64_t added) {
+    mark_counts.bytes[kind][cause] += added, mark_counts.ever[kind][cause] += added;
+}
 
 /// RX_D3D12_MIRROR_AUDIT=1 (a check, mirrors_audit)
 bool mirror_audit_on() {
@@ -2280,6 +2424,41 @@ void mirror_fill(Mirror& m, uint64_t a, uint64_t b) {
     }
 }
 
+/// The pages of [lo, hi) added to the marks `set` (disjoint ranges of whole pages, lo -> hi, those that touch merged): the bytes
+/// it did not hold
+uint64_t mark_pages(std::map<uint64_t, uint64_t>& set, uint64_t lo, uint64_t hi) {
+    lo &= ~0xFFFull, hi = (hi + 0xFFF) & ~0xFFFull;
+    auto it = set.upper_bound(lo);
+    if (it != set.begin()) {
+        const auto before = std::prev(it);
+        if (before->second >= hi) return 0;   // (marked already)
+        if (before->second >= lo) it = before;   // (one that reaches lo: merged with it)
+    }
+    const uint64_t mlo = lo, mhi = hi;
+    uint64_t had = 0;   // (of [mlo, mhi), held before)
+    while (it != set.end() && it->first <= hi) {
+        const uint64_t a = std::max(it->first, mlo), b = std::min(it->second, mhi);
+        had += a < b ? b - a : 0;
+        lo = std::min(lo, it->first), hi = std::max(hi, it->second);
+        it = set.erase(it);
+    }
+    set.emplace(lo, hi);
+    return mhi - mlo - had;
+}
+
+/// Whether a mark of `set` is over a page of [lo, hi)
+bool marked_in(const std::map<uint64_t, uint64_t>& set, uint64_t lo, uint64_t hi) {
+    const auto it = set.upper_bound(lo);
+    if (it != set.begin() && std::prev(it)->second > lo) return true;
+    return it != set.end() && it->first < hi;
+}
+
+/// Whether GPU work's own marks (gpu_pages, store_pages and back_pages, not the pointer tables' pools') are over a page of
+/// [lo, hi), whatever the list's switches: the audit's and the mirrors'
+bool gpu_marked(uint64_t lo, uint64_t hi) {
+    return marked_in(gpu_pages, lo, hi) || marked_in(store_pages, lo, hi) || marked_in(back_pages, lo, hi);
+}
+
 /// Whether the mirrors are made and kept: unless RX_D3D12_MIRRORS=0, or HOS_AB flipping it (whichever side wants them)
 bool mirrors_wanted() {
     static const bool v = [] {
@@ -2293,29 +2472,145 @@ bool mirrors_wanted() {
     return v;
 }
 
-/// The pages of [lo, hi) marked as GPU work's: a read over one of them stays in place from now on
-void mirror_mark(uint64_t lo, uint64_t hi) {
-    if (!mirrors_wanted() || lo >= hi) return;
-    lo &= ~0xFFFull, hi = (hi + 0xFFF) & ~0xFFFull;
-    auto it = gpu_pages.upper_bound(lo);
-    if (it != gpu_pages.begin()) {
-        const auto before = std::prev(it);
-        if (before->second >= hi) return;   // (marked already)
-        if (before->second >= lo) it = before;   // (one that reaches lo: merged with it)
+/// The pages of [lo, hi) marked as GPU work's: a read over one of them stays in place from now on. The bytes it added
+uint64_t mirror_mark(uint64_t lo, uint64_t hi) {
+    if (!mirrors_wanted() || lo >= hi) return 0;
+    const uint64_t added = mark_pages(gpu_pages, lo, hi);
+    if (added) {
+        marks_gen++;
+        mirror_pages_range(lo, hi);   // (RX_D3D12_MIRROR_PAGES: these pages' pointers read the pools from now on)
     }
-    while (it != gpu_pages.end() && it->first <= hi) {
-        lo = std::min(lo, it->first), hi = std::max(hi, it->second);
-        it = gpu_pages.erase(it);
-    }
-    gpu_pages.emplace(lo, hi);
-    marks_gen++;
+    return added;
 }
 
-/// Whether GPU work writes any page of [lo, hi)
+/// (RX_D3D12_POINTER_MARKS) The pages of [lo, hi), a pointer table's whole pool, marked apart: a read over one of them stays in
+/// place in the lists whose switch is on (gpu_wrote). The page table's twin leaves them out (mirror_pages_range). The bytes it
+/// added
+uint64_t pointer_mark(uint64_t lo, uint64_t hi) {
+    if (!mirrors_wanted() || lo >= hi) return 0;
+    const uint64_t added = mark_pages(pointer_pages, lo, hi);
+    if (added) marks_gen++;
+    return added;
+}
+
+/// (RX_D3D12_STORE_MARKS, a diagnosis) The pages of [lo, hi), a storage buffer or a table's entry of a stage that stores global
+/// memory, marked apart: a read over one of them stays in place in the lists whose switch is on (gpu_wrote). The page table's
+/// twin keeps them (mirror_pages_range). The bytes it added
+uint64_t store_mark(uint64_t lo, uint64_t hi) {
+    if (!mirrors_wanted() || lo >= hi) return 0;
+    const uint64_t added = mark_pages(store_pages, lo, hi);
+    if (added) {
+        marks_gen++;
+        mirror_pages_range(lo, hi);
+    }
+    return added;
+}
+
+/// (RX_D3D12_BACK_MARKS, a diagnosis) The pages of [lo, hi), a live copy that went back written, marked apart: a read over one of
+/// them stays in place in the lists whose switch is on (gpu_wrote). The page table's twin keeps them (mirror_pages_range). The
+/// bytes it added
+uint64_t back_mark(uint64_t lo, uint64_t hi) {
+    if (!mirrors_wanted() || lo >= hi) return 0;
+    const uint64_t added = mark_pages(back_pages, lo, hi);
+    if (added) {
+        marks_gen++;
+        mirror_pages_range(lo, hi);
+    }
+    return added;
+}
+
+/// A live copy going back to its pool written (live_back): its range marked as GPU work's (back_pages), and counted
+void mark_back(uint64_t lo, uint64_t hi) { mark_count(kReadGeometry, kMarkBack, back_mark(lo, hi)); }
+
+/// Whether GPU work writes any page of [lo, hi): a mark of gpu_pages over it, or of pointer_pages, store_pages or back_pages in a
+/// list that keeps those (RX_D3D12_POINTER_MARKS=1; RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS: on unless =0)
 bool gpu_wrote(uint64_t lo, uint64_t hi) {
+    if (list_switches().pointer_marks && marked_in(pointer_pages, lo, hi)) return true;
+    if (list_switches().store_marks && marked_in(store_pages, lo, hi)) return true;
+    if (list_switches().back_marks && marked_in(back_pages, lo, hi)) return true;
     const auto it = gpu_pages.upper_bound(lo);
     if (it != gpu_pages.begin() && std::prev(it)->second > lo) return true;
     return it != gpu_pages.end() && it->first < hi;
+}
+
+/// (the census) Why a read of [lo, hi) left in place with a mirror to read stayed there: a stage's own marks that writes it, a
+/// live copy's that went back, a pointer table's pool's, a stage's that stores global memory, or none (no mirror, or the list
+/// takes none)
+ReadWhere marked_where(uint64_t lo, uint64_t hi) {
+    if (marked_in(gpu_pages, lo, hi)) return kInPlaceMarked;
+    if (list_switches().back_marks && marked_in(back_pages, lo, hi)) return kInPlaceBackMarks;
+    if (list_switches().pointer_marks && marked_in(pointer_pages, lo, hi)) return kInPlacePointers;
+    if (list_switches().store_marks && marked_in(store_pages, lo, hi)) return kInPlaceStoreMarks;
+    return kInPlaceNoMirror;
+}
+
+/// Element k of storage buffer descriptor d, [lo, hi) of its pool, which stage st (of program `key`, 0: not named) may store
+/// through, marked as GPU work's before a view reads a mirror (live_prepare, storage_view): one of a pointer table's whole pools
+/// (c0+0x880, d3d_bank.cpp pointer_table: memory the stage reaches through pointers, which its global stores may reach) apart,
+/// in pointer_pages (RX_D3D12_POINTER_MARKS), and those of a stage that stores global memory in store_pages (RX_D3D12_STORE_MARKS).
+/// The bytes each mark adds counted by why, the first 40 logged
+void mark_view(const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k, uint64_t lo, uint64_t hi, uint64_t key) {
+    const bool pointers = d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3, stores = st.info.stores_global_memory;
+    const uint64_t added = pointers ? pointer_mark(lo, hi) : stores ? store_mark(lo, hi) : mirror_mark(lo, hi);
+    if (!added) return;
+    const int kind = st.nvn_stage >= 6 ? kReadMesh : st.nvn_stage == 5 ? kReadCompute : kReadGraphics;
+    mark_count(kind, pointers ? kMarkPointers : d.count > 1 ? kMarkTable : stores ? kMarkStores : kMarkWritten, added);
+    static int told;
+    if (told++ < 40)
+        logf("d3d12: marks: program %#llx's NVN stage %d marks c%u+%#x, entry %u (%s%s%s): %.2f MB bound, %.2f MB new",
+             (unsigned long long)key, st.nvn_stage, (unsigned)d.cbuf_index, (unsigned)d.cbuf_offset, k,
+             pointers ? "a pointer table's pool" : d.count > 1 ? "a table's entry" : "a storage buffer",
+             d.is_written ? ", written" : "", stores ? ", its stage stores global memory" : "", (double)(hi - lo) / 1048576.0,
+             (double)added / 1048576.0);
+}
+
+/// (RX_D3D12_MIRROR_PAGES) A free view slot for a mirror (from kMirrorViews), those given up taken back once the GPU passed the
+/// list that may read them; -1: none left
+int64_t mirror_view_take() {
+    if (!mirror_views_dying.empty()) {
+        const uint64_t done = dev.fence->GetCompletedValue();
+        size_t kept = 0;
+        for (const auto& d : mirror_views_dying)
+            if (d.first > done) mirror_views_dying[kept++] = d;
+            else mirror_views_free.push_back(d.second);
+        mirror_views_dying.resize(kept);
+    }
+    if (!mirror_views_free.empty()) {
+        const uint64_t s = mirror_views_free.back();
+        mirror_views_free.pop_back();
+        return (int64_t)s;
+    }
+    return mirror_views_made < kMirrorViewsMax ? (int64_t)(kMirrorViews + mirror_views_made++) : -1;
+}
+
+/// (RX_D3D12_MIRROR_PAGES, mirrors_make) Pool `pool`'s mirror m made (each of the pool's views gets a view of the same bytes of
+/// the mirror) or given up (those views go, free again once the GPU passed the open list): then the twin's entries over it
+void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {
+    if (!mirror_pages_cpu) return;
+    bool changed = false;
+    for (PoolView& v : pool_views) {
+        if (v.buf != pool) continue;
+        if (made && !v.mirror && m.buf && v.offset + v.bytes <= m.hi - m.lo) {
+            const int64_t s = mirror_view_take();
+            if (s < 0) {
+                static bool told;
+                if (!told) told = true, logf("d3d12: RX_D3D12_MIRROR_PAGES: no view left for a mirror: its pointers read the pool");
+                break;
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.FirstElement = v.offset / 4;
+            u.Buffer.NumElements = (UINT)(v.bytes / 4);
+            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            dev.dev->CreateUnorderedAccessView(m.buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)s * view_step});
+            v.mirror = (uint64_t)s, changed = true;
+        } else if (!made && v.mirror) {
+            mirror_views_dying.push_back({dev.signaled + 1, v.mirror});
+            v.mirror = 0, changed = true;
+        }
+    }
+    if (changed) mirror_pages_range(m.lo, m.hi);
 }
 
 /// Where a read of [lo, hi) of the pool whose buffer is `pool` (the guest range [plo, phi) from its start) goes: the pool's
@@ -2328,7 +2623,9 @@ ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t plo, uint64_t phi, ui
     if (fresh) m.lo = plo, m.hi = phi;
     if (!m.buf) return m.wanted = true, pool;
     if (!list_switches().mirrors) return pool;
-    if (m.marks != marks_gen) m.marked = gpu_wrote(m.lo, m.hi), m.marks = marks_gen;
+    if (m.marks != marks_gen)
+        m.marked = gpu_marked(m.lo, m.hi) || marked_in(pointer_pages, m.lo, m.hi),
+        m.marks = marks_gen;
     if (m.marked && gpu_wrote(lo, hi)) return mst.kept++, pool;
     if (!m.read.empty() && hi > lo && lo >= m.lo)   // (the audit: the pages read through it)
         for (uint64_t p = (lo - m.lo) >> 12, e = std::min<uint64_t>(((hi - 1 - m.lo) >> 12) + 1, m.read.size()); p < e; p++)
@@ -2351,8 +2648,9 @@ void mirrors_collected(uint32_t before) {
 
 /// (RX_D3D12_MIRROR_AUDIT=1, a check) Both sides of each mirror against the sums its pages had as the CPU wrote them in
 /// (mirror_fill), at each present:
-///   - guest memory, 4 MB of it (but the pages GPU work writes): a page that differs is looked at again after the CPU's writes
-///     were next collected, and when it still differs and no collection found it written, the mirrors missed a write;
+///   - guest memory, 4 MB of it (but the pages GPU work's own marks hold: a pointer table's pool's are looked at, so a store
+///     through one, which the pointer marks left out bet against, shows): a page that differs is looked at again after the CPU's
+///     writes were next collected, and when it still differs and no collection found it written, the mirrors missed a write;
 ///   - the mirrors themselves, 64 KB of them (read back across PCIe: slow): a page that differs from its sum changed since the
 ///     CPU wrote it, so GPU work wrote the mirror.
 /// The first 40 of each are logged, with whether a read took the mirror there
@@ -2390,14 +2688,17 @@ void mirrors_audit() {
              what, (unsigned long long)i, (double)(m.hi - m.lo) / 1048576.0, (unsigned long long)p, whose,
              pool_start(p) ? "in a pool now" : "in no pool now (the game freed it)",
              i < m.read.size() && m.read[i] ? "read through the mirror" : "not read through it",
-             gpu_wrote(p, p + 4096) ? "marked GPU work's" : "not marked", zero ? "zero" : "not zero", (unsigned long long)count,
+             gpu_marked(p, p + 4096)                    ? "marked GPU work's"
+             : marked_in(pointer_pages, p, p + 4096) ? "in a pointer table's pool"
+                                                     : "not marked",
+             zero ? "zero" : "not zero", (unsigned long long)count,
              (unsigned long long)first, (unsigned long long)mw, (unsigned long long)gw);
     };
     // (guest memory: the suspects of earlier looks, which a collection since may have found written)
     std::vector<Suspect> still;
     for (const Suspect& s : suspects) {
         Mirror& m = *s.m;
-        if (!known(m, s.page) || gpu_wrote(s.page, s.page + 4096) ||
+        if (!known(m, s.page) || gpu_marked(s.page, s.page + 4096) ||
             m.sums[(s.page - m.lo) >> 12] == page_sum(g + s.page, bytes(m, s.page)))
             continue;
         if (memory_written_since(s.page, 4096, s.gen)) {   // (collected since, and differs again: written again)
@@ -2445,7 +2746,7 @@ void mirrors_audit() {
     };
     walk(&at, 1024, [&](Mirror& m, uint64_t p) {   // (guest memory: 4 MB)
         pages++;
-        if (!known(m, p) || gpu_wrote(p, p + 4096) || m.sums[(p - m.lo) >> 12] == page_sum(g + p, bytes(m, p))) return;
+        if (!known(m, p) || gpu_marked(p, p + 4096) || m.sums[(p - m.lo) >> 12] == page_sum(g + p, bytes(m, p))) return;
         differed++;
         suspects.push_back({&m, p, memory_generation()});
     });
@@ -2498,6 +2799,7 @@ void mirrors_make() {
             if ((!m.buf && !m.wanted) || inplace_current(pool, m.lo, m.hi)) continue;
             m.wanted = false;   // (wanted again by the first read of a pool made again over the same buffer)
             if (!m.buf) continue;   // (one refused for room: not made for a pool the game freed)
+            mirror_pages_mirror(pool, m, false);   // (RX_D3D12_MIRROR_PAGES: its pointers read the pool again)
             dying.push_back({dev.signaled + 1, m.buf.p});
             m.buf.p = nullptr, m.cpu = nullptr;
             m.sums.clear(), m.read.clear();
@@ -2543,20 +2845,63 @@ void mirrors_make() {
         if (mirror_audit_on()) m.sums.assign((n + 4095) >> 12, 0), m.read.assign((n + 4095) >> 12, 0);
         mirror_fill(m, m.lo, m.hi);
         name_object(m.buf.get(), "the VRAM mirror of pool %#llx-%#llx", (unsigned long long)m.lo, (unsigned long long)m.hi);
+        mirror_pages_mirror(pool, m, true);   // (RX_D3D12_MIRROR_PAGES: its pointers read it)
         made_all += (int64_t)n, held += n, now += n, mst.made += (int64_t)n;
     }
     mirrors_audit();
     static int64_t frames;
     if (++frames % 600 == 0) {
-        uint64_t marked = 0;
+        uint64_t marked = 0, pointers = 0;
         for (const auto& [lo, hi] : gpu_pages) marked += hi - lo;
+        for (const auto& [lo, hi] : pointer_pages) pointers += hi - lo;
         logf("d3d12: VRAM mirrors: %.1f MB held (%.1f MB made in all, %lld given up as the game freed their pools, %lld refused); "
              "the last 600 presents: %.1f MB made, %.1f MB given up, %.1f MB the CPU wrote copied in; reads there: %lld draws' "
-             "geometry, %lld storage buffers; %lld reads in place over pages GPU work writes (%.1f MB of such pages, %zu ranges)",
+             "geometry, %lld storage buffers; %lld reads in place over pages GPU work writes (%.1f MB of such pages, %zu ranges; "
+             "the pointer tables' pools marked apart: %.1f MB, %zu ranges)",
              (double)held / 1048576.0, (double)made_all / 1048576.0, (long long)dropped_all, (long long)refused_all,
              (double)mst.made / 1048576.0, (double)mst.dropped / 1048576.0, (double)mst.synced / 1048576.0, (long long)mst.geo,
-             (long long)mst.ssbo, (long long)mst.kept, (double)marked / 1048576.0, gpu_pages.size());
+             (long long)mst.ssbo, (long long)mst.kept, (double)marked / 1048576.0, gpu_pages.size(), (double)pointers / 1048576.0,
+             pointer_pages.size());
         mst = {};
+        std::string c, mk;
+        static const char* const kinds[kReadKinds] = {"geometry", "graphics stages' storage", "compute stages' storage",
+                                                      "task and mesh stages' storage"};
+        static const char* const wheres[kReadWheres] = {"mirror", "a copy", "in place: written", "the stage stores", "marked",
+                                                        "only a live copy that went back marked",
+                                                        "only a pointer table's pool marked",
+                                                        "only a stage that stores global memory marked", "no mirror"};
+        for (int k = 0; k < kReadKinds; k++) {
+            c += k ? "; " : " ", c += kinds[k], c += ":";
+            for (int w = 0; w < kReadWheres; w++) {
+                const ReadCount& r = read_counts.reads[k][w];
+                char b[160];
+                snprintf(b, sizeof b, "%s %s %lld (%.0f MB)", w ? "," : "", wheres[w], (long long)r.n, (double)r.bytes / 1048576.0);
+                c += b;
+            }
+        }
+        static const char* const by[kReadKinds] = {"", "graphics, ", "compute, ", "task and mesh, "};
+        static const char* const causes[kMarkCauses] = {"written", "global stores", "a table's entry", "a pointer table's pools",
+                                                        "live copies going back"};
+        for (int k = 0; k < kReadKinds; k++)
+            for (int m = 0; m < kMarkCauses; m++)
+                if (mark_counts.ever[k][m]) {
+                    char b[160];
+                    snprintf(b, sizeof b, "%s %s%s %.1f MB (%.1f ever)", mk.empty() ? "" : ";", by[k], causes[m],
+                             (double)mark_counts.bytes[k][m] / 1048576.0, (double)mark_counts.ever[k][m] / 1048576.0);
+                    mk += b;
+                }
+        log_long("d3d12: VRAM mirrors' census, the last 600 presents (views or reads, MB as bound):" + c);
+        uint64_t stored = 0, backs = 0;
+        for (const auto& [lo, hi] : store_pages) stored += hi - lo;
+        for (const auto& [lo, hi] : back_pages) backs += hi - lo;
+        char head[260];
+        snprintf(head, sizeof head, "d3d12: VRAM mirrors' marks: stages that store global memory's apart %.1f MB, %zu ranges; live "
+                 "copies that went back apart %.1f MB, %zu ranges; the new bytes, by stage and why:", (double)stored / 1048576.0,
+                 store_pages.size(), (double)backs / 1048576.0, back_pages.size());
+        log_long(head + (mk.empty() ? std::string(" none") : mk));
+        read_counts = {};
+        for (auto& row : mark_counts.bytes)
+            for (uint64_t& v : row) v = 0;
     }
 }
 
@@ -2659,11 +3004,14 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             // (the VRAM mirrors: a view the stage may store through is marked, and only another may take a mirror. A stage that
             // stores global memory may store through any storage buffer it binds, whatever the descriptor says: the global memory
             // functions take the first that holds the address (spirv_emit_context.cpp), and the task and mesh stages' table at
-            // c0+0x880 is unwritten in their descriptors (translate_program.cpp AddGlobalTables))
+            // c0+0x880 is unwritten in their descriptors (translate_program.cpp AddGlobalTables). A pointer table's pool in a
+            // list that leaves its marks out (by default: RX_D3D12_POINTER_MARKS) takes the mirror whoever binds it, as Vulkan
+            // binds those pools: the GPU's, a store through one kept in the mirror, as the reads of it there find it)
             bool mirrored = false;
             const bool stored = d.is_written || st.info.stores_global_memory;
-            if (mirrors_wanted() && stored) mirror_mark(base, end);
-            if (mirrors_wanted() && viewed == in && !stored)
+            const bool gpu_pool = d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3 && !list_switches().pointer_marks;
+            if (mirrors_wanted() && stored) mark_view(st, d, k, base, end, 0);
+            if (mirrors_wanted() && viewed == in && (!stored || gpu_pool))
                 if (ID3D12Resource* m = mirror_read(in, base - offset, base + avail, base, end, &mst.ssbo); m != in) {
                     viewed = m, mirrored = true;
                     buffer_use_now(m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2673,6 +3021,14 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                            (unsigned long long)(end - base), d.is_written ? " (written)" : "",
                            copied ? (viewed == home_buf.get() ? "copied into a new home" : "copied into the bounce ring")
                                   : mirrored ? "in its pool's VRAM mirror" : viewed != in ? "in a live copy" : "in place");
+            sysmem_reads += viewed == in;   // (in the pool, in system memory: RX_D3D12_GPU_TIMES' draws)
+            read_census(st.nvn_stage >= 6 ? kReadMesh : st.nvn_stage == 5 ? kReadCompute : kReadGraphics,
+                        mirrored                       ? kInMirror
+                        : viewed != in                 ? kInCopy
+                        : d.is_written                 ? kInPlaceWritten
+                        : st.info.stores_global_memory ? kInPlaceStores
+                                                       : marked_where(base, end),
+                        end - base);
             dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
             // (the pool too when bounced: the stage's other views of it)
             buffer_use_now(in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2888,6 +3244,7 @@ void copy_split(bool global) {
     if (!copy_split_due()) return;
     st_splits++;
     if (!global) st_splits_bare++;
+    const OnTheWay way;
     cmd_flush();
 }
 
@@ -2938,7 +3295,7 @@ void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[
     std::memcpy(b + Shader::Backend::SPIRV::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, &one, 4);
     if (pages_cpu) {   // (guest memory's page table, as the Vulkan back end pushes it to every program: the pools all in it first)
         pools_open_all();
-        const uint64_t table = kPagesView << 32;
+        const uint64_t table = (mirror_pages_on() ? kMirrorPagesView : kPagesView) << 32;   // (RX_D3D12_MIRROR_PAGES)
         std::memcpy(b + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, &table, 8);
     }
     bool render_area = false;
@@ -3521,8 +3878,12 @@ bool geometry_in_place(const State& s, const DrawArgs& a, uint32_t streams, uint
     const auto where = [&](uint64_t addr, uint64_t bytes, D3D12_GPU_VIRTUAL_ADDRESS* va) {
         uint64_t at = 0, avail = 0;
         ID3D12Resource* r = inplace_buffer(addr, &at, &avail);
-        if (!r || avail < bytes || live_over(addr, addr + bytes)) return false;
+        if (!r || avail < bytes) return false;
+        if (live_over(addr, addr + bytes)) return st_geo_live++, false;   // (copied from guest memory: rings_line counts them)
+        ID3D12Resource* const pool = r;
         if (mirrors_wanted()) r = mirror_read(r, addr - at, addr + avail, addr, addr + bytes, &mst.geo);   // (the VRAM mirrors)
+        sysmem_reads += r == pool;   // (in the pool, in system memory: RX_D3D12_GPU_TIMES' draws)
+        read_census(kReadGeometry, r != pool ? kInMirror : marked_where(addr, addr + bytes), bytes);
         *va = r->GetGPUVirtualAddress() + at;
         pools->add(r);
         return true;
@@ -4048,6 +4409,12 @@ std::string rings_line() {
              (long long)st_splits_bare);
     s += b;
     st_splits = st_splits_bare = 0;
+    snprintf(b, sizeof b,
+             " lists sent on the way %lld (homes kept live past them %lld; for an idle GPU %lld), draws' geometry over a live "
+             "copy %lld,",
+             (long long)st_lists_on_the_way, (long long)st_kept_live, (long long)st_idle_sends, (long long)st_geo_live);
+    s += b;
+    st_lists_on_the_way = st_kept_live = st_geo_live = st_idle_sends = 0;
     snprintf(b, sizeof b, " barriers: %lld transitions of buffers (%lld more between geometry and storage), %lld of textures' "
              "subresources, %lld UAV (%lld more the game's),", (long long)st_barriers[kBarrierBuffer],
              (long long)st_barriers[kBarrierGeoStorage], (long long)st_barriers[kBarrierTexture], (long long)st_barriers[kBarrierUav],
@@ -4065,6 +4432,18 @@ std::string rings_line() {
         snprintf(b, sizeof b, "; mesh draws %lld native, %lld by the fallback", (long long)st_mesh_native.exchange(0),
                  (long long)st_mesh_fallback.exchange(0));
         s += b;
+    }
+    int64_t missed = 0;
+    for (int64_t n : st_native_miss) missed += n;
+    if (missed) {
+        snprintf(b, sizeof b,
+                 " (past the native half: %lld its half being translated, %lld no half, %lld indirect with a task stage, %lld too "
+                 "many workgroups, %lld its pipeline being made or refused)",
+                 (long long)st_native_miss[kMissMaking], (long long)st_native_miss[kMissNoHalf],
+                 (long long)st_native_miss[kMissIndirectTask], (long long)st_native_miss[kMissGroups],
+                 (long long)st_native_miss[kMissPipeline]);
+        s += b;
+        for (int64_t& n : st_native_miss) n = 0;
     }
     if (st_batches || st_alone_writes || st_alone_states) {   // (RX_D3D12_MESH_BATCH: mesh_batch_emit's)
         snprintf(b, sizeof b,
@@ -4107,10 +4486,44 @@ std::string rings_line() {
 }
 
 uint64_t* page_table() { return pages_cpu; }
+uint64_t* page_table_shadow() { return mirror_pages_cpu ? pages_shadow.data() : nullptr; }
+
+/// (RX_D3D12_MIRROR_PAGES) The twin's entries of the pages of [lo, hi) in the page table's windows, from the page table's (the
+/// CPU's copy of them, pages_shadow): into the page's pool's mirror where the pool view the entry points into has a mirror's view
+/// (mirror_pages_mirror) and GPU work wrote no page of it (gpu_pages), else the page table's own. The GPU reads an entry whole (8
+/// bytes, aligned) as it was before the write or after: a list in flight reads either copy, which hold the same bytes until GPU
+/// work writes the page, and that work is recorded after its pages' entries went back to the pool (mirror_mark)
+void mirror_pages_range(uint64_t lo, uint64_t hi) {
+    if (!mirror_pages_cpu || lo >= hi) return;
+    lo &= ~0xFFFull, hi = (hi + 0xFFF) & ~0xFFFull;
+    for (const mkwvk::PageWindow& w : mkwvk::kPageWindows) {
+        const uint64_t a0 = std::max(lo, w.base), a1 = std::min(hi, w.base + w.bytes);
+        if (a0 >= a1) continue;
+        auto g = gpu_pages.upper_bound(a0);   // (the marks: the one that holds a0, if any, then those after it)
+        if (g != gpu_pages.begin() && std::prev(g)->second > a0) --g;
+        for (uint64_t p = a0; p < a1; p += 4096) {
+            while (g != gpu_pages.end() && g->second <= p) ++g;
+            const bool marked = (g != gpu_pages.end() && g->first <= p) || marked_in(store_pages, p, p + 4096) ||
+                                marked_in(back_pages, p, p + 4096);
+            const uint64_t i = w.first + ((p - w.base) >> 12), e = pages_shadow[i];
+            uint64_t v = e;
+            if (e && !marked) {
+                const uint64_t s = e >> 32;
+                if (s >= kPoolViews && s - kPoolViews < pool_views.size())
+                    if (const uint64_t m = pool_views[s - kPoolViews].mirror) v = m << 32 | (e & 0xFFFFFFFFull);
+            }
+            mirror_pages_cpu[i] = v;
+        }
+    }
+}
 
 int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
     if (!pages_cpu || pool_views_used >= kPoolViewsMax || (offset & 15) || !bytes || bytes > (4ull << 27)) return -1;
     const uint64_t slot = kPoolViews + pool_views_used++;
+    if (mirror_pages_cpu) {   // (RX_D3D12_MIRROR_PAGES: a mirror's view of the same bytes, mirror_pages_mirror)
+        if (pool_views.size() <= slot - kPoolViews) pool_views.resize(slot - kPoolViews + 1);
+        pool_views[slot - kPoolViews] = {buf, offset, bytes, 0};
+    }
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
     u.Format = DXGI_FORMAT_R32_TYPELESS;
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -4137,13 +4550,37 @@ int64_t drawn_at_send;   // (replay_mu) st_drawn when the open list was last sen
 }  // namespace
 
 void send_if_long() {
-    const int64_t every = list_switches().send_every;   // (RX_D3D12_SEND_EVERY)
-    if (every && st_drawn.load(std::memory_order_relaxed) - drawn_at_send >= every && cmd_open()) cmd_flush();
+    const ListSwitches& w = list_switches();
+    const int64_t held = st_drawn.load(std::memory_order_relaxed) - drawn_at_send;
+    const bool due = w.send_every && held >= w.send_every;   // (RX_D3D12_SEND_EVERY)
+    // (RX_D3D12_SEND_IDLE: the GPU has run past every list sent, so it waits for this one; the fence read only once the list
+    // holds that many)
+    const bool idle = !due && w.send_idle && held >= w.send_idle && dev.fence->GetCompletedValue() >= dev.signaled;
+    if ((due || idle) && cmd_open()) {
+        st_idle_sends += idle;
+        const OnTheWay way;
+        cmd_flush();
+    }
 }
 
 int64_t drawn_unsent() { return st_drawn.load(std::memory_order_relaxed) - drawn_at_send; }
 
+// doc: docs/d3d12.md#51-the-way-back
+/// (cmd_flush) The bounce's live copies back to their pools at the list's end, but for the fresh ones (live_back_all): the CPU
+/// learns what the GPU did from the lists' fences. With RX_D3D12_KEEP_LIVE a list sent on the way (on_the_way) keeps the
+/// homes live: nothing waits for its fence, and the CPU writes nothing the next list reads before it is recorded, so they go
+/// back at a submit's end, a stop at a wait or a present, or once a draw could reach the pool there instead (live_prepare).
+/// The bounce ring's copies go back with it: their room is the ring's again once the GPU passed the list
 void draws_list_closing(ID3D12GraphicsCommandList* l) {
+    if (on_the_way) st_lists_on_the_way++;
+    if (on_the_way && list_switches().keep_live && !live.v.empty()) {
+        static std::vector<LiveRange> out;
+        out.clear();
+        live.take_if([](const LiveRange& r) { return !r.fresh && !r.buf; }, &out);
+        for (const LiveRange& r : live.v) st_kept_live += !r.fresh;
+        live_back(l, out);
+        return;
+    }
     live_back_all(l);
 }
 
@@ -4330,6 +4767,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     D3D12_INDEX_BUFFER_VIEW ibv{};
     D3D12_VERTEX_BUFFER_VIEW vbv[16]{};
     GeometryPools pools;
+    const int64_t sysmem_before = sysmem_reads;
     bool in_place = !converted && geometry_in_place(s, a, il.streams, restart, &ibv, vbv, &pools);
     thread_local std::vector<uint32_t> indices, made;   // (kept: a draw whose indices are read or made allocates nothing)
     indices.clear(), made.clear();
@@ -4509,6 +4947,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     } else {
         l->DrawInstanced((UINT)a.count, (UINT)a.instances, (UINT)(a.first - first_vertex), (UINT)a.base_instance);
     }
+    diag_draw_done(l, p->key, !in_place, sysmem_reads - sysmem_before);   // (RX_D3D12_GPU_TIMES=<presents>,draws)
     serial_barrier(l);
     if (count_blocks) blocks_copy(l, 1), blocks_copied = true, blocks_number = logged_draws;
     st_drawn++;
@@ -5770,6 +6209,20 @@ ID3D12GraphicsCommandList6* list6(ID3D12GraphicsCommandList* l) {
     return as6.get();
 }
 
+/// RX_D3D12_MESH_NATIVE=1: a mesh draw by its program's native half where it has one (off until it is measured against the
+/// fallback, docs/d3d12.md section 11). Read once a list, so HOS_AB may flip it: the native halves are made either way
+bool mesh_native_on() {
+    static const bool env = env_on("RX_D3D12_MESH_NATIVE");
+    static uint64_t at = ~0ull;
+    static bool on = false;
+    if (at != flushes) {
+        at = flushes;
+        const bool ab = host->version >= 36 && host->ab_value;
+        on = ab ? host->ab_value("RX_D3D12_MESH_NATIVE", env) != 0 : env;
+    }
+    return on;
+}
+
 // doc: docs/d3d12.md#71-native-mesh-shaders
 /// A mesh draw by its program's native half: its amplification stage (if any) and mesh stage as D3D12's, the fallback's fragment
 /// stage after them. 1: drawn. 0: not, the fallback draws it (its pipeline is being made or was refused, more workgroups than
@@ -6059,12 +6512,21 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))
         return left_pending("its list's colour draw is left out", kWorkLeftMesh);
     // its native half where it has one and its pipeline is made (docs/d3d12.md section 7); the fallback's below otherwise
-    // (RX_D3D12_MESH_NATIVE=1: off until it is measured against the fallback, docs/d3d12.md section 11)
-    static const bool native_on = env_on("RX_D3D12_MESH_NATIVE");
-    if (native_on && job_done(p->mesh_native_making) && !p->mesh_native.empty()) {
-        const int native = mesh_native_one(s, depth, m, *p, tg, fx, args, arg_off);
-        if (native > 0 && role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
-        if (native) return native > 0;
+    if (mesh_native_on()) {
+        if (!job_done(p->mesh_native_making)) {
+            st_native_miss[kMissMaking]++;
+        } else if (p->mesh_native.empty()) {
+            st_native_miss[kMissNoHalf]++;
+        } else {
+            const int native = mesh_native_one(s, depth, m, *p, tg, fx, args, arg_off);
+            if (native > 0 && role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
+            if (native) return native > 0;
+            // (mesh_native_one's 0s: an indirect draw with a task stage, too many workgroups, else its pipeline or the device)
+            const NativeMiss why = m.kind != 0 && p->mesh_task ? kMissIndirectTask
+                                   : m.kind == 0 && m.y > 65535 ? kMissGroups
+                                                                : kMissPipeline;
+            st_native_miss[why]++;
+        }
     }
     Pipe* pipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples);
     Pipe* cpipe[2]{};

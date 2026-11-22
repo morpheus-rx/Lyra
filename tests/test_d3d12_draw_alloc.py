@@ -188,6 +188,8 @@ struct {
 bool homes_on() { return false; }
 bool mirrors_wanted() { return false; }   // (the VRAM mirrors, RX_D3D12_MIRRORS: off here; tests/test_d3d12_mirrors.py has them)
 void mirror_mark(uint64_t, uint64_t) {}
+// (a storage buffer a stage may store through, marked: tests/test_d3d12_mirrors.py)
+void mark_view(const Stage&, const Shader::StorageBufferDescriptor&, uint32_t, uint64_t, uint64_t, uint64_t) {}
 uint64_t take_view[2];
 void home_take(ID3D12GraphicsCommandList*, Home&) {}
 int backs_all = 0;

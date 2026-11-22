@@ -106,6 +106,13 @@ bool mirrors_wanted() { return false; }
 struct {
     int64_t geo = 0;
 } mst;
+int64_t sysmem_reads = 0;   // (RX_D3D12_GPU_TIMES' draws: the reads left in a pool in system memory)
+int64_t st_geo_live = 0;    // (rings_line's: the draws' geometry over a live copy)
+// (the mirrors' census: counted only)
+enum ReadKind { kReadGeometry };
+enum ReadWhere { kInMirror, kInPlaceNoMirror };
+ReadWhere marked_where(uint64_t, uint64_t) { return kInPlaceNoMirror; }
+void read_census(int, int, uint64_t) {}
 ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t, uint64_t, uint64_t, uint64_t, int64_t*) { return pool; }
 static std::vector<uint8_t> ring(8u << 20);
 static uint64_t ring_at = 0;

@@ -208,6 +208,9 @@ void diag_dispatch(const char* what, uint64_t key);
 /// until diag_aside_end begins the interrupted pass again. false: none begun (no pass tracking, or an aside open already)
 bool diag_aside(const char* what);
 void diag_aside_end();
+/// (replay_mu; RX_D3D12_GPU_TIMES=<presents>,draws) a draw of this program was recorded on the open list, its geometry copied or
+/// read where it is, and `sysmem` of its reads (geometry or storage buffers) left in the pools in system memory: timed alone
+void diag_draw_done(ID3D12GraphicsCommandList* l, uint64_t key, bool copied, int64_t sysmem);
 /// (replay_mu) n barriers recorded, of a kind: counted for the replay's 5 s line (rings_line), to tell how many a frame takes
 enum BarrierKind { kBarrierBuffer, kBarrierGeoStorage, kBarrierTexture, kBarrierGameUav, kBarrierUav, kBarrierKinds };
 void count_barriers(BarrierKind kind, int64_t n);
@@ -462,6 +465,10 @@ void pools_open_all();
 /// slot of its own, for entries to point into (its heap index; -1: none, the slots are used up or there is no table); views made
 uint64_t* page_table();
 int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes);
+/// (RX_D3D12_MIRROR_PAGES) the CPU's copy of the page table's entries, written beside them (null: no twin), and the twin's entries
+/// over [lo, hi) made again from it
+uint64_t* page_table_shadow();
+void mirror_pages_range(uint64_t lo, uint64_t hi);
 int64_t page_views_used();
 /// (RX_D3D12_BLOCKS) the program whose shader counts the threads that start each block of its entry point (0: none); the pointer,
 /// as Mesa reads one, to the first word of the buffer it counts into (d3d_draw.cpp; 0: there is none); the blocks' label ids in

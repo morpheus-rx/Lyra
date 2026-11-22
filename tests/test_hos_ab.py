@@ -347,25 +347,49 @@ WIRED = {
     "HOS_OOT_BARRIER_WAIT": "game/oot_barrier.c",
     # (read at each nn::os::YieldThread; nothing is kept between two yields)
     "HOS_OS_YIELD": "host/hos_thread.c",
+    # (a diagnosis: the marks of the live copies that went back, as RX_D3D12_POINTER_MARKS, read once a command list
+    # (list_switches): both sides mark the same pages in the same sets, and only where a list's reads go differs:
+    # tests/test_d3d12_mirrors.py)
+    "RX_D3D12_BACK_MARKS": "gpu/d3d12/d3d_draw.cpp",
+    # (the bounce's homes live past a list sent on the way, read once a command list (list_switches) at the list's end
+    # (draws_list_closing): tests/test_d3d12_keep_live.py)
+    "RX_D3D12_KEEP_LIVE": "gpu/d3d12/d3d_draw.cpp",
     # (the Direct3D 12 back end's mesh batches: read once a command list (mesh_batch_most), and a batch waiting is recorded
     # before its list is sent, so each batch is made under one value: tests/test_d3d12_mesh_batch.py)
     "RX_D3D12_MESH_BATCH": "gpu/d3d12/d3d_draw.cpp",
+    # (the Direct3D 12 back end's native mesh draws: read once a command list (mesh_native_on), so a list's mesh draws take one
+    # route; each draw is drawn whole by the one it takes, the native halves are translated and their pipelines made on either
+    # side, and a mesh batch waiting is recorded before its list is sent: tests/test_d3d12_native_mesh_signature.py)
+    "RX_D3D12_MESH_NATIVE": "gpu/d3d12/d3d_draw.cpp",
     # (the Direct3D 12 back end's, through MkwVkHost.ab_value: read once a command list (list_switches), so what a list keeps
     # for its later draws is made under one value, and nothing is kept past the list: tests/test_d3d12_ab_switches.py, and
     # tests/test_d3d12_cbufs.py's copies flipped between lists; RX_D3D12_UPLOAD_VRAM's ring in VRAM made when HOS_AB names it,
     # RX_D3D12_MIRRORS' mirrors made and kept in step on both sides: tests/test_d3d12_mirrors.py)
     "RX_D3D12_MIRRORS": "gpu/d3d12/d3d_draw.cpp",
+    # (the page table's twin over the VRAM mirrors: read once a command list (mirror_pages_on), so a list's draws point at one
+    # table; the twin is kept on both sides, and its entries hold the same bytes as the page table's until GPU work writes a page,
+    # whose entries go back to the pool before that work is recorded (mirror_mark))
+    "RX_D3D12_MIRROR_PAGES": "gpu/d3d12/d3d_draw.cpp",
     # (read at each stop of a queue at a wait (send_at_stop): whether the open list goes to the GPU then or later, nothing kept
     # between two stops; either way the queue's work goes in order: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_NO_SEND_AT_STOP": "gpu/d3d12/d3d_replay.cpp",
+    # (the pointer tables' pools' marks: read once a command list (list_switches), so a list's reads go where one value says;
+    # both sides mark the same pages in the same sets, and only where a read goes differs: tests/test_d3d12_mirrors.py)
+    "RX_D3D12_POINTER_MARKS": "gpu/d3d12/d3d_draw.cpp",
     # (read at each outermost ReplayPin (pin_on): the processors the replaying thread runs on while it replays, its own put
     # back at its end either way; nothing else is kept: tests/test_d3d12_replay_pin.py flips it between pins)
     "RX_D3D12_REPLAY_PIN": "gpu/d3d12/d3d_replay.cpp",
     "RX_D3D12_SEND_EVERY": "gpu/d3d12/d3d_draw.cpp",
+    # (read once a command list (list_switches), as RX_D3D12_SEND_EVERY: a list sent for an idle GPU is sent on the way,
+    # tests/test_d3d12_keep_live.py)
+    "RX_D3D12_SEND_IDLE": "gpu/d3d12/d3d_draw.cpp",
     # (read at each CPU signal that lets a stopped queue go on (signal_thread): whether its thread or the watcher replays it;
     # one left to the watcher is replayed before anything else the replay does, whatever the switch says by then, and the
     # registrations kept meanwhile are made after it: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_SIGNAL_THREAD": "gpu/d3d12/d3d_replay.cpp",
+    # (a diagnosis: the stores' marks, as RX_D3D12_POINTER_MARKS, read once a command list (list_switches): both sides mark the
+    # same pages in the same sets, and only where a list's reads go differs: tests/test_d3d12_mirrors.py)
+    "RX_D3D12_STORE_MARKS": "gpu/d3d12/d3d_draw.cpp",
     # (read at each put and take of the dead render targets' pool (pool_most): off, nothing is kept or taken and the pool goes
     # at the next take; a target made of a pooled resource is cleared as a new one is: tests/test_d3d12_target_pool.py)
     "RX_D3D12_TARGET_POOL_MB": "gpu/d3d12/d3d_texture.cpp",
