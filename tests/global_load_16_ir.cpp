@@ -782,6 +782,10 @@ static void check_vertex_load_controls(bool inline_128, const char* name) {
     profile.supported_spirv = 0x00010600;
     profile.support_int64 = true;
     profile.unified_descriptor_binding = true;
+    // (as the Vulkan back end's devices: vk_shader.cpp sets it. Without it the 64- and 128-bit helpers are the 32-bit one word by
+    // word, dc1f358b, which this check is not about)
+    profile.support_descriptor_aliasing = true;
+    profile.min_ssbo_alignment = 16;
     RuntimeInfo runtime_info{};
     runtime_info.inline_global_128_loads = inline_128;
     Backend::Bindings bindings{};
