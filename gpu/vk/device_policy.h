@@ -247,6 +247,54 @@ inline bool parse_decimal(const char* text, double hi, double& out) {
     return true;
 }
 
+/// A queue's global priority (VkQueueGlobalPriorityKHR), as the rules hold it: 0 none asked, the driver's own. Asked by
+/// RX_VK_QUEUE_PRIORITY for the replay's queue and RX_VK_PRESENT_QUEUE_PRIORITY for the presents' own (vk_main.cpp
+/// create_device)
+constexpr uint32_t kPriorityLow = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, kPriorityMedium = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
+                   kPriorityHigh = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR, kPriorityRealtime = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
+/// Its name, for the log and the switch: none for 0
+inline const char* queue_priority_name(uint32_t level) {
+    return level == 0                   ? "none"
+           : level == kPriorityLow      ? "low"
+           : level == kPriorityMedium   ? "medium"
+           : level == kPriorityHigh     ? "high"
+           : level == kPriorityRealtime ? "realtime"
+                                        : "?";
+}
+/// A global priority switch's value: a level's name (any case, spaces around it not counted) asks that level, an off word
+/// (env_value_off) none, 0. false for anything else, which the caller ignores and says so
+inline bool parse_queue_priority(const char* text, uint32_t& out) {
+    if (!text || !*text) return false;
+    if (env_value_off(text)) {
+        out = 0;
+        return true;
+    }
+    const char* a = text;
+    while (*a == ' ' || *a == '\t') a++;
+    const char* b = a + std::strlen(a);
+    while (b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n')) b--;
+    for (const uint32_t level : {kPriorityLow, kPriorityMedium, kPriorityHigh, kPriorityRealtime}) {
+        const char* const w = queue_priority_name(level);
+        size_t k = 0;
+        while (a + k < b && w[k] && (char)(a[k] | 0x20) == w[k]) k++;
+        if (a + k == b && !w[k]) {
+            out = level;
+            return true;
+        }
+    }
+    return false;
+}
+/// The family's gate: whether a level may be asked of a queue's family. It may where the family lists it (levels, count:
+/// VkQueueFamilyGlobalPriorityPropertiesKHR's priorities and priorityCount, read no further than the list's room), or where
+/// the driver gives no list (levels null: VK_EXT_global_priority without VK_EXT_global_priority_query). Asked unlisted, a
+/// level the driver refuses makes the device fail, and create_device makes it again without it
+inline bool queue_priority_listed(uint32_t level, const VkQueueGlobalPriorityKHR* levels, uint32_t count) {
+    if (!levels) return true;
+    for (uint32_t i = 0; i < count && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++)
+        if ((uint32_t)levels[i] == level) return true;
+    return false;
+}
+
 }  // namespace policy_rule
 
 /// The fields a switch can set (device_policy_env), for DevicePolicy::set and the log's mark

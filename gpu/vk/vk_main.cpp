@@ -567,8 +567,9 @@ bool create_device() {
     if (compute_family != UINT32_MAX) queues(compute_family, 1);
     (void)q;
     // (longshot, diagnosis) The queues' global priority (VK_KHR_global_priority, else VK_EXT_global_priority): low, medium,
-    // high or realtime; RX_VK_QUEUE_PRIORITY for the replay's queue, RX_VK_PRESENT_QUEUE_PRIORITY for the presents' own
-    // (RX_VK_PRESENT_QUEUE=1). Unset: none asked, the driver's own. A level the queue's family does not list is not asked, and
+    // high or realtime (any case; an off word none); RX_VK_QUEUE_PRIORITY for the replay's queue, RX_VK_PRESENT_QUEUE_PRIORITY
+    // for the presents' own (RX_VK_PRESENT_QUEUE=1). Unset: none asked, the driver's own. A level the queue's family does not
+    // list is not asked (device_policy.h's parse_queue_priority and queue_priority_listed, tests/test_queue_priority.py), and
     // a device refused with them is made again without them; the log says what was asked and what the device was made with.
     // For where the game frame's present waits on the GPU with frame generation (RX_VK_PRESENT_PROBE, vk_replay.cpp).
     VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
@@ -583,24 +584,15 @@ bool create_device() {
                                                                                              : nullptr;
         const bool can_list = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
                               has_extension(exts, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME);
-        auto level_name = [](VkQueueGlobalPriorityKHR l) {
-            return l == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR      ? "low"
-                   : l == VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR ? "medium"
-                   : l == VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR   ? "high"
-                   : l == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime"
-                                                                : "?";
-        };
         for (int k = 0; k < 2; k++) {
             const char* const e = getenv(names[k]);
             if (!e || !*e) continue;
-            VkQueueGlobalPriorityKHR level = (VkQueueGlobalPriorityKHR)0;
-            for (VkQueueGlobalPriorityKHR l : {VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
-                                               VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR, VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR})
-                if (!strcmp(e, level_name(l))) level = l;
-            if (!level) {
-                logf("vk: %s=%s: not low, medium, high or realtime; no priority asked for %s", names[k], e, whose[k]);
+            uint32_t level = 0;   // (device_policy.h's rules: the level's read, then the family's gate)
+            if (!policy_rule::parse_queue_priority(e, level)) {
+                logf("vk: %s=%s: not low, medium, high, realtime or off; no priority asked for %s", names[k], e, whose[k]);
                 continue;
             }
+            if (!level) continue;   // (an off word: none asked, the driver's own)
             if (family_of[k] == UINT32_MAX) {
                 logf("vk: %s=%s: the presents have no queue of their own (RX_VK_PRESENT_QUEUE); no priority asked", names[k], e);
                 continue;
@@ -610,34 +602,35 @@ bool create_device() {
                 continue;
             }
             std::string listed = "not listed (no VK_KHR_global_priority nor VK_EXT_global_priority_query)";
-            bool in_list = true;
+            std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp;   // (the families' lists, where the driver gives them)
             if (can_list) {
                 auto props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)instance_proc()(dev.instance,
                                                                                             "vkGetPhysicalDeviceQueueFamilyProperties2");
                 uint32_t count = 0;
                 if (props2) props2(dev.physical, &count, nullptr);
                 if (props2 && family_of[k] < count) {
-                    std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
+                    gp.assign(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
                     std::vector<VkQueueFamilyProperties2> fp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
                     for (uint32_t i = 0; i < count; i++) fp[i].pNext = &gp[i];
                     props2(dev.physical, &count, fp.data());
                     const VkQueueFamilyGlobalPriorityPropertiesKHR& g = gp[family_of[k]];
                     listed.clear();
-                    in_list = false;
                     for (uint32_t i = 0; i < g.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++) {
                         listed += (listed.empty() ? "" : "/");
-                        listed += level_name(g.priorities[i]);
-                        if (g.priorities[i] == level) in_list = true;
+                        listed += policy_rule::queue_priority_name((uint32_t)g.priorities[i]);
                     }
                     if (listed.empty()) listed = "none";
                 }
             }
+            // (no list read: the level asked unlisted, the device made again without it if refused)
+            const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];
+            const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);
             logf("vk: %s=%s for %s (family %u): the family lists %s%s", names[k], e, whose[k], family_of[k], listed.c_str(),
                  in_list ? "" : "; not asked");
             if (!in_list) continue;
             for (auto& x : qs)
                 if (x.queueFamilyIndex == family_of[k]) {
-                    queue_priority[k].globalPriority = level;
+                    queue_priority[k].globalPriority = (VkQueueGlobalPriorityKHR)level;
                     x.pNext = &queue_priority[k];
                     priority_ext = ext;
                 }
