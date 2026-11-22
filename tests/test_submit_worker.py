@@ -14,8 +14,12 @@ order it reached the queue), each case in a fresh process:
     (batch_on false);
   - off: the switch =0, RADV (GCN or not), RX_VK_BATCH set, batched submits, the recorder thread, RX_VK_GPU_TIMELINE,
     RX_VK_BENCH, no batches' timeline: never started, and batch_on false;
-  - stop: asleep, it stops and is joined at once, and a kick after it says no worker; with a submit held while the queue's lock
-    is busy, the stop waits for it, and what is held after the stop goes out with the close's flush, once, in order;
+  - stop: asleep, it stops and is joined at once, and a kick after it says no worker; the stop leaves no worker behind
+    (submit_worker_on and batch_on false: the replaying thread submits directly again); with a submit held while the queue's
+    lock is busy, the stop waits for it, and what is held after the stop goes out with the close's flush, once, in order; a
+    worker stuck in a driver submit: the stop gives up after 2 s, says so and says false, and the worker is still counted on
+    (it is still there); the start asked twice starts one thread (a second std::thread assigned to a joinable one would end
+    the process), and none after a stop;
   - a held batch the driver refuses: with the worker it stops the renderer (replay_fatal), a lost device goes to device_lost();
     with the worker off RX_VK_BATCH's batch goes on as before;
   - polls: with the worker a poll and a zero-budget wait never wait for a busy queue's lock (the worker sends), and send once it
@@ -25,7 +29,9 @@ order it reached the queue), each case in a fresh process:
 
 Reads the source: submit_recording asks reflex_split_wanted before it opens a batch and kicks the worker after the cap's flush;
 replay_start starts the worker after the batches' timeline is made and before the recordings; the close stops it before it lets
-the swapchain go; the switch is read in one place; the present's line says the worker's counts.
+the swapchain go and, when the stop says false (the worker in a driver call), lets nothing go and returns; the back end never
+destroys the device (no vkDestroyDevice call in gpu/vk), so the worker's driver call cannot outlive it; the switch is read in
+one place; the present's line says the worker's counts.
 
 python -I -B tests/test_submit_worker.py [--cxx clang++]
 """
@@ -121,6 +127,12 @@ void logf(const char* f, ...) {
     log_text += line, log_text += "\n";
 }
 bool logged(const char* s) { std::lock_guard lk(log_mu); return log_text.find(s) != std::string::npos; }
+int logged_n(const char* s) {
+    std::lock_guard lk(log_mu);
+    int n = 0;
+    for (size_t at = log_text.find(s); at != std::string::npos; at = log_text.find(s, at + 1)) n++;
+    return n;
+}
 [[noreturn]] void device_lost() { std::printf("device_lost\n"); std::fflush(stdout); std::_Exit(4); }
 [[noreturn]] void replay_fatal(const char* why) { std::printf("FATAL %s\n", why); std::fflush(stdout); std::_Exit(5); }
 void note_timeline_sent(uint64_t) {}
@@ -143,10 +155,14 @@ std::mutex queue_mu;
 std::vector<uint64_t> queue_order, queue_frames;
 int submits = 0;
 VkResult submit_result = VK_SUCCESS;
+std::atomic<bool> submit_stall{false};   // (a driver submit that does not come back while set)
+std::atomic<int> in_submit{0};
 uint64_t frame_tag = 0;
 const void* reflex_submit_id(const void* next, uint64_t frame) { frame_tag = frame; return next; }
 VkResult vkQueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* si, VkFence) {
     CHECK(q == dev.queue && n == 1);
+    in_submit++;
+    while (submit_stall.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     std::lock_guard lk(queue_mu);
     if (submit_result != VK_SUCCESS) return submit_result;
     for (uint32_t i = 0; i < si->commandBufferInfoCount; i++) queue_order.push_back(si->pCommandBufferInfos[i].commandBuffer);
@@ -256,6 +272,36 @@ int run(const std::string& c) {
         CHECK(!submit_worker_kick() && submit_worker_stop());
         return 0;
     }
+    if (c == "stop-resets") {   // (no worker left behind: the replaying thread submits directly again, nothing held)
+        submit_worker_start();
+        sleep_ms(20);
+        CHECK(submit_worker_on() && batch_on());
+        CHECK(submit_worker_stop());
+        CHECK(!submit_worker_on() && !batch_on() && !submit_worker_kick());
+        return 0;
+    }
+    if (c == "stop-stuck") {   // (the worker in a driver submit that does not come back: the stop gives up and says so)
+        submit_worker_start();
+        submit_stall = true;
+        hold(1);
+        CHECK(eventually([] { return in_submit.load() == 1; }));
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(!submit_worker_stop());
+        CHECK(since_ms(t0) >= 1900 && since_ms(t0) < 4000 && logged("did not stop within 2 s"));
+        CHECK(submit_worker_on());   // (still there, in the driver: not counted gone)
+        submit_stall = false;
+        CHECK(eventually([] { return sent() == std::vector<uint64_t>{1}; }));
+        return 0;
+    }
+    if (c == "start-twice") {   // (replay_start asked again: one thread, never a std::thread assigned over a joinable one)
+        submit_worker_start();
+        submit_worker_start();
+        CHECK(submit_worker_on() && submit_worker.th.joinable() && logged_n("made by the submit thread") == 1);
+        CHECK(submit_worker_stop());
+        submit_worker_start();   // (after a stop: none started again)
+        CHECK(!submit_worker_on() && !submit_worker.th.joinable() && logged_n("made by the submit thread") == 1);
+        return 0;
+    }
     if (c == "stop-pending") {
         submit_worker_start();
         std::atomic<int> stopped{-1};
@@ -345,8 +391,8 @@ int main(int argc, char** argv) {
 CASES = (("wake", 0, ""), ("reflex", 0, ""), ("reflex-off", 0, ""), ("spawn-fails", 0, ""),
          ("off-switch", 0, ""), ("off-radv", 0, ""), ("off-gcn", 0, ""), ("off-batch-set", 0, ""), ("off-batched", 0, ""),
          ("off-recorder", 0, ""), ("off-timeline", 0, ""), ("off-bench", 0, ""), ("off-no-batch-tl", 0, ""),
-         ("stop-asleep", 0, ""), ("stop-pending", 0, ""), ("fail-worker", 5, "FATAL"), ("lost-worker", 4, "device_lost"),
-         ("fail-off", 0, ""), ("poll", 0, ""), ("poll-off", 0, ""))
+         ("stop-asleep", 0, ""), ("stop-pending", 0, ""), ("stop-resets", 0, ""), ("stop-stuck", 0, ""), ("start-twice", 0, ""),
+         ("fail-worker", 5, "FATAL"), ("lost-worker", 4, "device_lost"), ("fail-off", 0, ""), ("poll", 0, ""), ("poll-off", 0, ""))
 
 SWITCH_MAIN = r"""
 #include <cstdio>
@@ -468,8 +514,15 @@ def check_wiring(replay, main_cpp):
     need(start.index("&batch_tl) != VK_SUCCESS") < start.index("submit_worker_start();") < start.index("for (Recording& r : recordings)"),
          "replay_start no longer starts the worker after the batches' timeline and before any recording")
     close = block(main_cpp, "void mkwvk_close_asked(void) {")
-    need(0 <= close.find("submit_worker_stop();") < close.find("retire_swapchain();"),
-         "the close no longer stops the submit worker before it lets the swapchain go")
+    need(0 <= close.find("const bool worker_stopped = submit_worker_stop();") < close.find("retire_swapchain();"),
+         "the close no longer stops the submit worker before it lets the swapchain go, or ignores what the stop says")
+    gave_up = block(close, "if (!worker_stopped) {")
+    need("return;" in gave_up and close.index("if (!worker_stopped) {") < close.find("retire_swapchain();") and
+         close.index("if (!worker_stopped) {") < close.find("std::unique_lock qk(dev.present_mu"),
+         "a close whose stop of the submit worker failed (the worker in a driver call) goes on to let the swapchain go")
+    vk = ROOT / "gpu" / "vk"
+    destroys = sorted(p.name for p in vk.glob("*.cpp") if "vkDestroyDevice(" in p.read_text(encoding="utf-8", errors="replace"))
+    need(not destroys, "the back end destroys the device (%s): a submit worker's driver call could outlive it" % ", ".join(destroys))
     need("vk: submit thread: %lld submits" in replay, "the present's line no longer says the worker's counts")
     print("PASS: the worker's wiring in submit_recording, replay_start and the close")
 
