@@ -115,6 +115,7 @@ int main(void) {
     menu_open = 0; CHECK(game(s) == 0 && sprint_now == 0 && s[0] == 30000);
     CHECK(game(s) == 0 && sprint_now == 0);
     pads_down = 0; CHECK(game(s) == 0 && sprint_now == 0);
+    /* (#2038: the left stick's press is SPRINT_PAD | SPRINT_L3, so L3 is told from another pad button) */
     pads_down = PAD(LSTICK); CHECK(game(s) == 0 && sprint_now == (SPRINT_PAD | SPRINT_L3));
     pads_down = 0; pads_stick[0] = 0; CHECK(game(s) == 0);
 
