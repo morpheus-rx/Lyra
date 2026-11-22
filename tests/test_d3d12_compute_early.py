@@ -3,22 +3,27 @@
 At the save's first load with the caches cold, 45 dispatches each started their pipeline, waited 50 ms for it and were left out
 while the driver compiled it (0.5 to 4.5 s each): the program was translated, its pipeline not begun. Now the worker that
 translates a compute program starts its pipeline as the translation ends (translate_back calls pipelines_early), and the dispatch
-takes it (stage_pipeline) as one it did not start: no 50 ms wait (docs/d3d12.md section 3.6).
+takes it (stage_pipeline): made by then, as it is, with no wait (docs/d3d12.md section 3.6). One not made yet is the dispatch's as
+if it had started it: its job ahead of the jobs queued (job_hurry) and the dispatch's 50 ms wait for it. With the early pipelines
+alone, 21 dispatches of that load were left out while theirs sat behind the translations queued; none were before them.
 
 The pipeline's making (compute_pipe_make), stage_pipeline and pipelines_early are cut out of d3d_draw.cpp, with its Pipe, and run
 with stand-ins for the workers (jobs recorded, run when the check says) and the device. Checked:
   - a compute program translated: one pipeline job, behind the jobs queued, from the program's DXIL with the compute root
-    signature; the dispatch's stage_pipeline takes that pipeline, not started by it (fresh false), and pushes nothing; it is the
-    one its job made;
+    signature; once it ran, the dispatch's stage_pipeline takes that pipeline as one it did not start (fresh false: no wait),
+    leaves its job where it was and pushes nothing; it is the one its job made;
+  - one whose job has not run when its dispatch comes: the dispatch takes it and pushes nothing, moves its job ahead of the jobs
+    queued and waits for it as for one it started (fresh true); asked again, no wait;
   - a graphics program, a failed one, one the preparation translated, and any before the device's setup made the root
     signature: nothing started early, and the dispatch starts its own, ahead of the jobs queued and fresh, as before;
-  - a mesh program translated: its task and mesh stages' pipelines (the fallback's, compute), which its mesh draw takes; none
-    for a failed one;
+  - a mesh program translated: its task and mesh stages' pipelines (the fallback's, compute), which its mesh draw takes: one
+    made, with no wait; one not made yet, waited for as one it started, its job left behind the jobs queued (the mesh draw's
+    own were); none for a failed one;
   - RX_D3D12_COMPUTE_EARLY=0: nothing started early.
 And from the sources: translate_back and translate_mesh_back start them once the stages are made and before the program is
 kept, and the device's setup gives the workers the compute root signature once it is made.
-It does not run the workers, the driver or the game: the dispatch's wait for a pipeline it did not start is compute_pipe_ready's
-(tests/test_d3d12_workers.py).
+It does not run the workers, the driver or the game: the dispatch's wait is compute_pipe_ready's and the order job_hurry gives
+the queue d3d_jobs.cpp's (tests/test_d3d12_workers.py).
 
     python -I -B tests/test_d3d12_compute_early.py [--cxx clang++]
 """
@@ -94,7 +99,7 @@ int64_t work_clock() { return 0; }
 // ---------------------------------------------------------------- the workers: each job recorded, run when the check says
 struct Job {
     std::function<void()> run;
-    bool urgent = false, done = false;
+    bool urgent = false, done = false, hurried = false;
 };
 using JobRef = std::shared_ptr<Job>;
 std::vector<JobRef> pushed;
@@ -105,9 +110,15 @@ JobRef job_push(std::function<void()> run, bool urgent = false) {
     pushed.push_back(j);
     return j;
 }
+bool job_done(const JobRef& j) { return !j || j->done; }
+void job_hurry(const JobRef& j) {   // (ahead of the jobs queued: noted)
+    if (j && !j->done) j->hurried = true;
+}
+void run_job(const JobRef& j) {
+    if (!j->done) j->run(), j->done = true;
+}
 void run_jobs() {
-    for (const JobRef& j : pushed)
-        if (!j->done) j->run(), j->done = true;
+    for (const JobRef& j : pushed) run_job(j);
 }
 
 // ---------------------------------------------------------------- the device: make_pipeline notes what it was given
@@ -179,17 +190,36 @@ void started_early() {
     expect(pushed.size() == n0 + 1 && !pushed.back()->urgent,
            "a compute program translated: one pipeline job, behind the jobs queued");
     const JobRef early = pushed.back();
+    run_job(early);   // (made before its dispatch comes)
     bool fresh = true;
     Pipe* pe = stage_pipeline(p.stages[0], p.key, true, &fresh);
-    expect(pe && pe->job == early && !fresh && pushed.size() == n0 + 1,
-           "the dispatch takes the pipeline started early, not started by it, and pushes nothing");
+    expect(pe && pe->job == early && pushed.size() == n0 + 1,
+           "the dispatch takes the pipeline started early, and pushes nothing");
+    expect(!fresh && !early->hurried, "made already: the dispatch takes it as it is, with no wait");
     bool again = true;
     expect(stage_pipeline(p.stages[0], p.key, true, &again) == pe && !again && pushed.size() == n0 + 1,
            "asked again, the same pipeline");
-    run_jobs();
     expect(pe->pso.get() && pe->pso.get()->made_from == psos_made && last_root == &compute_root &&
                last_code == p.stages[0].dxil.data(),
            "its job made it from the program's DXIL with the compute root signature");
+}
+
+void early_not_made() {   // (its dispatch comes while its job waits behind the translations queued)
+    Program& p = program(10);
+    const size_t n0 = pushed.size();
+    pipelines_early(p);
+    expect(pushed.size() == n0 + 1 && !pushed.back()->urgent, "another compute program: its pipeline job, behind the jobs queued");
+    const JobRef early = pushed.back();
+    bool fresh = false;
+    Pipe* pe = stage_pipeline(p.stages[0], p.key, true, &fresh);
+    expect(pe && pe->job == early && pushed.size() == n0 + 1,
+           "not made yet: the dispatch takes the pipeline started early, and pushes nothing");
+    expect(early->hurried, "not made yet: the dispatch moves its job ahead of the jobs queued, as its own would have been");
+    expect(fresh, "not made yet: the dispatch waits for it as for one it started (compute_pipe_ready's 50 ms)");
+    bool again = true;
+    expect(stage_pipeline(p.stages[0], p.key, true, &again) == pe && !again && pushed.size() == n0 + 1,
+           "asked again, the same pipeline, with no wait");
+    run_jobs();
 }
 
 void mesh_started_early() {
@@ -199,12 +229,17 @@ void mesh_started_early() {
     pipelines_early(p);
     expect(pushed.size() == n0 + 2 && !pushed[n0]->urgent && !pushed[n0 + 1]->urgent,
            "a mesh program translated: its task and mesh stages' pipelines, behind the jobs queued");
+    run_job(pushed[n0]);   // (the task stage's made before the mesh draw comes, the mesh stage's not)
     for (size_t k = 0; k < 2; k++) {
-        bool fresh = true;
+        bool fresh = k == 0;
         Pipe* pe = stage_pipeline(p.mesh_cs[k], p.key, false, &fresh);
-        expect(pe && pe->job == pushed[n0 + k] && !fresh && pushed.size() == n0 + 2,
-               "the mesh draw takes its stages' pipelines started early, not started by it, and pushes nothing");
+        expect(pe && pe->job == pushed[n0 + k] && pushed.size() == n0 + 2,
+               "the mesh draw takes its stages' pipelines started early, and pushes nothing");
+        expect(fresh == (k == 1), k == 0 ? "a stage's made already: the mesh draw takes it with no wait"
+                                         : "a stage's not made yet: the mesh draw waits for it as for one it started");
+        expect(!pushed[n0 + k]->hurried, "the mesh draw leaves its stages' jobs behind the jobs queued, as its own were");
     }
+    run_jobs();
     Program& failed = program(9);
     failed.compute = false, failed.mesh = true, failed.failed = true, failed.mesh_cs.resize(2);
     pipelines_early(failed);
@@ -253,6 +288,7 @@ int main(int argc, char** argv) {
     before_setup();
     setup();
     started_early();
+    early_not_made();
     mesh_started_early();
     others();
     std::fflush(stdout);
@@ -322,7 +358,7 @@ def main():
             fails.append("the early pipelines and what they read do not build")
         else:
             if run([str(exe)]):
-                fails.append("a compute program's pipeline is not started as its translation ends")
+                fails.append("the early pipelines are not started or taken as the checks above say")
             if run([str(exe), "off"]):
                 fails.append("RX_D3D12_COMPUTE_EARLY=0 does not leave the pipeline to the dispatch")
     for f in fails:
