@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -306,7 +307,11 @@ void file_open() {
     if (env_on("RX_D3D12_NO_PROGRAM_CACHE")) return logf("d3d12: the program cache is off (RX_D3D12_NO_PROGRAM_CACHE=1)");
     const uint64_t stamp = translator_stamp();
     if (!stamp) return logf("d3d12: the program cache is off: no Mesa, or a switch patches the translation or dumps it");
-    const std::string path = mkwvk::cache_path("longshot_d3d12_programs.bin");
+    // (RX_D3D12_PROGRAM_CACHE_FILE=<name>: another file in cache/, so that an A/B of a switch the stamp holds keeps a file for
+    // each side, not one file made again at each change of side. A name only: one with a path in it is not taken)
+    const char* name = getenv("RX_D3D12_PROGRAM_CACHE_FILE");
+    if (name && (!*name || strpbrk(name, "/\\:"))) name = nullptr;
+    const std::string path = mkwvk::cache_path(name ? name : "longshot_d3d12_programs.bin");
     if (!file.open(path.c_str(), stamp)) return logf("d3d12: the program cache: %s does not open: off", path.c_str());
     logf("d3d12: the program cache: %s%zu programs kept, %.1f MB%s (%s)", file.started ? "made again, " : "", file.kept,
          (double)file.kept_bytes / 1048576.0, file.cut ? ", the last record cut short and cut off" : "", path.c_str());
