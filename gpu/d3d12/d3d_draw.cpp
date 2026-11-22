@@ -369,6 +369,21 @@ std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
 /// after draw takes no transition
 constexpr D3D12_RESOURCE_STATES kGeometryRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
 
+/// (RX_D3D12_NO_BUFFER_BARRIERS=1, a diagnosis: a timing bound, not right) the buffers' state transitions are counted and their
+/// states kept as made, but none is recorded but those into or out of the indirect arguments' state (an indirect draw that read
+/// its counts early could hang the GPU): what the syncs and cache flushes of the ~570 a frame cost the GPU. Copies and the
+/// passes around them may read before the writes they follow
+bool no_buffer_barriers() {
+    static const bool on = [] {
+        const bool v = env_on("RX_D3D12_NO_BUFFER_BARRIERS");
+        if (v)
+            logf("d3d12: buffers' state transitions counted, not recorded but the indirect arguments' "
+                 "(RX_D3D12_NO_BUFFER_BARRIERS=1, a timing bound: copies may read before the writes they follow)");
+        return v;
+    }();
+    return on;
+}
+
 /// The transition r's use in state `to` takes on the open list, its state kept as made: false when it takes none (its state
 /// already, or its first use on the list, promoted from COMMON)
 bool buffer_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES to, D3D12_RESOURCE_BARRIER* out) {
@@ -381,6 +396,8 @@ bool buffer_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES to, D3D12_RESOUR
     const bool geo_storage = (from == kGeometryRead && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
                              (from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to == kGeometryRead);
     count_barriers(geo_storage ? kBarrierGeoStorage : kBarrierBuffer, 1);
+    if (no_buffer_barriers() && from != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT && to != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+        return false;
     *out = D3D12_RESOURCE_BARRIER{};
     out->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     out->Transition.pResource = r;
