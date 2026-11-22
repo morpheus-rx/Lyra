@@ -34,9 +34,9 @@ facts and switches by device_policy.h's device_policy and device_policy_env, as 
   replay's queue by this PC's default, the menu's Frame generation row then taking a restart; default_fg_refused: the
   same refused, the device made again without it, the policy's level none and no restart; default_fg_off: frame
   generation off at the start: low looked for, not asked, the row taking a restart; default_fg_off_unlisted: the same
-  with no list given (VK_EXT_global_priority alone); default_unlisted: a family that does not list low: not asked, no
-  restart; default_switch_off, default_framegen_off (RX_VK_FRAMEGEN=0) and default_amd (AMD's Windows driver): nothing
-  asked, nothing said, no restart.
+  with no list given (VK_EXT_global_priority alone); default_fg_auto: Auto at the start, as off; default_unlisted: a
+  family that does not list low: not asked, no restart; default_switch_off, default_framegen_off (RX_VK_FRAMEGEN=0) and
+  default_amd (AMD's Windows driver): nothing asked, nothing said, no restart.
 
 And the source: device_policy_env reads RX_VK_QUEUE_PRIORITY through parse_queue_priority into the policy's
 replay_queue_priority, and create_device asks the replay's queue that and the presents' own queue RX_VK_PRESENT_QUEUE_PRIORITY
@@ -234,6 +234,7 @@ int main(int argc, char** argv) {
         else if (c == "default_fg_refused") results = {VK_ERROR_NOT_PERMITTED_KHR}, make({KHR}, UINT32_MAX);
         else if (c == "default_fg_off") dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
         else if (c == "default_fg_off_unlisted") dev.facts.framegen = 0, make({EXT}, UINT32_MAX);
+        else if (c == "default_fg_auto") dev.facts.framegen = 1, make({KHR}, UINT32_MAX);
         else if (c == "default_unlisted") lists_low = false, make({KHR}, UINT32_MAX);
         else if (c == "default_switch_off") put("RX_VK_QUEUE_PRIORITY", "off"), make({KHR}, UINT32_MAX);
         else if (c == "default_framegen_off") put("RX_VK_FRAMEGEN", "0"), dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
@@ -244,7 +245,7 @@ int main(int argc, char** argv) {
 """
 CREATE_CASES = ("refused_not_permitted", "refused_initialization", "failed_other", "unread_no_call", "unread_family",
                 "unlisted_ext", "made_no_own_queue", "made_own_queue", "default_fg", "default_fg_refused", "default_fg_off",
-                "default_fg_off_unlisted", "default_unlisted", "default_switch_off", "default_framegen_off", "default_amd")
+                "default_fg_off_unlisted", "default_fg_auto", "default_unlisted", "default_switch_off", "default_framegen_off", "default_amd")
 
 
 def check_create(cxx, headers, tmp):
@@ -323,17 +324,20 @@ def check_create(cxx, headers, tmp):
     restart = "; turning frame generation on or off in the menu takes a restart"
     made_low = ("vk: the device was made with the queues' global priority asked (VK_KHR_global_priority; the replay's low, "
                 "the presents on the replay's queue (none of their own))")
+    unasked = "not asked: frame generation is not at a fixed multiplier (2x or more) at the start"
     refused = "vk: vkCreateDevice refused the queues' global priority (VkResult -1000174001): made again without it"
     unlisted = ("the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
-                "VK_EXT_global_priority_query); unlisted, not asked: frame generation is off at the start")
+                "VK_EXT_global_priority_query); unlisted, ")
     for case, lines, creates_want, level, row in (
             ("default_fg", [default + "the family lists low/medium" + restart, made_low], ["CREATE chained 1 ext 1"], 128, 1),
             ("default_fg_refused", [default + "the family lists low/medium" + restart, refused],
              ["CREATE chained 1 ext 1", "CREATE chained 0 ext 0"], 0, 0),
             ("default_fg_off",
-             [default + "the family lists low/medium; not asked: frame generation is off at the start" + restart],
+             [default + "the family lists low/medium; " + unasked + restart],
              ["CREATE chained 0 ext 0"], 0, 1),
-            ("default_fg_off_unlisted", [default + unlisted + restart], ["CREATE chained 0 ext 0"], 0, 1),
+            ("default_fg_off_unlisted", [default + unlisted + unasked + restart], ["CREATE chained 0 ext 0"], 0, 1),
+            ("default_fg_auto", [default + "the family lists low/medium; " + unasked + restart], ["CREATE chained 0 ext 0"],
+             0, 1),
             ("default_unlisted", [default + "the family lists medium; not asked"], ["CREATE chained 0 ext 0"], 0, 0),
             ("default_switch_off", [], ["CREATE chained 0 ext 0"], 0, 0),
             ("default_framegen_off", [], ["CREATE chained 0 ext 0"], 0, 0),
@@ -369,7 +373,8 @@ def check_source():
              "props2(dev.physical, &count, fp.data());",
              "const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];",
              "const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);",
-             "if (!in_list) continue;",
+             "const bool chained = policy_rule::queue_priority_chained(look, in_list);",
+             "if (!chained) continue;",
              "queue_priority[k].globalPriority = (VkQueueGlobalPriorityKHR)level;",
              "x.pNext = &queue_priority[k];",
              "vkCreateDevice(dev.physical, &ci",

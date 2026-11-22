@@ -541,6 +541,31 @@ RULES = [
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x731F; f.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY; f.windows = true; return f.rdna1(); }()", 1),
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x1114; f.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY; f.windows = true; return f.rdna3(); }()", 1),
     ("(long long)[] { DeviceFacts f{}; f.vendor_id = 0x1002; f.device_id = 0x130F; f.driver_id = VK_DRIVER_ID_MESA_RADV; f.storage_io16 = false; return f.radv_gcn() && f.arch() == GpuArch::AmdGcn; }()", 1),
+    # (frame generation at the start: the menu's multiplier, RX_VK_FRAMEGEN=0 keeping it off for the run; 1 does not turn it on)
+    ('(long long)policy_rule::framegen_at_start(3, nullptr)', 3),
+    ('(long long)policy_rule::framegen_at_start(3, "0")', 0),
+    ('(long long)policy_rule::framegen_at_start(1, "0")', 0),
+    ('(long long)policy_rule::framegen_at_start(3, "1")', 3),
+    ('(long long)policy_rule::framegen_at_start(0, "1")', 0),
+    # (whether the replay's queue's level follows frame generation: NVIDIA's Windows driver, its switch unset, frame generation
+    # not kept off by RX_VK_FRAMEGEN)
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr)", 1),
+    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1")', 1),
+    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0")', 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr)", 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr)", 0),
+    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr)", 0),
+    # (one queue's global priority as create_device handles it, queue_step: the level looked for x 8, + 4 looked for only,
+    # + 2 asked (chained onto the queue's create info), + 1 frame generation's row takes a restart. Arguments: the level
+    # asked, whether it follows frame generation, frame generation's level, whether the family lists the level)
+    ("queue_step(128, true, 128, true)", 128 * 8 + 2 + 1),     # (2x at the start: low asked, the row takes a restart)
+    ("queue_step(0, true, 128, true)", 128 * 8 + 4 + 1),       # (Off or Auto at the start: low looked for, not asked)
+    ("queue_step(0, true, 128, false)", 128 * 8 + 4),          # (and the family without low: no restart either)
+    ("queue_step(128, true, 128, false)", 128 * 8),            # (2x, the family without low: not asked, no restart)
+    ("queue_step(256, false, 128, true)", 256 * 8 + 2),        # (its switch's medium: asked, frame generation not followed)
+    ("queue_step(0, false, 128, true)", 0),                    # (its switch's none)
+    ("queue_step(0, false, 0, true)", 0),                      # (a PC whose default does not follow frame generation)
+    ("queue_step(1024, false, 128, true)", 1024 * 8 + 2),      # (the presents' own queue's realtime: never follows)
 ]
 
 FIXTURE = r"""
@@ -586,6 +611,13 @@ static uint64_t call_integrated_texture_budget(uint64_t share, uint64_t ram, B a
         (void)astc_on_cpu;
         return policy_rule::integrated_texture_budget(share, ram);
     }
+}
+// One queue's global priority as create_device handles it (vk_main.cpp): the level looked for x 8, + 4 where it is only
+// looked for, + 2 where it is asked (chained), + 1 where frame generation's row takes a restart
+static long long queue_step(uint32_t asked, bool follows, uint32_t framegen_level, bool listed) {
+    const policy_rule::QueuePriorityLook l = policy_rule::queue_priority_look(asked, follows, framegen_level);
+    return (long long)l.level * 8 + (l.unasked ? 4 : 0) + (policy_rule::queue_priority_chained(l, listed) ? 2 : 0) +
+           (policy_rule::queue_priority_restart(l, follows, listed) ? 1 : 0);
 }
 static void log_block(int k, const DevicePolicy& p, const DeviceFacts& f) {
     device_policy_log(p, f, [&](const char* line) { std::printf("LOG %d %zu %s\n", k, std::strlen(line), line); });
@@ -759,11 +791,28 @@ def check_source():
                          "switches are read and before the device")
     # (frame generation at the start is a fact before the policy is made, and once the device is made with the priority it
     # asked by it, the menu's frame generation row takes a restart)
-    if not 0 <= create.find("pf.framegen = ") < create.index("dev.policy = device_policy(pf);"):
-        raise SystemExit("FAIL: create_device: frame generation at the start is not in the facts before the policy is made")
-    if not create.index("vkCreateDevice(dev.physical, &ci") < create.find("menu_row_takes_restart(&opts.framegen)"):
-        raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart once the device "
-                         "is made with the priority frame generation chose")
+    if not 0 <= create.find('pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"));') \
+            < create.index("dev.policy = device_policy(pf);"):
+        raise SystemExit("FAIL: create_device: frame generation at the start (framegen_at_start: the menu's, RX_VK_FRAMEGEN over "
+                         "it) is not in the facts before the policy is made")
+    if not create.index("vkCreateDevice(dev.physical, &ci") < create.find("if (fg_restart) menu_row_takes_restart(&opts.framegen);"):
+        raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart, where the "
+                         "replay's queue's level follows it, once the device is made with it")
+    # (each queue's level as the rules above have it: looked for, asked, the row's restart; queue_step's cases. Only the
+    # replay's queue, k 0, follows frame generation: the presents' own queue asks its switch's level or none)
+    steps = ("policy_rule::replay_priority_follows_framegen(",
+             'dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"));',
+             "const bool follows = k == 0 && follows_fg;",
+             "policy_rule::queue_priority_look(asked[k], follows, fg_level);",
+             "policy_rule::queue_priority_restart(look, follows, in_list);",
+             "policy_rule::queue_priority_chained(look, in_list);", "if (restart) fg_restart = true;", "if (!chained) continue;",
+             "x.pNext = &queue_priority[k];", "vkCreateDevice(dev.physical, &ci")
+    at = [create.find(s) for s in steps]
+    if -1 in at:
+        raise SystemExit("FAIL: create_device: the queues' global priority is not asked, nor frame generation's row's restart "
+                         "taken, by device_policy.h's queue_priority_look, _restart and _chained: no %s" % steps[at.index(-1)])
+    if at != sorted(at):
+        raise SystemExit("FAIL: create_device: the queues' global priority's steps are out of order: %s" % ", ".join(steps))
     # (corrected: Compute for mesh programs by the driver the deadlock is in, asked before the rule; tests/test_mesh_mode_switch.py)
     if "if (mesh_mode_used == 0 && fadd_driver.driverID == VK_DRIVER_ID_MESA_RADV) mesh_mode_used = 2;" not in create:
         raise SystemExit("FAIL: create_device: Automatic's Compute is not RADV's, as device_policy.h's mesh_mode has it")

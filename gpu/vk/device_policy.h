@@ -263,6 +263,40 @@ constexpr uint32_t kPriorityLow = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR, kPriorityMed
 inline uint32_t replay_queue_priority(bool windows, VkDriverId driver, int framegen) {
     return windows && driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY && framegen >= 2 ? kPriorityLow : 0;
 }
+/// Frame generation at the start (DeviceFacts::framegen): the menu's multiplier (0 off, 1 Auto, 2 to 8 fixed), 0 where
+/// RX_VK_FRAMEGEN (its value, nullptr unset) keeps it off for the run, as vk_framegen.cpp framegen_on reads it
+inline int framegen_at_start(int menu, const char* framegen_env) {
+    return framegen_env && std::atoi(framegen_env) == 0 ? 0 : menu;
+}
+/// Whether the replay's queue's level follows frame generation on this PC: its default differs with frame generation at a
+/// fixed multiplier and without it (replay_queue_priority), its switch did not set it, and RX_VK_FRAMEGEN does not keep frame
+/// generation off for the run. The device keeps the level it is made with, so frame generation's row then takes a restart
+inline bool replay_priority_follows_framegen(bool windows, VkDriverId driver, bool switch_set, const char* framegen_env) {
+    return !switch_set && framegen_at_start(2, framegen_env) != 0 &&
+           replay_queue_priority(windows, driver, 2) != replay_queue_priority(windows, driver, 0);
+}
+/// One queue's global priority as create_device handles it (vk_main.cpp), before the family's list is read: the level looked
+/// for (0: nothing to do) and whether it is only looked for. A queue asks its own level (asked: the replay's the policy's,
+/// the presents' own queue's its switch's); where none is asked and the replay's level follows frame generation (follows,
+/// false for the presents' queue), frame generation's level (framegen_level) is looked for unasked, frame generation
+/// being off or at Auto at the start: whether the family lists it decides whether its row takes a restart
+struct QueuePriorityLook {
+    uint32_t level = 0;
+    bool unasked = false;
+};
+inline QueuePriorityLook queue_priority_look(uint32_t asked, bool follows, uint32_t framegen_level) {
+    QueuePriorityLook l;
+    l.level = asked || !follows ? asked : framegen_level;
+    l.unasked = !asked && follows && framegen_level;
+    return l;
+}
+/// Once the family's list is read (listed: the level is in it; true where the driver cannot list them, the device then
+/// made again without it if refused): whether the level is asked, chained onto the queue's create info
+inline bool queue_priority_chained(const QueuePriorityLook& l, bool listed) { return l.level && listed && !l.unasked; }
+/// and whether frame generation's row takes a restart: the replay's level follows frame generation and the family lists it.
+/// Where the driver cannot list the levels, a level looked for unasked may still be refused once frame generation is on;
+/// NVIDIA's driver on Windows, the one PC whose level follows it, lists them (VK_KHR_global_priority)
+inline bool queue_priority_restart(const QueuePriorityLook& l, bool follows, bool listed) { return follows && l.level && listed; }
 /// Its name, for the log and the switch: none for 0
 inline const char* queue_priority_name(uint32_t level) {
     return level == 0                   ? "none"

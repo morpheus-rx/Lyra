@@ -862,11 +862,9 @@ bool create_device() {
         pf.robust_image_access = f13.robustImageAccess;
         pf.subgroup_size = dev.subgroup_size, pf.subgroup_max = dev.subgroup_max;
         pf.sg32_stages = dev.sg32_stages;
-        {   // (frame generation as the run starts: the menu's row, loaded by pick_device's menu_init with RX_VK_FRAMEGEN_MULT
-            // over it; RX_VK_FRAMEGEN=0 keeps it off for the run, vk_framegen.cpp framegen_on)
-            const char* const fg_env = getenv("RX_VK_FRAMEGEN");
-            pf.framegen = fg_env && atoi(fg_env) == 0 ? 0 : opts.framegen;
-        }
+        // (frame generation as the run starts: the menu's row, loaded by pick_device's menu_init with RX_VK_FRAMEGEN_MULT
+        // over it; RX_VK_FRAMEGEN=0 keeps it off for the run, vk_framegen.cpp framegen_on)
+        pf.framegen = policy_rule::framegen_at_start(opts.framegen, getenv("RX_VK_FRAMEGEN"));
         dev.policy = device_policy(pf);
         // (and the switches over them, read once, by one rule: device_policy_env)
         device_policy_env(dev.policy, pf, [](const char* name) -> const char* { return getenv(name); });
@@ -887,19 +885,20 @@ bool create_device() {
     // log says what was asked and what the device was made with, and the policy's level is 0 where none was (the policy's
     // log block, after the device, shows the level the replay's queue has).
     // The device keeps the level it is made with. Where this PC's default follows frame generation (its switch unset,
-    // RX_VK_FRAMEGEN not 0), the level frame generation would have is looked for even with it off at the start, unasked; where
-    // the family lists it, turning frame generation on or off in the menu then asks for a restart (menu_row_takes_restart,
-    // once the device is made)
+    // RX_VK_FRAMEGEN not 0: device_policy.h replay_priority_follows_framegen), the level frame generation would have is
+    // looked for even with it off or at Auto at the start, unasked; where the family lists it, turning frame generation on
+    // or off in the menu then asks for a restart (menu_row_takes_restart, once the device is made). What is asked and what
+    // takes a restart are device_policy.h's queue_priority_look, _chained and _restart. The presents' own queue's family
+    // is a compute family without graphics (above), so never the replay's: each queue's level is its own create info's
     VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
                                                                   {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
     const char* priority_ext = nullptr;   // (set when a priority is chained: the extension added to `want`)
     bool fg_restart = false;              // (the replay's queue's level follows frame generation, and the family lists it)
     {
         const DeviceFacts& pf = dev.facts;
-        const char* const fg_env = getenv("RX_VK_FRAMEGEN");
         const uint32_t fg_level = policy_rule::replay_queue_priority(pf.windows, pf.driver_id, 2);
-        const bool follows_fg = !dev.policy.set(Sw::replay_queue_priority) && !(fg_env && atoi(fg_env) == 0) &&
-                                fg_level != policy_rule::replay_queue_priority(pf.windows, pf.driver_id, 0);
+        const bool follows_fg = policy_rule::replay_priority_follows_framegen(
+            pf.windows, pf.driver_id, dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"));
         const char* const whose[2] = {"the replay's queue", "the presents' own queue"};
         const char* const by[2] = {dev.policy.set(Sw::replay_queue_priority) ? "its switch"
                                    : follows_fg ? "this PC's default with frame generation at 2x or more"
@@ -916,8 +915,9 @@ bool create_device() {
         const bool can_list = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
                               has_extension(exts, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME);
         for (int k = 0; k < 2; k++) {
-            const bool unasked = k == 0 && !asked[0] && follows_fg;   // (frame generation off at the start: looked for only)
-            const uint32_t level = unasked ? fg_level : asked[k];
+            const bool follows = k == 0 && follows_fg;   // (the replay's queue's level follows frame generation)
+            const policy_rule::QueuePriorityLook look = policy_rule::queue_priority_look(asked[k], follows, fg_level);
+            const uint32_t level = look.level;
             if (!level) continue;
             const char* const name = policy_rule::queue_priority_name(level);
             if (family_of[k] == UINT32_MAX) {
@@ -954,21 +954,26 @@ bool create_device() {
             // if refused)
             const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];
             const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);
-            const bool follows = k == 0 && follows_fg && in_list;
-            const char* const restart = follows ? "; turning frame generation on or off in the menu takes a restart" : "";
+            const bool restart = policy_rule::queue_priority_restart(look, follows, in_list);
+            const bool chained = policy_rule::queue_priority_chained(look, in_list);
+            const char* const said_restart = restart ? "; turning frame generation on or off in the menu takes a restart" : "";
             if (g)
                 logf("vk: global priority %s for %s (family %u, by %s): the family lists %s%s%s", name, whose[k], family_of[k],
                      by[k], listed.c_str(),
-                     !in_list ? "; not asked" : unasked ? "; not asked: frame generation is off at the start" : "", restart);
+                     !in_list       ? "; not asked"
+                     : look.unasked ? "; not asked: frame generation is not at a fixed multiplier (2x or more) at the start"
+                                    : "",
+                     said_restart);
             else   // (the driver gives no list, or one it says it gives could not be read: no call, or not that family)
                 logf("vk: global priority %s for %s (family %u, by %s): %s; %s%s", name, whose[k], family_of[k], by[k],
                      can_list ? "no list of the family's levels could be read"
                               : "the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
                                 "VK_EXT_global_priority_query)",
-                     unasked ? "unlisted, not asked: frame generation is off at the start" : "asked unlisted", restart);
-            if (!in_list) continue;
-            if (follows) fg_restart = true;
-            if (unasked) continue;
+                     look.unasked ? "unlisted, not asked: frame generation is not at a fixed multiplier (2x or more) at the start"
+                                  : "asked unlisted",
+                     said_restart);
+            if (restart) fg_restart = true;
+            if (!chained) continue;
             for (auto& x : qs)
                 if (x.queueFamilyIndex == family_of[k]) {
                     queue_priority[k].globalPriority = (VkQueueGlobalPriorityKHR)level;
