@@ -343,6 +343,7 @@ bool indirect_ready() {
     if (!indirect_args) indirect_args.p = new ID3D12Resource{"the indirect ring", std::vector<uint32_t>(kIndirectSlots * kIndirectStride / 4)};
     return true;
 }
+@set_pso@
 @native@
 @one@
 
@@ -486,6 +487,8 @@ def cuts_of():
         "ring": between(draw, "constexpr uint32_t kIndirectSlots", "bool indirect_ready() {"),
         "native": between(draw, "Ref<ID3D12CommandSignature> mesh_signature;", "/// A pipeline state stream"),
         "one": block(draw, "int mesh_native_one("),
+        "set_pso": "ID3D12PipelineState* pso_set = nullptr;\nuint64_t pso_at = ~0ull;\nint64_t st_pso_sets = 0, st_pso_kept = 0;\n" +
+                   block(draw, "void set_pso(ID3D12GraphicsCommandList* l, ID3D12PipelineState* pso) {"),   # (6e7b2991)
     }
 
 

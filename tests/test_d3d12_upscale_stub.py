@@ -204,6 +204,7 @@ const Program* stub_program(Stub& stub) {
     return &stub.p;
 }
 
+@set_pso@
 @upscale_stub@
 
 // ---- the passes
@@ -239,7 +240,7 @@ bool pass(const std::vector<int>& tex, const std::vector<int>& img) {
     for (size_t i = 0; i < tex.size(); i++) s.tex[5][i] = (uint64_t)tex[i] | 3ull << 20;
     for (size_t i = 0; i < img.size(); i++) s.img[5][i] = (uint64_t)img[i];
     tex_slots = (uint32_t)tex.size(), img_slots = (uint32_t)img.size();
-    list = ID3D12GraphicsCommandList{};
+    list = ID3D12GraphicsCommandList{}, flushes++;   // (a list of its own, as cmd_flush leaves one: set_pso sets its pipeline)
     srvs.clear(), uavs.clear(), lines.clear();
     xess_calls = 0, xess_in = xess_out = 0, follows = 0;
     return upscale_stub(s);
@@ -396,6 +397,8 @@ def harness():
         "stub_movie": between(draw, "Stub stub_movie{", "\n"),
         "stub_gameplay": between(draw, "Stub stub_gameplay{", "\n"),
         "upscale_stub": block(draw, "bool upscale_stub(const State& s) {"),
+        "set_pso": "ID3D12PipelineState* pso_set = nullptr;\nuint64_t pso_at = ~0ull;\nint64_t st_pso_sets = 0, st_pso_kept = 0;\n" +
+                   block(draw, "void set_pso(ID3D12GraphicsCommandList* l, ID3D12PipelineState* pso) {"),   # (6e7b2991)
     }
     code = HARNESS
     for name, cut in cuts.items():

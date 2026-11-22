@@ -136,6 +136,7 @@ enum D3D_PRIMITIVE_TOPOLOGY {
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4,
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP = 5,
 };
+typedef D3D_PRIMITIVE_TOPOLOGY D3D12_PRIMITIVE_TOPOLOGY;   // (as d3d12.h)
 struct D3D12_CPU_DESCRIPTOR_HANDLE { SIZE_T ptr; };
 struct D3D12_GPU_DESCRIPTOR_HANDLE { UINT64 ptr; };
 struct D3D12_VIEWPORT { float TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth; };
@@ -991,7 +992,11 @@ void ID3D12GraphicsCommandList::Model(ModelWork what, int event) {
     if (storage_now) access(storage_now, 4352, 4608, false, false, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "a storage view"), storage_now = nullptr;
     if (what == kOpMarker) return;
     pso = nullptr;   // (its own pipeline, root arguments and topology: none of them the batch's)
-    if (what != kOpDispatch) scramble(graphics_push, graphics_rt, graphics_tables), topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    pso_set = nullptr, pso_at = flushes;   // (set as draw_one and dispatch_one set theirs: set_pso, set_topology, 6e7b2991)
+    if (what != kOpDispatch) {
+        scramble(graphics_push, graphics_rt, graphics_tables), topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        topology_set = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, topology_at = flushes;
+    }
     if (what != kOpDraw) scramble(compute_push, compute_rt, compute_tables);
     if (what == kOpAlone) has_copy = true;   // (its header and arguments copied before its draw: list_copied)
 }
@@ -1458,7 +1463,7 @@ void ev_cull() {   // (a culling dispatch: {count, first} for indirect mesh draw
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     l->ResourceBarrier(1, &b);
     culling = &made;
-    l->SetPipelineState(&cull_pso);
+    set_pso(l, &cull_pso);   // (dispatch_one's: through set_pso, which keeps what the list has)
     l->Dispatch(1, 1, 1);
     culling = nullptr;
     l->Model(kOpDispatch, now_event);
@@ -1799,7 +1804,9 @@ def cuts_of():
         "set_tables": "\n\n".join(block(draw, m) for m in (
             "void set_stage_tables(ID3D12GraphicsCommandList* l, bool compute, size_t k, const Tables& t) {",
             "void set_tables(ID3D12GraphicsCommandList* l, bool compute, const Program& p, const Tables* t) {",
-            "void set_heaps(ID3D12GraphicsCommandList* l) {")),
+            "void set_heaps(ID3D12GraphicsCommandList* l) {",
+            "void set_pso(ID3D12GraphicsCommandList* l, ID3D12PipelineState* pso) {",   # (6e7b2991)
+            "void set_topology(ID3D12GraphicsCommandList* l, D3D12_PRIMITIVE_TOPOLOGY t) {")),
         "depth_sampled": between(internal, "constexpr D3D12_RESOURCE_STATES kDepthSampled", ";") + ";",
         "attachment": block(internal, "struct Attachment {") + ";",
         "target_level_state": block(texture, "void target_level_state(Target* t, uint32_t first, uint32_t count, D3D12_RESOURCE_STATES to) {"),
