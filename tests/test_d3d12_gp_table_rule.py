@@ -7,7 +7,7 @@ binding of a stage that loads global memory (gp_live_copy, gp_in_place), and pus
 
 The rule's functions and push_block are cut out of the source and run with stand-ins for the live copies, the list's switches,
 the mirror twin and the page table, against the page table's real windows (gpu/vk/page_table_census.h):
-  - unset and RX_D3D12_GP_TABLE=1: the word is the table's view as before (the twin's on a twin list), bit 0 clear, nothing
+  - RX_D3D12_GP_TABLE=0 and =1: the word is the table's view as before (the twin's on a twin list), bit 0 clear, nothing
     counted;
   - =3: a draw with nothing noted reads the table alone; a live copy written by the draw, bound by a stage that stores global
     memory, or written before searches; a clean live copy reads the table, unless it is written by the time the push block is
@@ -155,7 +155,7 @@ int main() {
     pages_cpu = &dummy;
     live.v = {{kIn, kIn + 0x1000, false}, {kOut, kOut + 0x1000, false}};
 
-    // unset and =1: the word as before
+    // =0 and =1: the word as before
     for (int mode : {0, 1}) {
         Shader::Backend::SPIRV::graphics_table_loads = mode;
         for (bool t : {false, true}) {

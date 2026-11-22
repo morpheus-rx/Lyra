@@ -13,9 +13,10 @@ translator_init (gpu/d3d12/d3d_shader.cpp) is cut out and run with stand-ins, wi
 - RX_D3D12_GM_LOOP=0 writes the tables out as before; 1, and an empty value, are as unset;
 - its other settings stay as they were: the NaN guard on (RX_VK_NAN_GUARD=0 off), positions invariant off NVIDIA's, fetch
   bounds and NaN bits off;
-- graphics_table_loads (a global load reads the guest page table alone: RX_D3D12_GP_TABLE, docs/d3d12.md section 3.8) is 0
-  unset, 1 for RX_D3D12_GP_TABLE=1 (the bound) and 3 for =3 (each draw choosing, its pushed word's bit 0): 0, 2 (the Vulkan
-  back end's checking form, whose miss log D3D12 does not bind) and an empty value leave it 0.
+- graphics_table_loads (a global load reads the guest page table alone: RX_D3D12_GP_TABLE, docs/d3d12.md section 3.8) is 3
+  unset (each draw choosing, its pushed word's bit 0), whatever the GPU's vendor, and for =3 and an empty value; 1 for
+  RX_D3D12_GP_TABLE=1 (the bound); 0 for =0 (the search, as before) and for 2 (the Vulkan back end's checking form, whose
+  miss log D3D12 does not bind).
 The program cache's stamp takes the setting (translator_stamp's word; tests/test_d3d12_program_cache.py checks that each
 setting translator_init makes is in it), so a program cached in one form is not used in the other. What the loop emits is
 tests/test_global_table_loop.py's, and how long the driver takes over it is the in-game run's.
@@ -90,7 +91,7 @@ def harness():
             .replace("@@INIT@@", block(src, "void translator_init() {", str(SHADER))))
 
 
-def expected(vendor, loop, nan_guard=True, table=0):
+def expected(vendor, loop, nan_guard=True, table=3):
     return "loop %d, nan guard %d, invariant %d, fetch bounds 0 0, nan bits 0, table %d" % (loop, nan_guard, vendor != 0x10DE,
                                                                                             table)
 
@@ -111,7 +112,7 @@ def main():
             for vendor in (0x8086, 0x10DE):
                 cases.append(("%s=%s" % (SWITCH, value), vendor, {SWITCH: value}, expected(vendor, loop)))
         cases.append(("RX_VK_NAN_GUARD=0", 0x8086, {"RX_VK_NAN_GUARD": "0"}, expected(0x8086, 1, nan_guard=False)))
-        for value, table in (("1", 1), ("3", 3), ("0", 0), ("2", 0), ("", 0)):
+        for value, table in (("1", 1), ("3", 3), ("0", 0), ("2", 0), ("", 3)):
             cases.append(("RX_D3D12_GP_TABLE=%s" % value, 0x8086, {"RX_D3D12_GP_TABLE": value},
                           expected(0x8086, 1, table=table)))
         fails = []
