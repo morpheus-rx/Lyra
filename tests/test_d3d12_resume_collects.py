@@ -113,7 +113,8 @@ struct ReplayPin {   // (the replay's core: tests/test_d3d12_replay_pin.py)
     ~ReplayPin() {}
 };
 int64_t work_clock() { return 0; }
-void work_ran(int64_t) {}
+struct RunDetail {};   // (the frame trace's detail of a run: tests/test_d3d12_frame_trace.py)
+void work_ran(int64_t, const RunDetail&) {}
 void work_report() {}
 void send_if_long() {}
 void homes_note(const char*) {}   // (RX_D3D12_HOME_TRACE's)

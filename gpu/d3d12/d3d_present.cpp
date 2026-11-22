@@ -63,7 +63,11 @@ std::deque<Shot> shots;   // (replay_mu)
 /// wait_render_ms and wait_gpu_ms the game's fence waits for work not replayed yet or not run yet, wait_main_ms a present's
 /// wait for a queue stopped at a wait), and the game's main thread over the frame (MkwVkHost main_thread_times, from a host of
 /// version 27; else 0): main_cpu_ms on the CPU, main_blocked_ms blocked in waits and sleeps, main_vcore_ms waiting for a
-/// virtual core
+/// virtual core. Then the replay's runs (d3d_replay.cpp work_ran's RunDetail, on with the trace: run_detail_on): replay_runs
+/// how many, replay_cpu_ms the time the replaying thread ran on a CPU in them (its cycles over the time stamp counter's, times
+/// each run's time; the rest of replay_ms is the waits named above and time off the CPU), replay_slow_ms their time begun on
+/// a core of a kind slower than the CPU's fastest (a hybrid CPU's efficiency cores), replay_watcher_ms their time on the watcher;
+/// pools_opened and pool_open_ms the game's memory pools opened in place and their time (kWorkPoolOpen, within the replay's)
 struct FrameTrace {
     FILE* f = nullptr;
     int64_t last_ns = 0, last_at = 0;
@@ -76,7 +80,7 @@ struct FrameTrace {
                "draws,dispatches,ring_wait_ms,lists,send_ms,slot_wait_ms,present_lock_ms,present_ms,menu_ms,frame_end_ms,"
                "collect_ms,game_ms,render_ms,"
                "gpu_wait_ms,pace_ms,wait_render_ms,wait_gpu_ms,wait_main_ms,main_cpu_ms,main_blocked_ms,main_vcore_ms,at_ns,"
-               "ab_side\n";
+               "ab_side,replay_runs,replay_cpu_ms,replay_slow_ms,replay_watcher_ms,pools_opened,pool_open_ms\n";
     }
     /// (replay_mu) The present's line, number the present's and now_ns on work_clock: none at the first present, then the frame
     /// since the last present
@@ -95,7 +99,7 @@ struct FrameTrace {
             // (the frame from the last present to this one, by its end: from a host of version 34 on)
             const int side = host->version >= 34 && host->ab_frame ? host->ab_frame(last_at, at) : -1;
             fprintf(f, "%lld,%.2f,%lld,%.2f,%lld,%.2f,%.2f,%lld,%.2f,%.2f,%.2f,%lld,%lld,%.2f,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,"
-                       "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld,%d\n", (long long)number,
+                       "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld,%d,%lld,%.2f,%.2f,%.2f,%lld,%.2f\n", (long long)number,
                     (double)(now_ns - last_ns) / 1e6, n(kWorkWaitProgram) + n(kWorkWaitPipeline),
                     ms(kWorkWaitProgram) + ms(kWorkWaitPipeline), n(kWorkLeftPending) + n(kWorkLeftDispatch) + n(kWorkLeftMesh),
                     ms(kWorkTranslate), ms(kWorkPipeline) + ms(kWorkCompute), n(kWorkUpload),
@@ -105,7 +109,9 @@ struct FrameTrace {
                     ms(kWorkMenu), ms(kWorkFrameEnd), ms(kWorkCollect), ff.part[fs::kGame], ff.part[fs::kRender],
                     ff.part[fs::kGpuWait], ff.part[fs::kPace], ff.part[fs::kWaitRender], ff.part[fs::kWaitGpu],
                     ff.part[fs::kWaitMain], (double)(mt[2] - last_mt[2]) / 1e6, (double)(mt[1] - last_mt[1]) / 1e6,
-                    (double)(mt[0] - last_mt[0]) / 1e6, (long long)at, side);
+                    (double)(mt[0] - last_mt[0]) / 1e6, (long long)at, side, (long long)(t.runs - last.runs),
+                    (double)(t.replay_cpu - last.replay_cpu) / 1e6, (double)(t.replay_slow - last.replay_slow) / 1e6,
+                    (double)(t.replay_watcher - last.replay_watcher) / 1e6, n(kWorkPoolOpen), ms(kWorkPoolOpen));
             if (number % 60 == 0) fflush(f);   // (dev.py ab reads it while the game runs)
         }
         last_ns = now_ns, last_at = at, last = t;
@@ -121,6 +127,7 @@ FrameTrace frame_trace_open() {
     const std::string path = dir && *dir ? std::string(dir) + "/frames.csv" : mkwvk::log_path("longshot_frames.csv");
     t.f = fopen(path.c_str(), "w");
     if (t.f) fputs(FrameTrace::header(), t.f);
+    if (t.f) run_detail_on();
     logf(t.f ? "d3d12: the frame trace is on (RX_VK_FRAME_TRACE=1): a line a present in %s"
              : "d3d12: the frame trace's file could not be made: %s",
          dir && *dir ? "the profile folder's frames.csv" : "logs/longshot_frames.csv");

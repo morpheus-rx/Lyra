@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <intrin.h>   // (__rdtsc: RunDetail)
 #include <thread>
 #include <unordered_map>
 
@@ -401,6 +402,20 @@ void bind(State& s, const nvn_op_hdr* h) {
 
 enum OpKind { kOpDraw, kOpIndexed, kOpIndirect, kOpMesh, kOpDispatch, kOpDispatchIndirect, kOpMaskedClear, kOpLeftOut, kOpKinds };
 
+/// A run's start for the frame trace's detail (WorkTotals' runs, replay_cpu, replay_slow, replay_watcher; on once the trace is:
+/// run_detail_on): the replaying thread's cycles and the time stamp counter then, whether the core it began on is of a kind slower
+/// than the fastest, and whether it is the watcher. took: the thread's cycles and the counter's since (outside work_mu: a call
+/// to the system)
+struct RunDetail {
+    struct Took {
+        int64_t cycles = 0, tsc = 0;
+    };
+    bool on = false, slow = false, watcher = false;
+    uint64_t cycles0 = 0, tsc0 = 0;
+    RunDetail();
+    Took took() const;
+};
+
 std::mutex work_mu;
 struct WorkWindow {
     int64_t start = 0, replay = 0, runs = 0, longest_run = 0;
@@ -409,10 +424,17 @@ struct WorkWindow {
 } work;   // (work_mu)
 WorkTotals work_sums;   // (work_mu) since the start: work_totals, the frame trace's
 
-void work_ran(int64_t ns) {
+void work_ran(int64_t ns, const RunDetail& d) {
+    RunDetail::Took took;
+    if (d.on) took = d.took();
     std::lock_guard<std::mutex> g(work_mu);
     work.replay += ns, work.runs++, work.longest_run = std::max(work.longest_run, ns);
     work_sums.replay += ns;
+    if (!d.on) return;
+    work_sums.runs++;
+    if (took.tsc > 0) work_sums.replay_cpu += (int64_t)((double)took.cycles / (double)took.tsc * (double)ns);
+    if (d.slow) work_sums.replay_slow += ns;
+    if (d.watcher) work_sums.replay_watcher += ns;
 }
 
 /// The window's line once it is 5 s old: when it had new programs or pipelines, or a second of replay
@@ -438,7 +460,8 @@ void work_report() {
                                                   "pipelines from the store", "pipelines made again from their shaders",
                                                   "waits for a command list's slot", "command lists sent",
                                                   "presents' waits for the replay's lock", "presents under the lock",
-                                                  "menu frames", "presents' ends", "collections of the CPU's writes"};
+                                                  "menu frames", "presents' ends", "collections of the CPU's writes",
+                                                  "pools opened in place"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,
@@ -763,8 +786,9 @@ bool run(Queue& q, bool force) {
     ReplayPin pin;
     struct Timed {
         int64_t t0 = work_clock(), c0 = diag_clock();
+        RunDetail d;
         ~Timed() {
-            work_ran(work_clock() - t0);
+            work_ran(work_clock() - t0, d);
             diag_replay_ran(c0, diag_clock());   // (RX_D3D12_GPU_TIMES' idle line)
         }
     } timed;
@@ -922,8 +946,11 @@ void apply(const Retire& r) {
     }
 }
 
+void replay_thread_priority(const char* what);   // (RX_D3D12_REPLAY_PRIORITY: below)
+
 void retirer() {
     thread_named(L"retire");
+    replay_thread_priority("retire");
     for (;;) {
         std::unique_ptr<Retire> r;
         {
@@ -943,10 +970,99 @@ void retirer() {
     }
 }
 
+// The logical processors of the CPU's cores of the fastest kind (the highest EfficiencyClass: a hybrid CPU's performance cores;
+// every core on a CPU of one kind) and of the others, in processor group 0, the one the game's threads start in (the Vulkan back
+// end's fastest_kind_cpus, vk_replay.cpp, takes the calling thread's)
+struct CoreKinds {
+    uint64_t fastest = 0, slower = 0;
+};
+CoreKinds core_kinds() {
+    static const CoreKinds k = [] {
+        CoreKinds out;
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+        if (!len) return out;
+        std::vector<uint8_t> buf(len);
+        auto* first = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)buf.data();
+        if (!GetLogicalProcessorInformationEx(RelationProcessorCore, first, &len)) return out;
+        const WORD group = 0;
+        int best = -1;
+        uint64_t all = 0;
+        for (DWORD at = 0; at + sizeof(DWORD) * 2 <= len;) {
+            const auto* e = (const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf.data() + at);
+            if (!e->Size) break;
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount && e->Processor.GroupMask[0].Group == group) {
+                const int cls = e->Processor.EfficiencyClass;
+                const uint64_t m = (uint64_t)e->Processor.GroupMask[0].Mask;
+                all |= m;
+                if (cls > best) best = cls, out.fastest = m;
+                else if (cls == best) out.fastest |= m;
+            }
+            at += e->Size;
+        }
+        out.slower = all & ~out.fastest;
+        return out;
+    }();
+    return k;
+}
+
+std::atomic<bool> run_detail{false};
+thread_local bool on_watcher = false;
+
+}  // namespace
+
+RunDetail::RunDetail() {
+    if (!run_detail.load(std::memory_order_relaxed)) return;
+    on = true, watcher = on_watcher;
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    cycles0 = c, tsc0 = __rdtsc();
+    PROCESSOR_NUMBER pn{};
+    GetCurrentProcessorNumberEx(&pn);   // (no call to the system: the processor's number is read in the thread)
+    slow = pn.Group == 0 && pn.Number < 64 && ((core_kinds().slower >> pn.Number) & 1);
+}
+RunDetail::Took RunDetail::took() const {
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return {(int64_t)(c - cycles0), (int64_t)(__rdtsc() - tsc0)};
+}
+void run_detail_on() { run_detail.store(true); }
+
+namespace {
+
+// doc: docs/d3d12.md#6-sync
+// RX_D3D12_REPLAY_PRIORITY (experiment): 1, the watcher and the retire thread above normal priority, as the Vulkan back end's
+// replay thread (vk_replay.cpp replay_thread_main); 2, that and kept to the cores of the fastest kind (a hybrid CPU's
+// performance cores), the core the host keeps from the game's threads their ideal one (MkwVkHost.reserved_cpus); 0 (unset):
+// the system's. Read at each thread's start
+void replay_thread_priority(const char* what) {
+    static const int level = env_int("RX_D3D12_REPLAY_PRIORITY", 0);
+    if (level <= 0) return;
+    const bool raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0;
+    uint64_t kept = 0;
+    if (level >= 2) {
+        DWORD_PTR proc = 0, sys = 0;
+        if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys)) proc = 0;
+        const uint64_t fast = core_kinds().fastest & (uint64_t)proc;
+        if (fast && core_kinds().slower && SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)fast)) {
+            kept = fast;
+            const uint64_t r = (host->reserved_cpus ? host->reserved_cpus() : 0) & fast;
+            if (r) SetThreadIdealProcessor(GetCurrentThread(), (DWORD)__builtin_ctzll(r));
+        }
+    }
+    if (kept)
+        logf("d3d12: the %s thread runs %s normal priority, on logical processors %#llx (RX_D3D12_REPLAY_PRIORITY=%d)", what,
+             raised ? "above" : "at", (unsigned long long)kept, level);
+    else
+        logf("d3d12: the %s thread runs %s normal priority (RX_D3D12_REPLAY_PRIORITY=%d)", what, raised ? "above" : "at", level);
+}
+
 // The watcher: the replay a CPU signal left here (RX_D3D12_SIGNAL_THREAD) as soon as it is left, and every millisecond while a
 // queue is parked, the queues stopped too long (settle, overdue)
 void watcher() {
     thread_named(L"watcher");
+    on_watcher = true;
+    replay_thread_priority("watcher");
     std::unique_lock<std::mutex> lk(replay_mu);
     for (;;) {
         catch_up(true);

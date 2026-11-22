@@ -20,6 +20,11 @@ before each present, on a stand-in host whose clock and A/B answers it sets. It 
   - ab_side the host's answer for the frame from the last present to this one (MkwVkHost.ab_frame asked with the two
     presents on the host's clock), at_ns the present on the host's clock; -1, and ab_frame never asked, from a host older
     than version 34 or one without ab_frame;
+  - the replay's runs' detail (work_ran's RunDetail, a stand-in here for the system's calls): replay_runs the runs measured,
+    replay_cpu_ms the share of each run's time the thread ran (its cycles over the time stamp counter's) times the run's
+    time, none for a run without the counter's, replay_slow_ms the time of the runs begun on a slower core,
+    replay_watcher_ms the watcher's, each what it grew by since the last present; a run without the detail (before the
+    trace was on) in replay_ms alone; the pools opened in place and their time (pools_opened, pool_open_ms);
   - with no file (the switch off) nothing is written and the host is not asked;
   - the lines read back with dev.py ab's read_trace, cold (a frame that made a pipeline, translated or waited is cold; one
     of quiet uploads and ring waits is not), settled and in_run_stats (each side's frames and mean as made up), and with
@@ -30,7 +35,9 @@ the replay's runs not summed, the sums reset with work_report's window, the main
 differences, its times asked of a host older than version 27, the Breakdown's parts in each other's columns, the draws'
 sum written instead of what it grew by, the
 lists' sending time and the slots' waits in each other's columns, the present's wait for the lock and its time under it in
-each other's columns.
+each other's columns, the runs' count written instead of what it grew by, the runs' cycles written as their CPU time, every
+run's time counted as a slower core's, the slower cores' time and the watcher's in each other's columns, the runs without
+the detail counted.
 The call in present (after the swapchain's Present, before the presented frame is retired, under replay_mu) and the file's
 place (frames.csv in HOS_PROFILE_DIR, else logs/longshot_frames.csv) are read from the source.
 
@@ -62,7 +69,9 @@ MAIN = ["main_vcore_ms", "main_blocked_ms", "main_cpu_ms"]   # (main_thread_time
 HEADER = ["frame", "ms", "pipe_waits", "pipe_wait_ms", "left_out", "translate_ms", "pipelines_ms", "uploads", "upload_mb",
           "uploads_ms", "replay_ms", "draws", "dispatches", "ring_wait_ms", "lists", "send_ms", "slot_wait_ms",
           "present_lock_ms", "present_ms", "menu_ms",
-          "frame_end_ms", "collect_ms"] + PARTS + ["main_cpu_ms", "main_blocked_ms", "main_vcore_ms", "at_ns", "ab_side"]
+          "frame_end_ms", "collect_ms"] + PARTS + ["main_cpu_ms", "main_blocked_ms", "main_vcore_ms", "at_ns", "ab_side",
+                                       "replay_runs", "replay_cpu_ms", "replay_slow_ms", "replay_watcher_ms",
+                                       "pools_opened", "pool_open_ms"]
 
 HARNESS = r"""
 #include <algorithm>
@@ -91,6 +100,15 @@ void inplace_flush() {}
 std::string rings_line() { return std::string(); }
 int reports;
 void log_long(const std::string&) { reports++; }
+// (RunDetail, d3d_replay.cpp: a run's start for the frame trace's detail; here what the step gives, without the system's calls)
+struct RunDetail {
+    struct Took {
+        int64_t cycles = 0, tsc = 0;
+    };
+    bool on = false, slow = false, watcher = false;
+    int64_t cycles = 0, tsc = 0;
+    Took took() const { return {cycles, tsc}; }
+};
 %(replay)s
 int64_t host_clock;
 int now_asked;
@@ -116,7 +134,8 @@ const MkwVkHost* host = &host_table;
 using namespace d3d;
 
 struct Add { Work kind; int64_t each_ns, n, each_amount; bool at_once; };
-struct Step { int64_t now, at; int answer; int64_t replay; std::vector<Add> adds; float parts[mkwvk::fps_stats::kParts];
+struct Run { int64_t ns; bool on, slow, watcher; int64_t cycles, tsc; };
+struct Step { int64_t now, at; int answer; std::vector<Run> runs; std::vector<Add> adds; float parts[mkwvk::fps_stats::kParts];
               int64_t main[3]; int64_t draws, dispatches; };
 static const std::vector<Step> steps = {
 %(steps)s
@@ -142,7 +161,11 @@ int main(int argc, char** argv) {
             else
                 for (int64_t i = 0; i < a.n; i++) work_add(a.kind, a.each_ns, a.each_amount);
         }
-        if (s.replay) work_ran(s.replay);
+        for (const Run& r : s.runs) {
+            RunDetail d;
+            d.on = r.on, d.slow = r.slow, d.watcher = r.watcher, d.cycles = r.cycles, d.tsc = r.tsc;
+            work_ran(r.ns, d);
+        }
         steady_now = s.now;
         work_report();   // (its line and its window's reset every 5 s; the sums go on)
         host_clock = s.at, ab_answer = s.answer;
@@ -159,9 +182,21 @@ int main(int argc, char** argv) {
 """
 
 
+def runs_of(replay, i):
+    """A step's replay of `replay` ns as runs (ns, detail on, begun on a slower core, the watcher's, cycles, counter): the
+    detail on in each, the runs' share on the CPU, their cores and threads different from step to step (step i), one run
+    without the counter's ticks (no CPU time) now and then"""
+    a = replay // 4
+    return [(a, True, i % 3 == 1, True, a // 2, a),                       # (half of it on the CPU)
+            (a, True, False, i % 2 == 0, 3 * a // 4, a),                  # (three quarters)
+            (replay - 2 * a - 1000, True, i % 4 == 2, True, 9 * a, 10 * a),   # (nine tenths, the counter's ticks not the ns)
+            (1000, True, True, False, 7, 0 if i % 5 == 3 else 7)] + (     # (a short run, the counter's ticks at times 0)
+        [(500_000, False, True, True, 400_000, 500_000)] if i % 6 == 4 else [])   # (now and then one without the detail)
+
+
 def scenario():
-    """The made-up run: before each present, [(kind, ns each, how many, amount each, at once: work_add_n)], the replay's runs'
-    ns, then the present on the steady clock and the host's, and the host's A/B answer for the frame"""
+    """The made-up run: before each present, [(kind, ns each, how many, amount each, at once: work_add_n)], the replay's runs
+    (runs_of), then the present on the steady clock and the host's, and the host's A/B answer for the frame"""
     steps = []
     now, at = 10_000_000_000, 500_000_000_000
     main = [0, 0, 0]   # (the main thread's sums: a virtual core's waits, blocked, on the CPU)
@@ -179,7 +214,9 @@ def scenario():
             main[k] += grow if i else grow * 900
         ops[0] += 1200 + 37 * i if i else 90_000
         ops[1] += 150 + (i % 7) if i else 8_000
-        steps.append({"now": now, "at": at, "answer": answer, "replay": replay, "adds": adds, "parts": parts,
+        # (the loading's runs before the trace was on: no detail)
+        runs = runs_of(replay, i) if i else [(replay, False, True, True, replay, replay)]
+        steps.append({"now": now, "at": at, "answer": answer, "runs": runs, "adds": adds, "parts": parts,
                       "main": list(main), "draws": ops[0], "dispatches": ops[1]})
 
     # (the loading before the first present: sums the trace never writes)
@@ -195,7 +232,8 @@ def scenario():
                                ("kWorkAstc", 2_000_000, 3, 1000, False), ("kWorkSend", 120_000, 5, 0, False),
                                ("kWorkSlotWait", 3_500_000, 1, 0, False), ("kWorkPresentLock", 2_250_000, 1, 0, False),
                                ("kWorkPresent", 1_750_000, 1, 0, False), ("kWorkMenu", 310_000, 1, 0, False),
-                               ("kWorkFrameEnd", 640_000, 1, 0, False), ("kWorkCollect", 45_000, 6, 8192, False)])
+                               ("kWorkFrameEnd", 640_000, 1, 0, False), ("kWorkCollect", 45_000, 6, 8192, False),
+                               ("kWorkPoolOpen", 1_500_000, 3, 4 * MB, False)])
     # (cold by one sign alone each: a compute pipeline made, a translation, a wait for a program)
     step(33.4, -1, 8_000_000, [("kWorkCompute", 1_500_000, 1, 0, False)])
     step(33.4, -1, 8_000_000, [("kWorkTranslate", 1_200_000, 1, 0, False)])
@@ -218,8 +256,10 @@ def steps_code(steps):
         adds = ", ".join("{%s, %d, %d, %d, %s}" % (k, ns, n, amount, "true" if once else "false")
                          for k, ns, n, amount, once in s["adds"])
         parts = ", ".join("%.2ff" % v for v in s["parts"])
-        out.append("    {%d, %d, %d, %d, {%s}, {%s}, {%d, %d, %d}, %d, %d}," % (
-            s["now"], s["at"], s["answer"], s["replay"], adds, parts, *s["main"], s["draws"], s["dispatches"]))
+        runs = ", ".join("{%d, %s, %s, %s, %d, %d}" % (ns, *("true" if b else "false" for b in (on, slow, watcher)), cycles, tsc)
+                         for ns, on, slow, watcher, cycles, tsc in s["runs"])
+        out.append("    {%d, %d, %d, {%s}, {%s}, {%s}, {%d, %d, %d}, %d, %d}," % (
+            s["now"], s["at"], s["answer"], runs, adds, parts, *s["main"], s["draws"], s["dispatches"]))
     return "\n".join(out)
 
 
@@ -245,11 +285,17 @@ def expected(steps, sides, mains=True):
                      "upload_mb": sum(a * c for k, _, c, a, _ in s["adds"] if k == "kWorkUpload") / MB,
                      "uploads_ms": ms("kWorkUpload"), "draws": s["draws"] - last["draws"],
                      "dispatches": s["dispatches"] - last["dispatches"],
-                     "replay_ms": s["replay"] / 1e6, "ring_wait_ms": ms("kWorkRingWait"), "lists": n("kWorkSend"),
+                     "replay_ms": sum(r[0] for r in s["runs"]) / 1e6, "ring_wait_ms": ms("kWorkRingWait"),
+                     "lists": n("kWorkSend"),
                      "send_ms": ms("kWorkSend"), "slot_wait_ms": ms("kWorkSlotWait"),
                      "present_lock_ms": ms("kWorkPresentLock"), "present_ms": ms("kWorkPresent"), "menu_ms": ms("kWorkMenu"),
                      "frame_end_ms": ms("kWorkFrameEnd"), "collect_ms": ms("kWorkCollect"), "at_ns": s["at"],
-                     "ab_side": s["answer"] if sides else -1})
+                     "ab_side": s["answer"] if sides else -1,
+                     "replay_runs": sum(1 for r in s["runs"] if r[1]),
+                     "replay_cpu_ms": sum(int(c / t * ns) for ns, on, _, _, c, t in s["runs"] if on and t > 0) / 1e6,
+                     "replay_slow_ms": sum(r[0] for r in s["runs"] if r[1] and r[2]) / 1e6,
+                     "replay_watcher_ms": sum(r[0] for r in s["runs"] if r[1] and r[3]) / 1e6,
+                     "pools_opened": n("kWorkPoolOpen"), "pool_open_ms": ms("kWorkPoolOpen")})
         rows[-1].update(zip(PARTS, s["parts"]))
         rows[-1].update((k, (s["main"][j] - last["main"][j]) / 1e6 if mains else 0) for j, k in enumerate(MAIN))
     return rows
@@ -274,7 +320,7 @@ def compare(path, want, problems, what):
         for k, v in w.items():
             g = ab.num(got, k)
             if abs(g - v) > (0 if k in ("frame", "at_ns", "ab_side", "pipe_waits", "left_out", "uploads", "lists", "draws",
-                                        "dispatches") else 0.006):
+                                        "dispatches", "replay_runs", "pools_opened") else 0.006):
                 problems.append("%s: frame %d's %s is %s, not %s" % (what, w["frame"], k, got.get(k), v))
                 if len(problems) > 12:
                     return rows
@@ -367,6 +413,16 @@ BROKEN = [
      "ms(kWorkSend), ms(kWorkSlotWait)", "ms(kWorkSlotWait), ms(kWorkSend)"),
     ("the present's wait for the lock and its time under it in each other's columns", "trace",
      "ms(kWorkPresentLock), ms(kWorkPresent)", "ms(kWorkPresent), ms(kWorkPresentLock)"),
+    ("the runs' count written instead of what it grew by", "trace", "(long long)(t.runs - last.runs)", "(long long)t.runs"),
+    ("the runs' cycles written as their CPU time", "replay",
+     "(int64_t)((double)took.cycles / (double)took.tsc * (double)ns)", "took.cycles"),
+    ("every run's time counted as a slower core's", "replay", "    if (d.slow) work_sums.replay_slow += ns;\n",
+     "    work_sums.replay_slow += ns;\n"),
+    ("the slower cores' time and the watcher's in each other's columns", "trace",
+     "(double)(t.replay_slow - last.replay_slow) / 1e6,\n                    (double)(t.replay_watcher - last.replay_watcher) / 1e6",
+     "(double)(t.replay_watcher - last.replay_watcher) / 1e6,\n                    (double)(t.replay_slow - last.replay_slow) / 1e6"),
+    ("the runs counted with the detail off", "replay", "    if (!d.on) return;\n    work_sums.runs++;\n",
+     "    work_sums.runs++;\n    if (!d.on) return;\n"),
 ]
 
 
@@ -400,8 +456,9 @@ def main():
         "work": "\n".join([block(internal, "enum Work {") + ";", between(internal, "inline bool work_is_count(int k)", "\n"),
                            block(internal, "struct WorkTotals {") + ";"]),
         "replay": "\n".join([between(replay, "enum OpKind {", "\n"),
-                             between(replay, "std::mutex work_mu;", "void work_ran(int64_t ns) {"),
-                             block(replay, "void work_ran(int64_t ns) {"), block(replay, "void work_report() {"),
+                             between(replay, "std::mutex work_mu;", "void work_ran(int64_t ns, const RunDetail& d) {"),
+                             block(replay, "void work_ran(int64_t ns, const RunDetail& d) {"),
+                             block(replay, "void work_report() {"),
                              block(replay, "void work_add(Work kind, int64_t ns, int64_t amount) {"),
                              block(replay, "void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amount) {"),
                              block(replay, "WorkTotals work_totals() {")]),

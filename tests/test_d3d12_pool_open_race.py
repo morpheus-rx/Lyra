@@ -178,6 +178,8 @@ template <class... A> void name_object(const void*, const char*, A...) {}
 
 namespace d3d {
 bool diag_maps_pools() { return false; }   // (RenderDoc is not in the process)
+enum Work { kWorkPoolOpen };   // (d3d_internal.h's: the pools opened in place, the frame trace's pool_open_ms)
+void work_add(Work, int64_t, int64_t = 0) {}
 namespace {
 %(globals)s
 %(commit)s

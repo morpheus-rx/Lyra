@@ -95,8 +95,14 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   (`game_ms`, `render_ms`, `gpu_wait_ms` the swapchain's latency wait, `pace_ms` its Present and XeLL's sleep,
   `wait_render_ms` and `wait_gpu_ms` the game's fence waits, `wait_main_ms`), and the game's main thread over the frame:
   on the CPU, blocked in waits and sleeps, waiting for a virtual core (`main_cpu_ms`, `main_blocked_ms`,
-  `main_vcore_ms`); the present on the host's clock (`at_ns`) and its side in an A/B within the run (`ab_side`, §2.4).
-  A slow frame whose `replay_ms` is a normal one's shows where its time went there. The columns the Vulkan trace has too
+  `main_vcore_ms`); the present on the host's clock (`at_ns`) and its side in an A/B within the run (`ab_side`, §2.4);
+  then the replay's runs (`replay_runs`), the time the replaying thread was on a CPU in them (`replay_cpu_ms`: its cycles,
+  `QueryThreadCycleTime`, over the time stamp counter's, times each run's time), their time begun on a core of a kind
+  slower than the fastest (`replay_slow_ms`: a hybrid CPU's efficiency cores) and their time on the watcher
+  (`replay_watcher_ms`); the game's memory pools opened in place and their time (`pools_opened`, `pool_open_ms`,
+  [d3d12.md](d3d12.md) §5). A slow frame whose `replay_ms` is a normal one's shows where its time went there; one whose
+  `replay_ms` is not says whether the replay worked longer (`replay_cpu_ms`), waited in a wait the trace names, or was
+  off the CPU otherwise (preempted, or blocked in a call). The columns the Vulkan trace has too
   keep its names, so `dev.py ab` and `perf.py ab` read both ([profiling.md](dev/reference/profiling.md)). It is left
   out of the program cache's stamp ([d3d12.md](d3d12.md) §3.5): no translation reads it.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([profiling.md](dev/reference/profiling.md#switches)),

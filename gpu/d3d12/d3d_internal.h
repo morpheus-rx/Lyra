@@ -553,12 +553,13 @@ void sampler_registration(int id, const nvn_samp_par* p);
 /// kWorkLeftDispatch and kWorkLeftMesh count the draws, dispatches and mesh draws left out while theirs were made (no time).
 /// kWorkStored: graphics and compute pipelines made from the pipeline store's blobs, which kWorkPipeline and kWorkCompute leave
 /// out (and the frame trace's pipelines_ms with them: the driver compiles nothing for them). kWorkRemade: the store's graphics
-/// pipelines made again from their shaders on the idle lane, which nothing waits for (out of pipelines_ms too)
+/// pipelines made again from their shaders on the idle lane, which nothing waits for (out of pipelines_ms too). kWorkPoolOpen:
+/// the game's memory pools opened in place (d3d_memory.cpp open_pool, amount their bytes), refused ones too
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
     kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
     kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkSlotWait, kWorkSend, kWorkPresentLock, kWorkPresent,
-    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkN
+    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkPoolOpen, kWorkN
 };
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);
@@ -568,8 +569,14 @@ void work_add_n(Work kind, int64_t n, int64_t ns, int64_t longest, int64_t amoun
 struct WorkTotals {
     int64_t ns[kWorkN]{}, n[kWorkN]{}, amount[kWorkN]{};
     int64_t replay = 0;
+    /// (the frame trace's, run_detail_on) the replay's runs: how many; the time the replaying thread ran on a CPU in them (its
+    /// cycles, QueryThreadCycleTime, over the time stamp counter's, times the run's time); the runs' time begun on a core of a
+    /// kind slower than the CPU's fastest (a hybrid CPU's efficiency cores); the runs' time on the watcher
+    int64_t runs = 0, replay_cpu = 0, replay_slow = 0, replay_watcher = 0;
 };
 WorkTotals work_totals();
+/// (d3d_present.cpp frame_trace_open, once) the replay's runs measured for the frame trace from now on: WorkTotals' run detail
+void run_detail_on();
 /// (replay_mu) d3d_draw.cpp's storage buffers in place since the last call, into kWorkInplace (work_report, before its line)
 void inplace_flush();
 /// (replay_mu) d3d_draw.cpp's rings since the last call, for work_report's line: what each handed out, its waits for the GPU

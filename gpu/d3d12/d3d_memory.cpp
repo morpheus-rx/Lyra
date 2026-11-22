@@ -388,7 +388,9 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
             map_told = true, logf("d3d12: pool %#llx could not be mapped (%#lx): a RenderDoc capture misses the game's writes into it",
                                   (unsigned long long)lo, (unsigned long)hr);
     }
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto took = std::chrono::steady_clock::now() - t0;
+    const double ms = std::chrono::duration<double, std::milli>(took).count();
+    work_add(kWorkPoolOpen, std::chrono::duration_cast<std::chrono::nanoseconds>(took).count(), (int64_t)(o->hi - o->lo));
     static int told;
     if (why) {
         open_refused[lo] = hi;
