@@ -6160,6 +6160,8 @@ struct ProbeLine {
     uint32_t index = 0;
     uint64_t reflex_frame = 0;
     int64_t before_submit = 0, call = 0, ret = 0, after_submit = 0;
+    int game = -1;      // (1 its set's game frame, 0 a made one; -1 not known)
+    uint64_t set = 0;   // (its set: the display thread's count of the sets it took)
 };
 struct PresentProbe {
     bool tried = false;
@@ -6176,6 +6178,8 @@ struct PresentProbe {
     std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none)
     int copy_next = 0;             // (present_image_mu)
     VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
+    int game = -1;      // (present_image_mu: present_commit's frame, while present_out runs: ProbeLine's)
+    uint64_t set = 0;   // (present_image_mu: the same)
 };
 PresentProbe probe;
 bool probe_on() {
@@ -6216,10 +6220,10 @@ void probe_main() {
         if (l.copy_query < 0 || (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c, &c, 8,
                                                                  VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
             c = 0;
-        std::fprintf(probe.file, "%d,%u,%llu,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld\n", l.queue, l.index,
+        std::fprintf(probe.file, "%d,%u,%llu,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%d,%llu\n", l.queue, l.index,
                      (unsigned long long)l.reflex_frame, l.copy_at_call, l.copy_at_return, (long long)l.before_submit, (long long)l.call,
                      (long long)l.ret, (long long)l.after_submit, (long long)before_seen, (long long)after_seen,
-                     (long long)(c * period), (long long)(t[0] * period), (long long)(t[1] * period));
+                     (long long)(c * period), (long long)(t[0] * period), (long long)(t[1] * period), l.game, (unsigned long long)l.set);
         if (n % 64 == 0) std::fflush(probe.file);
         VkFence both[2] = {probe.fb[l.slot], probe.fa[l.slot]};
         (::vkx::vkResetFences)(dev.device, 2, both);
@@ -6284,10 +6288,11 @@ bool probe_ready(uint32_t family) {
         std::fputs("# RX_VK_PRESENT_PROBE: one line a present of present_commit. The columns are brackets and observations, not "
                    "waits: before_submit, call, return and after_submit are the PC's clock around the CPU's calls; copy_done_at_* "
                    "whether the copy's fence was signalled then (1, 0; -1 none); before_seen and after_seen when the probe's own "
-                   "thread saw its fences; gpu_*_ns the GPU's own clock. A present's waits are RX_VK_FRAME_TRACE's slot_wait_ms, "
-                   "gpu_behind_ms and shown_ms\n", f);
+                   "thread saw its fences; gpu_*_ns the GPU's own clock; game 1 for its set's game frame, 0 a made one; set its "
+                   "set, the display thread's count. A present's waits are RX_VK_FRAME_TRACE's slot_wait_ms, gpu_behind_ms and "
+                   "shown_ms\n", f);
         std::fputs("queue,index,reflex_frame,copy_done_at_call,copy_done_at_return,before_submit,call,return,after_submit,"
-                   "before_seen,after_seen,gpu_copy_ns,gpu_before_ns,gpu_after_ns\n", f);
+                   "before_seen,after_seen,gpu_copy_ns,gpu_before_ns,gpu_after_ns,game,set\n", f);
         probe.file = f;
         probe.family = family;
         int64_t hz = 1000000000;
@@ -6334,6 +6339,8 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
     l.queue = queue == dev.queue ? 0 : 1;
     l.index = index;
     l.reflex_frame = reflex_frame;
+    l.game = probe.game;
+    l.set = probe.set;
     l.copy_query = index < probe.copy_query.size() ? probe.copy_query[index] : -1;
     l.before_submit = probe_clock();
     submit(probe.before[slot], probe.fb[slot]);
@@ -7000,8 +7007,10 @@ bool present_commit(const PendingPresent& p) {
     reflex_present_frame = p.reflex_frame;   // (NVIDIA Reflex: the frame this present shows, as at its copy)
     antilag_present_frame = p.antilag_frame;   // (AMD Anti-Lag 2: the same)
     probe.copy_fence = p.done;   // (RX_VK_PRESENT_PROBE: its copy's state at the present)
+    probe.game = p.game ? 1 : 0, probe.set = p.set;   // (and its frame: the set's game frame or a made one, and its set)
     const bool shown = present_out(p.index, qk);
     probe.copy_fence = VK_NULL_HANDLE;
+    probe.game = -1, probe.set = 0;
     reflex_present_frame = was, antilag_present_frame = al_was;
     return shown;
 }
