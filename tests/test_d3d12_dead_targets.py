@@ -232,13 +232,17 @@ struct KeyHash {
 };
 struct Tex {
     Ref<int> res;
-    uint64_t gpu_wrote = 0, used_frame = 0, bytes = 0;
+    uint64_t gpu_wrote = 0, used_frame = 0, bytes = 0, moved_at = 0;
 };
 std::unordered_map<Key, std::unique_ptr<Tex>, KeyHash> sampled;
 uint64_t tex_bytes = 0, tex_now = 0;
 std::unordered_set<uint64_t> tex_gone;
 int64_t st_evicted = 0, st_evicted_bytes = 0, st_remade = 0;
 std::atomic<int64_t> st_textures{0}, st_uploads{0}, st_upload_bytes{0}, st_refused{0}, st_copies{0}, st_copies_skipped{0};
+void tex_heaps_trim() {}   // (the placed textures' heaps: none here, tests/test_d3d12_tex_heaps.py)
+void tex_compact(bool, bool) {}
+uint64_t tex_heaps_returnable() { return 0; }
+bool tex_compact_stuck = false;
 """
 
 # (the rules' run: target_bound answers from the harness's set of bound targets)

@@ -393,6 +393,9 @@ WIRED = {
     # (read at each put and take of the dead render targets' pool (pool_most): off, nothing is kept or taken and the pool goes
     # at the next take; a target made of a pooled resource is cleared as a new one is: tests/test_d3d12_target_pool.py)
     "RX_D3D12_TARGET_POOL_MB": "gpu/d3d12/d3d_texture.cpp",
+    # (read at each sampled texture made (tex_heaps_on): placed in a heap or committed, it is written whole before a draw reads
+    # it either way, and one placed stays placed, its range back once the GPU is past it: tests/test_d3d12_tex_heaps.py)
+    "RX_D3D12_TEX_HEAPS": "gpu/d3d12/d3d_texture.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",
     # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the

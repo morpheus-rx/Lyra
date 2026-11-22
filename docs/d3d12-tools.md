@@ -166,7 +166,8 @@ read once a command list (`list_switches`), so what a list keeps for its later d
 `RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and
 `RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). So do
 `RX_D3D12_MESH_BATCH` and `RX_D3D12_MESH_NATIVE`, read once a command list (`mesh_batch_most`, `mesh_native_on`; the
-native halves are translated either way, their pipelines made at their first native draw). With
+native halves are translated either way, their pipelines made at their first native draw), and `RX_D3D12_TEX_HEAPS`,
+read at each sampled texture made (`tex_heaps_on`; one placed stays placed). With
 `RX_D3D12_GPU_TIMES` (§2.1), periods of 20 s put most of its reports inside one side.
 
 `scripts/dev.py ab` cannot drive this back end yet: it skips the title screen with the options file's Skip title screen
