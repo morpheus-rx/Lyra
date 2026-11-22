@@ -729,6 +729,16 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
 
 EmitContext::~EmitContext() = default;
 
+void EmitContext::HlslGroupBarrier(const char* what) const {
+    if (!profile.hlsl_mesh || (stage != Stage::Task && stage != Stage::Mesh)) {
+        return;
+    }
+    if (cf_depth != 0 || cf_early_exit) {
+        throw NotImplementedException("{} in divergent control flow or after an early return (Profile::hlsl_mesh: a wave of "
+                                      "the workgroup that does not reach it hangs the others)", what);
+    }
+}
+
 Id EmitContext::Def(const IR::Value& value) {
     if (!value.IsImmediate()) {
         return value.InstRecursive()->Definition<Id>();

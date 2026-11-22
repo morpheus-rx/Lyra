@@ -24,6 +24,7 @@
 namespace Shader::Backend::SPIRV {
 namespace {
 void Barrier(EmitContext& ctx) {
+    ctx.HlslGroupBarrier("the stage's own barrier (its prologue's or epilogue's)");   // (longshot: an epilogue after a return)
     if (ctx.mesh_attributes_global) {   // (longshot: the attribute region in device memory, its writes seen across the workgroup too)
         ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
                              ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),

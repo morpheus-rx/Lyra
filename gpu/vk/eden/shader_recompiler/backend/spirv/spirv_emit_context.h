@@ -471,6 +471,12 @@ public:
     u32 cf_depth{};
     bool cf_early_exit{};
 
+    /// (longshot) Profile::hlsl_mesh: a group barrier (`what`) in a task or mesh stage is emitted where every thread reaches
+    /// it, at the entry point's top level before any return, else NotImplementedException (the compute fallback draws the
+    /// program). The GPU may run the workgroup as waves of 16 (the B580): a barrier one wave does not reach holds the other,
+    /// or meets it at another barrier, and the draw hangs the GPU
+    void HlslGroupBarrier(const char* what) const;
+
     // (longshot) a GPU without VK_EXT_mesh_shader: Task and Mesh are compute shaders. Their stage buffer outputs go to
     // the payload, map and record buffers, pushed as device addresses; a generated vertex stage reads the records.
     bool mesh_fallback{};
