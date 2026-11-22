@@ -1971,8 +1971,11 @@ void mkwvk_close_asked(void) {
         if (WaitForSingleObject(prep_ended, 10000) != WAIT_OBJECT_0) logf("vk: the preparation did not stop within 10 s: closing anyway");
     }
     dlss_fg_close();   // (NVIDIA DLSS Frame Generation through NGX: its feature let go before the process exits, vk_dlss.cpp)
-    // (RX_VK_SUBMIT_WORKER: the submit thread stopped, 2 s at most; what it did not send goes with the retire's flush below)
-    submit_worker_stop();
+    // (RX_VK_SUBMIT_WORKER: the submit thread stopped, 2 s at most; what it did not send goes with the retire's flush below. One
+    // that did not stop is in a driver submit, or waits for the queue's lock behind one: then nothing is let go below, as when a
+    // present is still running, and the close takes no longer. The back end never destroys the device (no vkDestroyDevice: it
+    // goes with the process), so that driver call cannot outlive it)
+    const bool worker_stopped = submit_worker_stop();
     // (longshot) let go of the window's swapchain and everything it pins while the process is still here. The compositor
     // (gamescope on the Deck, any Wayland/X server) reprograms the display right as the window goes away, and on the Deck an
     // atomic commit there failed with ENOMEM after a long run had this process holding most of the system's memory: the
@@ -1983,6 +1986,11 @@ void mkwvk_close_asked(void) {
     // thread is drained first and present_image_mu is held through the retire (the same lock order present_image itself
     // uses: present_image_mu, then present_mu), so no present is mid-acquire on an image being destroyed.
     dev.closing.store(true, std::memory_order_release);
+    if (!worker_stopped) {
+        logf("vk: the window is closing with the submit thread still in a submit: the swapchain goes with the process, as it "
+             "always did");
+        return;
+    }
     // (longshot) a present can hold this mutex for as long as its fences run (the lost-window
     // acquire waits UINT64_MAX under it): the close must not hang behind one and stop the window
     // from closing at all. Take the mutex with a few seconds of patience; no mutex, or a presenter

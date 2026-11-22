@@ -188,6 +188,7 @@ std::mutex present_image_mu;
 // them as the sources write them. Delete either block in vk_main.cpp and the extraction above
 // stops finding it; change its behaviour and these calls fail.
 void close_now() {
+    const bool worker_stopped = true;   // (the close's stop of the submit worker, earlier in it: stopped, or never started)
 ''' + close_seq + r'''
 }
 bool startup_guard(unsigned width, unsigned height) {

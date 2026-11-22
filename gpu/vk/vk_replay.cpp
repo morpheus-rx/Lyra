@@ -451,8 +451,14 @@ bool submit_worker_kick() {
 /// (NVIDIA Reflex) A batch is one game frame's: a submit of another frame sends what is held first, so a delayed worker never
 /// tags the next frame's commands with the first one's frame (reflex_submit_id takes the batch's first). dev.present_mu held
 bool reflex_split_wanted(uint64_t frame) { return submit_worker_on() && !pend.cbs.empty() && pend.reflex != frame; }
-/// (replay_start, once, after the batches' timeline is made and before any submit)
+/// (replay_start, once, after the batches' timeline is made and before any submit). Once a process: asked again (a second
+/// replay_start) it starts nothing, as a second std::thread assigned over a joinable one would end the process; nor after a stop
 void submit_worker_start() {
+    static std::atomic<bool> asked{false};
+    if (asked.exchange(true)) {
+        logf("vk: the submit thread was asked to start again: a process starts it once");
+        return;
+    }
     if (!submit_worker_switch()) return;
     const char* off = dev.facts.radv()                       ? "RADV"
                       : dev.policy.set(Sw::batch_submits)    ? "RX_VK_BATCH set"
@@ -488,8 +494,10 @@ bool batch_on() {
     return (on || submit_worker_on()) && batch_tl != VK_NULL_HANDLE;   // (RX_VK_SUBMIT_WORKER: held for the worker)
 }
 } // namespace
-/// (the close, mkwvk_close_asked) The worker told to stop and joined once it has, 2 s at most (it may be in a driver submit: then
-/// left to the process's end). True: stopped
+/// (the close, mkwvk_close_asked) The worker told to stop and joined once it has, 2 s at most. True: stopped, and no worker is
+/// left (submit_worker_on and batch_on say so: the replaying thread submits directly again, and what is still held goes with
+/// the next flush). False: it is still in a driver submit, or waiting for the queue's lock behind one, and is left to the
+/// process's end; the close then lets nothing go (vk_main.cpp)
 bool submit_worker_stop() {
     if (!submit_worker_on()) return true;
     SubmitWorker& w = submit_worker;
@@ -503,6 +511,7 @@ bool submit_worker_stop() {
     }
     lk.unlock();
     w.th.join();
+    submit_worker_started.store(false, std::memory_order_release);
     return true;
 }
 void queue_flush_locked() {   // (dev.present_mu held)
