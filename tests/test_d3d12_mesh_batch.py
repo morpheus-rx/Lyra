@@ -96,6 +96,9 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using f32 = float;
 @spirv@
+// (mma_layout.h's: RX_D3D12_GP_TABLE. Its batch rule, one member that searches makes them all search, is not modelled here:
+// the members' push blocks stay as they were made; tests/test_d3d12_gp_table_rule.py has the rule)
+inline int graphics_table_loads = 0;
 }  // namespace Shader::Backend::SPIRV
 
 // (spirv_to_dxil.h's runtime data)
@@ -334,6 +337,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{0x7000000000ull}, samp_gpu{0x7100000000ull}
 Ref<ID3D12RootSignature> root_graphics, root_compute;
 @view_gpu_at@
 
+@gp@
 @split@
 
 @set_tables@
@@ -1799,6 +1803,8 @@ def cuts_of():
         "buffer": between(draw, "struct BufferUse {", "void blocks_copy("),
         "tables": block(draw, "struct Tables {") + ";",
         "view_gpu_at": block(draw, "D3D12_GPU_DESCRIPTOR_HANDLE view_gpu_at(uint64_t slot) {"),
+        "gp": between(draw, "enum GpWhy {", "/// (storage_view) A binding in a live copy") +
+              between(draw, "/// A push block's page table word", "/// A storage buffer's raw UAV at"),
         "split": "\n\n".join([block(draw, "bool copy_split_due() {"), block(draw, "void copy_split(bool global) {"),
                               "template <class F>\n" + block(draw, "bool take_all(F&& take")]),
         "set_tables": "\n\n".join(block(draw, m) for m in (

@@ -351,6 +351,10 @@ WIRED = {
     # (list_switches): both sides mark the same pages in the same sets, and only where a list's reads go differs:
     # tests/test_d3d12_mirrors.py)
     "RX_D3D12_BACK_MARKS": "gpu/d3d12/d3d_draw.cpp",
+    # (RX_D3D12_GP_TABLE=3: whether a draw's global loads read the page table alone, search the storage buffers, or as the rule
+    # says, read once a command list (list_switches): the programs are the same on both sides, each draw's pushed word
+    # choosing at record time: tests/test_d3d12_gp_table_rule.py)
+    "RX_D3D12_GP_TABLE_DRAWS": "gpu/d3d12/d3d_draw.cpp",
     # (the bounce's homes live past a list sent on the way, read once a command list (list_switches) at the list's end
     # (draws_list_closing): tests/test_d3d12_keep_live.py)
     "RX_D3D12_KEEP_LIVE": "gpu/d3d12/d3d_draw.cpp",

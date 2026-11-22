@@ -106,6 +106,7 @@ uint64_t copied_at = ~0ull;
 int64_t st_splits = 0, st_splits_bare = 0;
 struct OnTheWay { OnTheWay() {} };   // (a list sent on the way, RX_D3D12_KEEP_LIVE: tests/test_d3d12_keep_live.py)
 bool mesh_batch_pending = false;   // (d3d_draw.cpp's mesh batches: none here; tests/test_d3d12_mesh_batch.py has them)
+void gp_reset() {}   // (RX_D3D12_GP_TABLE=3's per-draw rule, each take's own: tests/test_d3d12_gp_table_rule.py)
 
 %(rule)s
 %(live_back)s

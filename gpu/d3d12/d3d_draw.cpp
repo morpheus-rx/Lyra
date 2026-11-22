@@ -265,7 +265,8 @@ int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the l
 
 /// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
 /// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM, RX_D3D12_MIRRORS,
-/// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS and RX_D3D12_KEEP_LIVE. A list's draws all see one value, so
+/// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS, RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE and
+/// RX_D3D12_GP_TABLE_DRAWS. A list's draws all see one value, so
 /// what it keeps for
 /// its later draws (BankCache, CbufCopy: nothing
 /// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host older
@@ -281,6 +282,8 @@ struct ListSwitches {
     bool back_marks = true;      // (RX_D3D12_BACK_MARKS, a diagnosis, on unless =0: the marks of live copies going back written)
     bool keep_live = false;      // (RX_D3D12_KEEP_LIVE=1: the bounce's homes live past the list when it is sent on the way)
     int send_idle = 0;           // (RX_D3D12_SEND_IDLE=n: the list sent once it holds n draws while the GPU is idle; 0 never)
+    int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
+                                 // draw reads the table alone, push_block)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
@@ -289,6 +292,7 @@ const ListSwitches& list_switches() {
     static const bool stores = env_int("RX_D3D12_STORE_MARKS", 1) != 0, backs = env_int("RX_D3D12_BACK_MARKS", 1) != 0;
     static const bool keep = env_on("RX_D3D12_KEEP_LIVE");
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", 0));
+    static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -302,6 +306,7 @@ const ListSwitches& list_switches() {
         w.back_marks = ab ? host->ab_value("RX_D3D12_BACK_MARKS", backs) != 0 : backs;
         w.keep_live = ab ? host->ab_value("RX_D3D12_KEEP_LIVE", keep) != 0 : keep;
         w.send_idle = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_IDLE", idle)) : idle;
+        w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
     }
     return w;
 }
@@ -3012,6 +3017,65 @@ void mirrors_make() {
     }
 }
 
+// doc: docs/d3d12.md#38-global-memory
+/// (replay_mu; RX_D3D12_GP_TABLE=3) Whether the draw or dispatch being taken must search the storage buffers for its global
+/// loads, which otherwise read the guest page table alone (its pushed word's bit 0, push_block). storage_view sets it for a
+/// binding of a stage that loads global memory whose memory is not what the table gives: a live copy written (by an earlier
+/// draw of the list, or by this one: a written view, a stage that stores global memory, a bounce now), a snapshot in the
+/// storage ring, a range outside the table's windows, or a pointer table's pool on the other side of the mirror twin from the
+/// list's table. A clean live copy is the pool's bytes: noted, and looked at again as the push block is made, once every stage
+/// took its views. Reset at each take (take_all); counted for rings_line, by the first reason
+enum GpWhy {
+    kGpCopyWritten, kGpCopyStores, kGpCopyDirty, kGpBounced, kGpSnapshot, kGpOutside, kGpPointerPool, kGpNoTable, kGpBatch, kGpWhys
+};
+struct GpRule {
+    bool search = false;
+    int why = -1;
+    std::vector<std::pair<uint64_t, uint64_t>> clean;   // (live copies a stage with global memory binds clean: lo, hi)
+    int64_t draws = 0, searched = 0, by[kGpWhys] = {};
+} gp_rule;
+
+bool gp_per_draw() { return Shader::Backend::SPIRV::graphics_table_loads == 3; }
+
+void gp_note(GpWhy why) {
+    if (!gp_rule.search) gp_rule.why = why;
+    gp_rule.search = true;
+}
+
+void gp_reset() {
+    gp_rule.search = false, gp_rule.why = -1;
+    gp_rule.clean.clear();
+}
+
+/// (storage_view) A binding in a live copy [lo, hi): the table reads the pool behind it, right only while the copy stays clean
+/// (and only inside the table's windows)
+void gp_live_copy(bool written, bool stores, bool dirty, uint64_t lo, uint64_t hi) {
+    if (written) gp_note(kGpCopyWritten);
+    else if (stores) gp_note(kGpCopyStores);   // (its global stores may reach the copy, unmarked)
+    else if (dirty) gp_note(kGpCopyDirty);
+    else if (mkwvk::page_table_outside(lo, hi)) gp_note(kGpOutside);
+    else gp_rule.clean.emplace_back(lo, hi);
+}
+
+/// (storage_view) A binding in place or in its pool's VRAM mirror, or a copy made for it now (bounced): a copy this draw writes,
+/// live from now; a range outside the table's windows (no entry there: the table reads 0); a pointer table's pool on the other
+/// side from the list's table (the main table reads the pool where the mirror took its stores, the twin the mirror where the
+/// pool did)
+void gp_in_place(bool bounced, uint64_t lo, uint64_t hi, bool pointer_pool, bool mirrored, bool twin) {
+    if (bounced) gp_note(kGpBounced);
+    if (mkwvk::page_table_outside(lo, hi)) gp_note(kGpOutside);
+    if (pointer_pool && !bounced && mirrored != twin) gp_note(kGpPointerPool);
+}
+
+/// A push block's page table word: bit 0 set (its draw's global loads search first), or whether it is
+void gp_push_search(uint32_t* push) {
+    uint8_t* b = reinterpret_cast<uint8_t*>(push) + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET;
+    b[0] |= 1;   // (the word's low byte: little-endian)
+}
+bool gp_push_searches(const uint32_t* push) {
+    return reinterpret_cast<const uint8_t*>(push)[Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET] & 1;
+}
+
 /// A storage buffer's raw UAV at `at` (element k of descriptor d): of the guest memory its address and size in the stage's banks
 /// name, from its 16-byte aligned base as the translated shader addresses it (HostTranslateInfo::min_ssbo_alignment). In place
 /// when its pool is opened so (inplace_buffer): what the shader stores reaches guest memory, later passes and the CPU (through
@@ -3026,6 +3090,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     if (!storage_bound(s, st, d, k, &addr, &size, &bare)) return false;
     const uint64_t base = addr & ~15ull;
     uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);   // (in place: inplace_words)
+    const bool gp_on = gp_per_draw() && st.info.uses_global_memory;   // (RX_D3D12_GP_TABLE=3's rule: gp_rule)
     {
         const bool timed = inplace_timed();
         const int64_t t0 = timed ? work_clock() : 0;
@@ -3046,6 +3111,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 buffer_use_now(copy_buf(*r), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
                 viewed = copy_buf(*r);
+                if (gp_on) gp_live_copy(d.is_written, st.info.stores_global_memory, r->dirty, base, end);
                 if (d.is_written) r->dirty = true;
                 else if (st.info.stores_global_memory && home_check_on()) {   // (its global stores may reach the copy unmarked)
                     static int64_t seen;
@@ -3123,6 +3189,8 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                     viewed = m, mirrored = true;
                     buffer_use_now(m, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
+            if (gp_on && (copied || viewed == in || mirrored))   // (a live copy of it: gp_live_copy, above)
+                gp_in_place(copied, base, end, gpu_pool, mirrored, mirror_pages_on());
             if (traced(base, end))
                 home_trace("a %s's view %#llx+%#llx%s: %s", bounce_here ? "dispatch" : "draw", (unsigned long long)base,
                            (unsigned long long)(end - base), d.is_written ? " (written)" : "",
@@ -3153,6 +3221,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             return true;
         }
     }
+    if (gp_on) gp_note(kGpSnapshot);   // (a snapshot in the storage ring: not in the table)
     if (n > kStorageCap) {
         static int logged;
         if (logged++ < 8)
@@ -3426,6 +3495,7 @@ bool take_all(F&& take, int draw = 0) {
     for (int attempt = 0; attempt < 4; attempt++) {
         if (draw) copy_split(draw == 2);
         const uint64_t f0 = flushes, r0 = samplers.resets;
+        gp_reset();   // (RX_D3D12_GP_TABLE=3: the take's bindings decide, each attempt's own)
         if (!take()) return false;
         if (flushes == f0 && samplers.resets == r0 && !(draw && copy_split_due())) return true;
     }
@@ -3482,11 +3552,30 @@ void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[
     uint8_t* b = reinterpret_cast<uint8_t*>(out);
     const float one = 1.0f;
     std::memcpy(b + Shader::Backend::SPIRV::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, &one, 4);
+    uint64_t table = 0;
     if (pages_cpu) {   // (guest memory's page table, as the Vulkan back end pushes it to every program: the pools all in it first)
         pools_open_all();
-        const uint64_t table = (mirror_pages_on() ? kMirrorPagesView : kPagesView) << 32;   // (RX_D3D12_MIRROR_PAGES)
-        std::memcpy(b + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, &table, 8);
+        table = (mirror_pages_on() ? kMirrorPagesView : kPagesView) << 32;   // (RX_D3D12_MIRROR_PAGES)
     }
+    // (RX_D3D12_GP_TABLE=3: bit 0 sends the draw's global loads through the search first, spirv_emit_context.cpp table_per_draw;
+    // clear, they read the table alone. As gp_rule says, with its clean live copies looked at again now that every stage took
+    // its views; RX_D3D12_GP_TABLE_DRAWS=1 every draw searching, =2 none. With no table: the search, whose own lookup finds none)
+    if (gp_per_draw()) {
+        if (!table) gp_note(kGpNoTable);
+        for (const auto& [lo, hi] : gp_rule.clean) {
+            if (gp_rule.search) break;
+            if (const LiveRange* r = live.holding(lo, hi); r && r->dirty) gp_note(kGpCopyDirty);
+        }
+        const int draws = list_switches().gp_draws;
+        const bool search = !table || (draws == 1 || (draws == 0 && gp_rule.search));
+        gp_rule.draws++;
+        if (gp_rule.search) {
+            gp_rule.searched++;
+            if (gp_rule.why >= 0) gp_rule.by[gp_rule.why]++;
+        }
+        if (search) table |= 1;
+    }
+    if (table) std::memcpy(b + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, &table, 8);
     bool render_area = false;
     for (const Stage& st : p.stages) render_area |= st.info.uses_render_area;
     if (render_area) {   // (at the block's own offset, 0, over the rescaling words: gpu/vk/vk_draw.cpp push_constants)
@@ -4674,6 +4763,20 @@ std::string rings_line() {
         s += b;
         tables_seen.stages = tables_seen.srv = tables_seen.srv_same = tables_seen.srv_seen = tables_seen.cbv = tables_seen.cbv_same = tables_seen.cbv_seen = 0;
         tables_seen.both = tables_seen.both_same = tables_seen.both_seen = 0;
+    }
+    if (gp_rule.draws) {   // (RX_D3D12_GP_TABLE=3: what the rule said, whatever RX_D3D12_GP_TABLE_DRAWS made of it)
+        const int64_t* by = gp_rule.by;
+        snprintf(b, sizeof b, " global loads: %lld draws and dispatches, %lld to search (a copy written by the draw %lld,",
+                 (long long)gp_rule.draws, (long long)gp_rule.searched, (long long)by[kGpCopyWritten]);
+        s += b;
+        snprintf(b, sizeof b, " bound by a stage that stores %lld, written before %lld, bounced %lld, a snapshot %lld,",
+                 (long long)by[kGpCopyStores], (long long)by[kGpCopyDirty], (long long)by[kGpBounced], (long long)by[kGpSnapshot]);
+        s += b;
+        snprintf(b, sizeof b, " outside the table %lld, a pointer table's pool %lld, no table %lld, a batch's clean copy %lld),",
+                 (long long)by[kGpOutside], (long long)by[kGpPointerPool], (long long)by[kGpNoTable], (long long)by[kGpBatch]);
+        s += b;
+        gp_rule.draws = gp_rule.searched = 0;
+        for (int64_t& v : gp_rule.by) v = 0;
     }
     snprintf(b, sizeof b, " driver banks %lld made, %lld kept (%lld made again the same),", (long long)st_banks_made,
              (long long)(st_banks_kept), (long long)st_banks_same);
@@ -6639,6 +6742,12 @@ void mesh_batch_emit() {
     const auto records = [](const MeshMember& x) { return batch_records[x.slot].get(); };
     bool counts = false, tasks = false;
     for (const MeshMember& x : ms) counts |= x.indirect, tasks |= x.p->mesh_task;
+    if (graphics_table_loads == 3) {   // (RX_D3D12_GP_TABLE=3: side by side, one member that searches makes them all search)
+        bool search = false;
+        for (const MeshMember& x : ms) search |= gp_push_searches(x.push);
+        if (search)
+            for (MeshMember& x : ms) gp_push_search(x.push);
+    }
     Barriers br;
     // 1. each header from its template (the transitions order it after the last batch's draw of that slot), and an indirect
     // draw's {count, first} as a dispatch's {count, 1, 1}
@@ -6895,6 +7004,12 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
     uint32_t push[kPushWords];
     push_block(*p, tg.width, tg.height, push);
+    // (RX_D3D12_GP_TABLE=3: a batch's members run side by side, so a clean live copy one binds may be written by another's stage
+    // before it reads: the search)
+    if (gp_per_draw() && batchable && !gp_rule.clean.empty() && list_switches().gp_draws == 0 && !gp_push_searches(push)) {
+        gp_push_search(push);
+        gp_rule.searched++, gp_rule.by[kGpBatch]++;
+    }
     {
         static_assert(MESH_FALLBACK_PUSH_END <= kPushWords * 4, "the fallback's pointers in the push block");
         uint8_t* b = reinterpret_cast<uint8_t*>(push);

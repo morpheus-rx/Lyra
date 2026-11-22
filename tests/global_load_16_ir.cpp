@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -845,12 +846,126 @@ static void check_table_loop() {
     std::printf("PASS: storage buffer table searched in a loop\n");
 }
 
+// (the Direct3D 12 back end's RX_D3D12_GP_TABLE=3) each load helper both ways behind one branch on the pushed word's bit 0, set by
+// d3d_draw.cpp push_block for a draw whose bindings the table does not give: the condition is the word's bit 0 clear, its true side
+// reads the table and returns before any storage buffer search, the search follows on the false side (the branch's merge). And the
+// word is the table's address only with its low three bits cleared: every use of it a mask, of bit 0 or of ~7. In modes 0, 1 and 2
+// the word is never masked (their programs and the Vulkan back end's pushed address are as before)
+static void check_table_per_draw(const ModuleInfo& module, const std::vector<u32>& called, int mode) {
+    const auto& code = module.instructions;
+    u32 push_var = 0;
+    std::optional<u64> member;   // (the push constant block's guest_pages member, by its OpMemberName)
+    for (const auto& inst : code) {
+        const auto& w = inst.words;
+        if (inst.op == spv::Op::OpVariable && w.size() >= 3 && w[2] == static_cast<u32>(spv::StorageClassPushConstant))
+            push_var = w[1];
+        if (inst.op == spv::Op::OpMemberName && w.size() >= 3) {
+            std::string text;
+            for (size_t k = 2; k < w.size(); k++)
+                for (int b = 0; b < 4; b++)
+                    if (const char c = static_cast<char>((w[k] >> (8 * b)) & 0xffu)) text += c;
+            if (text == "guest_pages") member = w[1];
+        }
+    }
+    if (mode == 3 && (!push_var || !member)) fail("RX_D3D12_GP_TABLE=3: no guest_pages word in the push constants");
+    if (!push_var || !member) return;
+    std::map<u32, bool> chains, pushed_words;   // (the word's access chains, the values loaded from them)
+    for (const auto& inst : code) {
+        const auto& w = inst.words;
+        if (inst.op == spv::Op::OpAccessChain && w.size() >= 4 && w[2] == push_var) {
+            const auto index = module.constants.find(w[3]);
+            if (index != module.constants.end() && index->second == *member) chains[w[1]] = true;
+        }
+        if (inst.op == spv::Op::OpLoad && w.size() >= 3 && chains.count(w[2])) pushed_words[w[1]] = true;
+    }
+    if (mode == 3 && pushed_words.empty()) fail("RX_D3D12_GP_TABLE=3: no load reads the pushed table word");
+    const u64 low_bits_off{~u64{7}};
+    const auto masked = [&](const Instruction& inst, u64 mask) {   // (an OpBitwiseAnd of a pushed word with the constant mask)
+        const auto& w = inst.words;
+        if (inst.op != spv::Op::OpBitwiseAnd || w.size() < 4) return false;
+        for (const auto& [value, other] : {std::pair{w[2], w[3]}, std::pair{w[3], w[2]}}) {
+            const auto c = module.constants.find(other);
+            if (pushed_words.count(value) && c != module.constants.end() && c->second == mask) return true;
+        }
+        return false;
+    };
+    // (the ops a value of 64 bits meets on its way to an address or a test: all their operands are ids)
+    static const spv::Op value_ops[] = {
+        spv::Op::OpBitwiseAnd, spv::Op::OpBitwiseOr, spv::Op::OpBitwiseXor, spv::Op::OpIAdd, spv::Op::OpISub, spv::Op::OpIMul,
+        spv::Op::OpIEqual, spv::Op::OpINotEqual, spv::Op::OpULessThan, spv::Op::OpULessThanEqual, spv::Op::OpUGreaterThan,
+        spv::Op::OpUGreaterThanEqual, spv::Op::OpConvertUToPtr, spv::Op::OpSelect, spv::Op::OpBitcast, spv::Op::OpUConvert,
+        spv::Op::OpShiftLeftLogical, spv::Op::OpShiftRightLogical, spv::Op::OpCompositeConstruct, spv::Op::OpPhi,
+        spv::Op::OpFunctionCall};
+    for (const auto& inst : code) {
+        const auto& w = inst.words;
+        size_t from = 2;   // (a result type and id, then operands)
+        if (inst.op == spv::Op::OpStore || inst.op == spv::Op::OpReturnValue) from = 0;
+        else if (std::find(std::begin(value_ops), std::end(value_ops), inst.op) == std::end(value_ops)) continue;
+        bool uses = false;
+        for (size_t k = from; k < w.size(); k++) uses |= pushed_words.count(w[k]) != 0;
+        if (!uses) continue;
+        const bool is_mask = masked(inst, 1) || masked(inst, low_bits_off);
+        if (mode == 3 && !is_mask)
+            fail("RX_D3D12_GP_TABLE=3: the pushed word is used as the table's address with its draw bit still in it");
+        if (mode != 3 && inst.op == spv::Op::OpBitwiseAnd)
+            fail("the pushed table word is masked outside RX_D3D12_GP_TABLE=3");
+    }
+    if (mode != 3) return;
+    for (const u32 f : called) {
+        size_t begin = code.size(), end = code.size();
+        for (size_t i = 0; i < code.size(); i++) {
+            if (code[i].op == spv::Op::OpFunction && code[i].words[1] == f) begin = i;
+            if (begin < code.size() && i > begin && code[i].op == spv::Op::OpFunctionEnd) { end = i; break; }
+        }
+        if (begin == code.size()) fail("a called load helper is not in the module");
+        u32 bit = 0, alone = 0;
+        size_t branch = 0, first_search = end, table_read = end;
+        u32 table_label = 0, search_label = 0;
+        for (size_t i = begin; i < end; i++) {
+            const auto& inst = code[i];
+            const auto& w = inst.words;
+            if (!bit && masked(inst, 1)) bit = w[1];
+            if (bit && !alone && inst.op == spv::Op::OpIEqual && w.size() >= 4) {
+                const u32 other = w[2] == bit ? w[3] : w[3] == bit ? w[2] : 0;
+                const auto c = module.constants.find(other);
+                if (other && c != module.constants.end() && c->second == 0) alone = w[1];
+            }
+            if (alone && !branch && inst.op == spv::Op::OpBranchConditional && w[0] == alone) {
+                branch = i;
+                table_label = w[1], search_label = w[2];
+                if (code[i - 1].op != spv::Op::OpSelectionMerge || code[i - 1].words[0] != search_label)
+                    fail("RX_D3D12_GP_TABLE=3: the draw's branch does not merge at the search");
+            }
+            if (inst.op == spv::Op::OpArrayLength && first_search == end) first_search = i;
+        }
+        if (!branch) fail("RX_D3D12_GP_TABLE=3: a load helper does not branch on the pushed word's bit 0 being clear");
+        if (first_search < branch) fail("RX_D3D12_GP_TABLE=3: a load helper searches the storage buffers before the draw's branch");
+        size_t table_at = end, search_at = end;
+        for (size_t i = branch; i < end; i++) {
+            if (code[i].op != spv::Op::OpLabel) continue;
+            if (code[i].words[0] == table_label) table_at = i;
+            if (code[i].words[0] == search_label) search_at = i;
+        }
+        if (table_at != branch + 1 || search_at == end || search_at < table_at)
+            fail("RX_D3D12_GP_TABLE=3: the branch's table side is not the block right after it, before the search");
+        for (size_t i = table_at; i < search_at; i++) {
+            if (code[i].op == spv::Op::OpArrayLength) fail("RX_D3D12_GP_TABLE=3: the table side searches the storage buffers");
+            if (code[i].op == spv::Op::OpConvertUToPtr && table_read == end) table_read = i;
+        }
+        if (table_read == end || code[search_at - 1].op != spv::Op::OpReturnValue)
+            fail("RX_D3D12_GP_TABLE=3: the table side does not read the table and return its value");
+        if (first_search == end || first_search < search_at)
+            fail("RX_D3D12_GP_TABLE=3: the search is not on the branch's other side");
+    }
+}
+
 // (mma_layout.h graphics_table_loads, RX_VK_GP_TABLE) a stage's global loads through the guest page table: 0 searches the bound
 // storage buffer, 1 reads the table alone (no search left in the load helpers), 2 keeps the search and records a load the two read
-// otherwise in the miss buffer (c0+0xff0). In every stage that takes it, each OpSelectionMerge right before its branch: the check's
-// condition once came between them and RADV crashed compiling those modules. Native task and mesh stages too, whose load helpers
-// are inlined at every load (#994): there the table's address comes in the push block, the member at GUEST_PAGES_PUSH_OFFSET. CI
-// validates every module written
+// otherwise in the miss buffer (c0+0xff0), 3 (the Direct3D 12 back end's) both, the draw's pushed word choosing
+// (check_table_per_draw). In every stage that takes it, each OpSelectionMerge right before its branch: the check's condition once
+// came between them and RADV crashed compiling those modules. Native task and mesh stages too, whose load helpers are inlined at
+// every load (#994): there the table's address comes in the push block, the member at GUEST_PAGES_PUSH_OFFSET. CI validates every
+// module written
 static void check_table_loads(Stage stage, int mode, const char* name) {
     ObjectPool<IR::Inst> inst_pool;
     IR::Block block{inst_pool};
@@ -918,9 +1033,11 @@ static void check_table_loads(Stage stage, int mode, const char* name) {
         if (mode == 1 && (search || !table)) fail("RX_VK_GP_TABLE=1: a load helper still searches, or does not read the table");
         if (mode != 1 && !search) fail("a load helper no longer searches the bound storage buffer");
         if (mode == 2 && !table) fail("RX_VK_GP_TABLE=2: a load helper does not read the table to compare");
+        if (mode == 3 && !table) fail("RX_D3D12_GP_TABLE=3: a load helper does not read the table");
     }
     if (mode == 2 && !record) fail("RX_VK_GP_TABLE=2: no load that differs is recorded");
     if (mode != 0 && !pages_member) fail("the push block has no member for the page table's address");
+    check_table_per_draw(module, called, mode);
     std::printf("PASS: %s\n", name);
 }
 
@@ -1059,7 +1176,7 @@ int main(int argc, char** argv) {
     for (const auto& [stage, label] : {std::pair{Stage::VertexB, "vertex"}, std::pair{Stage::Fragment, "fragment"},
                                        std::pair{Stage::Compute, "compute"}, std::pair{Stage::Task, "task"},
                                        std::pair{Stage::Mesh, "mesh"}})
-        for (int mode = 0; mode <= 2; mode++)
+        for (int mode = 0; mode <= (stage == Stage::Task || stage == Stage::Mesh ? 2 : 3); mode++)
             check_table_loads(stage, mode, (std::string("table-loads-") + label + "-" + std::to_string(mode)).c_str());
     check_mesh_num_workgroups(false, true, "mesh-num-workgroups-native");
     check_mesh_num_workgroups(false, false, "mesh-num-workgroups-unaffected");

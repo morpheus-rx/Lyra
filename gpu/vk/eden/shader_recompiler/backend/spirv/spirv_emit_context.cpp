@@ -12,6 +12,7 @@
 #include <bit>
 #include <climits>
 #include <cstdlib>
+#include <functional>
 
 #include <boost/container/static_vector.hpp>
 
@@ -1313,6 +1314,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     const bool table_alone{graphics_table && graphics_table_loads == 1};
     const bool table_check{graphics_table && graphics_table_loads == 2 &&
                            !(mesh_fallback && (stage == Stage::Task || stage == Stage::Mesh))};
+    // (longshot, 3, the Direct3D 12 back end's: each load both ways behind one branch on the pushed word's bit 0, which the back
+    // end sets for a draw whose bindings the table does not give, d3d_draw.cpp push_block. Clear: the table alone, as 1; set: the
+    // search, as 0. The table's address is the word with its low three bits cleared, in every stage)
+    const bool table_per_draw{graphics_table && graphics_table_loads == 3};
+    const u64 table_mask{graphics_table_loads == 3 ? ~u64{7} : ~u64{0}};
+    // (define_load's branch to the table alone, run by define_body right after the function's variables: an OpVariable must stand
+    // in the function's first block)
+    std::function<void(Id)> body_prologue;
     // (longshot) size: the access's bytes. An access that runs past its 4 KB page is left to the miss path: the table maps pages one
     // by one, the next page may be another allocation's or none, and a 16-byte read at a page's end faulted the device (the culling
     // passes 53caac5f, b6122162 at a save's load)
@@ -1333,10 +1342,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     };
     const auto guest_lookup = [&](Id addr, u32 size, auto&& hit) {
         if (!follow_pointers || gp_level < 2) return;
-        const Id table{wants_guest_pages && rescaling_push_constants.value != 0
-                           ? OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
-                                                       Const(guest_pages_member_index)))
-                           : Constant(U64, u64{0})};   // (pushed: the table's device address, 0 for none)
+        Id table{wants_guest_pages && rescaling_push_constants.value != 0
+                     ? OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
+                                                 Const(guest_pages_member_index)))
+                     : Constant(U64, u64{0})};   // (pushed: the table's device address, 0 for none)
+        if (table_mask != ~u64{0} && wants_guest_pages && rescaling_push_constants.value != 0)
+            table = OpBitwiseAnd(U64, table, Constant(U64, table_mask));   // (3: the draw's bit off the address)
         const auto [in_window, page_index] = table_window(addr);
         const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};
         const Id inside{OpLogicalAnd(U1, OpLogicalAnd(U1, in_window, OpINotEqual(U1, table, Constant(U64, u64{0}))), fits)};
@@ -1412,6 +1423,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                                    ? AddLocalVariable(TypePointer(spv::StorageClass::Function, U32[1]), spv::StorageClass::Function)
                                    : Id{}};
         if (Sirit::ValidId(table_counter)) AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);   // (the tables by k)
+        if (body_prologue) body_prologue(addr);   // (3: the table alone for a draw whose bit is clear, the search below if set)
         const size_t num_buffers{info.storage_buffers_descriptors.size()};
         // (from Fritchii) Info::native_global_bounds: the candidate pointers the storage buffer pass bound for accesses it
         // left global (any single descriptor not in the driver bank) carry no NVN size word: the address goes to the
@@ -1632,8 +1644,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                               wants_guest_pages && rescaling_push_constants.value != 0 &&
                               profile.supported_spirv >= 0x00010400};   // (a vector's OpSelect on one condition: SPIR-V 1.4)
     const auto page_load = [&](Id type, Id addr) {
-        const Id table{OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
-                                                 Const(guest_pages_member_index)))};
+        Id table{OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
+                                           Const(guest_pages_member_index)))};
+        if (table_mask != ~u64{0}) table = OpBitwiseAnd(U64, table, Constant(U64, table_mask));   // (3: the draw's bit off)
         const Id u64_zero{Constant(U64, u64{0})};
         const auto [in_window, page_index] = table_window(addr);
         const Id inside{OpLogicalAnd(U1, in_window, OpINotEqual(U1, table, u64_zero))};
@@ -1668,6 +1681,21 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             OpFunctionEnd();
             return func_id;
         }
+        if (table_per_draw) {   // (3: one branch, the same for the whole draw: its pushed word's bit 0)
+            body_prologue = [&](Id at) {
+                const Id word{OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
+                                                        Const(guest_pages_member_index)))};
+                // (the condition before the merge: OpSelectionMerge must come right before its branch)
+                const Id alone{OpIEqual(U1, OpBitwiseAnd(U64, word, Constant(U64, u64{1})), Constant(U64, u64{0}))};
+                const Id table_label{OpLabel()};
+                const Id search_label{OpLabel()};
+                OpSelectionMerge(search_label, spv::SelectionControlMask::MaskNone);
+                OpBranchConditional(alone, table_label, search_label);
+                AddLabel(table_label);
+                OpReturnValue(page_load(type, at));
+                AddLabel(search_label);
+            };
+        }
         define_body(ssbo_member, addr, element_pointer, shift, [&](Id ssbo_pointer) {
             const Id value{OpLoad(type, ssbo_pointer)};
             if (table_check) {   // (the bound buffer's words against the table's, every component)
@@ -1693,6 +1721,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             }
             OpReturnValue(value);
         });
+        body_prologue = nullptr;
         guest_lookup(addr, 1U << shift, [&](Id target) {
             if (gp_level >= 3) OpReturnValue(psb_load(type, target, 4U));
             else OpReturnValue(ConstantNull(type));

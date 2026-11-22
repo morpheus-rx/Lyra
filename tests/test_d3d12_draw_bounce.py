@@ -50,6 +50,7 @@ static bool env_on(const char* name) {
 static void logf(const char*, ...) {}
 static uint64_t flushes = 0, copied_at = ~0ull;
 static bool mesh_batch_pending = false;   // (d3d_draw.cpp's mesh batches: none here; tests/test_d3d12_mesh_batch.py has them)
+static void gp_reset() {}   // (RX_D3D12_GP_TABLE=3's per-draw rule, each take's own: tests/test_d3d12_gp_table_rule.py)
 static int64_t st_splits = 0, st_splits_bare = 0;
 // (a list sent on the way and RX_D3D12_KEEP_LIVE: off here, every list's end sends the copies back as before;
 // tests/test_d3d12_keep_live.py has them)

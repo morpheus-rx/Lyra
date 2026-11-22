@@ -12,7 +12,10 @@ translator_init (gpu/d3d12/d3d_shader.cpp) is cut out and run with stand-ins, wi
 - unset, global_table_loop is on, whatever the GPU's vendor;
 - RX_D3D12_GM_LOOP=0 writes the tables out as before; 1, and an empty value, are as unset;
 - its other settings stay as they were: the NaN guard on (RX_VK_NAN_GUARD=0 off), positions invariant off NVIDIA's, fetch
-  bounds and NaN bits off.
+  bounds and NaN bits off;
+- graphics_table_loads (a global load reads the guest page table alone: RX_D3D12_GP_TABLE, docs/d3d12.md section 3.8) is 0
+  unset, 1 for RX_D3D12_GP_TABLE=1 (the bound) and 3 for =3 (each draw choosing, its pushed word's bit 0): 0, 2 (the Vulkan
+  back end's checking form, whose miss log D3D12 does not bind) and an empty value leave it 0.
 The program cache's stamp takes the setting (translator_stamp's word; tests/test_d3d12_program_cache.py checks that each
 setting translator_init makes is in it), so a program cached in one form is not used in the other. What the loop emits is
 tests/test_global_table_loop.py's, and how long the driver takes over it is the in-game run's.
@@ -37,6 +40,7 @@ SWITCH = "RX_D3D12_GM_LOOP"
 VENDORS = {0x8086: "Intel", 0x10DE: "NVIDIA", 0x1002: "AMD"}
 
 HARNESS = r"""
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,12 +50,20 @@ namespace Shader::Backend::SPIRV {
 // (as mma_layout.h's defaults, but each the opposite of what translator_init sets on any card, so a setting it skips shows)
 inline bool frag_nan_guard = false, position_invariant = false, fetch_bounds = true, fetch_bounds_buffers = true, nan_bits = true;
 inline bool global_table_loop = false;
+inline int graphics_table_loads = 7;   // (a value translator_init never sets)
 inline uint32_t frag_z_nudge = 0;
 }  // namespace Shader::Backend::SPIRV
 namespace d3d {
 struct Device {
     uint32_t vendor = 0;
 } dev;
+void logf(const char* f, ...) {   // (the log: stderr)
+    va_list a;
+    va_start(a, f);
+    vfprintf(stderr, f, a);
+    va_end(a);
+    fputc('\n', stderr);
+}
 @@ENV_ON@@
 @@ENV_INT@@
 @@NUDGE@@
@@ -61,8 +73,9 @@ int main(int argc, char** argv) {
     d3d::dev.vendor = (uint32_t)strtoul(argv[1], nullptr, 0);
     d3d::translator_init();
     namespace s = Shader::Backend::SPIRV;
-    printf("loop %d, nan guard %d, invariant %d, fetch bounds %d %d, nan bits %d\n", s::global_table_loop, s::frag_nan_guard,
-           s::position_invariant, s::fetch_bounds, s::fetch_bounds_buffers, s::nan_bits);
+    printf("loop %d, nan guard %d, invariant %d, fetch bounds %d %d, nan bits %d, table %d\n", s::global_table_loop,
+           s::frag_nan_guard, s::position_invariant, s::fetch_bounds, s::fetch_bounds_buffers, s::nan_bits,
+           s::graphics_table_loads);
     return 0;
 }
 """
@@ -77,8 +90,9 @@ def harness():
             .replace("@@INIT@@", block(src, "void translator_init() {", str(SHADER))))
 
 
-def expected(vendor, loop, nan_guard=True):
-    return "loop %d, nan guard %d, invariant %d, fetch bounds 0 0, nan bits 0" % (loop, nan_guard, vendor != 0x10DE)
+def expected(vendor, loop, nan_guard=True, table=0):
+    return "loop %d, nan guard %d, invariant %d, fetch bounds 0 0, nan bits 0, table %d" % (loop, nan_guard, vendor != 0x10DE,
+                                                                                            table)
 
 
 def main():
@@ -97,6 +111,9 @@ def main():
             for vendor in (0x8086, 0x10DE):
                 cases.append(("%s=%s" % (SWITCH, value), vendor, {SWITCH: value}, expected(vendor, loop)))
         cases.append(("RX_VK_NAN_GUARD=0", 0x8086, {"RX_VK_NAN_GUARD": "0"}, expected(0x8086, 1, nan_guard=False)))
+        for value, table in (("1", 1), ("3", 3), ("0", 0), ("2", 0), ("", 0)):
+            cases.append(("RX_D3D12_GP_TABLE=%s" % value, 0x8086, {"RX_D3D12_GP_TABLE": value},
+                          expected(0x8086, 1, table=table)))
         fails = []
         for what, vendor, env, want in cases:
             got = subprocess.run([str(exe), hex(vendor)], env={**base, **env}, capture_output=True, text=True,

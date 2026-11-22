@@ -426,6 +426,19 @@ void translator_init() {
         // DXIL, one of 841 KB 16.6 s in Intel's driver, the save's first load one frame of 22.9 s. RX_D3D12_GM_LOOP=0: written
         // out, as before)
         Shader::Backend::SPIRV::global_table_loop = env_int("RX_D3D12_GM_LOOP", 1) != 0;
+        // (mma_layout.h graphics_table_loads: a global load reads the guest page table alone, as the Vulkan back end's do on
+        // this GPU, not after a search of the program's storage buffers and their tables. RX_D3D12_GP_TABLE=1, off: a timing
+        // bound. A pointer into a range a stage binds while its copy is live in VRAM (a home, §5.1) reads the pool, which is
+        // behind the copy; the search found the copy. =3: each load both ways, the draw's pushed word choosing
+        // (d3d_draw.cpp push_block, RX_D3D12_GP_TABLE_DRAWS))
+        const int gp_table = env_int("RX_D3D12_GP_TABLE", 0);
+        Shader::Backend::SPIRV::graphics_table_loads = gp_table == 1 || gp_table == 3 ? gp_table : 0;
+        if (gp_table == 1)
+            logf("d3d12: global loads read the guest page table alone (RX_D3D12_GP_TABLE=1, a timing bound: a pointer into "
+                 "a range whose copy is live reads the pool behind it)");
+        else if (gp_table == 3)
+            logf("d3d12: global loads read the guest page table alone or search the storage buffers first, as each draw's "
+                 "pushed word says (RX_D3D12_GP_TABLE=3)");
         Shader::Backend::SPIRV::frag_z_nudge = frag_z_nudge_for(dev.vendor);
     });
 }
@@ -2346,7 +2359,8 @@ uint64_t translator_stamp() {
         // (and of the environment: the depth mode, translator_init's settings)
         (uint64_t)(host->depth_minus_w() != 0),
         (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
-            (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5,
+            (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5 |
+            (uint64_t)graphics_table_loads << 6,
         (uint64_t)frag_z_nudge,
         // (and the profile's own switch: RX_D3D12_NO_WAVE_FADD)
         (uint64_t)wave_fadd(),

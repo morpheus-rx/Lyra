@@ -68,6 +68,7 @@ NOT_TRANSLATION = {
 # Switches the stamped sources read whose value the stamp holds: the reader it calls for it, and that reader's first line
 IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd() {"),
             "RX_D3D12_GM_LOOP": ("(uint64_t)global_table_loop << 5", "void translator_init() {"),
+            "RX_D3D12_GP_TABLE": ("(uint64_t)graphics_table_loads << 6", "void translator_init() {"),
             "RX_D3D12_FRAGZ_NUDGE": ("(uint64_t)frag_z_nudge,", "uint32_t frag_z_nudge_for(uint32_t vendor) {")}
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",
