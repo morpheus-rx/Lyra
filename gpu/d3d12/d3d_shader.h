@@ -68,14 +68,14 @@ struct Program {
     int mesh_prim = 4;                 // (the NVN primitive the records are drawn as: 0 points, 1 lines, 4 triangles)
     // Its native half (docs/d3d12.md section 7): the task stage if it has one, then the mesh stage, as D3D12's amplification and
     // mesh shaders (SPIRV-Cross's HLSL, DXC's DXIL), drawn with the fallback's fragment stage (stages' last). Empty: they do not
-    // translate, or there is no DXC or no mesh shader tier; the fallback draws the program. A worker makes it after the
-    // fallback's stages (mesh_native_making): read once job_done says so
+    // translate, or there is no DXC or no mesh shader tier; the fallback draws the program. A worker makes it beside the
+    // fallback's back half (mesh_native_making): read once job_done says so and the program is made (program_made)
     std::vector<Stage> mesh_native;
     JobRef mesh_native_making;
     // The back half of its translation (each stage's SPIR-V, then Mesa's DXIL) while a worker makes it (docs/d3d12.md section
     // 3.6). Until program_made, only what the front end made is read: key, compute, workgroup, answers, and its stages'
-    // nvn_stage, info and c1; the rest (DXIL, registers, vertex_inputs, failed) is the worker's. Null: made where it was
-    // wanted (a mesh program; one read from the cache)
+    // nvn_stage, info and c1, and a mesh program's mesh fields and its mesh_cs stages' nvn_stage, info and c1; the rest (DXIL,
+    // registers, vertex_inputs, failed) is the worker's. Null: one read from the cache, or one whose front end failed
     JobRef making;
     // The preparation's (prepare_program): translated for no draw, with nothing bound. Kept when whole; a failure is neither
     // kept nor logged nor counted (a draw's state may translate it), nor is its time the game's

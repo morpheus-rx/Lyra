@@ -4102,13 +4102,14 @@ bool targets_persistent(const DrawTargets& g) {
 
 // doc: docs/d3d12.md#36-workers
 /// Whether a draw may be left out while its program's back half or its pipeline is made, as the Vulkan back end's
-/// (RX_VK_PIPE_SKIP=1, gpu/vk/vk_draw.cpp draw): no stage of it writes memory, and its targets hold an earlier frame's
-/// picture. Every other one waits. RX_D3D12_PIPE_SKIP=0: every one waits
+/// (RX_VK_PIPE_SKIP=1, gpu/vk/vk_draw.cpp draw): no stage of it writes memory (a mesh program's task and mesh stages among
+/// them), and its targets hold an earlier frame's picture. Every other one waits. RX_D3D12_PIPE_SKIP=0: every one waits
 bool may_leave_out(const DrawTargets& g, const Program& p) {
     static const bool wait_all = env_int("RX_D3D12_PIPE_SKIP", 1) == 0;
     if (wait_all) return false;
-    for (const Stage& st : p.stages)
-        if (stage_writes_memory(st)) return false;
+    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs})
+        for (const Stage& st : *stages)
+            if (stage_writes_memory(st)) return false;
     return targets_persistent(g);
 }
 
@@ -6511,6 +6512,19 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);
     if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))
         return left_pending("its list's colour draw is left out", kWorkLeftMesh);
+    // (its translation's back half is made on a worker, as a draw's program's: the draw left out meanwhile when may_leave_out
+    // says so, its list held as while its pipelines are made; else waited for. Its DXIL and native half are read once it is made)
+    if (!program_made(*p)) {
+        if (may_leave_out(tg, *p)) {
+            if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);
+            return left_pending("its program is being translated", kWorkLeftMesh);
+        }
+        program_wait(*p);
+    }
+    if (p->failed) {   // (a list held for it let go: its colour draw never draws, and before it was held none was)
+        if (role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
+        return left(st_no_program, "its program does not translate");
+    }
     // its native half where it has one and its pipeline is made (docs/d3d12.md section 7); the fallback's below otherwise
     if (mesh_native_on()) {
         if (!job_done(p->mesh_native_making)) {

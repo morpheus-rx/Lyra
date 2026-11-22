@@ -1629,8 +1629,8 @@ void translate_back(Program& p, Back& b) {
     if (ns >= 250'000'000) {
         static std::atomic<int> told{0};
         if (told++ < 30)
-            logf("d3d12: program %016llx (%s) took %.0f ms to translate", (unsigned long long)p.key, p.compute ? "compute" : "graphics",
-                 (double)ns / 1e6);
+            logf("d3d12: program %016llx (%s) took %.0f ms to translate (%.0f ms of it on the replay's thread)",
+                 (unsigned long long)p.key, p.compute ? "compute" : "graphics", (double)ns / 1e6, (double)b.front_ns / 1e6);
     }
 }
 
@@ -1768,18 +1768,27 @@ uint64_t mesh_key(const Code* task, const Code& mesh, const Code* fs, const Code
 
 std::atomic<int64_t> st_native{0}, st_native_failed{0};
 
+// doc: docs/d3d12.md#36-workers
+/// (a mesh program's halves on the workers: the fallback's back half, translate_mesh_back, and the native one, mesh_native_back)
+/// The half that ends last keeps the program in the cache, whole: what the other one wrote is there for it (acq_rel)
+void mesh_half_done(Program& p, std::atomic<int>& halves) {
+    if (halves.fetch_sub(1, std::memory_order_acq_rel) == 1) progcache_save(p);
+}
+
 /// What a mesh program's native half takes to its worker (mesh_native_back): its task and mesh stages' IR, translated again from
-/// the guest's code (the emitter writes into the IR: the fallback's is spent), and how each is emitted
+/// the guest's code (the emitter writes into the IR, and the fallback's back half emits its own meanwhile), and how each is
+/// emitted
 struct NativeBack {
     std::unique_ptr<Translation> task, mesh;
     Shader::RuntimeInfo task_rt{}, mesh_rt{};
     std::vector<uint8_t> task_c1, mesh_c1;
+    std::shared_ptr<std::atomic<int>> halves;   // (mesh_half_done's count, which the fallback's back half shares)
 };
 
 // doc: docs/d3d12.md#71-native-mesh-shaders
 /// A mesh program's native half, on a worker: its task stage (if any) and mesh stage as D3D12's amplification and mesh shaders,
-/// into p.mesh_native; then the program, whole, kept in the cache. Left empty when they do not translate (why is logged): the
-/// fallback draws the program
+/// into p.mesh_native; then the program kept in the cache by the last of its halves (mesh_half_done). Left empty when they do not
+/// translate (why is logged): the fallback draws the program
 void mesh_native_back(Program& p, NativeBack& nb) {
     dump_key = p.key;   // (thread_local: this thread's)
     const int64_t t0 = work_clock();
@@ -1813,16 +1822,17 @@ void mesh_native_back(Program& p, NativeBack& nb) {
                  e.what());
     }
     work_add(kWorkTranslate, work_clock() - t0);
-    progcache_save(p);   // (whole: the fallback's stages and the native half, made or not)
+    mesh_half_done(p, *nb.halves);   // (whole, by the last half: the fallback's stages and the native half, made or not)
 }
 
 // doc: docs/d3d12.md#71-native-mesh-shaders
 /// The native half's front end, where the fallback's is: the task and mesh programs translated again (Eden's front end reads the
 /// bound state), their back half pushed to a worker (mesh_native_back). outputs: the generics the fallback's fragment stage reads
 /// (the made vertex stage's), which the mesh stage writes at locations from 0 in their order, as Mesa numbers the fragment stage's
-/// inputs; a generic the fragment stage reads and no line writes is (0, 0, 0, 1)
+/// inputs; a generic the fragment stage reads and no line writes is (0, 0, 0, 1). halves: the count the two halves share
 void mesh_native_front(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const std::array<u32, 3>& regs,
-                       const Shader::VaryingState* task_stores, const std::bitset<32>& outputs) {
+                       const Shader::VaryingState* task_stores, const std::bitset<32>& outputs,
+                       const std::shared_ptr<std::atomic<int>>& halves) {
     auto nb = std::make_shared<NativeBack>();
     if (task) {
         Env env{s, *task, Shader::Stage::Task};
@@ -1843,91 +1853,182 @@ void mesh_native_front(Program& p, const State& s, const Code* task, const Code&
     s8 next = 0;
     for (size_t i = 0; i < 32; i++) mrt.mesh_output_locations[i] = outputs.test(i) ? next++ : static_cast<s8>(-1);
     nb->mesh_c1 = mesh.c1;
+    nb->halves = halves;
+    halves->fetch_add(1, std::memory_order_relaxed);   // (before this half is pushed; the fallback's is pushed after it)
     Program* pp = &p;   // (it stays where it is: programs keeps it for the run)
-    p.mesh_native_making = job_push([pp, nb] { mesh_native_back(*pp, *nb); });
+    try {
+        p.mesh_native_making = job_push([pp, nb] { mesh_native_back(*pp, *nb); });
+    } catch (...) {   // (not pushed: the fallback's half alone keeps the program)
+        halves->fetch_sub(1, std::memory_order_relaxed);
+        throw;
+    }
 }
 
 /// How the records lie, for the mesh stage that writes them and the vertex stage that reads them (MeshFallbackLayout): line after
 /// line, the Vulkan back end's default
 constexpr u32 kMeshLayout = static_cast<u32>(Shader::Backend::SPIRV::MeshFallbackLayout::Soa);
 
+/// What a mesh program's front end leaves its back half (translate_mesh_back): the task (if any), mesh and fragment (if any)
+/// stages' IR and how each stage's SPIR-V is made; the made vertex stage's is made from the mesh stage's IR once that stage's own
+/// is. Nothing in it reads the bound state or guest memory: what the front end took of them is in it
+struct MeshBack {
+    std::unique_ptr<Translation> task, mesh, fs;
+    Shader::RuntimeInfo task_rt{}, mesh_rt{}, vertex_rt{}, fs_rt{};
+    Shader::VaryingState stores;   // (the made vertex stage's outputs)
+    std::shared_ptr<std::atomic<int>> halves;   // (mesh_half_done's count: this half's, and the native one's if it has one)
+    int64_t front_ns = 0;   // (the front end's time: the program's translation time is both halves')
+};
+
+// doc: docs/d3d12.md#36-workers
+/// The back half of a mesh program's translation, on a worker (or where it is waited for first), as translate_back's: the task
+/// and mesh stages' SPIR-V and DXIL, the made vertex stage's from the mesh stage's IR, then the fragment stage's, into the stages
+/// the front end made; then the program kept in the cache by the last of its halves (mesh_half_done). It writes no stage's info,
+/// nvn_stage or c1, which the replay reads meanwhile
+void translate_mesh_back(Program& p, MeshBack& b) {
+    const int64_t t0 = work_clock();
+    dump_key = p.key;   // (thread_local: this thread's)
+    std::string why;
+    try {
+        size_t k = 0;
+        if (b.task) {
+            Shader::Backend::Bindings bindings{};
+            std::vector<uint32_t> spirv = emit_spirv(b.task_rt, b.task->program, bindings);
+            b.task.reset();   // (the IR's pools: done with)
+            Stage& st = p.mesh_cs[k++];
+            if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why))
+                throw std::runtime_error("task: " + why);
+        }
+        {
+            Shader::Backend::Bindings bindings{};
+            std::vector<uint32_t> spirv = emit_spirv(b.mesh_rt, b.mesh->program, bindings);
+            Stage& st = p.mesh_cs[k];
+            if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why))
+                throw std::runtime_error("mesh: " + why);
+        }
+        {
+            // (it has no descriptors: the records are its inputs. The mesh program as it is, its info only those outputs, its
+            // stage a vertex stage's; the mesh stage's SPIR-V is made already)
+            Shader::IR::Program& mp = b.mesh->program;
+            mp.info = Shader::Info{};
+            mp.info.stores = b.stores;
+            mp.stage = Shader::Stage::VertexB;
+            Shader::Backend::Bindings bindings{};
+            std::vector<uint32_t> spirv = emit_spirv(b.vertex_rt, mp, bindings);
+            b.mesh.reset();
+            Stage& v = p.stages[0];
+            if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_VERTEX, v.info, v, why))
+                throw std::runtime_error("made vertex: " + why);
+        }
+        if (b.fs) {
+            Shader::Backend::Bindings bindings{};
+            std::vector<uint32_t> spirv = emit_spirv(b.fs_rt, b.fs->program, bindings);
+            b.fs.reset();
+            Stage& f = p.stages[1];
+            if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why))
+                throw std::runtime_error("fragment: " + why);
+            if (env_on("RX_D3D12_LOG_SIGS")) {
+                static std::atomic<int> told{0};
+                if (told++ < 200)
+                    logf("d3d12: mesh program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
+                         dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
+            }
+        }
+        st_translated++;
+    } catch (const std::exception& e) {
+        p.failed = true;
+        static std::atomic<int> told{0};
+        if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
+        st_failed++;
+    }
+    mesh_half_done(p, *b.halves);   // (whole, failed or not, as translate_back keeps a program)
+    const int64_t ns = b.front_ns + (work_clock() - t0);
+    st_translate_ns += ns;
+    work_add(kWorkTranslate, ns);
+    if (ns >= 250'000'000) {
+        static std::atomic<int> told{0};
+        if (told++ < 30)
+            logf("d3d12: mesh program %016llx took %.0f ms to translate (%.0f ms of it on the replay's thread)",
+                 (unsigned long long)p.key, (double)ns / 1e6, (double)b.front_ns / 1e6);
+    }
+}
+
+// doc: docs/d3d12.md#36-workers
 /// A mesh program's stages, as gpu/vk/vk_shader.cpp translate_mesh_into makes the fallback's: the task stage (if any) and the mesh
 /// stage as compute shaders that write their outputs as records, a primitive corner each; a vertex stage made to read them back,
 /// one a vertex; and the fragment stage. The made vertex stage writes only the generics the fragment stage reads, as trim_outputs
-/// leaves a vertex stage's (D3D12 links the two by their registers)
+/// leaves a vertex stage's (D3D12 links the two by their registers). Here, as translate_into: Eden's front end, the stages' info
+/// and the answers, and the native half's front end (mesh_native_front); the rest on a worker (translate_mesh_back, p.making). A
+/// front end that fails leaves p failed and no back half
 void translate_mesh_into(Program& p, const State& s, const Code* task, const Code& mesh, const Code* prim, const Code* fsc,
                          const uint8_t color_types[8]) {
+    const int64_t t0 = work_clock();
     dump_key = p.key;
-    const auto t0 = std::chrono::steady_clock::now();
     translator_init();
     using Shader::Backend::SPIRV::MESH_FALLBACK_CAPACITY;
-    std::string why;
+    auto back = std::make_shared<MeshBack>();
+    back->halves = std::make_shared<std::atomic<int>>(1);
     try {
         int questions = 0;
         const std::array<u32, 3> regs = mesh_registers_of(task, mesh);
-        std::unique_ptr<Translation> task_t;
         if (task) {
             Env env{s, *task, Shader::Stage::Task};
             env.set_mesh(regs, nullptr);
-            task_t = translate(env, true, true);
+            back->task = translate(env, true, true);
             questions += env.questions;
-            dump_ir(p.key, "task", task_t->program);
-            Shader::RuntimeInfo rt{};
+            dump_ir(p.key, "task", back->task->program);
+            Shader::RuntimeInfo& rt = back->task_rt;
             rt.previous_stage_stores.mask.set();
             rt.mesh_fallback = true;
             rt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
-            Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = emit_spirv(rt, task_t->program, b);
             Stage st;
             st.nvn_stage = 6;
-            st.info = task_t->program.info;
+            st.info = back->task->program.info;
             st.c1 = task->c1;
-            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why)) throw std::runtime_error("task: " + why);
             p.mesh_cs.push_back(std::move(st));
         }
+        const Shader::IR::Program* task_ir = back->task ? &back->task->program : nullptr;
         Env menv{s, mesh, Shader::Stage::Mesh};
         menv.set_mesh(regs, prim ? prim->sph : nullptr);
-        auto mesh_t = translate(menv, true, true);
+        back->mesh = translate(menv, true, true);
         questions += menv.questions;
-        dump_ir(p.key, "mesh", mesh_t->program);
-        Shader::RuntimeInfo mrt{};
-        if (task_t) mrt.previous_stage_stores = task_t->program.info.stores;
+        const Shader::IR::Program& mesh_ir = back->mesh->program;
+        dump_ir(p.key, "mesh", mesh_ir);
+        Shader::RuntimeInfo& mrt = back->mesh_rt;
+        if (task_ir) mrt.previous_stage_stores = task_ir->info.stores;
         else mrt.previous_stage_stores.mask.set();
         mrt.convert_depth_mode = host->depth_minus_w() != 0;
         mrt.mesh_fallback = true;
         mrt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
-        mrt.mesh_fallback_task = task_t != nullptr;
-        mrt.mesh_fallback_task_threads = task_t ? task_t->program.workgroup_size[0] : 0;
+        mrt.mesh_fallback_task = task_ir != nullptr;
+        mrt.mesh_fallback_task_threads = task_ir ? task_ir->workgroup_size[0] : 0;
         mrt.mesh_fallback_layout = kMeshLayout;
         {
-            Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = emit_spirv(mrt, mesh_t->program, b);
             Stage st;
             st.nvn_stage = 7;
-            st.info = mesh_t->program.info;
+            st.info = mesh_ir.info;
             st.c1 = mesh.c1;
-            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why)) throw std::runtime_error("mesh: " + why);
             p.mesh_cs.push_back(std::move(st));
         }
-        const Shader::MeshInfo mi = mesh_t->program.mesh;
-        const Shader::VaryingState mesh_stores = mesh_t->program.info.stores;
-        const bool mesh_indexed_stores = mesh_t->program.info.stores_indexed_attributes;   // (the native half's: below)
-        std::unique_ptr<Translation> fs;
+        const Shader::MeshInfo mi = mesh_ir.mesh;
+        const Shader::VaryingState mesh_stores = mesh_ir.info.stores;
+        const bool mesh_indexed_stores = mesh_ir.info.stores_indexed_attributes;   // (the native half's: below)
         if (fsc) {
             Env fenv{s, *fsc, Shader::Stage::Fragment};
-            fs = translate(fenv, true);
+            back->fs = translate(fenv, true);
             questions += fenv.questions;
-            dump_ir(p.key, "fragment", fs->program);
+            dump_ir(p.key, "fragment", back->fs->program);
         }
+        Shader::IR::Program* fs_ir = back->fs ? &back->fs->program : nullptr;
         // (the made vertex stage's outputs: the mesh program's stores, of its generics those the fragment stage reads)
-        Shader::VaryingState stores = mesh_stores;
-        if (!fs || !fs->program.info.loads_indexed_attributes)
+        Shader::VaryingState& stores = back->stores;
+        stores = mesh_stores;
+        if (!fs_ir || !fs_ir->info.loads_indexed_attributes)
             for (size_t i = 0; i < 32; i++)
-                if (stores.Generic(i) && !(fs && fs->program.info.loads.Generic(i)))
+                if (stores.Generic(i) && !(fs_ir && fs_ir->info.loads.Generic(i)))
                     for (size_t c = 0; c < 4; c++)
                         stores.Set((Shader::IR::Attribute)((size_t)Shader::IR::Attribute::Generic0X + i * 4 + c), false);
         {
-            Shader::RuntimeInfo vrt{};
+            Shader::RuntimeInfo& vrt = back->vertex_rt;
             vrt.mesh_fallback = true;
             vrt.mesh_fallback_vertex = true;
             vrt.mesh_fallback_capacity = MESH_FALLBACK_CAPACITY;
@@ -1937,108 +2038,90 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 const auto a = static_cast<Shader::IR::Attribute>(line);
                 if (Shader::IR::IsGeneric(a)) vrt.per_primitive_generics.set(Shader::IR::GenericAttributeIndex(a));
             }
-            // (it has no descriptors: the records are its inputs. The mesh program as it is, its info only those outputs, its stage
-            // a vertex stage's; the mesh stage's SPIR-V is made already)
-            Shader::IR::Program& mp = mesh_t->program;
-            mp.info = Shader::Info{};
-            mp.info.stores = stores;
-            mp.stage = Shader::Stage::VertexB;
-            Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = emit_spirv(vrt, mp, b);
-            Stage v;
+            Stage v;   // (its info: those outputs alone, as translate_mesh_back emits it)
             v.nvn_stage = 0;
-            v.info = mp.info;
-            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_VERTEX, v.info, v, why)) throw std::runtime_error("made vertex: " + why);
+            v.info.stores = stores;
             p.stages.push_back(std::move(v));
         }
-        if (fs) {
-            Shader::RuntimeInfo frt{};
+        if (fs_ir) {
+            Shader::RuntimeInfo& frt = back->fs_rt;
             frt.previous_stage_stores = stores;
             for (const u32 line : mi.primitive_lines) {   // (per primitive: Flat, the same at each corner, as the vertex stage writes them)
                 const auto a = static_cast<Shader::IR::Attribute>(line);
                 if (Shader::IR::IsGeneric(a))
-                    fs->program.info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
+                    fs_ir->info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
             }
             // (points: a generic the fragment program reads and the mesh program never writes is the point sprite's coordinate)
             if (mi.topology == 0)
                 for (size_t i = 0; i < Shader::IR::NUM_GENERICS; i++)
-                    if (fs->program.info.loads.Generic(i) && !mesh_stores.Generic(i)) frt.point_coord_generics.set(i);
+                    if (fs_ir->info.loads.Generic(i) && !mesh_stores.Generic(i)) frt.point_coord_generics.set(i);
             for (int i = 0; i < 8; i++) frt.color_output_types[i] = static_cast<Shader::AttributeType>(color_types[i]);
             if (Shader::Backend::SPIRV::frag_nan_guard) {
                 uint32_t float_targets = 0;
                 for (int i = 0; i < 8; i++)
                     if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
-                Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
+                Shader::Optimization::GuardFragmentOutputs(*fs_ir, float_targets);
             }
-            Shader::Backend::Bindings b{};
-            const std::vector<uint32_t> spirv = emit_spirv(frt, fs->program, b);
             Stage f;
             f.nvn_stage = 1;
-            f.info = fs->program.info;
+            f.info = fs_ir->info;
             f.c1 = fsc->c1;
-            if (!finish_stage(spirv, DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why)) throw std::runtime_error("fragment: " + why);
-            if (env_on("RX_D3D12_LOG_SIGS")) {
-                static std::atomic<int> told{0};
-                if (told++ < 200)
-                    logf("d3d12: mesh program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
-                         dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
-            }
             p.stages.push_back(std::move(f));
         }
         p.mesh = true;
-        p.mesh_task = task_t != nullptr;
-        p.mesh_task_threads = task_t ? std::max(1u, task_t->program.workgroup_size[0]) : 1;
+        p.mesh_task = task_ir != nullptr;
+        p.mesh_task_threads = task_ir ? std::max(1u, task_ir->workgroup_size[0]) : 1;
         p.mesh_payload_words = mi.payload_words;
         p.mesh_prim = (int)mi.topology;
-        p.workgroup[0] = mesh_t->program.workgroup_size[0];
+        p.workgroup[0] = mesh_ir.workgroup_size[0];
         if (questions) record_answers(p, s);
+        static std::atomic<int> told{0};
+        if (told++ < 40)
+            logf("d3d12: mesh program %016llx: %s, %u threads, %u vertices and %u primitives at most (%s), %zu vertex and %zu "
+                 "primitive lines, a payload of %u words",
+                 (unsigned long long)p.key, task_ir ? "task and mesh" : "mesh alone", p.workgroup[0], mi.max_vertices,
+                 mi.max_primitives, mi.topology == 0 ? "points" : mi.topology == 1 ? "lines" : "triangles", mi.vertex_lines.size(),
+                 mi.primitive_lines.size(), mi.payload_words);
         // the native half (docs/d3d12.md section 7), where the device has mesh shaders and DXC is there: not for points (D3D12
         // draws a point as a pixel, the fallback as the sprite), per-primitive generics or generics written or read by an index
-        // (the outputs are given locations one by one)
+        // (the outputs are given locations one by one). Last: nothing after it fails, so a native half pushed has the fallback's
+        // back half beside it
         const char* native_not = !dev.caps.mesh_shaders ? "no mesh shader tier"
                                  : !dxc_stamp()         ? "no DXC"
                                  : mi.topology == 0     ? "points"
                                  : !mi.primitive_lines.empty() ? "per-primitive outputs"
-                                 : mesh_indexed_stores || (fs && fs->program.info.loads_indexed_attributes)
+                                 : mesh_indexed_stores || (fs_ir && fs_ir->info.loads_indexed_attributes)
                                      ? "generics by an index"
                                      : nullptr;
         if (!native_not) {
             try {
                 std::bitset<32> outputs;
                 for (size_t i = 0; i < 32; i++) outputs[i] = stores.Generic(i);
-                mesh_native_front(p, s, task, mesh, prim, regs, task_t ? &task_t->program.info.stores : nullptr, outputs);
+                mesh_native_front(p, s, task, mesh, prim, regs, task_ir ? &task_ir->info.stores : nullptr, outputs, back->halves);
             } catch (const std::exception& e) {
-                static std::atomic<int> told{0};
-                if (told++ < 30)
+                static std::atomic<int> told_native{0};
+                if (told_native++ < 30)
                     logf("d3d12: mesh program %016llx: no native mesh shaders, the fallback draws it: %s", (unsigned long long)p.key,
                          e.what());
             }
         } else if (dev.caps.mesh_shaders && dxc_stamp()) {
-            static std::atomic<int> told{0};
-            if (told++ < 30)
+            static std::atomic<int> told_fallback{0};
+            if (told_fallback++ < 30)
                 logf("d3d12: mesh program %016llx: the fallback draws it (%s)", (unsigned long long)p.key, native_not);
         }
-        st_translated++;
-        static std::atomic<int> told{0};
-        if (told++ < 40)
-            logf("d3d12: mesh program %016llx: %s, %u threads, %u vertices and %u primitives at most (%s), %zu vertex and %zu "
-                 "primitive lines, a payload of %u words",
-                 (unsigned long long)p.key, task_t ? "task and mesh" : "mesh alone", p.workgroup[0], mi.max_vertices,
-                 mi.max_primitives, mi.topology == 0 ? "points" : mi.topology == 1 ? "lines" : "triangles", mi.vertex_lines.size(),
-                 mi.primitive_lines.size(), mi.payload_words);
     } catch (const std::exception& e) {
         p.failed = true;
         static std::atomic<int> told{0};
         if (told++ < 60) logf("d3d12: mesh program %016llx not translated: %s", (unsigned long long)p.key, e.what());
         st_failed++;
+        const int64_t ns = work_clock() - t0;
+        st_translate_ns += ns;
+        work_add(kWorkTranslate, ns);
+        return;
     }
-    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-    st_translate_ns += ns;
-    work_add(kWorkTranslate, ns);
-    if (ns >= 250'000'000) {
-        static std::atomic<int> told{0};
-        if (told++ < 30) logf("d3d12: mesh program %016llx took %.0f ms to translate", (unsigned long long)p.key, (double)ns / 1e6);
-    }
+    back->front_ns = work_clock() - t0;
+    Program* pp = &p;   // (it stays where it is: programs keeps it for the run)
+    p.making = job_push([pp, back] { translate_mesh_back(*pp, *back); });
 }
 
 }  // namespace
@@ -2203,15 +2286,18 @@ const Program* program_for(const State& s, bool compute, const uint8_t color_typ
         auto& variants = programs[key];
         if (variants.empty()) progcache_load(key, variants);   // (the variants earlier runs translated, at the key's first want)
         for (auto& p : variants) {
-            if (p->failed) return nullptr;
+            if (program_made(*p) && p->failed) return nullptr;   // (one a worker still makes: its answers and info are there)
             if (still_valid(s, *p)) return p.get();
         }
         auto p = std::make_unique<Program>();
         p->key = key;
+        // (the front end here, the back half on a worker, which keeps the program in the cache with its native half:
+        // mesh_half_done)
         translate_mesh_into(*p, s, stage_code[6], *stage_code[7], prim, stage_code[1], color_types);
-        if (!p->mesh_native_making) progcache_save(*p);   // (else its native half's worker keeps it, whole: mesh_native_back)
+        if (!p->making) progcache_save(*p);   // (its front end failed: kept as failed, as a back half that fails is)
         variants.push_back(std::move(p));
-        return variants.back()->failed ? nullptr : variants.back().get();
+        Program* made = variants.back().get();
+        return made->making || !made->failed ? made : nullptr;
     }
     if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;
     const uint64_t key = compute ? stage_code[5]->key : graphics_key(*stage_code[0], stage_code[1], s.vattr, color_types);
