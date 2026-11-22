@@ -275,6 +275,43 @@ def patch_camera_centering(source):
         '#include "a64.h"\n', '#include "a64.h"\nextern int hos_disable_camera_centering(void);\n', 1)
 
 
+# Custom gyro aiming (host/gyro_aim.c): the camera input update, f_8039c300 (the camera input object in x20, its flags in
+# x21), makes the processed stick (s1 x, s0 y: zero while the reset timer at +0x5e0 runs) and stores it at +0x538 and
+# +0x53c; the inversion and the idle test after it read s1 and s0. hos_gyro_aim_camera adds the controller's turn to s1
+# and s0 before that first store, so the turn goes through all of them as the stick's own part does. hos_gyro_aim_activity
+# runs before the update's last store of its flags (w8, to +0x530) and clears the idle bit when the gyro turned the camera.
+GYRO_HEAD = "void f_8039c300(Ctx *__restrict A64_NOESC c) {\n"
+GYRO_STICK = ("    { uint64_t _r = ((c->n == c->v) && !c->z) ? c->vreg[1][0] : c->vreg[9][0]; _r &= 0xFFFFFFFFULL; "
+              "a64_vset64(c->vreg[1],_r); }\n"
+              "    { { uint64_t _v=0; memcpy(&_v,&c->vreg[1][0],4); recomp_store32")   # (_sp once the page marks' pass ran)
+GYRO_STICK_HOOK = "    hos_gyro_aim_camera(c);   /* (nx2/oot_patches.py: custom gyro aiming) */\n"
+GYRO_FLAGS = ("    { uint64_t _b=c->x[31]; int64_t _o=16; { uint64_t _p0,_p1; recomp_ldp64(c,(_b+_o),&_p0,&_p1); "
+              "a64_vset64(c->vreg[9],_p0); a64_vset64(c->vreg[8],_p1); }}\n"
+              "    recomp_store32")   # (the flags' last store, to +1328: recomp_store32(c,c->x[20] + 1328,c->x[8]))
+GYRO_FLAGS_HOOK = "    hos_gyro_aim_activity(c);   /* (nx2/oot_patches.py: custom gyro aiming) */\n"
+GYRO_DECL = "extern void hos_gyro_aim_camera(Ctx *c);\nextern void hos_gyro_aim_activity(Ctx *c);\n"
+
+
+def patch_gyro_aim(source):
+    """Both calls in f_8039c300: the patched source, or None when the file has no f_8039c300 or its code differs (another
+    build). A file patched before is left as it is."""
+    start = source.find(GYRO_HEAD)
+    if start < 0:
+        return None
+    end = source.find("\nvoid f_", start + len(GYRO_HEAD))   # (the next function: a line of this one can start with })
+    end = end if end >= 0 else len(source)
+    body = source[start:end]
+    if GYRO_STICK_HOOK in body and GYRO_FLAGS_HOOK in body:   # (made before: a lift patched again)
+        return source
+    split = GYRO_STICK.index("    { {")   # (the hook goes between the select and the store)
+    if body.count(GYRO_STICK) != 1 or body.count(GYRO_FLAGS) != 1:
+        return None
+    body = body.replace(GYRO_STICK, GYRO_STICK[:split] + GYRO_STICK_HOOK + GYRO_STICK[split:], 1)
+    at = GYRO_FLAGS.index("    recomp_store32")
+    body = body.replace(GYRO_FLAGS, GYRO_FLAGS[:at] + GYRO_FLAGS_HOOK + GYRO_FLAGS[at:], 1)
+    return (source[:start] + body + source[end:]).replace('#include "a64.h"\n', '#include "a64.h"\n' + GYRO_DECL, 1)
+
+
 MENU_FOCUS_HEAD = "void f_802ed660(Ctx *__restrict A64_NOESC c) {\n"
 
 
@@ -1773,6 +1810,11 @@ def patch_file(s, name, protect_hearts=False):
             out = out.replace(signature, signature + "    if (hos_oot_trace_save(c)) return;\n", 1)
             out = out.replace('#include "a64.h"\n', '#include "a64.h"\nextern int hos_oot_trace_save(Ctx *c);\n', 1)
             lines.append("oot_patches: save request trace in " + name)
+    gyro = patch_gyro_aim(out) if protect_hearts else None
+    if gyro is not None:
+        out = gyro
+        counts["gyro aim"] += 1
+        lines.append("oot_patches: custom gyro aiming in " + name)
     opening = patch_opening(out) if protect_hearts else None
     if opening is not None:
         n = opening.count(OPENING_REQUEST) + opening.count(OPENING_TIMELINE) + opening.count(OPENING_QUERY)
@@ -1924,6 +1966,7 @@ def report(paths, counts, protect_hearts=False):
         done["free camera"] = 0
         done["mouse camera"] = 0
         done["disable camera centering"] = 0
+        done["gyro aim"] = 0
         done["scene format"] = 0
         done["zstd stream hook"] = 0
         done["zstd frames hook"] = 0

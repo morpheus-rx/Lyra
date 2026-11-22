@@ -110,6 +110,7 @@ enum { HOS_SDL_SENSOR_ACCEL = 1, HOS_SDL_SENSOR_GYRO = 2 };
 int hos_sdl_pad_has_sensor(void *pad, int type);
 int hos_sdl_pad_sensor_enable(void *pad, int type, int on);   /* 1 when done */
 int hos_sdl_pad_sensor(void *pad, int type, float *data, int n);   /* 1 when read */
+int hos_sdl_pad_touched(void *pad);   /* 1 while a finger rests on its touchpad (0 without one) */
 /* Steam's stand-in pads (host/steam_pads.h): whether the SDL tells them apart (vendor, Steam handle and hint priority
    calls); a pad's USB vendor (0 unknown); its Steam Input handle (0 for a real pad) */
 int hos_sdl_knows_steam_pads(void);

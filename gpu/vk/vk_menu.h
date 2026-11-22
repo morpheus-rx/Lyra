@@ -129,6 +129,16 @@ struct Options {
     // where each kind of sound plays, host/audio_source.h's classes in order from Navi's voice: 0 Off (the game's
     // sound alone), 1 the controller only, 2 the controller and the TV
     int pad_speaker[12] = {1, 2, 1, 2, 1, 2, 2, 1, 1, 1, 1, 1};
+    int gyro_aim = 0;        // (longshot) Motion style: 0 Original (the game's own), 1 Custom (host/gyro_aim.c, HOS_OPT_GYRO_AIM 80)
+    int gyro_aim_space = 0;  // Custom: 0 player, 1 world, 2 local yaw, 3 local roll, 4 local yaw + roll, 5 laser pointer (host/gyro_aim.h)
+    int gyro_aim_scope = 0;  // Custom, Gyro active: 0 always, 1 when the game allows (an item aims)
+    int gyro_aim_sens_x = 20;   // Custom: tenths of a degree of camera per degree of controller, 1 to 100 (2.0)
+    int gyro_aim_sens_y = 20;
+    int gyro_aim_deadzone = 0;   // Custom: tenths of a degree a second, 0 to 100 (0 off)
+    int gyro_aim_tighten = 15;   // Custom: tenths of a degree a second, 0 to 100 (1.5)
+    int gyro_aim_touch = 1;  // Custom: a finger on the touchpad pauses the gyro
+    int gyro_recalibrate = 0;    // (longshot) the Recalibrate gyro row's presses so far, no ini line (HOS_OPT_GYRO_RECALIBRATE 88)
+    int gyro_calibration = 0;    // what host/pad_sdl.c says of it: 0 none, 1 set it down, 2 done, 3 no motion pad (HOS_OPT_GYRO_CALIBRATION 89)
     int prompts = 0;      // the button icons: 0 Auto (the controller), 1 Switch, 2 Xbox, 3 PS4, 4 PS5, 5 Steam Deck (host/prompts.c)
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)
     int present_queue = 0;   // (longshot) Present queue (Debug tab): 0 Off, 1 On, the presents on a compute family's queue of

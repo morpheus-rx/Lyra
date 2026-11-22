@@ -4608,6 +4608,13 @@ static void menu_output_rebuilt(uint32_t width, uint32_t height) {
 }
 
 void menu_option_set(int id, int value) {
+    if (id == HOS_OPT_GYRO_CALIBRATION) {   // (host/pad_sdl.c: how the Recalibrate gyro press goes; not kept in the options file)
+        if (opts.gyro_calibration != value) {
+            opts.gyro_calibration = value;
+            if (page == 0 && cur_tab == TAB_MOTION) menu_refresh = true;
+        }
+        return;
+    }
     if (id == OOT_CHEAT_AGE_ID) {   // (Link's age: the Switch age row shows it)
         if (link_age.exchange(value, std::memory_order_relaxed) != value && page == 0 && cur_tab == TAB_DEBUG) menu_refresh = true;
         return;

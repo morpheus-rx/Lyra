@@ -34,6 +34,7 @@ static struct {
     void *PadOpen, *PadClose, *PadConnected, *PadsUpdate, *PadButton, *PadAxis, *PadName, *PadRumble;
     void *PadType, *PadEffect;   /* (optional: HD rumble, host/pad_sdl.c) */
     void *PadHasSensor, *PadSensorEnable, *PadSensorData;   /* (motion: optional, NULL in an SDL without them) */
+    void *PadTouchFingers, *PadTouchFinger;   /* (a finger on the touchpad: optional, host/gyro_aim.c's touch hold) */
     void *PadVendor, *PadProduct, *PadSteamHandle, *SetHintPriority;   /* (Steam's stand-in pads: optional, host/steam_pads.h; PadProduct also for vibration.h's Steam Controller (2026)) */
     void *JoystickGUID, *PadMapping;   /* (optional connection diagnostics: no serial number or device path) */
     void *PadWireless;   /* (optional: a pad's transport, SDL_GetJoystickConnectionState) */
@@ -95,6 +96,11 @@ static int get_all(HMODULE m, int three) {
     *(FARPROC *)&f.PadHasSensor = GetProcAddress(m, three ? "SDL_GamepadHasSensor" : "SDL_GameControllerHasSensor");
     *(FARPROC *)&f.PadSensorEnable = GetProcAddress(m, three ? "SDL_SetGamepadSensorEnabled" : "SDL_GameControllerSetSensorEnabled");
     *(FARPROC *)&f.PadSensorData = GetProcAddress(m, three ? "SDL_GetGamepadSensorData" : "SDL_GameControllerGetSensorData");
+    /* (touchpad fingers: SDL 2.0.14 on and every SDL3; without them the gyro's touch hold never holds) */
+    *(FARPROC *)&f.PadTouchFingers =
+        GetProcAddress(m, three ? "SDL_GetNumGamepadTouchpadFingers" : "SDL_GameControllerGetNumTouchpadFingers");
+    *(FARPROC *)&f.PadTouchFinger =
+        GetProcAddress(m, three ? "SDL_GetGamepadTouchpadFinger" : "SDL_GameControllerGetTouchpadFinger");
     /* (Steam's stand-in pads told apart from the real ones: SDL 2.30 on and SDL3 3.2 on; without them Steam's
        controller ignore list stays as Steam set it) */
     *(FARPROC *)&f.PadVendor = GetProcAddress(m, three ? "SDL_GetGamepadVendor" : "SDL_GameControllerGetVendor");
@@ -1157,6 +1163,25 @@ int hos_sdl_pad_sensor(void *pad, int type, float *data, int n) {
     if (!f.PadSensorData) return 0;
     return version == 3 ? CALL(_Bool (*)(void *, int, float *, int), PadSensorData)(pad, type, data, n)
                         : CALL(int (*)(void *, int, float *, int), PadSensorData)(pad, type, data, n) == 0;
+}
+/* whether a finger rests on the pad's first touchpad (a DualSense's, a DualShock 4's): 0 without one */
+int hos_sdl_pad_touched(void *pad) {
+    if (!f.PadTouchFingers || !f.PadTouchFinger) return 0;
+    const int fingers = CALL(int (*)(void *, int), PadTouchFingers)(pad, 0);
+    for (int i = 0; i < fingers && i < 4; i++) {
+        if (version == 3) {
+            _Bool down = 0;
+            if (CALL(_Bool (*)(void *, int, int, _Bool *, float *, float *, float *), PadTouchFinger)(pad, 0, i, &down, NULL,
+                                                                                                    NULL, NULL) && down)
+                return 1;
+        } else {
+            uint8_t state = 0;
+            if (CALL(int (*)(void *, int, int, uint8_t *, float *, float *, float *), PadTouchFinger)(pad, 0, i, &state, NULL,
+                                                                                                    NULL, NULL) == 0 && state)
+                return 1;
+        }
+    }
+    return 0;
 }
 /* (Steam's stand-in pads, host/steam_pads.h) whether the SDL tells them apart; a pad's USB vendor and product (0
    unknown); its Steam Input handle, not 0 for a Steam stand-in pad */

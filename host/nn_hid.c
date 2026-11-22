@@ -1755,7 +1755,10 @@ HLE(_ZN2nn3hid22GetSixAxisSensorStatesEPNS0_18SixAxisSensorStateEiRKNS0_19SixAxi
     int hos_input_movie_active(void);
     int hos_input_movie_playing(void);
     int hos_input_movie_gyro(MovieMotion *h, int max, int live);
-    const int counts = motion_counts(game_in_front(), background_env, rx_option(4, 0)) && !hos_input_movie_playing();
+    /* (longshot) while the custom gyro aims (host/gyro_aim.c) the game gets the pad at rest, so its own motion aiming does
+       not turn the camera a second time */
+    int hos_gyro_aim_owns_sensor(void);
+    const int counts = motion_counts(game_in_front(), background_env, rx_option(4, 0)) && !hos_input_movie_playing() && !hos_gyro_aim_owns_sensor();
     int live = count && counts ? hos_sdl_motion_history(h, count) : 0;
     if (hos_input_movie_active()) {   /* (HOS_INPUT_RECORD / HOS_INPUT_PLAY: the readings handed out, recorded, or the recording's) */
         MovieMotion mm[HOS_MOTION_HISTORY];

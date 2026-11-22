@@ -8243,6 +8243,15 @@ void fill_replay_table(MkwVkRenderer& t) {
         if (id == HOS_OPT_SKIP_OPENING) return opts.skip_opening;
         if (id == HOS_OPT_FPS_CAP) return opts.fps_cap;
         if (id == HOS_OPT_HOLD_TOGGLE) return opts.hold_toggle;
+        if (id == HOS_OPT_GYRO_AIM) return opts.gyro_aim;   // (host/gyro_aim.c: custom gyro aiming, the Motion page)
+        if (id == HOS_OPT_GYRO_AIM_SPACE) return opts.gyro_aim_space;
+        if (id == HOS_OPT_GYRO_AIM_SCOPE) return opts.gyro_aim_scope;
+        if (id == HOS_OPT_GYRO_AIM_DEADZONE) return opts.gyro_aim_deadzone;
+        if (id == HOS_OPT_GYRO_AIM_TIGHTEN) return opts.gyro_aim_tighten;
+        if (id == HOS_OPT_GYRO_AIM_TOUCH) return opts.gyro_aim_touch;
+        if (id == HOS_OPT_GYRO_RECALIBRATE) return opts.gyro_recalibrate;   // (host/pad_sdl.c: the Recalibrate gyro row)
+        if (id == HOS_OPT_GYRO_AIM_SENS_X) return opts.gyro_aim_sens_x;
+        if (id == HOS_OPT_GYRO_AIM_SENS_Y) return opts.gyro_aim_sens_y;
         if (id == HOS_OPT_MOUSE_INVERT_X) return opts.mouse_invert_x;
         if (id >= HOS_OPT_HUD_LAYOUT && id <= HOS_OPT_HUD_MINIMAP) return menu_hud_option(id);
         if (id == HOS_OPT_WIDE_MENUS) return opts.wide_menus;

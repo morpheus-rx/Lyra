@@ -39,6 +39,16 @@ enum { HOS_OPT_TEXT_SIZE = 10 };
 /* (longshot) the Motion page's rows (host/pad_sdl.c reads them, vk_replay.cpp's option answers them): Motion controls on
    or off, the horizontal's and the vertical's sensitivity in percent, each turned around, and the deadzone (0 to 2) */
 enum { HOS_OPT_GYRO = 18, HOS_OPT_GYRO_SENS_X, HOS_OPT_GYRO_INV_X, HOS_OPT_GYRO_INV_Y, HOS_OPT_GYRO_SENS_Y, HOS_OPT_GYRO_DEADZONE };
+/* (longshot) custom gyro aiming (host/gyro_aim.c), the Motion page: Motion style 0 Original (the game's own motion aiming), 1
+   Custom; its space (host/gyro_aim.h GYRO_AIM_*); Gyro active 0 always, 1 when the game allows (an item aims); its dead zone
+   and tightening in tenths of a degree a second; the touchpad's pause; its horizontal and vertical sensitivity in tenths of
+   a degree of camera per degree of controller. 80 on, clear of the ids open pull requests take */
+enum { HOS_OPT_GYRO_AIM = 80, HOS_OPT_GYRO_AIM_SPACE, HOS_OPT_GYRO_AIM_SCOPE, HOS_OPT_GYRO_AIM_DEADZONE, HOS_OPT_GYRO_AIM_TIGHTEN,
+       HOS_OPT_GYRO_AIM_TOUCH, HOS_OPT_GYRO_AIM_SENS_X, HOS_OPT_GYRO_AIM_SENS_Y };
+/* (longshot) the Motion tab's Recalibrate gyro row (host/pad_sdl.c): HOS_OPT_GYRO_RECALIBRATE, the row's presses so far (a
+   change is a press); HOS_OPT_GYRO_CALIBRATION, what the host says back (rx_option_set): 0 none yet, 1 waiting for the
+   controller to be set down, 2 learned, 3 no controller with motion. Neither is kept in the options file */
+enum { HOS_OPT_GYRO_RECALIBRATE = 88, HOS_OPT_GYRO_CALIBRATION };
 /* (longshot) NVIDIA DLSS's camera jitter (host/rx_backend.c, gpu/vk/vk_dlss.cpp): the scene's width and height while DLSS
    draws, 0 when there is to be no jitter, and the jitter sequence's length. 24 on: 18 to 23 are the motion rows' */
 enum { HOS_OPT_DLSS_JITTER_W = 24, HOS_OPT_DLSS_JITTER_H, HOS_OPT_DLSS_JITTER_PHASES };

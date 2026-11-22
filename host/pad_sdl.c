@@ -267,6 +267,18 @@ static void motion_poll(int64_t now, int count) {
         memcpy(pads[motion_pad].bias, motion.bias, sizeof motion.bias);
         pads[motion_pad].bias_t = motion.learned_t, pads[motion_pad].has_bias = 1;
     }
+    /* (longshot) the Recalibrate gyro row (gpu/vk/vk_menu.cpp): a press, a change of its count, starts the learned bias over
+       in the filter's quick learning (hos_motion.h: under 2 s learned, a quarter second's average), from the bias it had,
+       and the row says Done once 2 s of stillness are learned again. With no pad with motion it says so. */
+    void rx_option_set(int id, int value);
+    static int recal_seen = -1, recalibrating;
+    int recal = 0;
+    {
+        const int presses = rx_option(HOS_OPT_GYRO_RECALIBRATE, 0);
+        if (recal_seen >= 0 && presses != recal_seen) recal = 1;
+        recal_seen = presses;
+    }
+    if (recal && !read) recalibrating = 0, rx_option_set(HOS_OPT_GYRO_CALIBRATION, 3);
     if (!read) {
         motion_pad = -1;
         AcquireSRWLockExclusive(&state_lock);
@@ -284,6 +296,12 @@ static void motion_poll(int64_t now, int count) {
         motion_start_ns = now, motion_warned = 0;
         hos_log("hid: motion controls from \"%s\"", hos_sdl_pad_name(pads[pick].gc));
     }
+    if (recal) {
+        motion.learned_t = 0, motion.still_t = 0, pads[pick].has_bias = 0, recalibrating = 1;
+        motion_start_ns = now, motion_warned = 0;   /* (the warning's 30 s start again from the press) */
+        rx_option_set(HOS_OPT_GYRO_CALIBRATION, 1);
+        hos_log("hid: motion: recalibrating \"%s\": waiting for it to be set down", hos_sdl_pad_name(pads[pick].gc));
+    }
     /* the filter runs outside the lock (the game's input calls take it); a repeat of the last reading is no reading */
     const int64_t dt_ns = now - motion_ns;
     motion_ns = now;
@@ -296,6 +314,23 @@ static void motion_poll(int64_t now, int count) {
                            rx_option(HOS_OPT_GYRO_SENS_Y, 100) / 100.0f, rx_option(HOS_OPT_GYRO_INV_X, 0),
                            rx_option(HOS_OPT_GYRO_INV_Y, 0)) && !fresh)
         return;
+    {   /* (longshot) custom gyro aiming (host/gyro_aim.c): the real rate with the learned bias off, the real filter's up, the
+           touchpad, and the time since the last reading fed (a repeat's time is in this one, as the filter keeps it) */
+        void hos_gyro_aim_feed(const float rate_tps[3], const float up[3], int touched, double dt);
+        static int64_t fed_ns;
+        float rate[3] = {g[0] / HOS_MOTION_TAU - motion.bias[0], -g[2] / HOS_MOTION_TAU - motion.bias[1],
+                         g[1] / HOS_MOTION_TAU - motion.bias[2]}, d[9];
+        hos_motion_direction(motion.quat, d);
+        const float up[3] = {d[2], d[5], d[8]};
+        hos_gyro_aim_feed(rate, up, hos_sdl_pad_touched(pads[pick].gc), fresh || !fed_ns ? 0 : (now - fed_ns) / 1e9);
+        fed_ns = now;
+    }
+    if (recalibrating && motion.learned_t >= 2) {
+        recalibrating = 0;
+        rx_option_set(HOS_OPT_GYRO_CALIBRATION, 2);
+        hos_log("hid: motion: \"%s\" recalibrated, bias (%+.4f, %+.4f, %+.4f)", hos_sdl_pad_name(pads[pick].gc),
+                motion.bias[0], motion.bias[1], motion.bias[2]);
+    }
     if (!motion_warned && motion.learned_t <= 0 && now - motion_start_ns > 30000000000LL) {
         motion_warned = 1;   /* (a pad noisier than the stillness test allows: its drift is never taken off) */
         hos_log("hid: motion: \"%s\" has not been set down yet, so its gyroscope's drift is not learned: set it on a "
