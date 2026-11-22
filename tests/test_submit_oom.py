@@ -101,10 +101,17 @@ static VkResult vmaCreateBuffer(void*, const VkBufferCreateInfo* bi, const VmaAl
     }
     return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
+// (#1477 CS-1) the records' 16-byte alignment request goes through VMA's per-buffer entry point. This model tracks heaps and
+// budgets, not where a buffer sits inside a block, and a 16-byte request changes only that, so it places the buffer as
+// vmaCreateBuffer does
+static VkResult vmaCreateBufferWithAlignment(void* allocator, const VkBufferCreateInfo* bi, const VmaAllocationCreateInfo* ai,
+                                             uint64_t, VkBuffer* buffer, VmaAllocation* allocation, VmaAllocationInfo* info) {
+    return vmaCreateBuffer(allocator, bi, ai, buffer, allocation, info);
+}
 
-// (vk_internal.h's declaration: not dedicated unless asked)
+// (vk_internal.h's declaration: not dedicated unless asked, and no alignment request from a caller that does not make records)
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer, VmaAllocation& allocation,
-                   void** mapped, bool dedicated = false);
+                   void** mapped, bool dedicated = false, uint64_t min_align = 0);
 /* CREATE_BUFFER */
 
 static int failures = 0;

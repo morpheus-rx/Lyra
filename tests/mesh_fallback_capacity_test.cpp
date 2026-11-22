@@ -15,6 +15,7 @@
 // buffers_*: the records buffer that area needs is made, with mma_layout.h's attribute pool and the shared warp's counters
 // off and on: fallback_buffers_of refuses a records buffer past its limit, every program's fallback then.
 //   mesh_fallback_capacity_test <case>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -48,14 +49,19 @@ struct Program {
 };
 
 static std::vector<uint64_t> made;   // (each buffer's size, in the order made)
-static bool create_buffer(uint64_t size, VkBufferUsageFlags, bool, VkBuffer& buffer, VmaAllocation& allocation, void**) {
+static bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool, VkBuffer& buffer, VmaAllocation& allocation, void**,
+                          bool = false, uint64_t min_align = 0) {
     static Allocation allocations[16];
     if (made.size() >= 15) return false;
+    // (the records buffer is the one carrying the indirect header: its allocation must keep demanding 16, the base half of
+    // the packed4 vectors' Aligned-16 promise; the payload keeps the header's default of no request)
+    if ((usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT) && min_align != 16) throw std::runtime_error("records base alignment");
     made.push_back(size);
     buffer = made.size();
     allocation = &allocations[made.size()];
     return true;
 }
+[[maybe_unused]] static void logf(const char*, ...) {}   // (the rejected-base note; the fixture reads outcome through the returns)
 [[maybe_unused]] static void destroy_buffer(VkBuffer, VmaAllocation) {}
 static uint64_t vkGetBufferDeviceAddress(int, const VkBufferDeviceAddressInfo* info) { return info->buffer << 32; }
 
