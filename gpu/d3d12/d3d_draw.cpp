@@ -226,6 +226,12 @@ D3D12_CPU_DESCRIPTOR_HANDLE null_rtv{};
 bool ready = false, given_up = false;
 uint64_t flushes = 0;          // (sends of the open list: the heaps and root signatures are set again on the next one)
 uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
+// (set_pso, set_topology) the pipeline and the primitive topology the open list has, set when the flushes count was the _at one:
+// a draw or a dispatch that wants the ones the list has records neither again (SetPipelineState: the replay's dearest call)
+ID3D12PipelineState* pso_set = nullptr;
+D3D12_PRIMITIVE_TOPOLOGY topology_set = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+uint64_t pso_at = ~0ull, topology_at = ~0ull;
+int64_t st_pso_sets = 0, st_pso_kept = 0;   // (rings_line's window: pipelines set, and kept as the list had them)
 uint64_t copied_at = ~0ull;    // (the flushes count of the list a copy was recorded on since its last draw: copy_split)
 int64_t st_splits = 0, st_splits_bare = 0;   // (rings_line's window: lists sent before a draw for a copy, of draws with no global memory)
 // (replay_mu) The open list is being sent on the way (OnTheWay: copy_split, send_if_long), at no submit's end, stop at a wait or
@@ -975,7 +981,85 @@ D3D12_UAV_DIMENSION uav_dimension(Shader::TextureType t) {
     default: return D3D12_UAV_DIMENSION_TEXTURE2D;
     }
 }
-void null_srv(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORMAT f) {
+// doc: docs/d3d12.md#43-what-a-draw-sets-again
+/// The views a frame's tables make again and again (a storage buffer's raw UAV, a uniform buffer's CBV, a null view): each made
+/// once in a CPU-only heap and copied into the view ring where a table wants it. A copy (CopyDescriptorsSimple) takes about 6 ns
+/// where Intel's driver takes 30 to 75 to make one; a market frame made 5,692 storage views of 189 buffers. A view of a resource
+/// is kept for the open list alone, made again after its send (by then its resource may be gone and another at its address); a
+/// null view for good. The slots are a hash table, one key a slot: a key that takes another's slot is a miss, never a wrong
+/// view. RX_D3D12_VIEW_CACHE=0: each made in place
+constexpr uint32_t kCachedViews = 8192;   // (a power of two)
+constexpr uint64_t kKeptForGood = ~0ull;  // (ViewCache::Entry::list: a null view's)
+struct ViewKey {
+    uint64_t a = 0, b = 0, c = 0;   // (a: the kind, and a field; 0 0 0: no key)
+    bool operator==(const ViewKey& o) const { return a == o.a && b == o.b && c == o.c; }
+};
+struct ViewCache {
+    Ref<ID3D12DescriptorHeap> heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE start{};
+    struct Entry {
+        ViewKey k;
+        uint64_t list = 0;   // (the flushes count of the list it was made on; kKeptForGood: any list's)
+    };
+    std::vector<Entry> e;
+    bool tried = false;
+} view_cache;
+int64_t st_views_copied = 0, st_views_made = 0;   // (rings_line's window: the view cache's copies, and the views it made)
+
+bool view_cache_on() {
+    static const bool on = env_int("RX_D3D12_VIEW_CACHE", 1) != 0;
+    if (!on) return false;
+    if (!view_cache.tried) {
+        view_cache.tried = true;
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = kCachedViews;
+        if (device_ok(dev.dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(view_cache.heap.put())), "CreateDescriptorHeap (views kept)")) {
+            name_object(view_cache.heap.get(), "the views kept (the view cache)");
+            view_cache.start = cpu_start(view_cache.heap.get());
+            view_cache.e.assign(kCachedViews, {});
+        }
+    }
+    return view_cache.heap.get() != nullptr;
+}
+
+/// The view `key` names at `at`: copied from the cache when it holds it for the open list (for good: for_good), else made by
+/// make(handle) in the key's slot of the cache and copied from there
+template <class F>
+void cached_view(const ViewKey& key, bool for_good, D3D12_CPU_DESCRIPTOR_HANDLE at, F&& make) {
+    if (!view_cache_on()) {
+        make(at);
+        return;
+    }
+    const uint64_t h = (key.a * 0x9E3779B97F4A7C15ull ^ key.b * 0xC2B2AE3D27D4EB4Full ^ key.c * 0x165667B19E3779F9ull) >> 51;
+    static_assert(kCachedViews == 1u << (64 - 51), "the hash's bits are the cache's slots");
+    ViewCache::Entry& e = view_cache.e[h];
+    const D3D12_CPU_DESCRIPTOR_HANDLE slot{view_cache.start.ptr + (SIZE_T)h * view_step};
+    if (!(e.k == key && (e.list == flushes || e.list == kKeptForGood))) {
+        make(slot);
+        e.k = key;
+        e.list = for_good ? kKeptForGood : flushes;
+        st_views_made++;
+    } else {
+        st_views_copied++;
+    }
+    dev.dev->CopyDescriptorsSimple(1, at, slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
+/// A buffer's raw UAV at `at` (storage_view's), through the view cache
+void raw_uav(ID3D12Resource* r, const D3D12_UNORDERED_ACCESS_VIEW_DESC& u, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    const ViewKey k{1 | (uint64_t)u.Buffer.NumElements << 8, (uint64_t)(uintptr_t)r, u.Buffer.FirstElement};
+    cached_view(k, false, at, [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateUnorderedAccessView(r, nullptr, &u, to); });
+}
+
+/// A uniform buffer's CBV at `at` (stage_tables'), through the view cache: a null one (va 0) for good
+void cbv_at(D3D12_GPU_VIRTUAL_ADDRESS va, uint32_t size, D3D12_CPU_DESCRIPTOR_HANDLE at) {
+    const D3D12_CONSTANT_BUFFER_VIEW_DESC c{va, va ? size : 0};
+    cached_view({2, c.BufferLocation, c.SizeInBytes}, !va, at,
+                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateConstantBufferView(&c, to); });
+}
+
+void null_srv_make(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORMAT f) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
     d.Format = f;
     d.ViewDimension = dim;
@@ -994,6 +1078,9 @@ void null_srv(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORM
     }
     dev.dev->CreateShaderResourceView(nullptr, &d, at);
 }
+void null_srv(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORMAT f) {
+    cached_view({3, (uint64_t)dim, (uint64_t)f}, true, at, [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { null_srv_make(to, dim, f); });
+}
 void null_uav(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_UAV_DIMENSION dim, DXGI_FORMAT f, bool raw) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = raw ? DXGI_FORMAT_R32_TYPELESS : f;
@@ -1002,7 +1089,8 @@ void null_uav(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_UAV_DIMENSION dim, DXGI_FORM
     if (dim == D3D12_UAV_DIMENSION_TEXTURE1DARRAY) d.Texture1DArray.ArraySize = 1;
     if (dim == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) d.Texture2DArray.ArraySize = 1;
     if (dim == D3D12_UAV_DIMENSION_TEXTURE3D) d.Texture3D.WSize = 1;
-    dev.dev->CreateUnorderedAccessView(nullptr, nullptr, &d, at);
+    cached_view({4 | (uint64_t)raw << 8, (uint64_t)dim, (uint64_t)d.Format}, true, at,
+                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateUnorderedAccessView(nullptr, nullptr, &d, to); });
 }
 
 /// A texture's view for the handle the draw binds (false: none, a null view goes there): what d3d_texture.cpp holds for its
@@ -3031,7 +3119,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                         : st.info.stores_global_memory ? kInPlaceStores
                                                        : marked_where(base, end),
                         end - base);
-            dev.dev->CreateUnorderedAccessView(viewed, nullptr, &u, at);
+            raw_uav(viewed, u, at);
             // (the pool too when bounced: the stage's other views of it)
             buffer_use_now(in, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             inplace_count(timed ? work_clock() - t0 : -1, (int64_t)words * 4);
@@ -3111,8 +3199,7 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
                     logf("d3d12: draws: NVN stage %d reads %u bytes of constant buffer %u, which nothing binds: a null view",
                          st.nvn_stage, info.constant_buffer_used_sizes[d.index + k], d.index + k);
             }
-            D3D12_CONSTANT_BUFFER_VIEW_DESC c{va, va ? (size + 255) & ~255u : 0};
-            dev.dev->CreateConstantBufferView(&c, view_at(t->first + reg + k));
+            cbv_at(va, (size + 255) & ~255u, view_at(t->first + reg + k));
             mark(t->first + reg + k);
         }
     }
@@ -3208,8 +3295,7 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         if (written[j]) continue;
         const uint64_t slot = t->first + j;
         if (slot < srv0) {
-            D3D12_CONSTANT_BUFFER_VIEW_DESC c{0, 0};
-            dev.dev->CreateConstantBufferView(&c, view_at(slot));
+            cbv_at(0, 0, view_at(slot));
         } else if (slot < uav0) {
             null_srv(view_at(slot), D3D12_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R8G8B8A8_UNORM);
         } else {
@@ -3288,6 +3374,26 @@ void set_heaps(ID3D12GraphicsCommandList* l) {
     ID3D12DescriptorHeap* heaps[2] = {view_heap.get(), samp_heap};
     l->SetDescriptorHeaps(2, heaps);
     heaps_set_at = flushes;
+}
+
+/// The open list's pipeline: set unless the list has it already (since its last send; list_state_lost forgets it)
+void set_pso(ID3D12GraphicsCommandList* l, ID3D12PipelineState* pso) {
+    if (pso_at == flushes && pso_set == pso) {
+        st_pso_kept++;
+        return;
+    }
+    l->SetPipelineState(pso);
+    pso_set = pso;
+    pso_at = flushes;
+    st_pso_sets++;
+}
+
+/// The open list's primitive topology, the same way
+void set_topology(ID3D12GraphicsCommandList* l, D3D12_PRIMITIVE_TOPOLOGY t) {
+    if (topology_at == flushes && topology_set == t) return;
+    l->IASetPrimitiveTopology(t);
+    topology_set = t;
+    topology_at = flushes;
 }
 
 void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[kPushWords]) {
@@ -4470,6 +4576,12 @@ std::string rings_line() {
              (long long)st_barriers[kBarrierGameUav]);
     s += b;
     for (int64_t& n : st_barriers) n = 0;
+    snprintf(b, sizeof b, " pipelines set %lld (%lld kept as the list had them),", (long long)st_pso_sets, (long long)st_pso_kept);
+    s += b;
+    st_pso_sets = st_pso_kept = 0;
+    snprintf(b, sizeof b, " views made %lld, copied from the view cache %lld,", (long long)st_views_made, (long long)st_views_copied);
+    s += b;
+    st_views_made = st_views_copied = 0;
     snprintf(b, sizeof b, " driver banks %lld made, %lld kept (%lld made again the same),", (long long)st_banks_made,
              (long long)(st_banks_kept), (long long)st_banks_same);
     s += b;
@@ -4946,8 +5058,8 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         l->SetGraphicsRootSignature(root_graphics.get());
         graphics_root_at = flushes;
     }
-    l->SetPipelineState(pso);
-    l->IASetPrimitiveTopology(topology);
+    set_pso(l, pso);
+    set_topology(l, topology);
     D3D12_VIEWPORT vp[16];
     DrawTargets own;
     bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
@@ -5254,7 +5366,7 @@ bool upscale_stub(const State& s) {
         l->SetComputeRootSignature(root_compute.get());
         compute_root_at = flushes;
     }
-    l->SetPipelineState(stub.pso.get());
+    set_pso(l, stub.pso.get());
     const uint32_t w = std::max(1u, out.t.d.width), h = std::max(1u, out.t.d.height);
     // (pc.size; the gameplay one's pc.valid: FXAA, no history; at the Upscaler row's Off none, a plain linear stretch, as the
     // Vulkan back end's temporal_off draws it)
@@ -5356,7 +5468,7 @@ bool builtin_dispatch(BuiltinPass* b, const std::function<bool(const D3D12_CPU_D
         l->SetComputeRootSignature(root_compute.get());
         compute_root_at = flushes;
     }
-    l->SetPipelineState(b->pso.get());
+    set_pso(l, b->pso.get());
     uint32_t words[kPushWords]{};
     if (push_bytes) std::memcpy(words, push, push_bytes);
     l->SetComputeRoot32BitConstants(0, kPushWords, words, 0);
@@ -5497,7 +5609,7 @@ bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint
             l->SetComputeRootSignature(root_compute.get());
             compute_root_at = flushes;
         }
-        l->SetPipelineState(astc.pso.get());
+        set_pso(l, astc.pso.get());
         uint32_t push[kPushWords]{};
         std::memcpy(push, a.push, sizeof a.push);
         l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
@@ -5621,7 +5733,7 @@ void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>& out,
                 l->SetComputeRootSignature(root_compute.get());
                 compute_root_at = flushes;
             }
-            l->SetPipelineState(homes_diff.pso.get());
+            set_pso(l, homes_diff.pso.get());
         }
         const uint64_t groups = (n / 4 + 4095) / 4096;   // (a tile of 4096 words a group)
         const uint32_t gx = (uint32_t)std::min<uint64_t>(groups, 65535), gy = (uint32_t)((groups + 65534) / 65535);
@@ -5828,7 +5940,7 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
         l->SetComputeRootSignature(root_compute.get());
         compute_root_at = flushes;
     }
-    l->SetPipelineState(pso);
+    set_pso(l, pso);
     uint32_t push[kPushWords];
     push_block(*p, 0, 0, push);
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
@@ -6379,7 +6491,7 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
         mesh_root_at = flushes;
         graphics_root_at = ~0ull;   // (the next draw sets the graphics one again)
     }
-    l->SetPipelineState(pso);
+    set_pso(l, pso);
     D3D12_VIEWPORT vp[16];
     DrawTargets own;
     bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
@@ -6471,7 +6583,7 @@ void mesh_batch_emit() {
         // writes its slot there in its part of the payload buffer's map
         for (const MeshMember& x : ms) {
             if (!x.p->mesh_task) continue;
-            l->SetPipelineState(x.cs[0]);
+            set_pso(l, x.cs[0]);
             set_stage_tables(l, true, 0, x.ct[0]);
             l->SetComputeRoot32BitConstants(0, kPushWords, x.push, 0);
             if (x.indirect) {
@@ -6502,7 +6614,7 @@ void mesh_batch_emit() {
     }
     // 4. the mesh stages: the workgroups each task stage started, or the draw's
     for (const MeshMember& x : ms) {
-        l->SetPipelineState(x.cs[x.p->mesh_task ? 1 : 0]);
+        set_pso(l, x.cs[x.p->mesh_task ? 1 : 0]);
         set_stage_tables(l, true, 0, x.ct[x.p->mesh_task ? 1 : 0]);
         l->SetComputeRoot32BitConstants(0, kPushWords, x.push, 0);
         if (x.p->mesh_task || x.indirect) {
@@ -6534,8 +6646,8 @@ void mesh_batch_emit() {
         graphics_root_at = flushes;
     }
     for (const MeshMember& x : ms) {
-        l->SetPipelineState(x.pso);
-        l->IASetPrimitiveTopology(x.topology);
+        set_pso(l, x.pso);
+        set_topology(l, x.topology);
         D3D12_VIEWPORT vp[16];
         targets_set(l, x.bind.s, x.g, x.bind.dsv, vp);
         l->SetGraphicsRoot32BitConstants(0, kPushWords, x.push, 0);
@@ -6758,7 +6870,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     // 2. the task stage: its workgroups the draw's count; each thread that keeps a meshlet takes an index of the mesh dispatch in
     // the header and writes its slot there in the payload buffer's map
     if (p->mesh_task) {
-        l->SetPipelineState(cs[0]);
+        set_pso(l, cs[0]);
         set_stage_tables(l, true, 0, ct[0]);
         if (indirect) {
             const uint64_t slot = count_args();
@@ -6773,7 +6885,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     }
     // 3. the mesh stage: the workgroups the task stage started (their count in the header), or the draw's
     const size_t mk = p->mesh_task ? 1 : 0;
-    l->SetPipelineState(cs[mk]);
+    set_pso(l, cs[mk]);
     set_stage_tables(l, true, 0, ct[mk]);
     if (p->mesh_task) {
         const uint64_t slot = dispatch_args_from(l, records, MESH_FALLBACK_DISPATCH_WORD * 4);
@@ -6800,8 +6912,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         l->SetGraphicsRootSignature(root_graphics.get());
         graphics_root_at = flushes;
     }
-    l->SetPipelineState(pso);
-    l->IASetPrimitiveTopology(topology);
+    set_pso(l, pso);
+    set_topology(l, topology);
     D3D12_VIEWPORT vp[16];
     DrawTargets own;
     bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
@@ -7084,7 +7196,7 @@ void draw_spans(std::vector<VaSpan>& out) {
 }
 
 void list_state_lost() {
-    heaps_set_at = graphics_root_at = compute_root_at = mesh_root_at = ~0ull;
+    heaps_set_at = graphics_root_at = compute_root_at = mesh_root_at = pso_at = topology_at = ~0ull;
     bound_targets.list = ~0ull;
 }
 
