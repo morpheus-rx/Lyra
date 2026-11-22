@@ -1,10 +1,11 @@
 """A draw keeps the texture and storage sections of its descriptors while what they were made from stands (gpu/vk/vk_draw.cpp).
 
 A draw keeps the descriptors of the draw before it only while nothing at all was bound since, and the game binds a uniform
-buffer for nearly every draw, so most draws built every descriptor again. The sectional rebuild (RX_VK_DESC_SECTIONS, on by
-default) keeps the textures with their samplers and the storage buffers of a draw of the same program, and builds the uniform
-buffers only; RX_VK_DESC_REFRESH (on by default) then resolves those in the writes the writer already holds. A kept section
-must be what building it again would give, so:
+buffer for nearly every draw, so most draws built every descriptor again. The sectional rebuild (RX_VK_DESC_SECTIONS=1, off
+unless set: an attempt, not measured) keeps the textures with their samplers and the storage buffers of a draw of the same
+program, and builds the uniform buffers only; RX_VK_DESC_REFRESH (on under it) then resolves those in the writes the writer
+already holds. A kept section must be what building it again would give, and with the switch unset or 0 the build must be
+main's, so:
 
   - compiled and run, cut out of the source: the rules for which descriptors can be kept (desc_handle_in_c2,
     desc_ssbo_in_c0, desc_sections_of: texel buffers, written images and storage buffers, tables, other banks and every stage
@@ -15,13 +16,15 @@ must be what building it again would give, so:
     refresh_uniform_descriptors: only the uniform buffers resolved again, in the build's order, every write and every other
     info left where it was);
   - the two switches' readers, cut out and run in fresh processes: unset, 0, off, false, no, 1, on and another value, each
-    twice, set the other way after the first read; RX_VK_DESC_SECTIONS off with each per-binding diagnostic set;
+    twice, set the other way after the first read (RX_VK_DESC_SECTIONS unset is off and says nothing; RX_VK_DESC_REFRESH
+    unset is on); RX_VK_DESC_SECTIONS=1 off with each per-binding diagnostic set;
   - read from the source: the words the rules rely on come from the stage's own bindings alone (vk_bank.cpp
     driver_bank_word), a texture leaves the texture table only after destroy_later moved the destroy generation
     (vk_texture.cpp), draw() keeps a section only over the build that was bound, for the same program, in the same
     recording, never for the mesh fallback or in a frame dump, build_descriptors takes nothing on trust, leaves a kept
-    section's record alone, looks nothing up for a kept section, and binds a virtual pool's storage buffer again; the rows
-    in gpu/vk/switches.def.
+    section's record alone, looks nothing up for a kept section, and binds a virtual pool's storage buffer again; with the
+    switch off, every statement of build_descriptors and draw() that names the sections' own state (their counters, the
+    build number, the record, the kept infos) is under the switch or a kept section; the rows in gpu/vk/switches.def.
 
 python -I -B tests/test_desc_sections.py [--cxx g++]
 """
@@ -484,6 +487,50 @@ def need(ok, why):
         raise SystemExit("FAIL: the sectional rebuild: " + why)
 
 
+# (the sections' own state, by name: their counters, the build number, the record a build makes, the kept infos and what
+# reads them; with RX_VK_DESC_SECTIONS unset or 0 none of it is touched)
+SECTION_STATE = re.compile(
+    r"\b(desc_build_no|st_desc_builds|st_desc_tex_kept|st_desc_ssbo_kept|desc_count|has_storage_buffers|desc_tex_dummies|"
+    r"desc_ssbo_again|desc_stamp_seen|desc_ssbo_gen|desc_tex_gen|desc_reg_seen|desc_epoch_seen|desc_prev|desc_tex_seen|tex_seen|"
+    r"prev|desc_sections_of|desc_tex_kept|desc_ssbo_kept|desc_refresh_on|refresh_uniform_descriptors|page_table_cover_wanted)\b")
+# (what may guard them: the switch, or a section kept (only the switch lets one be), not their negations)
+SECTION_ON = re.compile(r"(?<![!\w])(?:sections|keep_tex|keep_ssbo|refresh|prev|desc_sections_on\(\))(?!\w)")
+
+
+def conditions(text):
+    """The conditions in a statement's text: each if's parenthesis, what comes before a ?, and the left of an assignment's
+    first &&"""
+    out = []
+    for m in re.finditer(r"\bif \(", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        out.append(text[m.end():i - 1])
+    out += [t.rsplit("=", 1)[-1] for t in re.findall(r"[^;?]*\?", text)]
+    out += [t.split("&&", 1)[0] for t in re.findall(r"=\s*\(([^;]*)&&", text)]
+    return " ".join(out)
+
+
+def off_path_unguarded(code):
+    """The lines of a function cut from the source that name the sections' own state where neither their own condition nor
+    a block around them is the switch or a kept section: what would run with RX_VK_DESC_SECTIONS unset or 0"""
+    bad, openers, pending = [], [], ""
+    for n, raw in enumerate(code.split("\n")):
+        line = re.sub(r"//.*", "", re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', '""', raw))
+        stmt = pending + " " + line
+        if n and SECTION_STATE.search(line) and not SECTION_ON.search(conditions(stmt)) and \
+                not any(SECTION_ON.search(o) for o in openers):
+            bad.append(raw.strip())
+        for ch in line:   # (the function's own braces and an else's guard nothing)
+            if ch == "{":
+                openers.append("" if not n or line.lstrip().startswith("}") else conditions(stmt))
+            elif ch == "}" and openers:
+                openers.pop()
+        pending = "" if not line.strip() or line.rstrip().endswith((";", "{", "}")) else stmt
+    return bad
+
+
 def compiler(given):
     """The C++ compiler: --cxx, else CXX, else the configured llvm-mingw's clang++ (LONGSHOT_MINGW), else clang++, g++ or c++
     from the path"""
@@ -504,9 +551,10 @@ def exe_name(tmp, stem):
 
 
 def check_switches(cxx, src, tmp):
-    """Each reader: unset on; 0, off, false and no off; 1, on and a value no rule names on; read once (a flip after the first
-    read changes nothing), one line logged. The sections' reader: off with any WHOLE switch set, whatever its value"""
-    for fn, name in (("desc_sections_on", "RX_VK_DESC_SECTIONS"), ("desc_refresh_on", "RX_VK_DESC_REFRESH")):
+    """Each reader: 0, off, false and no off; 1, on and a value no rule names on; read once (a flip after the first read
+    changes nothing), one line logged. Unset: RX_VK_DESC_SECTIONS off with no line (main's build, an attempt),
+    RX_VK_DESC_REFRESH on with its line. The sections' reader, set on: off with any WHOLE switch set, whatever its value"""
+    for fn, name, unset in (("desc_sections_on", "RX_VK_DESC_SECTIONS", (0, 0)), ("desc_refresh_on", "RX_VK_DESC_REFRESH", (1, 1))):
         c, exe = Path(tmp) / (fn + ".cpp"), exe_name(tmp, fn)
         c.write_text(SWITCH_FIXTURE.replace("@READER@", block(src, "bool %s() {" % fn)).replace("@FN@", fn), encoding="utf-8")
         subprocess.run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu" / "vk" / "compat"), str(c),
@@ -517,18 +565,20 @@ def check_switches(cxx, src, tmp):
             out = subprocess.run([str(exe), name, flip], env=env, capture_output=True, text=True, check=True, timeout=30)
             return out.stdout.split()
 
-        for value, want in ((None, 1), ("0", 0), ("off", 0), ("false", 0), ("no", 0), ("1", 1), ("on", 1), ("sometimes", 1)):
+        for value, want, logged in ((None, *unset), ("0", 0, 1), ("off", 0, 1), ("false", 0, 1), ("no", 0, 1), ("1", 1, 1),
+                                    ("on", 1, 1), ("sometimes", 1, 1)):
             env = clean if value is None else dict(clean, **{name: value})
             for _ in range(2):
                 got = run(env, "0" if want else "1")
-                need(got == [str(want), str(want), "1"], "%s %s: read %s, after a flip %s, logged %s; wanted %d, %d, 1"
-                     % (name, "unset" if value is None else "=" + value, *got, want, want))
+                need(got == [str(want), str(want), str(logged)], "%s %s: read %s, after a flip %s, logged %s; wanted %d, %d, %d"
+                     % (name, "unset" if value is None else "=" + value, *got, want, want, logged))
         if fn == "desc_sections_on":
             for other in WHOLE:
                 for value in ("1", "0"):
-                    got = run(dict(clean, **{other: value}), "1")
+                    got = run(dict(clean, **{name: "1", other: value}), "1")
                     need(got == ["0", "0", "1"], "%s=%s leaves the sections on (read %s, %s, logged %s)" % (other, value, *got))
-        print("ok: %s unset is on; 0, off, false and no are off; 1, on and any other value on; read once" % name)
+        print("ok: %s unset is %s; 0, off, false and no are off; 1, on and any other value on; read once"
+              % (name, "off, nothing logged" if unset == (0, 0) else "on"))
 
 
 def main():
@@ -561,7 +611,6 @@ def main():
     need("s.tex_gen[b.stage] = s.bind_gen;" in replay and "if (h.op == NOP_BIND_SSBO) s.ssbo_gen[b.stage] = s.bind_gen;" in replay
          and "for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = s.bind_gen;" in replay,
          "a binding of textures, samplers, images or storage buffers (or a new pool) does not move its stage's generation")
-
     texture = (vk / "vk_texture.cpp").read_text(encoding="utf-8")
     later = block(texture, "void destroy_later(Texture& tex, uint64_t completed) {")
     need(later.split("{", 1)[1].lstrip().startswith("destroy_gen++;") and
@@ -581,7 +630,7 @@ def main():
     call = draw.index("build_descriptors(s, p, keep_tex, keep_ssbo);", at)
     cond = draw[at:call]
     for term, why in (
-        ("sections && ", "the switch"),
+        ("if (sections) {", "the switch"),
         ("!no_reuse", "RX_VK_DESC_REUSE=never"),
         ("cb.desc.valid", "a new recording, or anything else that bound descriptors"),
         ("cb.desc.prog == &p", "another program's draw"),
@@ -615,24 +664,26 @@ def main():
     head = build[: build.index("out.bufs.reserve(nbuf)")]
     need(src.count("static const bool sections = desc_sections_on();") == 2, "the switch is not read once by the build and once by draw()")
     guard = "if (!sections || out.prog != &p || out.bufs.size() != nbuf || out.imgs.size() != nimg || out.views.size() != nview)"
-    need(guard in head and head.index("if (kept != ~0ull) {") < head.index(guard) < head.index("prev.bufs.swap(out.bufs)") <
+    need(guard in head and head.index("if (kept != ~0ull) {") < head.index(guard) < head.index("prev->bufs.swap(out.bufs)") <
          head.index("out.reset();"), "a section is taken from a writer that is not this program's whole last build")
     need("keep_tex = keep_ssbo = false;" in head[head.index(guard):head.index(guard) + len(guard) + 60], "the guard keeps nothing back")
     need("const bool refresh = (keep_tex || keep_ssbo) && desc_refresh_on() && out.can_refresh_uniforms(keep_tex, keep_ssbo);" in head,
          "the refresh is taken without a kept section, its switch or its rule")
     need(head.index("const bool refresh =") > head.index(guard), "the refresh is decided before the guard")
     unrefreshed = block(head, "if (!refresh) {")
-    need("prev.bufs.swap(out.bufs), prev.imgs.swap(out.imgs), prev.views.swap(out.views);" in unrefreshed and "out.reset();" in unrefreshed,
+    need("if (prev) prev->bufs.swap(out.bufs), prev->imgs.swap(out.imgs), prev->views.swap(out.views);" in unrefreshed and
+         "out.reset();" in unrefreshed and
+         "DescKept* const prev = keep_tex || keep_ssbo ? &desc_prev() : nullptr;" in head,
          "a refresh moves the writer's infos, or a build that is no refresh keeps the writer as it was")
     made_tex = block(head, "if (!keep_tex) {")
     for term in ("desc_fp().clear(), desc_fp_dummy = false;", "desc_fp_on = desc_slotgen_on();",
                  "desc_samp_seen = sampler_registrations_generation();", "desc_destroy_seen = texture_destroy_generation();",
                  "desc_reg_seen = registrations_generation();", "desc_epoch_seen = texture_epoch();",
-                 "std::memcpy(desc_tex_gen, s.tex_gen, sizeof desc_tex_gen);", "tex_seen.clear(), desc_tex_dummies = 0;",
+                 "std::memcpy(desc_tex_gen, s.tex_gen, sizeof desc_tex_gen);", "tex_seen->clear(), desc_tex_dummies = 0;",
                  "draw_sampled().clear();"):
         need(term in made_tex and build.count(term) == 1, "a kept texture section's record is made again (or never made): " + term)
     noted = block(made_tex, "if (sections) {")   # (RX_VK_DESC_SECTIONS=0: the build as it was, nothing noted for the sections)
-    for term in ("desc_reg_seen = ", "desc_epoch_seen = ", "desc_tex_gen", "tex_seen.clear()"):
+    for term in ("desc_reg_seen = ", "desc_epoch_seen = ", "desc_tex_gen", "tex_seen->clear()"):
         need(term in noted and term not in made_tex.replace(noted, ""), "the sections' own record is made with the switch off: " + term)
     made_ssbo = block(head, "if (sections && !keep_ssbo) {")
     for term in ("desc_stamp_seen = gpu_bind_stamp();", "std::memcpy(desc_ssbo_gen, s.ssbo_gen, sizeof desc_ssbo_gen);",
@@ -645,19 +696,19 @@ def main():
          "refresh_uniform_descriptors(s, p, out);" in refreshed and "return;" in refreshed and
          "if (keep_tex) st_dummy_textures += desc_tex_dummies;" in refreshed,
          "the refresh is not the whole build for every section kept (before the first write, after the reserve)")
-    need("if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) out.has_storage_buffers = true;" in block(build, "auto write = [&]"),
+    need("if (sections && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) out.has_storage_buffers = true;" in block(build, "auto write = [&]"),
          "the writer does not note its storage buffer writes (the refresh would leave them as they were)")
     ubo = build[build.index("for (const auto& d : info.constant_buffer_descriptors) {"):
                 build.index("for (const auto& d : info.storage_buffers_descriptors) {")]
     need("keep_" not in ubo and "uniform_range(s, st, d.index + k)" in ubo, "the uniform buffers are not built at every build")
     loops = (
-        ("for (const auto& d : info.storage_buffers_descriptors) {", "auto texel_views = ", "if (keep_ssbo) {", "prev.bufs.begin() + first",
+        ("for (const auto& d : info.storage_buffers_descriptors) {", "auto texel_views = ", "if (keep_ssbo) {", "prev->bufs.begin() + first",
          ("stage_cbuf_word(", "gpu_buffer_bind(", "memory_stamp_gpu(", "gp_table_cover(")),
-        ("auto texel_views = ", "texel_views(info.texture_buffer_descriptors", "if (keep_tex) {", "prev.views.begin() + first",
+        ("auto texel_views = ", "texel_views(info.texture_buffer_descriptors", "if (keep_tex) {", "prev->views.begin() + first",
          ("handle_of(", "texel_buffer_view(")),
         ("for (const auto& d : info.texture_descriptors) {", "for (const auto& d : info.image_descriptors) {", "if (keep_tex) {",
-         "prev.imgs.begin() + first", ("handle_of(", "texture_view_of(", "sampler_for(")),
-        ("for (const auto& d : info.image_descriptors) {", None, "if (keep_tex) {", "prev.imgs.begin() + first",
+         "prev->imgs.begin() + first", ("handle_of(", "texture_view_of(", "sampler_for(")),
+        ("for (const auto& d : info.image_descriptors) {", None, "if (keep_tex) {", "prev->imgs.begin() + first",
          ("handle_of(", "texture_view_of(", "texture_written(")),
     )
     for begin, end, keep, copy, lookups in loops:
@@ -668,7 +719,7 @@ def main():
              "a kept section's write is not made from the last build's infos: " + begin)
         for lookup in lookups:
             need(loop.index(keep) < loop.index(lookup), "a kept section looks something up (" + lookup + "): " + begin)
-    need("if (sections && view && tex) tex_seen.push_back({tex, tex->gpu_written});" in build,
+    need("if (sections && view && tex) tex_seen->push_back({tex, tex->gpu_written});" in build,
          "the textures a section resolved are not noted with whether the GPU wrote them")
     need("desc_tex_dummies += handle != 0" in build and build.rstrip().rstrip("}").rstrip().endswith(
         "if (keep_tex) st_dummy_textures += desc_tex_dummies;"), "a kept section's dummies are not counted as a build counts them")
@@ -677,11 +728,17 @@ def main():
     need("if (sections && page_table_cover_wanted(base, false)) desc_ssbo_again = true;" in build[cover:cover + 500],
          "a storage buffer in a virtual pool is kept (gp_table_cover looks at its pages at every binding)")
 
+    # ---- RX_VK_DESC_SECTIONS unset or 0: main's build. No statement of the build or of draw() that names the sections' own
+    # state may run: each is under the switch or a kept section (which the switch alone lets be) ----
+    for name, code in (("build_descriptors", build), ("draw()", draw)):
+        bad = off_path_unguarded(code)
+        need(not bad, "%s does the sections' work with the switch off: %s" % (name, "; ".join(bad)))
+
     # ---- the program's word, the switches' rows, the log ----
     need("mutable std::atomic<uint32_t> desc_sections{~0u};" in header, "Program::desc_sections must start as ~0 (not worked out)")
     need("desc_sections_report(frames)" in block(src, "void draw_skip_report("), "the frame log has no line for the sections")
-    for name in ("RX_VK_DESC_SECTIONS", "RX_VK_DESC_REFRESH"):
-        need("SW(%s, kill, bool," % name in switches, "gpu/vk/switches.def has no kill row for " + name)
+    need("SW(RX_VK_DESC_SECTIONS, attempt, bool," in switches, "gpu/vk/switches.def has no attempt row for RX_VK_DESC_SECTIONS")
+    need("SW(RX_VK_DESC_REFRESH, kill, bool," in switches, "gpu/vk/switches.def has no kill row for RX_VK_DESC_REFRESH")
     need(all(name in block(src, "bool desc_sections_on() {") for name in WHOLE), "the sections' reader does not name every WHOLE switch")
 
     fixture = (FIXTURE.replace("@FIELD@", "mutable std::atomic<uint32_t> desc_sections{~0u};")
