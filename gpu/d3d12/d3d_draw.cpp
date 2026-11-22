@@ -3604,6 +3604,8 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* f
     return pe;
 }
 
+}  // namespace
+
 void pipelines_early(const Program& p) {
     static const bool on = env_int("RX_D3D12_COMPUTE_EARLY", 1) != 0;
     ID3D12RootSignature* root = early_root.load(std::memory_order_acquire);
@@ -3618,6 +3620,8 @@ void pipelines_early(const Program& p) {
     if (p.mesh)
         for (const Stage& st : p.mesh_cs) start(st);   // (the fallback's task and mesh stages: a mesh draw's, as a dispatch's)
 }
+
+namespace {
 
 /// A dispatch's: ahead of the jobs queued (a dispatch is a pass over the scene, the Vulkan back end's first lane)
 Pipe* compute_pipeline(const Program& p, bool* fresh) { return stage_pipeline(p.stages[0], p.key, true, fresh); }

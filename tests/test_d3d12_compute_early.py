@@ -141,6 +141,7 @@ Ref<ID3D12RootSignature> root_compute;   // (setup's: made, then given to the wo
 
 %(pipe)s;
 %(cut)s
+%(early)s
 
 }  // namespace d3d
 
@@ -285,6 +286,13 @@ def wiring(fails, draw, shader):
     made, given = setup.find("root_compute.p = make_root(true);"), setup.find("early_root.store(root_compute.get(),")
     if not (0 <= made < given):
         fails.append("d3d_draw.cpp: setup gives the workers the compute root signature once it is made")
+    # (d3d_shader.cpp calls pipelines_early: defined in the anonymous namespace, the DLL did not link)
+    early = draw.find("void pipelines_early(const Program& p) {")
+    after = early + len(block(draw, "void pipelines_early(const Program& p) {"))
+    if draw.rfind("\n}  // namespace\n", 0, early) < draw.rfind("\nnamespace {\n", 0, early) or \
+            not draw.startswith("\n\nnamespace {\n", after):
+        fails.append("d3d_draw.cpp: pipelines_early is defined out of the anonymous namespace (d3d_shader.cpp calls it), "
+                     "which opens again after it")
     if "return stage_pipeline(p.stages[0], p.key, true, fresh);" not in block(draw, "Pipe* compute_pipeline(const Program& p, bool* fresh) {"):
         fails.append("d3d_draw.cpp: a dispatch's pipeline is stage_pipeline's")
 
@@ -301,7 +309,8 @@ def main():
         "early_root": between(draw, "std::atomic<ID3D12RootSignature*> early_root{nullptr};", "\n"),
         "pipe": block(draw, "struct Pipe {"),
         "cut": between(draw, "std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;",
-                       "\n/// A dispatch's: ahead of the jobs queued"),
+                       "\n}  // namespace\n\nvoid pipelines_early(const Program& p) {"),
+        "early": block(draw, "void pipelines_early(const Program& p) {"),
     }
     with tempfile.TemporaryDirectory(prefix="d3d12-compute-early-") as temporary:
         folder = Path(temporary)
