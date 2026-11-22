@@ -6150,8 +6150,10 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // probe's submit, at the present's call and return, and when each fence was seen signalled; whether the copy's fence was
 // signalled at the call and at the return; and the three GPU timestamps in ns of the GPU's own clock (a fence is seen no sooner
 // than its timestamp: the reader takes the clocks' offset from them). For the game frame's wait at its present with frame
-// generation (docs/dev/reference/architecture.md#frame-generations-presents). The presenter thread's presents
-// (RX_VK_PRESENT_THREAD) are not probed
+// generation (docs/dev/reference/architecture.md#frame-generations-presents). Only present_commit's presents are probed (a
+// fixed multiplier's sets presented ahead, present_ahead_wanted): present_image's go to the presenter thread (present_hand_off)
+// before present_out gets to its probe. The file's first line, after a `#`, says the columns are brackets and observations, not
+// waits
 constexpr int kProbeSlots = 32, kProbeCopies = 64;
 struct ProbeLine {
     int slot = 0, queue = 0, copy_query = -1, copy_at_call = -1, copy_at_return = -1;
@@ -6279,6 +6281,11 @@ bool probe_ready(uint32_t family) {
             logf("vk: present probe: %s not opened: off", path);
             return false;
         }
+        std::fputs("# RX_VK_PRESENT_PROBE: one line a present of present_commit. The columns are brackets and observations, not "
+                   "waits: before_submit, call, return and after_submit are the PC's clock around the CPU's calls; copy_done_at_* "
+                   "whether the copy's fence was signalled then (1, 0; -1 none); before_seen and after_seen when the probe's own "
+                   "thread saw its fences; gpu_*_ns the GPU's own clock. A present's waits are RX_VK_FRAME_TRACE's slot_wait_ms, "
+                   "gpu_behind_ms and shown_ms\n", f);
         std::fputs("queue,index,reflex_frame,copy_done_at_call,copy_done_at_return,before_submit,call,return,after_submit,"
                    "before_seen,after_seen,gpu_copy_ns,gpu_before_ns,gpu_after_ns\n", f);
         probe.file = f;
