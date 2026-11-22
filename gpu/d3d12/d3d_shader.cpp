@@ -420,7 +420,11 @@ void translator_init() {
         Shader::Backend::SPIRV::fetch_bounds = false;
         Shader::Backend::SPIRV::fetch_bounds_buffers = false;
         Shader::Backend::SPIRV::nan_bits = false;
-        Shader::Backend::SPIRV::global_table_loop = false;
+        // (mma_layout.h global_table_loop: each storage buffer table searched in a loop, not written out entry by entry. Mesa
+        // inlines every function, so the written-out search came at each global access: OoT's culling stages up to 934 KB of
+        // DXIL, one of 841 KB 16.6 s in Intel's driver, the save's first load one frame of 22.9 s. RX_D3D12_GM_LOOP=0: written
+        // out, as before)
+        Shader::Backend::SPIRV::global_table_loop = env_int("RX_D3D12_GM_LOOP", 1) != 0;
         Shader::Backend::SPIRV::frag_z_nudge = frag_z_nudge_for(dev.vendor);
     });
 }
