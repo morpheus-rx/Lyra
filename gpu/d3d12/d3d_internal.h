@@ -550,7 +550,8 @@ void sampler_registration(int id, const nvn_samp_par* p);
 enum Work {
     kWorkTranslate, kWorkPipeline, kWorkCompute, kWorkRingWait, kWorkStorage, kWorkInplace, kWorkUpload, kWorkAstc,
     kWorkAstcGpu, kWorkCacheRead, kWorkFront, kWorkEmit, kWorkDxil, kWorkWaitProgram, kWorkWaitPipeline, kWorkLeftPending,
-    kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkN
+    kWorkLeftDispatch, kWorkLeftMesh, kWorkStored, kWorkRemade, kWorkSlotWait, kWorkSend, kWorkPresentLock, kWorkPresent,
+    kWorkMenu, kWorkFrameEnd, kWorkCollect, kWorkN
 };
 inline bool work_is_count(int k) { return k == kWorkLeftPending || k == kWorkLeftDispatch || k == kWorkLeftMesh; }
 void work_add(Work kind, int64_t ns, int64_t amount = 0);

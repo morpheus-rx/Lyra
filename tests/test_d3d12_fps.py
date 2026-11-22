@@ -12,8 +12,9 @@ Read from the sources:
   entries that replay or wait on the game's thread (FpsRender);
 - the waits: the game's fence waits by their kind (FpsFenceWait) and the GPU's in them; the present's latency wait the GPU's,
   the present and XeLL's sleep the pacing, a present held for a stopped queue the game's main thread;
-- every ring wait d3d_draw.cpp times into kWorkRingWait asks gpu_wait not to time it (slot), and slot_wait_ns, which
-  vk_fps.cpp moves from the renderer's time to the GPU's, is kWorkRingWait: each wait counted once;
+- every ring wait d3d_draw.cpp times into kWorkRingWait, and the wait for a command list's slot cmd times into
+  kWorkSlotWait (all of them in flight), asks gpu_wait not to time it (slot), and slot_wait_ns, which vk_fps.cpp moves
+  from the renderer's time to the GPU's, is kWorkRingWait and kWorkSlotWait: each wait counted once;
 - the GPU time: a timestamp at a list's start while the Breakdown shows (cmd), at its end and resolved before it closes
   (cmd_flush), read once the GPU is past it; the Dev line Submits is ExecuteCommandLists' time, put in before the menu's frame.
 
@@ -62,8 +63,11 @@ def wiring(fails):
     frame = block(menu, "void menu_frame(")
     before(fails, frame, "mkwvk::prof_ns[mkwvk::PROF_QSUBMIT] = submit_ns();", "mkwvk::menu_tick();",
            "menu_frame: the Dev line Submits (prof_ns[PROF_QSUBMIT]) is not put in before menu_tick")
-    if not re.search(r"int64_t slot_wait_ns\(\) \{ return d3d::work_totals\(\)\.ns\[d3d::kWorkRingWait\]; \}", menu):
-        fails.append("d3d_menu.cpp: slot_wait_ns is not the replay's ring waits (kWorkRingWait)")
+    slots = block(menu, "int64_t slot_wait_ns() {")
+    if not re.search(r"const d3d::WorkTotals (\w+) = d3d::work_totals\(\);\s*return \1\.ns\[d3d::kWorkRingWait\] \+ "
+                     r"\1\.ns\[d3d::kWorkSlotWait\];\s*\}$", slots or ""):
+        fails.append("d3d_menu.cpp: slot_wait_ns is not the replay's ring waits and its waits for a list's slot (kWorkRingWait "
+                     "and kWorkSlotWait)")
     if not re.search(r"int64_t gpu_time_ns\(\) \{ return d3d::gpu_time_total\(\); \}", menu):
         fails.append("d3d_menu.cpp: gpu_time_ns is not d3d_device.cpp's timestamps")
 
@@ -110,6 +114,10 @@ def wiring(fails):
 
     device = read("d3d_device.cpp")
     cmd = block(device, "ID3D12GraphicsCommandList* cmd() {")
+    at = cmd.find("work_add(kWorkSlotWait")
+    near = cmd[cmd.rfind("gpu_wait(", 0, at):at] if at >= 0 else ""
+    if not re.match(r"gpu_wait\((?:[^()]|\([^()]*\))*, true\)", near):
+        fails.append("cmd: the wait for a list's slot is not timed into kWorkSlotWait, or gpu_wait times it too (no slot)")
     before(fails, cmd, "gpu_time_read(*x);", "->Reset(", "cmd: a slot's GPU time is not read before it is reset")
     before(fails, cmd, "mkwvk::fps_breakdown_on() && gpu_time_ready()", "D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index)",
            "cmd: the list's first timestamp is not taken while the Breakdown shows")

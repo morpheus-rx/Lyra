@@ -80,11 +80,19 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   `logs/longshot_frames.csv` (`frames.csv` in the run's profile folder with `HOS_PROFILE=1`): the frame's time present to
   present (`ms`), the replay's waits for translations and pipelines (`pipe_waits`, `pipe_wait_ms`), the draws,
   dispatches and mesh draws left out meanwhile (`left_out`), the translations' and the pipelines' time, the workers' too
-  (`translate_ms`, `pipelines_ms`), the texture uploads (`uploads`, `upload_mb`), the replay's own time and its waits for
-  ring space (`replay_ms`, `ring_wait_ms`), the present on the host's clock (`at_ns`) and its side in an A/B within the
-  run (`ab_side`, §2.4). The columns the Vulkan trace has too keep its names, so `dev.py ab` and `perf.py ab` read both
-  ([profiling.md](dev/reference/profiling.md)). Like every `RX_VK_` switch it is in the program cache's stamp
-  ([d3d12.md](d3d12.md) §3.5): the first run with it set, and the first without it after, start the cache again.
+  (`translate_ms`, `pipelines_ms`), the texture uploads and their time (`uploads`, `upload_mb`, `uploads_ms`), the replay's
+  own time, the draws it saw and the dispatches it recorded, its waits for ring space (`replay_ms`, `draws`, `dispatches`,
+  `ring_wait_ms`), the command lists sent, their sending and the waits for a list's slot (`lists`,
+  `send_ms`, `slot_wait_ms`), the present's wait for the replay's lock and its time under it (`present_lock_ms`,
+  `present_ms`), the menu's frame (`menu_ms`), the last present's end after its line (`frame_end_ms`), the CPU's writes
+  collected at the submits (`collect_ms`); then where the game's frame went, as the FPS counter's Breakdown splits it
+  (`game_ms`, `render_ms`, `gpu_wait_ms` the swapchain's latency wait, `pace_ms` its Present and XeLL's sleep,
+  `wait_render_ms` and `wait_gpu_ms` the game's fence waits, `wait_main_ms`), and the game's main thread over the frame:
+  on the CPU, blocked in waits and sleeps, waiting for a virtual core (`main_cpu_ms`, `main_blocked_ms`,
+  `main_vcore_ms`); the present on the host's clock (`at_ns`) and its side in an A/B within the run (`ab_side`, §2.4).
+  A slow frame whose `replay_ms` is a normal one's shows where its time went there. The columns the Vulkan trace has too
+  keep its names, so `dev.py ab` and `perf.py ab` read both ([profiling.md](dev/reference/profiling.md)). It is left
+  out of the program cache's stamp ([d3d12.md](d3d12.md) §3.5): no translation reads it.
 - **CPU samples:** the host's sampler, `HOS_SAMPLE_ALL=<file>` ([profiling.md](dev/reference/profiling.md#switches)),
   writes each thread's stack every 2 ms while `<file>.go` exists, as `module+offset` frames. `longshot_d3d12.dll` keeps
   its symbol table, so `llvm-nm -C` (llvm-mingw's) names its frames, static functions too. The replay runs on the game's

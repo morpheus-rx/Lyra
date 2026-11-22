@@ -47,17 +47,36 @@ std::deque<Shot> shots;   // (replay_mu)
 /// the replay did in it. The Vulkan trace's names where the meaning is the same: pipe_waits and pipe_wait_ms the replay's
 /// waits for translations and pipelines (kWorkWaitProgram, kWorkWaitPipeline), left_out the draws, dispatches and mesh draws
 /// left out while theirs were made, translate_ms and pipelines_ms the time translating programs and making pipelines, on the
-/// workers too (dev.py ab's cold frames), uploads and upload_mb the texture uploads, at_ns the present on the host's clock,
+/// workers too (dev.py ab's cold frames), uploads, upload_mb and uploads_ms the texture uploads and their time, at_ns the
+/// present on the host's clock,
 /// ab_side the frame's side in an A/B within the run (HOS_AB, host/hos_ab.c: -1 none, 0 or 1, 2 or 3 in a transition). Then
-/// the back end's own: replay_ms its runs' time (run), ring_wait_ms its waits for ring space
+/// the back end's own: replay_ms its runs' time (run), draws the draws seen in the op stream (drawn or not: draws_recorded),
+/// dispatches those recorded (dispatches_recorded), ring_wait_ms its waits for ring space, lists the command lists sent and
+/// send_ms their sending (cmd_flush: each closed, the bounce's copies back recorded, sent); slot_wait_ms (the Vulkan trace's
+/// name) the replay's waits for a list's slot, all of them in flight; present_lock_ms the present's wait for the replay's lock,
+/// present_ms the present under it up to its line (its hold, the menu, its list sent, the swapchain's Present), menu_ms the
+/// menu's frame (menu_frame), frame_end_ms the last present's end, after its line (draws_frame_end, textures_frame,
+/// diag_present), collect_ms the CPU's writes collected at the submits (memory_collect_written). Then the Vulkan trace's again, so
+/// that a slow frame's time is found: the game's frame as the FPS counter's Breakdown split it (vk_fps.cpp fps_last_frame, the
+/// frame api_present ended: game_ms the game's code, render_ms the renderer's entries less their waits, gpu_wait_ms the
+/// swapchain's latency wait (the frames before on the GPU), pace_ms the swapchain's Present and XeLL's sleep,
+/// wait_render_ms and wait_gpu_ms the game's fence waits for work not replayed yet or not run yet, wait_main_ms a present's
+/// wait for a queue stopped at a wait), and the game's main thread over the frame (MkwVkHost main_thread_times, from a host of
+/// version 27; else 0): main_cpu_ms on the CPU, main_blocked_ms blocked in waits and sleeps, main_vcore_ms waiting for a
+/// virtual core
 struct FrameTrace {
     FILE* f = nullptr;
     int64_t last_ns = 0, last_at = 0;
     WorkTotals last{};
+    int64_t last_mt[3] = {0, 0, 0};   // (the main thread's sums at the last present)
+    int64_t last_draws = 0, last_dispatches = 0;
 
     static const char* header() {
-        return "frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,pipelines_ms,uploads,upload_mb,replay_ms,ring_wait_ms,"
-               "at_ns,ab_side\n";
+        return "frame,ms,pipe_waits,pipe_wait_ms,left_out,translate_ms,pipelines_ms,uploads,upload_mb,uploads_ms,replay_ms,"
+               "draws,dispatches,ring_wait_ms,lists,send_ms,slot_wait_ms,present_lock_ms,present_ms,menu_ms,frame_end_ms,"
+               "collect_ms,game_ms,render_ms,"
+               "gpu_wait_ms,pace_ms,wait_render_ms,wait_gpu_ms,wait_main_ms,main_cpu_ms,main_blocked_ms,main_vcore_ms,at_ns,"
+               "ab_side\n";
     }
     /// (replay_mu) The present's line, number the present's and now_ns on work_clock: none at the first present, then the frame
     /// since the last present
@@ -65,20 +84,33 @@ struct FrameTrace {
         if (!f) return;
         const int64_t at = host->now_ns ? host->now_ns() : 0;
         const WorkTotals t = work_totals();
+        namespace fs = mkwvk::fps_stats;
+        const fs::Frame ff = mkwvk::fps_last_frame();
+        int64_t mt[3] = {0, 0, 0};
+        if (host->version >= 27 && host->main_thread_times) host->main_thread_times(mt);
+        const int64_t draws = draws_recorded(), dispatches = dispatches_recorded();
         if (last_ns) {
             const auto n = [&](Work k) { return (long long)(t.n[k] - last.n[k]); };
             const auto ms = [&](Work k) { return (double)(t.ns[k] - last.ns[k]) / 1e6; };
             // (the frame from the last present to this one, by its end: from a host of version 34 on)
             const int side = host->version >= 34 && host->ab_frame ? host->ab_frame(last_at, at) : -1;
-            fprintf(f, "%lld,%.2f,%lld,%.2f,%lld,%.2f,%.2f,%lld,%.2f,%.2f,%.2f,%lld,%d\n", (long long)number,
+            fprintf(f, "%lld,%.2f,%lld,%.2f,%lld,%.2f,%.2f,%lld,%.2f,%.2f,%.2f,%lld,%lld,%.2f,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,"
+                       "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld,%d\n", (long long)number,
                     (double)(now_ns - last_ns) / 1e6, n(kWorkWaitProgram) + n(kWorkWaitPipeline),
                     ms(kWorkWaitProgram) + ms(kWorkWaitPipeline), n(kWorkLeftPending) + n(kWorkLeftDispatch) + n(kWorkLeftMesh),
                     ms(kWorkTranslate), ms(kWorkPipeline) + ms(kWorkCompute), n(kWorkUpload),
-                    (double)(t.amount[kWorkUpload] - last.amount[kWorkUpload]) / 1048576.0, (double)(t.replay - last.replay) / 1e6,
-                    ms(kWorkRingWait), (long long)at, side);
+                    (double)(t.amount[kWorkUpload] - last.amount[kWorkUpload]) / 1048576.0, ms(kWorkUpload),
+                    (double)(t.replay - last.replay) / 1e6, (long long)(draws - last_draws),
+                    (long long)(dispatches - last_dispatches), ms(kWorkRingWait), n(kWorkSend), ms(kWorkSend), ms(kWorkSlotWait), ms(kWorkPresentLock), ms(kWorkPresent),
+                    ms(kWorkMenu), ms(kWorkFrameEnd), ms(kWorkCollect), ff.part[fs::kGame], ff.part[fs::kRender],
+                    ff.part[fs::kGpuWait], ff.part[fs::kPace], ff.part[fs::kWaitRender], ff.part[fs::kWaitGpu],
+                    ff.part[fs::kWaitMain], (double)(mt[2] - last_mt[2]) / 1e6, (double)(mt[1] - last_mt[1]) / 1e6,
+                    (double)(mt[0] - last_mt[0]) / 1e6, (long long)at, side);
             if (number % 60 == 0) fflush(f);   // (dev.py ab reads it while the game runs)
         }
         last_ns = now_ns, last_at = at, last = t;
+        std::memcpy(last_mt, mt, sizeof mt);
+        last_draws = draws, last_dispatches = dispatches;
     }
 };
 
@@ -411,7 +443,10 @@ void present(const nvn_tex* t, const int crop[4]) {
         WaitForSingleObjectEx(waitable, 1000, TRUE);
     }
     {
+        const int64_t lock_at = work_clock();   // (the frame trace's present_lock_ms and present_ms)
         std::unique_lock<std::mutex> lk(replay_mu);
+        const int64_t locked_at = work_clock();
+        work_add(kWorkPresentLock, locked_at - lock_at);
         ReplayPin pin;      // (the frame's last replays and the present on the replay's core, as the Vulkan back end's)
         present_hold(lk);   // (as the Vulkan back end: a queue stopped at a wait is waited for, then goes on at a present)
         const uint64_t value = push_value();
@@ -454,8 +489,10 @@ void present(const nvn_tex* t, const int crop[4]) {
             }
             // (the Insert menu: its keys, then the start-up screen, the menu and the FPS counter over the buffer, d3d_menu.cpp)
             const bool shown = picture && r.w == sw_w && r.h == sw_h && family == sw_format;
+            const int64_t menu_at = work_clock();   // (the frame trace's menu_ms)
             menu_frame(c && buffers[i] ? buffers[i].get() : nullptr, buffer_views[i], sw_format, sw_w, sw_h, shown ? r.w : 0,
                        shown ? r.h : 0);
+            work_add(kWorkMenu, work_clock() - menu_at);
             static const bool shot_menu = env_on("RX_D3D12_SHOT_MENU");
             if (shot_menu && shown && c) drawn_over = buffers[i].get();
         }
@@ -494,7 +531,9 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         debug_messages();
         presents.store(number);
+        work_add(kWorkPresent, work_clock() - locked_at);
         trace.present(number, work_clock());
+        const int64_t end_at = work_clock();   // (the frame trace's frame_end_ms: in the next present's line)
         {   // (RX_D3D12_LOG_DRAWS_BUSY: the frame's draws)
             static int64_t last;
             const int64_t d = draws_recorded();
@@ -505,6 +544,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         draws_frame_end();
         textures_frame(number);
         diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
+        work_add(kWorkFrameEnd, work_clock() - end_at);
         if (number % 600 == 0) {   // (what the frames took: the draws and the textures)
             int64_t made = 0, uploads = 0, mb = 0, not_sampled = 0, copies = 0, copies_left = 0;
             texture_stats(&made, &uploads, &mb, &not_sampled, &copies, &copies_left);

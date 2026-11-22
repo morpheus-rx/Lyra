@@ -433,7 +433,10 @@ void work_report() {
                                                   "draws left out while their program or pipeline was made",
                                                   "dispatches left out while their pipeline was made",
                                                   "mesh draws left out while their pipelines were made",
-                                                  "pipelines from the store", "pipelines made again from their shaders"};
+                                                  "pipelines from the store", "pipelines made again from their shaders",
+                                                  "waits for a command list's slot", "command lists sent",
+                                                  "presents' waits for the replay's lock", "presents under the lock",
+                                                  "menu frames", "presents' ends", "collections of the CPU's writes"};
         char line[2400];
         int n = snprintf(line, sizeof line, "d3d12: the replay's last %.1f s: %.0f ms in %lld runs (longest %.0f ms)",
                          (double)(now - work.start) / 1e9, (double)work.replay / 1e6, (long long)work.runs,

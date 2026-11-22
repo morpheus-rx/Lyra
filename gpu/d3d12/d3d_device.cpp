@@ -203,7 +203,10 @@ ID3D12GraphicsCommandList* cmd() {
         s = slots[0].get();
         for (auto& x : slots)
             if (x->done_at < s->done_at) s = x.get();
-        gpu_wait(s->done_at);
+        // (the frame trace's slot_wait_ms; the FPS counter's GPU wait, as the rings' waits: slot_wait_ns)
+        const int64_t t0 = work_clock();
+        gpu_wait(s->done_at, true);
+        work_add(kWorkSlotWait, work_clock() - t0);
         gpu_time_read(*s);
     }
     if (!s) {
@@ -240,6 +243,7 @@ ID3D12GraphicsCommandList* cmd_open() {
 uint64_t cmd_flush() {
     if (mesh_batch_pending) mesh_batch_emit();   // (on the list sent: its views and copies are that list's)
     if (Slot* s = open_slot) {
+        const int64_t sent_at = work_clock();   // (the frame trace's lists and send_ms: the list closed, its copies back, sent)
         draws_list_closing(s->list.get());                    // (the bounce's live copies back to their pools)
         diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)
         if (s->timed) {   // (the FPS counter's GPU time: the list's end, both resolved for cmd to read)
@@ -258,6 +262,7 @@ uint64_t cmd_flush() {
         s->done_at = dev.signaled;
         rings_flushed(dev.signaled);
         debug_messages();
+        work_add(kWorkSend, work_clock() - sent_at);
     }
     return dev.signaled;
 }

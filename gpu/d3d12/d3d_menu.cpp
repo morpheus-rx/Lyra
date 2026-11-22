@@ -171,9 +171,13 @@ bool vram_usage(uint64_t* used, uint64_t* budget, uint64_t* block_free) {
     if (budget) *budget = local.Budget;
     return true;
 }
-/// The replay's waits for ring space (d3d_draw.cpp, kWorkRingWait): the recording slots' of this back end, inside its entries and
-/// timed by the replay, which vk_fps.cpp moves from the renderer's time to the GPU's (gpu_wait leaves them to it)
-int64_t slot_wait_ns() { return d3d::work_totals().ns[d3d::kWorkRingWait]; }
+/// The replay's waits for ring space (d3d_draw.cpp, kWorkRingWait) and for a command list's slot (d3d_device.cpp cmd,
+/// kWorkSlotWait): the recording slots' of this back end, inside its entries and timed by the replay, which vk_fps.cpp moves from
+/// the renderer's time to the GPU's (gpu_wait leaves them to it)
+int64_t slot_wait_ns() {
+    const d3d::WorkTotals t = d3d::work_totals();
+    return t.ns[d3d::kWorkRingWait] + t.ns[d3d::kWorkSlotWait];
+}
 int64_t gpu_time_ns() { return d3d::gpu_time_total(); }   // (vk_fps.cpp's: the GPU time, d3d_device.cpp's timestamps)
 
 // ---- the FPS counter's measurements are vk_fps.cpp's, built in: its frames at this back end's present (d3d_api.cpp), its clock

@@ -10,7 +10,13 @@ before each present, on a stand-in host whose clock and A/B answers it sets. It 
     what was added since the last present, never the sums (the loading before the first present is in them): the waits for
     translations and pipelines (one at a time, and several at once), the draws, dispatches and mesh draws left out, the
     translations' time, the pipelines' (compute ones too), the uploads and their MB, the replay's runs, its waits for ring
-    space; a kind no column shows (ASTC decodes) in none;
+    space, the uploads' time, the draws seen and the dispatches recorded (draws_recorded, dispatches_recorded), the command
+    lists sent and their time, the waits for a list's slot, the present's wait for the replay's lock and
+    its time under it, the menu's frame, the last present's end, the CPU's writes collected; a kind no column shows (ASTC
+    decodes) in none;
+  - the game's frame as the FPS counter's Breakdown split it (fps_last_frame at the present), each part in its column as
+    it is; the game's main thread's CPU, blocked and virtual-core times (MkwVkHost.main_thread_times), what they grew by
+    since the last present, never the sums, and 0 from a host older than version 27, which is not asked;
   - ab_side the host's answer for the frame from the last present to this one (MkwVkHost.ab_frame asked with the two
     presents on the host's clock), at_ns the present on the host's clock; -1, and ab_frame never asked, from a host older
     than version 34 or one without ab_frame;
@@ -20,7 +26,11 @@ before each present, on a stand-in host whose clock and A/B answers it sets. It 
     perf.py ab's read_frames (each frame's time and side as written).
 Then broken variants must fail: the sums written instead of their differences, the frame's start not given to ab_frame, the
 host's version not checked, the compute pipelines left out of pipelines_ms, work_add's or work_add_n's count not summed,
-the replay's runs not summed, the sums reset with work_report's window.
+the replay's runs not summed, the sums reset with work_report's window, the main thread's sums written instead of their
+differences, its times asked of a host older than version 27, the Breakdown's parts in each other's columns, the draws'
+sum written instead of what it grew by, the
+lists' sending time and the slots' waits in each other's columns, the present's wait for the lock and its time under it in
+each other's columns.
 The call in present (after the swapchain's Present, before the presented frame is retired, under replay_mu) and the file's
 place (frames.csv in HOS_PROFILE_DIR, else logs/longshot_frames.csv) are read from the source.
 
@@ -47,8 +57,12 @@ PRESENT = ROOT / "gpu" / "d3d12" / "d3d_present.cpp"
 REPLAY = ROOT / "gpu" / "d3d12" / "d3d_replay.cpp"
 INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
 MB = 1048576
+PARTS = ["game_ms", "render_ms", "gpu_wait_ms", "pace_ms", "wait_render_ms", "wait_gpu_ms", "wait_main_ms"]   # (fps_stats::Part)
+MAIN = ["main_vcore_ms", "main_blocked_ms", "main_cpu_ms"]   # (main_thread_times' out[0], [1], [2])
 HEADER = ["frame", "ms", "pipe_waits", "pipe_wait_ms", "left_out", "translate_ms", "pipelines_ms", "uploads", "upload_mb",
-          "replay_ms", "ring_wait_ms", "at_ns", "ab_side"]
+          "uploads_ms", "replay_ms", "draws", "dispatches", "ring_wait_ms", "lists", "send_ms", "slot_wait_ms",
+          "present_lock_ms", "present_ms", "menu_ms",
+          "frame_end_ms", "collect_ms"] + PARTS + ["main_cpu_ms", "main_blocked_ms", "main_vcore_ms", "at_ns", "ab_side"]
 
 HARNESS = r"""
 #include <algorithm>
@@ -61,7 +75,13 @@ HARNESS = r"""
 #include <utility>
 #include <vector>
 
+#include "fps_stats.h"
 #include "vk_api.h"
+
+namespace mkwvk {
+fps_stats::Frame frame_now;   // (the step's Breakdown: what fps_last_frame gives at its present)
+fps_stats::Frame fps_last_frame() { return frame_now; }
+}  // namespace mkwvk
 
 namespace d3d {
 %(work)s
@@ -78,6 +98,16 @@ int64_t host_now() { return now_asked++, host_clock; }
 int ab_answer = -1;
 std::vector<std::pair<int64_t, int64_t>> ab_asked;
 int host_ab_frame(int64_t from_ns, int64_t to_ns) { return ab_asked.push_back({from_ns, to_ns}), ab_answer; }
+int64_t draws_now, dispatches_now;   // (the op stream's draws seen and the dispatches recorded so far: the step's)
+int64_t draws_recorded() { return draws_now; }
+int64_t dispatches_recorded() { return dispatches_now; }
+int64_t main_now[3];   // (the main thread's sums the host gives: the step's)
+int main_asked;
+int host_main_thread_times(int64_t out[3]) {
+    main_asked++;
+    for (int i = 0; i < 3; i++) out[i] = main_now[i];
+    return 1;
+}
 MkwVkHost host_table{};
 const MkwVkHost* host = &host_table;
 %(trace)s;
@@ -86,7 +116,8 @@ const MkwVkHost* host = &host_table;
 using namespace d3d;
 
 struct Add { Work kind; int64_t each_ns, n, each_amount; bool at_once; };
-struct Step { int64_t now, at; int answer; int64_t replay; std::vector<Add> adds; };
+struct Step { int64_t now, at; int answer; int64_t replay; std::vector<Add> adds; float parts[mkwvk::fps_stats::kParts];
+              int64_t main[3]; int64_t draws, dispatches; };
 static const std::vector<Step> steps = {
 %(steps)s
 };
@@ -97,6 +128,7 @@ int main(int argc, char** argv) {
     host_table.version = (uint32_t)atoi(argv[2]);
     host_table.now_ns = host_now;
     host_table.ab_frame = atoi(argv[3]) ? host_ab_frame : nullptr;
+    host_table.main_thread_times = host_main_thread_times;   // (set whatever the version: a version check keeps it unasked)
     FrameTrace trace;
     if (strcmp(argv[1], "-") != 0) {
         trace.f = fopen(argv[1], "w");
@@ -114,10 +146,13 @@ int main(int argc, char** argv) {
         steady_now = s.now;
         work_report();   // (its line and its window's reset every 5 s; the sums go on)
         host_clock = s.at, ab_answer = s.answer;
+        for (int i = 0; i < mkwvk::fps_stats::kParts; i++) mkwvk::frame_now.part[i] = s.parts[i];
+        for (int i = 0; i < 3; i++) main_now[i] = s.main[i];
+        draws_now = s.draws, dispatches_now = s.dispatches;
         trace.present(++number, s.now);
     }
     if (trace.f) fclose(trace.f);
-    printf("now_ns %%d\nreports %%d\n", now_asked, reports);
+    printf("now_ns %%d\nreports %%d\nmain %%d\n", now_asked, reports, main_asked);
     for (const auto& c : ab_asked) printf("ab_frame %%lld %%lld\n", (long long)c.first, (long long)c.second);
     return 0;
 }
@@ -129,12 +164,23 @@ def scenario():
     ns, then the present on the steady clock and the host's, and the host's A/B answer for the frame"""
     steps = []
     now, at = 10_000_000_000, 500_000_000_000
+    main = [0, 0, 0]   # (the main thread's sums: a virtual core's waits, blocked, on the CPU)
+    ops = [0, 0]   # (the draws seen and the dispatches recorded so far)
 
     def step(ms, answer, replay, adds):
         nonlocal now, at
         now += int(ms * 1_000_000)
         at += int(ms * 1_000_000) + 1000   # (the host's clock is its own)
-        steps.append({"now": now, "at": at, "answer": answer, "replay": replay, "adds": adds})
+        i = len(steps)
+        # (the Breakdown's parts, each its own, of 2 decimals as written; and what the main thread did, the loading's sums
+        # first)
+        parts = [ms / 2 + 0.25, 3.5 + i % 3, 1.25 * (i % 2), 0.5, 0.75 * (i % 4 == 1), 2.0 * (i % 5 == 2), 0.25 * (i % 3 == 0)]
+        for k, grow in enumerate((100_000 * (i % 4), 2_000_000 + 10_000 * i, 6_000_000 + 1_000 * i)):
+            main[k] += grow if i else grow * 900
+        ops[0] += 1200 + 37 * i if i else 90_000
+        ops[1] += 150 + (i % 7) if i else 8_000
+        steps.append({"now": now, "at": at, "answer": answer, "replay": replay, "adds": adds, "parts": parts,
+                      "main": list(main), "draws": ops[0], "dispatches": ops[1]})
 
     # (the loading before the first present: sums the trace never writes)
     step(0, -1, 4_000_000_000, [("kWorkTranslate", 60_000_000, 40, 0, False), ("kWorkPipeline", 7_000_000, 120, 0, False),
@@ -146,7 +192,10 @@ def scenario():
                                ("kWorkWaitPipeline", 550_000, 2, 0, True), ("kWorkLeftPending", 0, 3, 0, False),
                                ("kWorkLeftDispatch", 0, 1, 0, False), ("kWorkLeftMesh", 0, 2, 0, False),
                                ("kWorkUpload", 375_000, 4, MB // 2, False), ("kWorkRingWait", 250_000, 1, 0, False),
-                               ("kWorkAstc", 2_000_000, 3, 1000, False)])
+                               ("kWorkAstc", 2_000_000, 3, 1000, False), ("kWorkSend", 120_000, 5, 0, False),
+                               ("kWorkSlotWait", 3_500_000, 1, 0, False), ("kWorkPresentLock", 2_250_000, 1, 0, False),
+                               ("kWorkPresent", 1_750_000, 1, 0, False), ("kWorkMenu", 310_000, 1, 0, False),
+                               ("kWorkFrameEnd", 640_000, 1, 0, False), ("kWorkCollect", 45_000, 6, 8192, False)])
     # (cold by one sign alone each: a compute pipeline made, a translation, a wait for a program)
     step(33.4, -1, 8_000_000, [("kWorkCompute", 1_500_000, 1, 0, False)])
     step(33.4, -1, 8_000_000, [("kWorkTranslate", 1_200_000, 1, 0, False)])
@@ -168,12 +217,15 @@ def steps_code(steps):
     for s in steps:
         adds = ", ".join("{%s, %d, %d, %d, %s}" % (k, ns, n, amount, "true" if once else "false")
                          for k, ns, n, amount, once in s["adds"])
-        out.append("    {%d, %d, %d, %d, {%s}}," % (s["now"], s["at"], s["answer"], s["replay"], adds))
+        parts = ", ".join("%.2ff" % v for v in s["parts"])
+        out.append("    {%d, %d, %d, %d, {%s}, {%s}, {%d, %d, %d}, %d, %d}," % (
+            s["now"], s["at"], s["answer"], s["replay"], adds, parts, *s["main"], s["draws"], s["dispatches"]))
     return "\n".join(out)
 
 
-def expected(steps, sides):
-    """The lines: one a present after the first, from what was added before it"""
+def expected(steps, sides, mains=True):
+    """The lines: one a present after the first, from what was added before it; the main thread's columns 0 from a host
+    without its times (mains False)"""
     rows = []
     for i in range(1, len(steps)):
         s, last = steps[i], steps[i - 1]
@@ -191,8 +243,15 @@ def expected(steps, sides):
                      "translate_ms": ms("kWorkTranslate"), "pipelines_ms": ms("kWorkPipeline", "kWorkCompute"),
                      "uploads": n("kWorkUpload"),
                      "upload_mb": sum(a * c for k, _, c, a, _ in s["adds"] if k == "kWorkUpload") / MB,
-                     "replay_ms": s["replay"] / 1e6, "ring_wait_ms": ms("kWorkRingWait"), "at_ns": s["at"],
+                     "uploads_ms": ms("kWorkUpload"), "draws": s["draws"] - last["draws"],
+                     "dispatches": s["dispatches"] - last["dispatches"],
+                     "replay_ms": s["replay"] / 1e6, "ring_wait_ms": ms("kWorkRingWait"), "lists": n("kWorkSend"),
+                     "send_ms": ms("kWorkSend"), "slot_wait_ms": ms("kWorkSlotWait"),
+                     "present_lock_ms": ms("kWorkPresentLock"), "present_ms": ms("kWorkPresent"), "menu_ms": ms("kWorkMenu"),
+                     "frame_end_ms": ms("kWorkFrameEnd"), "collect_ms": ms("kWorkCollect"), "at_ns": s["at"],
                      "ab_side": s["answer"] if sides else -1})
+        rows[-1].update(zip(PARTS, s["parts"]))
+        rows[-1].update((k, (s["main"][j] - last["main"][j]) / 1e6 if mains else 0) for j, k in enumerate(MAIN))
     return rows
 
 
@@ -214,7 +273,8 @@ def compare(path, want, problems, what):
     for got, w in zip(rows, want):
         for k, v in w.items():
             g = ab.num(got, k)
-            if abs(g - v) > (0 if k in ("frame", "at_ns", "ab_side", "pipe_waits", "left_out", "uploads") else 0.006):
+            if abs(g - v) > (0 if k in ("frame", "at_ns", "ab_side", "pipe_waits", "left_out", "uploads", "lists", "draws",
+                                        "dispatches") else 0.006):
                 problems.append("%s: frame %d's %s is %s, not %s" % (what, w["frame"], k, got.get(k), v))
                 if len(problems) > 12:
                     return rows
@@ -256,7 +316,8 @@ def check(cxx, folder, cuts, steps, name):
         return ["it does not build:\n" + out[:3000]]
     ats = [s["at"] for s in steps]
     for what, version, has_ab, sides in (("a host of version 36", 36, 1, True), ("a host of version 33", 33, 1, False),
-                                          ("a host without ab_frame", 36, 0, False)):
+                                          ("a host without ab_frame", 36, 0, False), ("a host of version 26", 26, 1, False)):
+        mains = version >= 27
         path = folder / ("%s-%d-%d.csv" % (name, version, has_ab))
         rc, out = run([str(exe), str(path), str(version), str(has_ab)])
         if rc:
@@ -266,11 +327,14 @@ def check(cxx, folder, cuts, steps, name):
         want_asked = list(zip(ats, ats[1:])) if sides else []
         if asked != want_asked:
             problems.append("%s: ab_frame asked %s..., not %s..." % (what, asked[:3], want_asked[:3]))
+        if "main %d" % (len(steps) if mains else 0) not in out.splitlines():
+            problems.append("%s: the main thread's times not asked once a present, or asked of a host before version 27: %s"
+                            % (what, [ln for ln in out.splitlines() if ln.startswith("main ")]))
         if "now_ns %d" % len(steps) not in out.splitlines():
             problems.append("%s: the host's clock not asked once a present: %s" % (what, out.splitlines()[:1]))
         if not any(ln.startswith("reports ") and int(ln.split()[1]) >= 1 for ln in out.splitlines()):
             problems.append("%s: work_report's window never went round in the made-up run: make it longer" % what)
-        want = expected(steps, sides)
+        want = expected(steps, sides, mains)
         rows = compare(path, want, problems, what)
         if sides and not problems:
             readers(rows, path, want, problems)
@@ -291,6 +355,18 @@ BROKEN = [
     ("the replay's runs not summed", "replay", "    work_sums.replay += ns;\n", "\n"),
     ("the sums reset with work_report's window", "replay", "    work = WorkWindow{};\n",
      "    work = WorkWindow{};\n    work_sums = WorkTotals{};\n"),
+    ("the main thread's sums written instead of their differences", "trace", "        std::memcpy(last_mt, mt, sizeof mt);\n",
+     "\n"),
+    ("the main thread's times asked of a host older than version 27", "trace",
+     "host->version >= 27 && host->main_thread_times", "host->main_thread_times"),
+    ("the Breakdown's parts in each other's columns", "trace", "ff.part[fs::kGame], ff.part[fs::kRender]",
+     "ff.part[fs::kRender], ff.part[fs::kGame]"),
+    ("the draws' sum written instead of what it grew by", "trace", "        last_draws = draws, last_dispatches = dispatches;\n",
+     "        last_dispatches = dispatches;\n"),
+    ("the lists' sending time and the slots' waits in each other's columns", "trace",
+     "ms(kWorkSend), ms(kWorkSlotWait)", "ms(kWorkSlotWait), ms(kWorkSend)"),
+    ("the present's wait for the lock and its time under it in each other's columns", "trace",
+     "ms(kWorkPresentLock), ms(kWorkPresent)", "ms(kWorkPresent), ms(kWorkPresentLock)"),
 ]
 
 

@@ -120,7 +120,9 @@ void memory_collect_written() {
     if (pages) host->free_pages(pages);
     static double ms;
     static int64_t calls, found;
-    ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int64_t took = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    ms += (double)took / 1e6;
+    work_add(kWorkCollect, took, std::max<int64_t>(n, 0) << kPageShift);   // (the frame trace's collect_ms)
     found += std::max<int64_t>(n, 0);
     if (++calls % 600 == 0) {   // (what the collection costs a submit)
         logf("d3d12: the CPU's writes collected: %.2f ms a submit, %.1f pages", ms / 600, found / 600.0);

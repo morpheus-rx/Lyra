@@ -184,6 +184,8 @@ void logf(const char* f, ...) {
 }
 template <class... A>
 void name_object(ID3D12Resource*, const char*, A...) {}
+enum Work { kWorkCollect };   // (d3d_internal.h's: the collections' time, the frame trace's collect_ms)
+void work_add(Work, int64_t, int64_t) {}
 @env@
 struct ListSwitches {
     bool mirrors = false;
