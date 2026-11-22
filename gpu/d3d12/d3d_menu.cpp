@@ -26,6 +26,7 @@
 #include "vk_menu.h"
 #include "vk_paths.h"
 #include "vk_reflex.h"
+#include "reshade/fx_runtime.h"
 #include "vk_state.h"
 #include "vk_temporal.h"
 #include "vk_texture.h"
@@ -201,6 +202,9 @@ int dlss_fg_unavailable() { return FG_SKIP_NOT_BUILT; }
 bool fsr4_built() { return false; }
 void fsr4_probe() {}
 FsrWhy fsr4_why() { return FSR_NOT_BUILT; }
+int fsr4_model_env() { return -1; }
+bool fsr4_lite_available() { return false; }   // (and so no FSR 4 model row)
+void fsr4_set_model(Fsr4Model) {}
 namespace fsr3 {
 bool supported() { return false; }
 }  // namespace fsr3
@@ -228,6 +232,18 @@ std::string state_list_snapshot(bool* present) {
 }
 void samplers_changed() {}
 void menu_debug_rows(int, int) {}   // (the Vulkan replay's Debug rows: none of them applies here)
+// (ReShade's effects, gpu/vk/reshade: the Vulkan back end's. Its rows (menu/reshade.cpp) keep the choice in the options
+// file for that back end; here a preset draws nothing, and the row's hint says so)
+namespace reshade {
+void select(int) {}
+void preview_bypass(bool) {}
+void preview_select(int, std::string) {}
+void preview_end(int) {}
+void select_user(std::string) {}
+std::vector<std::string> user_presets() { return {}; }
+std::string user_selection() { return {}; }
+std::string status() { return "ReShade presets are drawn on Vulkan only."; }
+}  // namespace reshade
 int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int ok), void* ctx) {
     return d3d::shot(path, -1, done, ctx);
 }

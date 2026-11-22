@@ -29,6 +29,12 @@ std::atomic<int> native_zstd{0};   // (HOS_OPT_NATIVE_ZSTD: this GPU's default o
 // end answers among these cases, each case returning the Vulkan back end's expression for it, or the one the check names as
 // this back end's own)
 int options_answer(int id) {
+    // (the controller speaker's sound classes, as the Vulkan back end answers them: HOS_OPT_PAD_SPEAKER_OF, 141 to 152. The
+    // count's 9 taken first: no arithmetic of two enums)
+    if (id >= HOS_OPT_PAD_SPEAKER_CLASS && id < HOS_OPT_PAD_SPEAKER_CLASS + 9)
+        return opts.pad_speaker[id - HOS_OPT_PAD_SPEAKER_CLASS];
+    if (id >= HOS_OPT_PAD_SPEAKER_CLASS2 && id < HOS_OPT_PAD_SPEAKER_CLASS2 + (HOS_PAD_SPEAKER_CLASS_OPTIONS - 9))
+        return opts.pad_speaker[9 + id - HOS_OPT_PAD_SPEAKER_CLASS2];
     switch (id) {
     case 0: return opts.realtime;   // (game time follows the clock)
     case 1: return mkwvk::menu_is_open();
@@ -93,6 +99,11 @@ int options_answer(int id) {
     case HOS_OPT_SPRINT: return opts.sprint;
     case HOS_OPT_SPRINT_TOGGLE:   // (Sprint's Toggle: the Controls page's, which the host keeps with the bindings)
         return host && host->version >= 40 && host->binding ? host->binding(HOS_BIND_SPRINT_TOGGLE, 0, 0) : 0;
+    case HOS_OPT_WIDE_MENUS: return opts.wide_menus;   // (host/hos_wide_ui.c, at each present)
+    case HOS_OPT_PAD_SPEAKER_VOLUME: return opts.pad_speaker_volume;   // (the controller speaker: host/pad_speaker.c)
+    case HOS_OPT_PAD_SPEAKER_SYNC: return opts.pad_speaker_sync;
+    case HOS_OPT_PAD_SPEAKER_HEADPHONES: return opts.pad_speaker_headphones;
+    case HOS_OPT_PAD_SPEAKER_HEADPHONE_VOLUME: return opts.pad_speaker_headphone_volume;
     default: return 0;
     }
 }
