@@ -566,84 +566,6 @@ bool create_device() {
     queues(dev.queue_family, 1);
     if (compute_family != UINT32_MAX) queues(compute_family, 1);
     (void)q;
-    // (longshot, diagnosis) The queues' global priority (VK_KHR_global_priority, else VK_EXT_global_priority): low, medium,
-    // high or realtime (any case; an off word none); RX_VK_QUEUE_PRIORITY for the replay's queue, RX_VK_PRESENT_QUEUE_PRIORITY
-    // for the presents' own (RX_VK_PRESENT_QUEUE=1). Unset: none asked, the driver's own. A level the queue's family does not
-    // list is not asked (device_policy.h's parse_queue_priority and queue_priority_listed, tests/test_queue_priority.py), and
-    // a device not made with them is made again without them (said refused only for the spec's refusals, its
-    // queue_priority_refused); the log says what was asked and what the device was made with.
-    // For where the game frame's present waits on the GPU with frame generation (RX_VK_PRESENT_PROBE, vk_replay.cpp).
-    VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
-                                                                  {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
-    const char* priority_ext = nullptr;   // (set when a priority is chained: the extension added to `want`)
-    {
-        const char* const names[2] = {"RX_VK_QUEUE_PRIORITY", "RX_VK_PRESENT_QUEUE_PRIORITY"};
-        const char* const whose[2] = {"the replay's queue", "the presents' own queue"};
-        const uint32_t family_of[2] = {dev.queue_family, compute_family};
-        const char* const ext = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)   ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
-                                : has_extension(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME
-                                                                                             : nullptr;
-        const bool can_list = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
-                              has_extension(exts, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME);
-        for (int k = 0; k < 2; k++) {
-            const char* const e = getenv(names[k]);
-            if (!e || !*e) continue;
-            uint32_t level = 0;   // (device_policy.h's rules: the level's read, then the family's gate)
-            if (!policy_rule::parse_queue_priority(e, level)) {
-                logf("vk: %s=%s: not low, medium, high, realtime or off; no priority asked for %s", names[k], e, whose[k]);
-                continue;
-            }
-            if (!level) continue;   // (an off word: none asked, the driver's own)
-            if (family_of[k] == UINT32_MAX) {
-                logf("vk: %s=%s: the presents have no queue of their own (RX_VK_PRESENT_QUEUE); no priority asked", names[k], e);
-                continue;
-            }
-            if (!ext) {
-                logf("vk: %s=%s: the driver has no VK_KHR_global_priority nor VK_EXT_global_priority; no priority asked", names[k], e);
-                continue;
-            }
-            std::string listed;   // (the family's levels, where its list is read)
-            std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp;   // (the families' lists, where the driver gives them)
-            if (can_list) {
-                auto props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)instance_proc()(dev.instance,
-                                                                                            "vkGetPhysicalDeviceQueueFamilyProperties2");
-                uint32_t count = 0;
-                if (props2) props2(dev.physical, &count, nullptr);
-                if (props2 && family_of[k] < count) {
-                    gp.assign(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
-                    std::vector<VkQueueFamilyProperties2> fp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
-                    for (uint32_t i = 0; i < count; i++) fp[i].pNext = &gp[i];
-                    props2(dev.physical, &count, fp.data());
-                    const VkQueueFamilyGlobalPriorityPropertiesKHR& g = gp[family_of[k]];
-                    for (uint32_t i = 0; i < g.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++) {
-                        listed += (listed.empty() ? "" : "/");
-                        listed += policy_rule::queue_priority_name((uint32_t)g.priorities[i]);
-                    }
-                    if (listed.empty()) listed = "none";
-                }
-            }
-            // (no list read: the level asked unlisted, the device made again without it if refused)
-            const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];
-            const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);
-            if (g)
-                logf("vk: %s=%s for %s (family %u): the family lists %s%s", names[k], e, whose[k], family_of[k], listed.c_str(),
-                     in_list ? "" : "; not asked");
-            else   // (the driver gives no list, or one it says it gives could not be read: no call, or not that family)
-                logf("vk: %s=%s for %s (family %u): %s; asked unlisted", names[k], e, whose[k], family_of[k],
-                     can_list ? "no list of the family's levels could be read"
-                              : "the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
-                                "VK_EXT_global_priority_query)");
-            if (!in_list) continue;
-            for (auto& x : qs)
-                if (x.queueFamilyIndex == family_of[k]) {
-                    queue_priority[k].globalPriority = (VkQueueGlobalPriorityKHR)level;
-                    x.pNext = &queue_priority[k];
-                    priority_ext = ext;
-                }
-        }
-        if (priority_ext && std::find_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }) == want.end())
-            want.push_back(priority_ext);
-    }
     // (the presenter thread's waits for its presents to be shown: VK_KHR_present_id + VK_KHR_present_wait, where the driver has them)
     const bool want_present_wait = has_extension(exts, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                                    has_extension(exts, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
@@ -940,6 +862,11 @@ bool create_device() {
         pf.robust_image_access = f13.robustImageAccess;
         pf.subgroup_size = dev.subgroup_size, pf.subgroup_max = dev.subgroup_max;
         pf.sg32_stages = dev.sg32_stages;
+        {   // (frame generation as the run starts: the menu's row, loaded by pick_device's menu_init with RX_VK_FRAMEGEN_MULT
+            // over it; RX_VK_FRAMEGEN=0 keeps it off for the run, vk_framegen.cpp framegen_on)
+            const char* const fg_env = getenv("RX_VK_FRAMEGEN");
+            pf.framegen = fg_env && atoi(fg_env) == 0 ? 0 : opts.framegen;
+        }
         dev.policy = device_policy(pf);
         // (and the switches over them, read once, by one rule: device_policy_env)
         device_policy_env(dev.policy, pf, [](const char* name) -> const char* { return getenv(name); });
@@ -950,6 +877,108 @@ bool create_device() {
         logf("vk: vendor fixes for %s (%s): out-of-bounds texel fetches 0 %d, NaN tests by bits %d, gather offset %d",
              dev.driver.driverName, dev.driver.driverInfo, (int)dev.policy.fetch_bounds, (int)dev.policy.nan_bits,
              (int)dev.policy.gather_offset);
+    }
+    // (longshot) The queues' global priority (VK_KHR_global_priority, else VK_EXT_global_priority): the replay's queue's is
+    // the device policy's (device_policy.h replay_queue_priority: low with NVIDIA's driver on Windows and a fixed frame
+    // generation multiplier at the start, its switch over it), the presents' own queue's (RX_VK_PRESENT_QUEUE=1)
+    // RX_VK_PRESENT_QUEUE_PRIORITY's, for a diagnosis: low, medium, high or realtime, unset none. A level the queue's family
+    // does not list is not asked (device_policy.h's queue_priority_listed, tests/test_queue_priority.py), and a device not
+    // made with them is made again without them (said refused only for the spec's refusals, its queue_priority_refused); the
+    // log says what was asked and what the device was made with, and the policy's level is 0 where none was (the policy's
+    // log block, after the device, shows the level the replay's queue has).
+    // The device keeps the level it is made with. Where this PC's default follows frame generation (its switch unset,
+    // RX_VK_FRAMEGEN not 0), the level frame generation would have is looked for even with it off at the start, unasked; where
+    // the family lists it, turning frame generation on or off in the menu then asks for a restart (menu_row_takes_restart,
+    // once the device is made)
+    VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
+                                                                  {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
+    const char* priority_ext = nullptr;   // (set when a priority is chained: the extension added to `want`)
+    bool fg_restart = false;              // (the replay's queue's level follows frame generation, and the family lists it)
+    {
+        const DeviceFacts& pf = dev.facts;
+        const char* const fg_env = getenv("RX_VK_FRAMEGEN");
+        const uint32_t fg_level = policy_rule::replay_queue_priority(pf.windows, pf.driver_id, 2);
+        const bool follows_fg = !dev.policy.set(Sw::replay_queue_priority) && !(fg_env && atoi(fg_env) == 0) &&
+                                fg_level != policy_rule::replay_queue_priority(pf.windows, pf.driver_id, 0);
+        const char* const whose[2] = {"the replay's queue", "the presents' own queue"};
+        const char* const by[2] = {dev.policy.set(Sw::replay_queue_priority) ? "its switch"
+                                   : follows_fg ? "this PC's default with frame generation at 2x or more"
+                                                : "this PC's default",
+                                   "RX_VK_PRESENT_QUEUE_PRIORITY"};
+        const uint32_t family_of[2] = {dev.queue_family, compute_family};
+        uint32_t asked[2] = {dev.policy.replay_queue_priority, 0};
+        if (const char* e = getenv("RX_VK_PRESENT_QUEUE_PRIORITY"); e && *e && !policy_rule::parse_queue_priority(e, asked[1]))
+            logf("vk: RX_VK_PRESENT_QUEUE_PRIORITY=%s: not low, medium, high, realtime or off; no priority asked for the presents' "
+                 "own queue", e);
+        const char* const ext = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME)   ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+                                : has_extension(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME
+                                                                                             : nullptr;
+        const bool can_list = has_extension(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) ||
+                              has_extension(exts, VK_EXT_GLOBAL_PRIORITY_QUERY_EXTENSION_NAME);
+        for (int k = 0; k < 2; k++) {
+            const bool unasked = k == 0 && !asked[0] && follows_fg;   // (frame generation off at the start: looked for only)
+            const uint32_t level = unasked ? fg_level : asked[k];
+            if (!level) continue;
+            const char* const name = policy_rule::queue_priority_name(level);
+            if (family_of[k] == UINT32_MAX) {
+                logf("vk: global priority %s for %s (by %s): the presents have no queue of their own (RX_VK_PRESENT_QUEUE); not "
+                     "asked", name, whose[k], by[k]);
+                continue;
+            }
+            if (!ext) {
+                logf("vk: global priority %s for %s (by %s): the driver has no VK_KHR_global_priority nor "
+                     "VK_EXT_global_priority; not asked", name, whose[k], by[k]);
+                continue;
+            }
+            std::string listed;   // (the family's levels, where its list is read)
+            std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp;   // (the families' lists, where the driver gives them)
+            if (can_list) {
+                auto props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)instance_proc()(dev.instance,
+                                                                                            "vkGetPhysicalDeviceQueueFamilyProperties2");
+                uint32_t count = 0;
+                if (props2) props2(dev.physical, &count, nullptr);
+                if (props2 && family_of[k] < count) {
+                    gp.assign(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR});
+                    std::vector<VkQueueFamilyProperties2> fp(count, {VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
+                    for (uint32_t i = 0; i < count; i++) fp[i].pNext = &gp[i];
+                    props2(dev.physical, &count, fp.data());
+                    const VkQueueFamilyGlobalPriorityPropertiesKHR& g = gp[family_of[k]];
+                    for (uint32_t i = 0; i < g.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++) {
+                        listed += (listed.empty() ? "" : "/");
+                        listed += policy_rule::queue_priority_name((uint32_t)g.priorities[i]);
+                    }
+                    if (listed.empty()) listed = "none";
+                }
+            }
+            // (the family's gate, device_policy.h's; no list read: the level asked unlisted, the device made again without it
+            // if refused)
+            const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];
+            const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);
+            const bool follows = k == 0 && follows_fg && in_list;
+            const char* const restart = follows ? "; turning frame generation on or off in the menu takes a restart" : "";
+            if (g)
+                logf("vk: global priority %s for %s (family %u, by %s): the family lists %s%s%s", name, whose[k], family_of[k],
+                     by[k], listed.c_str(),
+                     !in_list ? "; not asked" : unasked ? "; not asked: frame generation is off at the start" : "", restart);
+            else   // (the driver gives no list, or one it says it gives could not be read: no call, or not that family)
+                logf("vk: global priority %s for %s (family %u, by %s): %s; %s%s", name, whose[k], family_of[k], by[k],
+                     can_list ? "no list of the family's levels could be read"
+                              : "the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
+                                "VK_EXT_global_priority_query)",
+                     unasked ? "unlisted, not asked: frame generation is off at the start" : "asked unlisted", restart);
+            if (!in_list) continue;
+            if (follows) fg_restart = true;
+            if (unasked) continue;
+            for (auto& x : qs)
+                if (x.queueFamilyIndex == family_of[k]) {
+                    queue_priority[k].globalPriority = (VkQueueGlobalPriorityKHR)level;
+                    x.pNext = &queue_priority[k];
+                    priority_ext = ext;
+                }
+        }
+        if (priority_ext && std::find_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }) == want.end())
+            want.push_back(priority_ext);
+        if (!queue_priority[0].globalPriority) dev.policy.replay_queue_priority = 0;   // (none asked: the driver's own)
     }
     // (longshot) Intel XeSS's features (vk_xess.cpp), last, into the chain as it will be made: the library sets what it needs in
     // the renderer's structures and adds what it lacks (VK_EXT_mutable_descriptor_type's); nothing without its library, and a
@@ -963,13 +992,14 @@ bool create_device() {
     ci.enabledExtensionCount = (uint32_t)want.size();
     ci.ppEnabledExtensionNames = want.data();
     VkResult made = vkCreateDevice(dev.physical, &ci, nullptr, &dev.device);
-    if (priority_ext) {   // (the queues' global priority, RX_VK_QUEUE_PRIORITY / RX_VK_PRESENT_QUEUE_PRIORITY above)
+    if (priority_ext) {   // (the queues' global priority, asked above)
         if (made == VK_SUCCESS) {
-            const std::string presents = compute_family == UINT32_MAX ? std::string("the presents on the replay's queue (none of their own)")
-                                         : std::string("the presents' own ") +
-                                               (queue_priority[1].globalPriority ? getenv("RX_VK_PRESENT_QUEUE_PRIORITY") : "unasked");
+            const std::string presents = compute_family == UINT32_MAX
+                                             ? std::string("the presents on the replay's queue (none of their own)")
+                                             : std::string("the presents' own ") +
+                                                   policy_rule::queue_priority_name((uint32_t)queue_priority[1].globalPriority);
             logf("vk: the device was made with the queues' global priority asked (%s; the replay's %s, %s)", priority_ext,
-                 queue_priority[0].globalPriority ? getenv("RX_VK_QUEUE_PRIORITY") : "unasked", presents.c_str());
+                 policy_rule::queue_priority_name((uint32_t)queue_priority[0].globalPriority), presents.c_str());
         } else {
             if (policy_rule::queue_priority_refused(made))   // (the spec's: no privilege, or no resources, for the level)
                 logf("vk: vkCreateDevice refused the queues' global priority (VkResult %d): made again without it", (int)made);
@@ -980,6 +1010,8 @@ bool create_device() {
             want.erase(std::remove_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }), want.end());
             ci.enabledExtensionCount = (uint32_t)want.size();
             ci.ppEnabledExtensionNames = want.data();
+            dev.policy.replay_queue_priority = 0;   // (made without it: the driver's own)
+            fg_restart = false;                     // (nor would a restart have it)
             made = vkCreateDevice(dev.physical, &ci, nullptr, &dev.device);
         }
     }
@@ -987,6 +1019,9 @@ bool create_device() {
         logf("vk: vkCreateDevice failed");
         return false;
     }
+    // (longshot) Frame generation's row asks for a restart where the replay's queue's level follows it (above): the device
+    // keeps the level it was made with
+    if (fg_restart) menu_row_takes_restart(&opts.framegen);
 
 
     load_device(dev.device);

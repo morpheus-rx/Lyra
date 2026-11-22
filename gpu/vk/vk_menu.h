@@ -203,6 +203,10 @@ int menu_antilag();
 bool menu_render_thread();
 bool menu_recorder_thread();
 void menu_set_gpu_count(int count);
+/// (longshot) The row with this value takes a restart from now on, its start value (as its row_restart_value compares it) what
+/// the game runs with: Frame generation's where the replay's queue's global priority follows it (vk_main.cpp create_device,
+/// once the device is made)
+void menu_row_takes_restart(const int* value);
 std::string driver_text();   // (vk_main.cpp: the driver as it names itself, for the log and Save my pipeline list)
 std::string device_name_text();   // (vk_main.cpp: the GPU the game runs on, as its driver names it)
 bool output_preview_request(uint32_t width, uint32_t height);

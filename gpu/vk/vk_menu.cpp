@@ -4526,6 +4526,22 @@ void menu_set_gpu_count(int count) {
         if (rows[i].value == &opts.gpu_device) restart_state.restart_value(restart_slot[i], opts.gpu_device);
 }
 
+void menu_row_takes_restart(const int* value) {
+    restart_init();
+    for (int i = 0; i < (int)std::size(rows); i++) {
+        Row& r = rows[i];
+        if (r.value != value) continue;
+        r.restart = true;
+        if (restart_slot[i] < 0) {
+            restart_slot[i] = restart_state.add(row_restart_value(r));
+            if (restart_slot[i] >= 0) restart_names[restart_slot[i]] = r.name;
+            else logf("menu: %s: no room for one more row that takes a restart (menu_restart.h kMax)", r.name);
+        } else {
+            restart_state.restart_value(restart_slot[i], row_restart_value(r));
+        }
+    }
+}
+
 bool menu_is_open() { return open_now.load(std::memory_order_relaxed); }
 int menu_grass_distance() { return grass_distance_now.load(std::memory_order_relaxed); }
 double menu_target_ms() { return fps_target_ms(); }   // (the performance summary's: perf_report.cpp)

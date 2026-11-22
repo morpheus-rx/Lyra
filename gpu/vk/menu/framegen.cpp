@@ -221,6 +221,13 @@ const char* tx_fps_cap(int v) {
 }
 } // namespace
 
+/// (Frame generation's value as a restart compares it, where the row takes one: 1 at a fixed multiplier, 2x and up, else 0.
+/// The replay's queue's global priority follows it at the start with NVIDIA's driver on Windows (device_policy.h
+/// replay_queue_priority), and the device keeps it: vk_main.cpp create_device makes the row take a restart there
+/// (menu_row_takes_restart; the menu's own lines say it: After restart, Restart needed). Off and Auto run with the same
+/// priority, as do 2x to 8x; the frames themselves change at once)
+int framegen_restart_value(int v) { return v >= 2 ? 1 : 0; }
+
 MENU_MODULE(framegen) {
     menu::tab("graphics")
         .heading("framegen", "Frame generation and latency", menu::after("resolution"))
@@ -237,7 +244,8 @@ MENU_MODULE(framegen) {
               .step_fn = MENU_HOOK(framegen_step),
               .on_change = MENU_HOOK([](int v) {
                   if (v >= 2) fg_last_fixed = std::clamp(v, 2, 8);
-              })})
+              }),
+              .restart_value = framegen_restart_value})
         .row({.key = "frame_generation_multiplier",
               .label = "Frame generation multiplier",
               .help = "How many total frames are shown for each of the game's when Frame generation is Fixed. With NVIDIA DLSS Frame "
