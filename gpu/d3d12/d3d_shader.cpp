@@ -2038,6 +2038,7 @@ void translate_mesh_back(Program& p, MeshBack& b) {
             st_failed++;
         }
     }
+    pipelines_early(p);   // (its task and mesh stages' pipelines, as a compute program's, before the program is kept)
     mesh_half_done(p, *b.halves);   // (whole, failed or not, as translate_back keeps a program)
     if (p.prepared) return;   // (its time is not the game's: the preparation logs its own)
     const int64_t ns = b.front_ns + (work_clock() - t0);

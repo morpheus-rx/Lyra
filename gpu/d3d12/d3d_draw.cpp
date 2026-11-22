@@ -3542,9 +3542,10 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
 std::unordered_map<const Stage*, std::unique_ptr<Pipe>> compute_pipelines;   // (replay_mu)
 
 // doc: docs/d3d12.md#36-workers
-// A compute program's pipeline started by the worker that translated it, as its translation ends (pipelines_early), for the
-// dispatch that asks for it later (stage_pipeline takes it). At a load the dispatch started it, waited 50 ms for it and was left
-// out while the driver compiled it: 45 of them at the save's first load with the caches cold, 0.5 to 4.5 s each
+// A compute program's pipeline (a mesh program's task and mesh stages' too) started by the worker that translated it, as its
+// translation ends (pipelines_early), for the dispatch or mesh draw that asks for it later (stage_pipeline takes it). At a load
+// the dispatch started it, waited 50 ms for it and was left out while the driver compiled it: 45 of them at the save's first
+// load with the caches cold, 0.5 to 4.5 s each
 std::mutex early_mu;
 std::unordered_map<const Stage*, std::unique_ptr<Pipe>> early_pipes;   // (early_mu)
 
@@ -3606,11 +3607,16 @@ Pipe* stage_pipeline(const Stage& st, uint64_t key, bool urgent = false, bool* f
 void pipelines_early(const Program& p) {
     static const bool on = env_int("RX_D3D12_COMPUTE_EARLY", 1) != 0;
     ID3D12RootSignature* root = early_root.load(std::memory_order_acquire);
-    if (!on || !root || !p.compute || p.failed || p.prepared || p.stages.empty()) return;
-    std::unique_ptr<Pipe> pe = compute_pipe_make(p.stages[0], root, p.key, false);   // (behind the translations queued)
-    std::lock_guard<std::mutex> g(early_mu);
-    if (!early_pipes.try_emplace(&p.stages[0], std::move(pe)).second)
-        (void)pe.release();   // (never: a program is translated once, so its stage is new here; and its job writes the Pipe)
+    if (!on || !root || p.failed || p.prepared) return;
+    const auto start = [&](const Stage& st) {
+        std::unique_ptr<Pipe> pe = compute_pipe_make(st, root, p.key, false);   // (behind the translations queued)
+        std::lock_guard<std::mutex> g(early_mu);
+        if (!early_pipes.try_emplace(&st, std::move(pe)).second)
+            (void)pe.release();   // (never: a program is translated once, so its stage is new here; and its job writes the Pipe)
+    };
+    if (p.compute && !p.stages.empty()) start(p.stages[0]);
+    if (p.mesh)
+        for (const Stage& st : p.mesh_cs) start(st);   // (the fallback's task and mesh stages: a mesh draw's, as a dispatch's)
 }
 
 /// A dispatch's: ahead of the jobs queued (a dispatch is a pass over the scene, the Vulkan back end's first lane)

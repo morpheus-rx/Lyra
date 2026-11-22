@@ -12,9 +12,11 @@ with stand-ins for the workers (jobs recorded, run when the check says) and the 
     one its job made;
   - a graphics program, a failed one, one the preparation translated, and any before the device's setup made the root
     signature: nothing started early, and the dispatch starts its own, ahead of the jobs queued and fresh, as before;
+  - a mesh program translated: its task and mesh stages' pipelines (the fallback's, compute), which its mesh draw takes; none
+    for a failed one;
   - RX_D3D12_COMPUTE_EARLY=0: nothing started early.
-And from the sources: translate_back starts it once the stages are made and before the program is kept, and the device's setup
-gives the workers the compute root signature once it is made.
+And from the sources: translate_back and translate_mesh_back start them once the stages are made and before the program is
+kept, and the device's setup gives the workers the compute root signature once it is made.
 It does not run the workers, the driver or the game: the dispatch's wait for a pipeline it did not start is compute_pipe_ready's
 (tests/test_d3d12_workers.py).
 
@@ -128,8 +130,9 @@ struct Stage {
 };
 struct Program {
     uint64_t key = 0;
-    bool compute = true, failed = false, prepared = false;
+    bool compute = true, failed = false, prepared = false, mesh = false;
     std::vector<Stage> stages = std::vector<Stage>(1);
+    std::vector<Stage> mesh_cs;   // (a mesh program's task and mesh stages, as compute)
 };
 
 ID3D12RootSignature compute_root;
@@ -188,6 +191,25 @@ void started_early() {
            "its job made it from the program's DXIL with the compute root signature");
 }
 
+void mesh_started_early() {
+    Program& p = program(8);
+    p.compute = false, p.mesh = true, p.stages.resize(2), p.mesh_cs.resize(2);
+    const size_t n0 = pushed.size();
+    pipelines_early(p);
+    expect(pushed.size() == n0 + 2 && !pushed[n0]->urgent && !pushed[n0 + 1]->urgent,
+           "a mesh program translated: its task and mesh stages' pipelines, behind the jobs queued");
+    for (size_t k = 0; k < 2; k++) {
+        bool fresh = true;
+        Pipe* pe = stage_pipeline(p.mesh_cs[k], p.key, false, &fresh);
+        expect(pe && pe->job == pushed[n0 + k] && !fresh && pushed.size() == n0 + 2,
+               "the mesh draw takes its stages' pipelines started early, not started by it, and pushes nothing");
+    }
+    Program& failed = program(9);
+    failed.compute = false, failed.mesh = true, failed.failed = true, failed.mesh_cs.resize(2);
+    pipelines_early(failed);
+    expect(pushed.size() == n0 + 2, "a failed mesh program: nothing started early");
+}
+
 void not_started(Program& p, const char* what) {
     const size_t n0 = pushed.size();
     pipelines_early(p);
@@ -230,6 +252,7 @@ int main(int argc, char** argv) {
     before_setup();
     setup();
     started_early();
+    mesh_started_early();
     others();
     std::fflush(stdout);
     return fails ? 1 : 0;
@@ -252,6 +275,12 @@ def wiring(fails, draw, shader):
                                  "progcache_save(p);")]
     if min(at) < 0 or at != sorted(at):
         fails.append("d3d_shader.cpp: translate_back starts the pipeline once the stages are made, before the program is kept")
+    mesh = block(shader, "void translate_mesh_back(Program& p, MeshBack& b) {")
+    at = [mesh.find(t) for t in ("finish_stage(", "} catch (const std::exception& e) {", "pipelines_early(p);",
+                                 "mesh_half_done(p, *b.halves);")]
+    if min(at) < 0 or at != sorted(at):
+        fails.append("d3d_shader.cpp: translate_mesh_back starts the task and mesh stages' pipelines once its stages are made, "
+                     "before the program is kept")
     setup = block(draw, "bool setup() {")
     made, given = setup.find("root_compute.p = make_root(true);"), setup.find("early_root.store(root_compute.get(),")
     if not (0 <= made < given):
