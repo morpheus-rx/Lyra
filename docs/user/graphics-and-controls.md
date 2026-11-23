@@ -98,6 +98,7 @@ elements retain their usual placement, including the width limit on very wide sc
 | | Game frame rate cap | 30, 60 (the console's), 90, 120, 144, 165, 240, Uncapped (changes at once) | 60 |
 | | NVIDIA Reflex | Off, On, On + Boost (shown only on NVIDIA GPUs with `VK_NV_low_latency2`) | Off |
 | | AMD Anti-Lag 2 | Off, On (shown only on AMD GPUs with `VK_AMD_anti_lag`) | Off |
+| | Intel XeLL | Off, On (shown only with Direct3D 12, `RX_D3D12=1`, when Intel's `libxell.dll` is beside the game; XeSS Frame Generation keeps it on; applies at the next start) | Off |
 | | Fullscreen | Off, On (the same as <kbd>F11</kbd>) | Off |
 | | Fullscreen monitor | Auto (current monitor), or a named connected screen. While windowed, chooses the next fullscreen destination; while fullscreen, moves the game. An unavailable choice is retained with a temporary fallback. | Auto (current monitor) |
 | | V-Sync | Auto, On, Off | Auto |
