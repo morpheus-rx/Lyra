@@ -14,6 +14,7 @@
 #include "d3d_recorder.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -799,12 +800,33 @@ void place_note(const ListTimes& t, uint64_t a, uint64_t b) {
     p.first[t.spans.size() > 1 ? t.spans[1].name : 0]++;
 }
 
+// (RX_D3D12_RECORDER) Each list's ExecuteCommandLists, made on the recorder's thread after the replay closed the list: its
+// time there by its fence value (the last 256 lists), the list's submit for the idle report. Written as a sequence: the value
+// cleared, the time, the value; read back only when the value is the list's before and after the time.
+struct ExecStamp {
+    std::atomic<uint64_t> value{0};
+    std::atomic<int64_t> qpc{0};
+};
+constexpr uint64_t kExecStamps = 256;
+ExecStamp exec_stamps[kExecStamps];
+
+/// (times_read) list `value`'s submit on the CPU's clock: the recorder's stamp for it, else `closed` (the replay's close, its
+/// ExecuteCommandLists made at once)
+int64_t list_executed_at(uint64_t value, int64_t closed) {
+    const ExecStamp& e = exec_stamps[value % kExecStamps];
+    if (e.value.load(std::memory_order_acquire) != value) return closed;
+    const int64_t q = e.qpc.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return e.value.load(std::memory_order_relaxed) == value ? q : closed;
+}
+
 /// The lists whose fence value passed: their times summed into the window
 void times_read() {
     if (!query_map || waiting.empty()) return;
     const uint64_t done = dev.fence->GetCompletedValue();
     while (!waiting.empty() && waiting.front().value <= done) {
-        const ListTimes& t = waiting.front();
+        ListTimes& t = waiting.front();
+        t.sent = list_executed_at(t.value, t.sent);   // (RX_D3D12_RECORDER: sent where the recorder made it)
         if (t.frame != last_frame_seen) {
             last_frame_seen = t.frame, window_frames++;
             if (window_first < 0) window_first = t.frame;
@@ -1181,9 +1203,20 @@ void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value) {
     open_list.value = value;
     LARGE_INTEGER now_qpc{};
     QueryPerformanceCounter(&now_qpc);
-    open_list.sent = (int64_t)now_qpc.QuadPart;   // (its ExecuteCommandLists follows at once: cmd_flush)
+    open_list.sent = (int64_t)now_qpc.QuadPart;   // (its ExecuteCommandLists follows at once: cmd_flush; or the recorder's)
     waiting.push_back(std::move(open_list));
     open_list = ListTimes{};
+}
+
+void diag_list_executing(uint64_t value) {
+    if (!times_every) return;
+    LARGE_INTEGER now_qpc{};
+    QueryPerformanceCounter(&now_qpc);
+    ExecStamp& e = exec_stamps[value % kExecStamps];
+    e.value.store(0, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    e.qpc.store((int64_t)now_qpc.QuadPart, std::memory_order_relaxed);
+    e.value.store(value, std::memory_order_release);
 }
 
 void diag_present(int64_t number, int64_t logged) {

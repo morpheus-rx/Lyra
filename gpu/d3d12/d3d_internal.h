@@ -225,6 +225,9 @@ void diag_mark(const char* text, const std::string* detail = nullptr);
 void diag_list_opened(ID3D12GraphicsCommandList* l);                    // (cmd) the open pass goes on in a new list
 void diag_list_named(ID3D12GraphicsCommandList* l, const char* name);   // (cmd) a list made, and its name (its marks' key in a report)
 void diag_list_closing(ID3D12GraphicsCommandList* l, uint64_t value);   // (cmd_flush) the list ends, as timeline value `value`
+/// (the recorder's thread, RX_D3D12_RECORDER; RX_D3D12_GPU_TIMES) list `value`'s ExecuteCommandLists is made now: its submit
+/// in the idle report
+void diag_list_executing(uint64_t value);
 /// (replay_mu; RX_D3D12_GPU_TIMES) a queue was stopped at a wait from `from` to `to` (diag_clock's): the GPU's idle while one was
 /// is told apart in the idle line
 void diag_stopped(int64_t from, int64_t to);

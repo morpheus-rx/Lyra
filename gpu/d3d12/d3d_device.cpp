@@ -289,6 +289,7 @@ uint64_t cmd_flush() {
                 rec::Pack(0).call([l, v] {
                     if (device_ok(l->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
                         ID3D12CommandList* lists[] = {l};
+                        diag_list_executing(v);   // (RX_D3D12_GPU_TIMES: its submit, here)
                         const int64_t t0 = mkwvk::fps_clock();   // (the FPS counter's Dev line Submits)
                         dev.queue->ExecuteCommandLists(1, lists);
                         submitted_ns.fetch_add(mkwvk::fps_clock() - t0, std::memory_order_relaxed);
