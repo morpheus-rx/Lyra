@@ -135,9 +135,35 @@ struct Slot {
     uint64_t done_at = 0;
     UINT index = 0;        // (its place in slots: its two timestamps', the GPU time's)
     bool timed = false;    // (a timestamp at its start and end: the Breakdown showed when it opened)
+    bool coarse = false;   // (RX_D3D12_VRS shaded it coarse when it opened, not set back yet: shading_full)
     bool unread = false;   // (they are resolved, not read yet)
 };
 constexpr size_t kSlots = 64;   // (the most: all in flight, the oldest is waited for)
+
+// doc: docs/d3d12.md#8-textures-and-present
+/// RX_D3D12_VRS (a diagnosis; HOS_AB may flip it, read as each list opens): the list's draws shaded coarse, every pixel
+/// shader invocation covering 2x2 pixels (=1) or 4x4 (=2, where the device has the additional rates; else 2x2), by
+/// RSSetShadingRate with both combiners passing the base rate through (tier 1 is enough). What it takes off the main pass is
+/// the upper bound of what variable rate shading could take there; the picture is coarser, so it is not a setting.
+/// shading_full sets the passes the back end draws itself back at full rate. Off (0) unless set
+void shading_rate_open(Slot& s) {
+    s.coarse = false;
+    if (dev.caps.vrs_tier < 1) return;
+    static const int env = std::clamp(env_int("RX_D3D12_VRS", 0), 0, 2);
+    const int v = host->version >= 36 && host->ab_value ? std::clamp(host->ab_value("RX_D3D12_VRS", env), 0, 2) : env;
+    if (!v) return;
+    Ref<ID3D12GraphicsCommandList5> l5;
+    if (FAILED(s.now->QueryInterface(IID_PPV_ARGS(l5.put()))) || !l5) return;
+    const D3D12_SHADING_RATE_COMBINER keep[2] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+    l5->RSSetShadingRate(v == 2 && dev.caps.vrs_4x ? D3D12_SHADING_RATE_4X4 : D3D12_SHADING_RATE_2X2, keep);
+    s.coarse = true;
+    static bool told = false;
+    if (!told) {
+        told = true;
+        logf("d3d12: RX_D3D12_VRS=%d: the replay's lists shaded at %s (a diagnosis: the picture is coarser)", v,
+             v == 2 && dev.caps.vrs_4x ? "4x4" : "2x2");
+    }
+}
 std::vector<std::unique_ptr<Slot>> slots;
 Slot* open_slot;
 std::atomic<int64_t> submitted_ns{0};   // (ExecuteCommandLists' time)
@@ -249,11 +275,21 @@ ID3D12GraphicsCommandList* cmd() {
             return nullptr;
         s->now = s->list.get();
     }
+    shading_rate_open(*s);
     s->timed = mkwvk::fps_breakdown_on() && gpu_time_ready();   // (the FPS counter's GPU time: the list's start)
     if (s->timed) s->now->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index);
     open_slot = s;
     diag_list_opened(s->now);   // (the open pass's event and timer go on in it)
     return s->now;
+}
+
+void shading_full(ID3D12GraphicsCommandList* l) {
+    if (!l || !open_slot || !open_slot->coarse || l != open_slot->now) return;
+    open_slot->coarse = false;
+    Ref<ID3D12GraphicsCommandList5> l5;   // (the recorder's proxy answers for itself, holding no count: d3d_recorder.cpp)
+    if (FAILED(l->QueryInterface(IID_PPV_ARGS(l5.put()))) || !l5) return;
+    const D3D12_SHADING_RATE_COMBINER keep[2] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+    l5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, keep);
 }
 
 ID3D12GraphicsCommandList* cmd_direct() {
@@ -404,16 +440,22 @@ bool device_create() {
     // R11G11B10F and RGBA8 render targets that take storage: a shader stores 32-bit integers over them. RX_D3D12_NO_CASTING=1: none)
     dev.caps.relaxed_casting = o12.RelaxedFormatCastingSupported != FALSE && !env_on("RX_D3D12_NO_CASTING") &&
                                SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev10.put())));
+    // (variable rate shading: RX_D3D12_VRS's coarse lists, shading_rate_open)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6{};
+    if (SUCCEEDED(dev.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof o6))) {
+        dev.caps.vrs_tier = (int)o6.VariableShadingRateTier;
+        dev.caps.vrs_4x = o6.AdditionalShadingRatesSupported != FALSE;
+    }
     // (mesh shaders: a mesh program's task and mesh stages as D3D12's, docs/d3d12.md section 7; shader model 6.5 is theirs)
     dev.caps.mesh_shaders = o7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 && dev.caps.shader_model_minor >= 5 &&
                             SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev2.put())));
     logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d, mesh shaders %d",
          dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any, dev.caps.mesh_shaders);
     logf("d3d12: %s (vendor %#x, device %#x), driver %s: shader model %d.%d, binding tier %d, waves of %u to %u lanes, mesh "
-         "shader tier %d, enhanced barriers %s, relaxed format casting %s, tearing %s",
+         "shader tier %d, variable shading rate tier %d%s, enhanced barriers %s, relaxed format casting %s, tearing %s",
          dev.name.c_str(), dev.vendor, dev.device_id, dev.driver.empty() ? "?" : dev.driver.c_str(), sm.HighestShaderModel >> 4,
          sm.HighestShaderModel & 15, (int)o0.ResourceBindingTier, o1.WaveLaneCountMin, o1.WaveLaneCountMax,
-         (int)o7.MeshShaderTier, o12.EnhancedBarriersSupported ? "yes" : "no",
+         (int)o7.MeshShaderTier, dev.caps.vrs_tier, dev.caps.vrs_4x ? " (4x4 too)" : "", o12.EnhancedBarriersSupported ? "yes" : "no",
          dev.caps.relaxed_casting ? "yes" : (o12.RelaxedFormatCastingSupported ? "off" : "no"), dev.tearing ? "yes" : "no");
     logf("report: gpu %s, Direct3D 12 driver %s", dev.name.c_str(), dev.driver.empty() ? "?" : dev.driver.c_str());
     return true;

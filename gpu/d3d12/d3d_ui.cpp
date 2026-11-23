@@ -460,6 +460,7 @@ bool update_texture(ImTextureData* tex) {
     }
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return false;
+    shading_full(l);   // (RX_D3D12_VRS: the overlays at full rate)
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = t->res;
@@ -541,6 +542,7 @@ void draw(ImDrawData* dd, uint32_t w, uint32_t h) {
     }
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return;
+    shading_full(l);   // (RX_D3D12_VRS: the overlays at full rate)
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = ui_buffer;
