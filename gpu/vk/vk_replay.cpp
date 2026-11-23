@@ -6155,11 +6155,16 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // before present_out gets to its probe. The probe is made at the first copy presented ahead (probe_copy_stamp), so the first
 // set's copies have their timestamps; none presented ahead, none made, no file. The file's first line, after a `#`, says the
 // columns are brackets and observations, not waits, and that -1 is a timestamp the probe does not have.
-// A copy's query is its image's from the copy until its present's line takes it (an image is copied again only after its
-// present: the image's query, never read then, is used again), then the line's until the reader has read it; never reset
-// nor written before. None free (kProbeCopies held): the copy goes without, its line's gpu_copy_ns -1, said once in the
-// log. The reader waits up to 2 s for a copy's timestamp to be written (on the presents' own queue the copy can end after
-// the probe's fences), and writes -1 if it is not.
+// A copy's query is handed to it reset from the CPU (vkResetQueryPool), so it reads unavailable until that copy has run:
+// a timestamp the reader finds is that copy's, on whichever queue the present goes (on the presents' own, nothing orders
+// the probe's fences after the copy). The query is then its image's until its present's line takes it, then the line's
+// until the reader has read it; never reset nor written before. One whose copy is not seen run (its timestamp not written
+// in 2 s, its line's fences not seen, or its image copied again before its present) is set aside for the run, never handed
+// out again: that copy may still write it. None free (kProbeCopies held or set aside): the copy goes without, its line's
+// gpu_copy_ns -1, said once in the log. The reader waits up to 2 s for a copy's timestamp to be written, and writes -1 if
+// it is not. A device that cannot reset queries from the CPU (hostQueryReset) has its copies stamped only where the
+// presents are on the replay's queue, which runs the probe's first submit after the copy; on the presents' own, none (said
+// once).
 // The reader writes the file out every 64 lines, and once no line has come for 250 ms. At the window's close
 // (present_probe_close, from mkwvk_close_asked) no present is probed any more, and the reader writes the lines queued (each
 // fence waited for 100 ms at most, so the close is not held), flushes and closes the file and ends; the log counts the lines
@@ -6189,6 +6194,8 @@ struct PresentProbe {
     std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none; the image's until
                                    // its present's line takes it)
     std::atomic<uint64_t> copies_unstamped{0};   // (copies that went without: no query free)
+    std::atomic<uint64_t> copies_set_aside{0};   // (queries whose copy was not seen run: never handed out again)
+    bool stamp_copies = true;   // (present_image_mu: false on the presents' own queue without hostQueryReset)
     std::atomic<bool> off{false};   // (closed, or a submit of its refused: no present probed nor copy stamped from then on)
     bool stopping = false;          // (mu: closed; the reader writes the lines queued and ends)
     std::thread* reader = nullptr;  // (mu: never deleted, so a reader still running as the process ends is never destroyed joinable)
@@ -6243,6 +6250,7 @@ void probe_main() {
         const int64_t after_seen = seen(probe.fa[l.slot]);
         if (before_seen < 0 || after_seen < 0) {   // (not signalled in time, or the device lost: the slot is not used again)
             probe.unwritten++;
+            if (l.copy_query >= 0) probe.copies_set_aside++;   // (nor its copy's query: that copy not seen run)
             continue;
         }
         uint64_t t[2] = {0, 0};
@@ -6250,13 +6258,14 @@ void probe_main() {
         if ((::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * l.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             before_ns = (long long)(t[0] * period), after_ns = (long long)(t[1] * period);
         long long copy_ns = -1;   // (none: no query free for the copy, or its timestamp not written in 2 s)
+        bool copy_run = false;    // (its copy seen run: its query free for another)
         if (l.copy_query >= 0) {
             const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             for (;;) {   // (its value, and whether it is written yet)
                 uint64_t c[2] = {0, 0};
                 const VkResult r = (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c,
                                                                   c, sizeof c, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-                if (r >= 0 && c[1]) copy_ns = (long long)(c[0] * period);
+                if (r >= 0 && c[1]) copy_ns = (long long)(c[0] * period), copy_run = true;
                 if (r < 0 || c[1] || std::chrono::steady_clock::now() >= until) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
@@ -6271,7 +6280,8 @@ void probe_main() {
         (::vkx::vkResetFences)(dev.device, 2, both);
         std::lock_guard lk(probe.mu);
         probe.free.push_back(l.slot);
-        if (l.copy_query >= 0) probe.copies_free.push_back(l.copy_query);   // (read: free for another copy)
+        if (l.copy_query >= 0 && copy_run) probe.copies_free.push_back(l.copy_query);   // (read: free for another copy)
+        else if (l.copy_query >= 0) probe.copies_set_aside++;   // (its copy not seen run: it may still write it)
     }
     std::fclose(probe.file);   // (flushed first)
 }
@@ -6337,7 +6347,7 @@ bool probe_ready(uint32_t family) {
                    "waits: before_submit, call, return and after_submit are the PC's clock around the CPU's calls; copy_done_at_* "
                    "whether the copy's fence was signalled then (1, 0; -1 none); before_seen and after_seen when the probe's own "
                    "thread saw its fences; gpu_*_ns the GPU's own clock, -1 none (not given by the driver; gpu_copy_ns also no "
-                   "query free for the copy, or its timestamp not written in 2 s); game 1 for its set's game frame, 0 a made one; set its "
+                   "query free for the copy, its timestamp not written in 2 s, or no copy stamped: the log says why); game 1 for its set's game frame, 0 a made one; set its "
                    "set, the display thread's count. A present's waits are RX_VK_FRAME_TRACE's slot_wait_ms, gpu_behind_ms and "
                    "shown_ms\n", f);
         std::fputs("queue,index,reflex_frame,copy_done_at_call,copy_done_at_return,before_submit,call,return,after_submit,"
@@ -6352,19 +6362,25 @@ bool probe_ready(uint32_t family) {
 #endif
         logf("vk: present probe: %s, presents on the %s queue (family %u), clock %lld Hz", path,
              dev.present_queue_supported ? "presents' own" : "replay's", family, (long long)hz);
+        probe.stamp_copies = dev.host_query_reset || !dev.present_queue_supported;
+        if (!probe.stamp_copies)
+            logf("vk: present probe: no copy timestamps: the presents' own queue does not wait for the copies, and this device "
+                 "cannot reset queries from the CPU (hostQueryReset): gpu_copy_ns -1");
         std::lock_guard lk(probe.mu);
         probe.reader = new std::thread(probe_main);
     }
     return probe.file && family == probe.family;
 }
 /// The copy's timestamp, at the end of the copy into swapchain image `index` when it is presented ahead (present_image_mu held):
-/// the probe made at the first, before its set's presents. In the image's query, or one no image nor line holds; none free, the
-/// copy goes without (said once). A copy not presented ahead has none: its present goes to the presenter thread, not probed
+/// the probe made at the first, before its set's presents. In a query no image nor line holds, reset from the CPU first; none
+/// free, the copy goes without (said once). A copy not presented ahead has none: its present goes to the presenter thread, not
+/// probed
 void probe_copy_stamp(VkCommandBuffer cmd, uint32_t index, bool ahead) {
-    if (!ahead || !probe_ready(probe_family())) return;
+    if (!ahead || !probe_ready(probe_family()) || !probe.stamp_copies) return;
     if (probe.copy_query.size() <= index) probe.copy_query.resize(index + 1, -1);
-    int& q = probe.copy_query[index];   // (the image's from its last copy, if its present's line did not take it: read by none)
-    if (q < 0) {
+    int& q = probe.copy_query[index];
+    if (q >= 0) q = -1, probe.copies_set_aside++;   // (the image copied again before its present: that copy maybe not run yet)
+    {
         std::lock_guard lk(probe.mu);
         if (!probe.copies_free.empty()) q = probe.copies_free.back(), probe.copies_free.pop_back();
     }
@@ -6374,6 +6390,8 @@ void probe_copy_stamp(VkCommandBuffer cmd, uint32_t index, bool ahead) {
                  "one, its line's gpu_copy_ns -1", kProbeCopies);
         return;
     }
+    if (dev.host_query_reset)   // (unavailable until this copy runs; its last copy seen run, so nothing pending on it)
+        (::vkx::vkResetQueryPool)(dev.device, probe.pool, 2 * kProbeSlots + q, 1);
     vkCmdResetQueryPool(cmd, probe.pool, 2 * kProbeSlots + q, 1);
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, probe.pool, 2 * kProbeSlots + q);
 }
@@ -6472,8 +6490,9 @@ void probe_close() {
     probe.cv.notify_all();
     reader->join();
     logf("vk: present probe: closed: %llu lines written, %llu not (their fences not seen in time); %llu copies without their "
-         "timestamp (no query free)", (unsigned long long)probe.written, (unsigned long long)probe.unwritten,
-         (unsigned long long)probe.copies_unstamped.load());
+         "timestamp (no query free), %llu queries set aside (their copy not seen run)", (unsigned long long)probe.written,
+         (unsigned long long)probe.unwritten, (unsigned long long)probe.copies_unstamped.load(),
+         (unsigned long long)probe.copies_set_aside.load());
 }
 }  // namespace
 // doc: docs/dev/reference/architecture.md#frame-generations-presents (rule 4: a frame slot per frame of both sets)
