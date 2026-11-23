@@ -20,9 +20,13 @@ on or off at each step. Every entry of the page table and the twin over the pool
 recorder makes what it was handed, and whenever the recorder is settled:
   - it points at no view still packed, and at a view made of no buffer released: of its pool's buffer as the newest
     opening has it, or of that pool's mirror now, over the page's bytes;
-  - where the pool's view has a mirror's view the twin points into it (thousands of entries do), but at a page GPU work
-    writes, which stays the pool's;
-  - a mirror's slot given up is taken again only once the GPU passed the list it was given up in (hundreds are).
+  - where the pool's view has a mirror's view the GPU was past at the last present the twin points into it (thousands of
+    entries do), but at a page GPU work writes, which stays the pool's;
+  - a mirror's slot given up is taken again only once the GPU passed the list it was given up in (hundreds are);
+  - the twin points at a mirror's view only once the GPU passed the list that was open when the view was written: a list
+    that began before may hold the slot's old view in a GPU cache line it read for a neighbouring slot (D3D12 lets no
+    descriptor change that work in flight may read), so a slot taken again would read the mirror released before. The
+    model runs mirror_pages_due, which mirrors_make runs at each present (an empty stand-in where the source has none).
 Broken variants must fail, each for its reason: page_view's slot handed back before its view is made (the code before
 the fix), the twin pointed at a mirror's views before they are made, or before the views are settled, a slot given up
 free at the value sent, mirror_view_take not asking the GPU how far it is, and the twin blind to the pages GPU work
@@ -104,6 +108,9 @@ struct View {
     bool raw = false;
 };
 static std::vector<View> heap(4096);
+// (each slot's view: the value of the list open when it was written, made then or packed for the recorder)
+static std::vector<uint64_t> made_at(4096, 0);
+static uint64_t due_seen = 0;   // (how far the GPU was at the last present's mirror_pages_due)
 struct Packed {
     uint64_t slot;
     View v;
@@ -122,7 +129,8 @@ static void view_uav(ID3D12Resource* r, ID3D12Resource*, const D3D12_UNORDERED_A
     const View v{r, d->Buffer.FirstElement, d->Buffer.NumElements,
                  d->Format == DXGI_FORMAT_R32_TYPELESS && d->ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
                      (d->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0};
-    if (recorder_on) packed.push_back({slot, v});   // (made when the recorder gets to it)
+    made_at[slot] = dev.signaled + 1;
+    if (recorder_on) packed.push_back({slot, v});   // (made when the recorder gets to it, before that list's signal)
     else heap[slot] = v;
 }
 static void at_settle();   // (the model's: the entries checked against the views still packed)
@@ -252,7 +260,10 @@ static void check_entries(bool settling) {
             const uint64_t ms = s >= kPoolViews && s - kPoolViews < pool_views.size() ? pool_views[s - kPoolViews].mirror : 0;
             if (ts < kMirrorViews) {
                 if (t != e) fail("the twin points at another pool view than the page table", p, ts);
-                else if (ms && m) fail("the twin does not point into the pool's mirror, which has a view of the page", p, ms);
+                else if (ms && m && due_seen >= made_at[ms])
+                    fail("the twin does not point into the pool's mirror, which has a view of the page every list in "
+                         "flight began after as of the last present",
+                         p, ms);
                 continue;
             }
             through_mirrors++;
@@ -261,6 +272,10 @@ static void check_entries(bool settling) {
             else if (w.buf->released) fail("the twin points at a view of a mirror released since (a page fault)", p, ts);
             else if (!m || w.buf != m->buf.p || ts != ms || !w.raw || w.first * 4 + (t & 0xFFFFFFFFull) != p - pl.o->lo)
                 fail("the twin points at a view that is not its pool's mirror's now, over the page's bytes", p, ts);
+            if (the_fence.done < made_at[ts])
+                fail("the twin points at a mirror's view written after a list in flight began: that list may read the "
+                     "slot's old view from a GPU cache line it holds (a page fault when it was a mirror released since)",
+                     p, ts);
         }
     }
 }
@@ -343,6 +358,8 @@ int main() {
             if (d.first > the_fence.done) dying[kept++] = d;
             else d.second->released = true;
         dying.resize(kept);
+        due_seen = the_fence.done;
+        mirror_pages_due();   // (as mirrors_make at each present)
         const int k = (int)rnd(kPools);
         switch (rnd(10)) {
             case 0:
@@ -402,7 +419,8 @@ BROKEN = [
 ]
 
 ORDER = ["marked_in", "pool_views", "page_table", "page_table_shadow", "page_view", "mirror_view_take", "mirror_pages_range",
-         "mirror_pages_mirror", "pages_map"]
+         "mirror_pages_mirror", "mirror_pages_due", "pages_map"]
+DUE = "void mirror_pages_due() {"
 
 
 def cuts():
@@ -418,6 +436,8 @@ def cuts():
         "mirror_pages_range": block(draw, "void mirror_pages_range(uint64_t lo, uint64_t hi) {"),
         "mirror_pages_mirror": block(draw, "void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {"),
         "pages_map": block(memory, "void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {"),
+        # (none in the source: the twin takes a mirror's views where mirror_pages_mirror makes them)
+        "mirror_pages_due": block(draw, DUE) if DUE in draw else "static void mirror_pages_due() {}",
     }
 
 
