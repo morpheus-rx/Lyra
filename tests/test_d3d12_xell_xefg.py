@@ -312,7 +312,7 @@ def wiring():
                                 "std::unique_lock<std::mutex> lk(replay_mu);", "const uint64_t gpu = cmd_flush();",
                                 "pipes_remade(number);", "xell_submitted();", "xefg_present(xell_frame(),",
                                 "xell_present_starts();",
-                                "swap->Present(0, 0);", "xell_present_ends();", "xefg_presented();",
+                                "swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);", "xell_present_ends();", "xefg_presented();",
                                 "retire_add(value, gpu, std::move(after));",
                                 "\n    }\n    {\n        mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);", "xell_sleep();"], "present()")
     start = block(present, "bool present_start(void* hwnd) {", where=PRESENT)

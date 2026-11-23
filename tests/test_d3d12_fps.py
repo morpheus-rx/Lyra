@@ -96,7 +96,7 @@ def wiring(fails):
     pres = read("d3d_present.cpp")
     body = block(pres, "void present(const nvn_tex* t, const int crop[4]) {")
     for kind, call, what in (("kGpuWait", "WaitForSingleObjectEx(waitable", "the swapchain's latency wait"),
-                             ("kPace", "swap->Present(0, 0)", "the present"), ("kPace", "xell_sleep();", "XeLL's sleep")):
+                             ("kPace", "swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0)", "the present"), ("kPace", "xell_sleep();", "XeLL's sleep")):
         at = body.find(call)
         timer = body.rfind("mkwvk::FpsWait fw(mkwvk::fps_stats::%s);" % kind, 0, at if at >= 0 else 0)
         if at < 0 or timer < 0 or body.count("\n", timer, at) > 1:

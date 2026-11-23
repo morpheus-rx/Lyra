@@ -99,6 +99,7 @@ int menu_shadow_res() { return 2; }
 int menu_damage_taken() { return 507; }
 int menu_take_cheat_action() { return 999; }
 int menu_vibration_status_option() { return 509; }
+const char* display_vsync_env() { return nullptr; }   // (menu_module.h: no V-Sync switch set)
 }  // namespace mkwvk
 
 namespace {
@@ -310,15 +311,16 @@ def sources_checks(fails):
 
 
 def stand_in_header(fails):
-    """The menu's answers d3d_options.cpp asks for, declared as vk_menu.h declares them (behind MENU_LAYOUT_ONLY there), and
-    the host: forced in before d3d_options.cpp, built here with MENU_LAYOUT_ONLY"""
-    header = (VK / "vk_menu.h").read_text(encoding="utf-8")
+    """The menu's answers d3d_options.cpp asks for, declared as vk_menu.h declares them (behind MENU_LAYOUT_ONLY there) or
+    menu_module.h (the modules' answers, as display_vsync_env), and the host: forced in before d3d_options.cpp, built here with
+    MENU_LAYOUT_ONLY"""
+    header = (VK / "vk_menu.h").read_text(encoding="utf-8") + (VK / "menu_module.h").read_text(encoding="utf-8")
     used = sorted(set(re.findall(r"\bmkwvk::(\w+)\(", OPTIONS.read_text(encoding="utf-8"))))
     lines = ['#include "vk_api.h"', "namespace mkwvk {", "extern const MkwVkHost* host;"]
     for name in used:
-        m = re.search(r"^\s*((?:bool|int|void)\s+%s\([^;]*\);)" % name, header, re.M)
+        m = re.search(r"^\s*((?:bool|int|void|const char\*)\s+%s\([^;]*\);)" % name, header, re.M)
         if not m:
-            fails.append("d3d_options.cpp asks mkwvk::%s, which vk_menu.h does not declare" % name)
+            fails.append("d3d_options.cpp asks mkwvk::%s, which neither vk_menu.h nor menu_module.h declares" % name)
             continue
         lines.append(m.group(1))
     return "\n".join(lines + ["}  // namespace mkwvk", ""])

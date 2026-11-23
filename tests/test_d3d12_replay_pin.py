@@ -227,7 +227,7 @@ def wiring():
         problems.append("run() does not pin the replay first: a queue's replay runs where the system puts it")
     body = block(present, "void present(const nvn_tex* t, const int crop[4]) {", where=PRESENT)
     problems += in_order(body, ["std::unique_lock<std::mutex> lk(replay_mu);", "ReplayPin pin;", "present_hold(lk);",
-                                "swap->Present(0, 0);",
+                                "swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);",
                                 "\n    }\n    {\n        mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);", "xell_sleep();"], "present()")
     if body.count("ReplayPin pin;") != 1:
         problems.append("present() pins more than once")

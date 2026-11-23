@@ -394,7 +394,7 @@ def wiring():
     problems += in_order(direct, ["rec::settle();", "return open_slot->list.get();"], "cmd_direct()")
     present = block(PRESENT.read_text(encoding="utf-8"), "void present(const nvn_tex* t, const int crop[4]) {", where=PRESENT)
     problems += in_order(present, ["const uint64_t gpu = cmd_flush();", "rec::settle();", "xell_submitted();",
-                                   "xefg_present(", "swap->Present(0, 0);"], "present()")
+                                   "xefg_present(", "swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);"], "present()")
     find(TEMPORAL.read_text(encoding="utf-8"), "xess_execute(cmd_direct(), f)", where=TEMPORAL)
     source = SOURCE.read_text(encoding="utf-8")
     qi = block(source, "HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {", where=SOURCE)
