@@ -84,6 +84,12 @@ inline bool mesh_fallback_strict_fmul = false;
 // compiler did not finish in minutes, and every compute pipeline queued behind it on Intel's one build thread waited:
 // mesh-drawn rocks and doors white, the forest grey. In a loop: 12 s. On for Intel's Mesa driver (vk_coopmat.cpp); RX_VK_GM_LOOP=0 or 1
 inline bool global_table_loop = false;
+// (longshot) A stage's single storage buffers declared as one descriptor array (one per typed view, at the first one's binding:
+// the registers stay as they were), so that the search over them for a global access (DefineGlobalMemoryFunctions) is a loop the
+// driver is asked not to unroll, as global_table_loop's over a table, not one test a buffer written out at every access: the
+// largest compute stages carried 13 of them at each of their 49 accesses. Only where every single comes before every table
+// (StorageArrayMode). Set by the Direct3D 12 back end alone (gpu/d3d12/d3d_shader.cpp translator_init, RX_D3D12_SSBO_LOOP)
+inline bool storage_search_loop = false;
 // (longshot) The mesh fallback's task and mesh stages read global memory through the guest page table alone, the way the console's
 // GPU reads it, not by searching the program's storage buffers (DefineGlobalMemoryFunctions). The search is the cost there: on an
 // Iris Xe the fallback's colour mesh stages are held to 32 lanes at the register file's limit, and each of their global loads,

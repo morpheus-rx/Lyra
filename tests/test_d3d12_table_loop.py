@@ -52,6 +52,7 @@ namespace Shader::Backend::SPIRV {
 // (as mma_layout.h's defaults, but each the opposite of what translator_init sets on any card, so a setting it skips shows)
 inline bool frag_nan_guard = false, position_invariant = false, fetch_bounds = true, fetch_bounds_buffers = true, nan_bits = true;
 inline bool global_table_loop = false;
+inline bool storage_search_loop = false;
 inline int graphics_table_loads = 7;   // (a value translator_init never sets)
 inline uint32_t frag_z_nudge = 0;
 }  // namespace Shader::Backend::SPIRV

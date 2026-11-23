@@ -70,6 +70,7 @@ IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd() |", "bool wave_fadd
             "RX_D3D12_NO_GROUP_FADD": ("(uint64_t)group_fadd() << 1,", "bool group_fadd() {"),
             "RX_D3D12_GM_LOOP": ("(uint64_t)global_table_loop << 5", "void translator_init() {"),
             "RX_D3D12_GP_TABLE": ("(uint64_t)gp_table_mode() << 6", "int gp_table_mode() {"),
+            "RX_D3D12_SSBO_LOOP": ("(uint64_t)storage_search_loop << 9", "void translator_init() {"),
             "RX_D3D12_FRAGZ_NUDGE": ("(uint64_t)frag_z_nudge,", "uint32_t frag_z_nudge_for(uint32_t vendor) {")}
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",

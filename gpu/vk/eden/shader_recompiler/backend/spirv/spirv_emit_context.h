@@ -258,6 +258,17 @@ public:
 
     std::array<UniformDefinitions, Info::MAX_CBUFS> cbufs{};
     std::array<StorageDefinitions, Info::MAX_SSBOS> ssbos{};
+    // (longshot, mma_layout.h storage_search_loop) StorageArrayMode: the singles are one array variable per typed view, which
+    // ssbos[] then holds for each of them; a single is reached only through SsboStruct and SsboChain, never ssbos[] itself
+    bool ssbo_array_mode{};
+    /// Storage buffer `index`'s block (a pointer to its struct) in that view, for OpArrayLength and the CAS functions
+    Id SsboStruct(size_t index, Id StorageDefinitions::*member);
+    /// OpAccessChain(result_type, storage buffer `index`'s block, rest...): through the array, index first, in array mode
+    Id SsboChain(size_t index, Id StorageDefinitions::*member, Id result_type, std::span<const Id> rest);
+    template <typename... Ts>
+    Id SsboChain(size_t index, Id StorageDefinitions::*member, Id result_type, Ts&&... rest) {
+        return SsboChain(index, member, result_type, std::span<const Id>({rest...}));
+    }
     std::vector<TextureBufferDefinition> texture_buffers;
     std::vector<ImageBufferDefinition> image_buffers;
     std::vector<TextureDefinition> textures;
@@ -310,6 +321,7 @@ public:
     u32 guest_pages_member_index{};   // (longshot: GUEST_PAGES_PUSH_OFFSET's member, compute only)
     bool wants_guest_pages{};
     Id probe_log{};   // (EvilOOT, RX_VK_BLOCK_PROBE: the miss log's U32 storage buffer, per-block entry counters at word 128+)
+    size_t probe_log_index{};   // (its descriptor: emit_spirv.cpp reaches it through SsboChain)
     u32 mesh_first_member_index{};    // (longshot: MESH_FIRST_PUSH_OFFSET's member, task programs)
     bool wants_mesh_first{};
     Id mesh_first_block_pointer{};    // (a PhysicalStorageBuffer pointer to a block of one u32, and to its member)

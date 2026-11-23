@@ -327,7 +327,30 @@ void DefineSsbos(EmitContext& ctx, StorageTypeDefinition& type_def,
 
     u32 index{};
     size_t table{};
-    for (const StorageBufferDescriptor& desc : info.storage_buffers_descriptors) {
+    size_t first{};
+    if (ctx.ssbo_array_mode) {
+        // (longshot, mma_layout.h storage_search_loop) the singles, all before the tables (StorageArrayMode), as one array at
+        // the first one's binding: single j is element j and binding + j, the bindings after them as they were
+        while (first < info.storage_buffers_descriptors.size() && info.storage_buffers_descriptors[first].count == 1) {
+            ++first;
+        }
+        const Id array{ctx.TypeArray(struct_type, ctx.Const(static_cast<u32>(first)))};
+        const Id id{ctx.AddGlobalVariable(ctx.TypePointer(spv::StorageClass::StorageBuffer, array),
+                                          spv::StorageClass::StorageBuffer)};
+        ctx.Decorate(id, spv::Decoration::Binding, binding);
+        ctx.Decorate(id, spv::Decoration::DescriptorSet, 0U);
+        ctx.Name(id, "ssbo_array");
+        if (ctx.profile.supported_spirv >= 0x00010400) {
+            ctx.interfaces.push_back(id);
+        }
+        for (size_t i = 0; i < first; ++i) {
+            ctx.ssbos[i].*member_type = id;
+        }
+        index = static_cast<u32>(first);
+        binding += static_cast<u32>(first);
+    }
+    for (size_t at = first; at < info.storage_buffers_descriptors.size(); ++at) {
+        const StorageBufferDescriptor& desc{info.storage_buffers_descriptors[at]};
         if (desc.count > 1) {   // (longshot: a storage buffer table, Info::global_tables)
             const Id array{ctx.TypeArray(struct_type, ctx.Const(desc.count))};
             const Id id{ctx.AddGlobalVariable(ctx.TypePointer(spv::StorageClass::StorageBuffer, array),
@@ -986,7 +1009,8 @@ void EmitContext::EmitGroupF32End() {
         OpBranchConditional(claimed, add_block, next_block);
         AddLabel(add_block);
         const Id sum{OpBitcast(F32[1], OpLoad(U32[1], OpAccessChain(group_f32.word_pointer, group_f32.sums, at)))};
-        OpFunctionCall(F32[1], f32_add_cas, OpISub(U32[1], key, Const(1U)), sum, ssbos[group_f32.bindings[slot]].U32);
+        OpFunctionCall(F32[1], f32_add_cas, OpISub(U32[1], key, Const(1U)), sum,
+                       SsboStruct(group_f32.bindings[slot], &StorageDefinitions::U32));
         OpBranch(next_block);
         AddLabel(next_block);
     }
@@ -1656,13 +1680,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     }
     if (miss_index != SIZE_MAX && Sirit::ValidId(ssbos[miss_index].U32)) {
         probe_log = ssbos[miss_index].U32;   // (RX_VK_BLOCK_PROBE, emit_spirv.cpp Traverse)
+        probe_log_index = miss_index;
     }
     const auto record_miss{[&](Id addr) {
         if (miss_index == SIZE_MAX || !Sirit::ValidId(ssbos[miss_index].U32)) {
             return;
         }
-        const Id log{ssbos[miss_index].U32};
-        const Id counter{OpAccessChain(storage_types.U32.element, log, zero, zero)};
+        const Id counter{SsboChain(miss_index, &StorageDefinitions::U32, storage_types.U32.element, zero, zero)};
         const Id scope{Const(static_cast<u32>(spv::Scope::Device))};
         const Id slot{OpAtomicIAdd(U32[1], counter, scope, zero, Const(1U))};
         // (the condition before the merge: OpSelectionMerge must come right before its branch; the driver crashed on it)
@@ -1673,8 +1697,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         OpBranchConditional(room, then_label, end_label);
         AddLabel(then_label);
         const Id at{OpIAdd(U32[1], OpShiftLeftLogical(U32[1], slot, Const(1U)), Const(1U))};
-        OpStore(OpAccessChain(storage_types.U32.element, log, zero, at), OpUConvert(U32[1], addr));
-        OpStore(OpAccessChain(storage_types.U32.element, log, zero, OpIAdd(U32[1], at, Const(1U))),
+        OpStore(SsboChain(miss_index, &StorageDefinitions::U32, storage_types.U32.element, zero, at), OpUConvert(U32[1], addr));
+        OpStore(SsboChain(miss_index, &StorageDefinitions::U32, storage_types.U32.element, zero, OpIAdd(U32[1], at, Const(1U))),
                 OpUConvert(U32[1], OpShiftRightLogical(U64, addr, Const(32U))));
         OpBranch(end_label);
         AddLabel(end_label);
@@ -1684,9 +1708,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         if (add_label) AddLabel();
         // (longshot, global_table_loop: the tables' entries in a loop, its counter here, where the function's variables must be.
         // The CAS loops' callers open the block themselves: theirs stay written out)
-        const Id table_counter{global_table_loop && add_label && !ssbo_tables.empty()
-                                   ? AddLocalVariable(TypePointer(spv::StorageClass::Function, U32[1]), spv::StorageClass::Function)
-                                   : Id{}};
+        // (storage_search_loop: the singles' runs loop on the same counter, one loop after another)
+        const bool tables_loop{global_table_loop && add_label && !ssbo_tables.empty()};
+        const Id loop_counter{tables_loop || (ssbo_array_mode && add_label)
+                                  ? AddLocalVariable(TypePointer(spv::StorageClass::Function, U32[1]), spv::StorageClass::Function)
+                                  : Id{}};
+        const Id table_counter{tables_loop ? loop_counter : Id{}};
         if (Sirit::ValidId(table_counter)) AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);   // (the tables by k)
         if (body_prologue) body_prologue(addr);   // (3: the table alone for a draw whose bit is clear, the search below if set)
         const size_t num_buffers{info.storage_buffers_descriptors.size()};
@@ -1712,7 +1739,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                                                                   Const(ssbo.cbuf_offset / 8)))
                                    : CbufU32x2(ssbo.cbuf_index, Const(ssbo.cbuf_offset / 8))};
                 bases[index] = OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, align_mask));
-                const Id elements{OpArrayLength(U32[1], ssbos[index].*ssbo_member, 0U)};
+                const Id elements{OpArrayLength(U32[1], SsboStruct(index, ssbo_member), 0U)};
                 const Id bound_end{
                     OpIAdd(U64, bases[index], OpUConvert(U64, OpShiftLeftLogical(U32[1], elements, Const(shift))))};
                 const Id distance{OpISub(U64, addr, bases[index])};
@@ -1733,10 +1760,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 AddLabel(then_label);
                 const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, bases[index]))};
                 const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
-                callback(OpAccessChain(element_pointer, ssbos[index].*ssbo_member, zero, ssbo_index));
+                callback(SsboChain(index, ssbo_member, element_pointer, zero, ssbo_index));
                 AddLabel(else_label);
             }
         }
+        std::vector<size_t> searched;
         for (size_t index = 0; index < num_buffers; ++index) {
             if (index == miss_index || candidate[index]) {
                 continue;
@@ -1750,13 +1778,17 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             if (info.storage_buffers_descriptors[index].count > 1 || IsSimTurfStorage(info.storage_buffers_descriptors[index])) {
                 continue;
             }
+            const auto& searched_ssbo{info.storage_buffers_descriptors[index]};
+            if (!Sirit::ValidId(cbufs[searched_ssbo.cbuf_index].U32x2) && !HasCbufWords(searched_ssbo.cbuf_index)) {
+                continue;
+            }
+            searched.push_back(index);
+        }
+        const auto search_single{[&](size_t index) {
             const auto& ssbo{info.storage_buffers_descriptors[index]};
             const Id ssbo_addr_cbuf_offset{Const(ssbo.cbuf_offset / 8)};
             const Id ssbo_size_cbuf_offset{Const(ssbo.cbuf_offset / 4 + 2)};
             const bool views{Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2)};   // (else through the u32x4 view: CbufU32x2)
-            if (!views && !HasCbufWords(ssbo.cbuf_index)) {
-                continue;
-            }
             const Id ssbo_addr_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, zero,
                                                              ssbo_addr_cbuf_offset)
                                              : Id{}};
@@ -1775,7 +1807,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             // address in its range read 0 through it instead of going on to the page table (OoT's ambient light probes: 0, the
             // foliage and signs black)
             if (Sirit::ValidId(struct_pointer_of(ssbo_member)) && Sirit::ValidId(ssbos[index].*ssbo_member)) {
-                const Id elements{OpArrayLength(U32[1], ssbos[index].*ssbo_member, 0U)};
+                const Id elements{OpArrayLength(U32[1], SsboStruct(index, ssbo_member), 0U)};
                 const Id bound_end{OpIAdd(U64, ssbo_addr, OpUConvert(U64, OpShiftLeftLogical(U32[1], elements, Const(shift))))};
                 ssbo_end = OpSelect(U64, OpULessThan(U1, bound_end, ssbo_end), bound_end, ssbo_end);
             }
@@ -1786,12 +1818,98 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
             OpBranchConditional(cond, then_label, else_label);
             AddLabel(then_label);
-            const Id ssbo_id{ssbos[index].*ssbo_member};
             const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr))};
             const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
-            const Id ssbo_pointer{OpAccessChain(element_pointer, ssbo_id, zero, ssbo_index)};
+            const Id ssbo_pointer{SsboChain(index, ssbo_member, element_pointer, zero, ssbo_index)};
             callback(ssbo_pointer);
             AddLabel(else_label);
+        }};
+        // (longshot, mma_layout.h storage_search_loop) a run of STORAGE_ARRAY_MIN or more searched singles in one bank, each
+        // at a whole U32x2 word, is a loop over a constant list of them (descriptor << 16 | word), the driver asked not to
+        // unroll it: the same test as search_single's, entry k of the counter, in descriptor order (the first hit wins, as
+        // written out). The index is the same in every invocation that runs it: dynamic indexing, not non-uniform
+        const bool singles_loop{ssbo_array_mode && Sirit::ValidId(loop_counter)};
+        for (size_t at = 0; at < searched.size();) {
+            const auto& head{info.storage_buffers_descriptors[searched[at]]};
+            size_t end{at + 1};
+            if (singles_loop && head.cbuf_offset % 8 == 0) {
+                while (end < searched.size() && info.storage_buffers_descriptors[searched[end]].cbuf_index == head.cbuf_index &&
+                       info.storage_buffers_descriptors[searched[end]].cbuf_offset % 8 == 0) {
+                    ++end;
+                }
+            }
+            if (end - at < STORAGE_ARRAY_MIN) {
+                for (size_t n = at; n < end; ++n) {
+                    search_single(searched[n]);
+                }
+                at = end;
+                continue;
+            }
+            const u32 bank{head.cbuf_index};
+            const u32 count{static_cast<u32>(end - at)};
+            const bool views{Sirit::ValidId(cbufs[bank].U32x2)};   // (else through the u32x4 view: CbufU32x2)
+            std::vector<Id> words;
+            for (size_t n = at; n < end; ++n) {
+                words.push_back(Const(static_cast<u32>(searched[n] << 16 | info.storage_buffers_descriptors[searched[n]].cbuf_offset / 8)));
+            }
+            const Id list_type{TypeArray(U32[1], Const(count))};
+            const Id list{AddGlobalVariable(TypePointer(spv::StorageClass::Private, list_type), spv::StorageClass::Private,
+                                            ConstantComposite(list_type, words))};
+            if (profile.supported_spirv >= 0x00010400) {
+                interfaces.push_back(list);
+            }
+            const Id array_id{ssbos[searched[at]].*ssbo_member};
+            const Id header{OpLabel()};
+            const Id check{OpLabel()};
+            const Id body{OpLabel()};
+            const Id next{OpLabel()};
+            const Id done{OpLabel()};
+            OpStore(loop_counter, zero);
+            OpBranch(header);
+            AddLabel(header);
+            OpLoopMerge(done, next, spv::LoopControlMask::DontUnroll);
+            OpBranch(check);
+            AddLabel(check);
+            const Id k{OpLoad(U32[1], loop_counter)};
+            OpBranchConditional(OpULessThan(U1, k, Const(count)), body, done);
+            AddLabel(body);
+            const Id entry{OpLoad(U32[1], OpAccessChain(TypePointer(spv::StorageClass::Private, U32[1]), list, k))};
+            const Id index{OpShiftRightLogical(U32[1], entry, Const(16U))};
+            const Id word{OpBitwiseAnd(U32[1], entry, Const(0xffffU))};
+            // (the address in U32x2 word cbuf_offset / 8, the size in the first half of the next: the 32-bit word at
+            // cbuf_offset / 4 + 2 that search_single reads, cbuf_offset being a multiple of 8)
+            const Id size_word_index{OpIAdd(U32[1], word, Const(1U))};
+            const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
+            const Id unaligned_addr{OpBitcast(
+                U64, views ? OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, word)) : CbufU32x2(bank, word))};
+            const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
+            const Id size_word{OpCompositeExtract(
+                U32[1],
+                views ? OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, size_word_index))
+                      : CbufU32x2(bank, size_word_index),
+                0U)};
+            Id ssbo_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size_word))};
+            if (const Id struct_pointer{struct_pointer_of(ssbo_member)}; Sirit::ValidId(struct_pointer)) {   // (as search_single)
+                const Id elements{OpArrayLength(U32[1], OpAccessChain(struct_pointer, array_id, index), 0U)};
+                const Id bound_end{OpIAdd(U64, ssbo_addr, OpUConvert(U64, OpShiftLeftLogical(U32[1], elements, Const(shift))))};
+                ssbo_end = OpSelect(U64, OpULessThan(U1, bound_end, ssbo_end), bound_end, ssbo_end);
+            }
+            const Id cond{OpLogicalAnd(U1, OpUGreaterThanEqual(U1, addr, ssbo_addr), OpULessThan(U1, addr, ssbo_end))};
+            const Id then_label{OpLabel()};
+            const Id else_label{OpLabel()};
+            OpSelectionMerge(else_label, spv::SelectionControlMask::MaskNone);
+            OpBranchConditional(cond, then_label, else_label);
+            AddLabel(then_label);
+            const Id ssbo_offset{OpUConvert(U32[1], OpISub(U64, addr, ssbo_addr))};
+            const Id ssbo_index{OpShiftRightLogical(U32[1], ssbo_offset, Const(shift))};
+            callback(OpAccessChain(element_pointer, array_id, index, zero, ssbo_index));   // (ends in a return)
+            AddLabel(else_label);
+            OpBranch(next);
+            AddLabel(next);
+            OpStore(loop_counter, OpIAdd(U32[1], k, Const(1U)));
+            OpBranch(header);
+            AddLabel(done);
+            at = end;
         }
         for (const GlobalTableVars& table : ssbo_tables) {   // (longshot: Info::global_tables)
             const Id table_id{table.vars.*ssbo_member};
@@ -2487,6 +2605,34 @@ void EmitContext::DefineConstantBufferIndirectFunctions(const Info& info) {
     }
 }
 
+Id EmitContext::SsboStruct(size_t index, Id StorageDefinitions::*member) {
+    const Id var{ssbos[index].*member};
+    if (!ssbo_array_mode || !Sirit::ValidId(var)) {
+        return var;
+    }
+    const auto& m{member};
+    const StorageTypeDefinition& type{m == &StorageDefinitions::U8    ? storage_types.U8
+                                      : m == &StorageDefinitions::S8  ? storage_types.S8
+                                      : m == &StorageDefinitions::U16 ? storage_types.U16
+                                      : m == &StorageDefinitions::S16 ? storage_types.S16
+                                      : m == &StorageDefinitions::U32 ? storage_types.U32
+                                      : m == &StorageDefinitions::F32 ? storage_types.F32
+                                      : m == &StorageDefinitions::U64 ? storage_types.U64
+                                      : m == &StorageDefinitions::U32x2 ? storage_types.U32x2
+                                                                        : storage_types.U32x4};
+    return OpAccessChain(type.array, var, Const(static_cast<u32>(index)));
+}
+
+Id EmitContext::SsboChain(size_t index, Id StorageDefinitions::*member, Id result_type, std::span<const Id> rest) {
+    const Id var{ssbos[index].*member};
+    if (!ssbo_array_mode) {
+        return OpAccessChain(result_type, var, rest);
+    }
+    std::vector<Id> chain{Const(static_cast<u32>(index))};
+    chain.insert(chain.end(), rest.begin(), rest.end());
+    return OpAccessChain(result_type, var, std::span<const Id>(chain));
+}
+
 void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
     // (longshot) RED/ATOM.ADD.F32 as the GPU's own float add where it has one, on an f32 view of the buffer: the
     // compare-exchange loop gives up after CAS_LOOP_MAX_TRIES attempts, and an add that gives up is lost. Decided before
@@ -2500,6 +2646,10 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
         return;
     }
     AddExtension("SPV_KHR_storage_buffer_storage_class");
+    ssbo_array_mode = StorageArrayMode(profile, info);
+    if (ssbo_array_mode) {
+        AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);   // (the searches' loops index it by their counter)
+    }
 
     IR::Type used_types{profile.support_descriptor_aliasing ? info.used_storage_buffer_types
                                                             : IR::Type::U32};

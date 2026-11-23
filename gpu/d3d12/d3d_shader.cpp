@@ -460,6 +460,10 @@ void translator_init() {
         // DXIL, one of 841 KB 16.6 s in Intel's driver, the save's first load one frame of 22.9 s. RX_D3D12_GM_LOOP=0: written
         // out, as before)
         Shader::Backend::SPIRV::global_table_loop = env_int("RX_D3D12_GM_LOOP", 1) != 0;
+        // (mma_layout.h storage_search_loop: a stage's single storage buffers one descriptor array, so that the search over them
+        // at each global access is a loop, as the tables' is, not each buffer's test written out: the largest compute stages
+        // carried 13 of them at each of 49 accesses. Registers as before (registers_of). RX_D3D12_SSBO_LOOP=0: written out)
+        Shader::Backend::SPIRV::storage_search_loop = env_int("RX_D3D12_SSBO_LOOP", 1) != 0;
         // (mma_layout.h graphics_table_loads: a global load reads the guest page table alone, as the Vulkan back end's do on
         // this GPU, not after a search of the program's storage buffers and their tables. RX_D3D12_GP_TABLE=4, the default:
         // two programs, the table alone (T) and the search (S), each draw's pipeline choosing, a mesh program's fallback
@@ -696,8 +700,9 @@ bool rebind(std::vector<uint32_t>& w, Rebound& out, std::string& why) {
 }
 
 /// Each of Eden's descriptors' old binding, as its SPIR-V back end numbers them (spirv_emit_context.cpp: constant buffers,
-/// storage buffers, texture buffers, image buffers, textures, images, one counter for all), and its register
-void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st) {
+/// storage buffers, texture buffers, image buffers, textures, images, one counter for all), and its register. native: a native
+/// HLSL half's stage (Profile::hlsl_mesh), whose singles are never one array
+void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st, bool native) {
     const auto reg = [&](uint32_t old) {
         const auto it = rb.reg.find(old);
         return it == rb.reg.end() ? Stage::kNoReg : it->second;
@@ -707,8 +712,16 @@ void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st) {
     uint32_t b = 0;
     for (const auto& d : info.constant_buffer_descriptors) st.cbuf_reg.push_back(reg(b)), b += d.count;
     b = (uint32_t)info.constant_buffer_descriptors.size();
-    // (DefineSsbos: one binding a descriptor, a table's too)
-    for (const auto& d : info.storage_buffers_descriptors) st.ssbo_reg.push_back(reg(b)), b += d.count > 1 ? 1 : d.count;
+    // (DefineSsbos: one binding a descriptor, a table's too. Under emit_spirv.h StorageArrayMode the singles, all before the
+    // tables, are one array at the first one's binding: single j is that array's register + j, rebind having given the array
+    // as many in a row)
+    const bool arrayed = Shader::Backend::SPIRV::StorageArrayMode(native, info);
+    const uint32_t first = b;
+    for (const auto& d : info.storage_buffers_descriptors) {
+        const bool element = arrayed && d.count == 1 && reg(first) != Stage::kNoReg;
+        st.ssbo_reg.push_back(element ? (uint16_t)(reg(first) + (b - first)) : reg(b));
+        b += d.count > 1 ? 1 : d.count;
+    }
     for (size_t i = 0; i < info.texture_buffer_descriptors.size(); i++) st.texbuf_reg.push_back(reg(b++));
     for (size_t i = 0; i < info.image_buffer_descriptors.size(); i++) st.imgbuf_reg.push_back(reg(b++));
     for (size_t i = 0; i < info.texture_descriptors.size(); i++) st.tex_reg.push_back(reg(b++));
@@ -1690,7 +1703,7 @@ bool finish_stage(std::vector<uint32_t> spirv, dxil_spirv_shader_stage stage, co
     Rebound rb;
     if (!rebind(spirv, rb, why)) return false;
     std::memcpy(st.count, rb.count, sizeof st.count);
-    registers_of(info, rb, st);
+    registers_of(info, rb, st, false);
     st.storage_atomics = storage_atomics(spirv);
     if (const char* dir = getenv("RX_D3D12_DUMP_SPV")) {   // (RX_D3D12_DUMP_SPV=<folder>: each stage's SPIR-V, registers given)
         char path[600];
@@ -1762,7 +1775,7 @@ bool finish_native(std::vector<uint32_t> spirv, bool task, const Shader::Info& i
     Rebound rb;
     if (!rebind(spirv, rb, why)) return false;
     std::memcpy(st.count, rb.count, sizeof st.count);
-    registers_of(info, rb, st);
+    registers_of(info, rb, st, true);
     st.storage_atomics = storage_atomics(spirv);
     const char* tag = task ? "as" : "ms";
     const uint64_t h = hash_bytes(spirv.data(), spirv.size() * 4);
@@ -2613,7 +2626,8 @@ uint64_t translator_stamp() {
         (uint64_t)(host->depth_minus_w() != 0),
         (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
             (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5 |
-            (uint64_t)gp_table_mode() << 6,   // (RX_D3D12_GP_TABLE, which sets graphics_table_loads: =4 for each emission)
+            (uint64_t)gp_table_mode() << 6 |   // (RX_D3D12_GP_TABLE, which sets graphics_table_loads: =4 for each emission)
+            (uint64_t)storage_search_loop << 9,
         (uint64_t)frag_z_nudge,
         // (and the profile's own switches: RX_D3D12_NO_WAVE_FADD, RX_D3D12_NO_GROUP_FADD)
         (uint64_t)wave_fadd() | (uint64_t)group_fadd() << 1,

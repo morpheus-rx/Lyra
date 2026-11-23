@@ -92,6 +92,12 @@ struct EmitContext : Sirit::Module {
     Id shared_memory_u32{};
     StorageTypes storage_types{};
     std::array<StorageDefinitions, 1> ssbos{};
+    // (spirv_emit_context.h: a storage buffer's block, and a chain into it; never storage_search_loop's array here)
+    Id SsboStruct(size_t index, Id StorageDefinitions::*member) { return ssbos[index].*member; }
+    template <typename... Ts>
+    Id SsboChain(size_t index, Id StorageDefinitions::*member, Id type, Ts&&... rest) {
+        return OpAccessChain(type, ssbos[index].*member, rest...);
+    }
     Id f32_add_cas{};
     Id f32_red_cas{};
     Id f32_add_combined{};

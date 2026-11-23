@@ -84,7 +84,9 @@ def emission():
     head = body[:body.index("const size_t num_buffers")]
     # (the counter is a function variable: it must be made at the start of the function's first block, which only define_body's
     # own AddLabel opens; the CAS callers open the block themselves and keep the written-out form)
-    if "AddLocalVariable" not in head or "add_label" not in head[head.index("table_counter"):]:
+    # (mma_layout.h storage_search_loop: one counter for the singles' runs and the tables, table_counter where the tables loop)
+    if "AddLocalVariable" not in head or "add_label" not in head[head.index("loop_counter"):] or \
+            "const Id table_counter{tables_loop ? loop_counter : Id{}};" not in head:
         raise SystemExit("the loop's counter is not made in the function's first block, or not only where define_body opens it")
     tables = body[body.index("for (const GlobalTableVars& table : ssbo_tables)"):]
     loop_at = tables.index("if (Sirit::ValidId(table_counter))")

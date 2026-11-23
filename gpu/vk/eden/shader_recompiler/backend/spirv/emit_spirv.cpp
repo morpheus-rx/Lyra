@@ -173,8 +173,8 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                 if (!probed && inst.GetOpcode() != IR::Opcode::Phi) {   // (after the phis: they must lead the block)
                     probed = true;
                     const u32 at{128U + std::min<u32>(block_index(node.data.block), 4000U)};
-                    const Id counter{ctx.OpAccessChain(ctx.storage_types.U32.element, ctx.probe_log, ctx.u32_zero_value,
-                                                       ctx.Const(at))};
+                    const Id counter{ctx.SsboChain(ctx.probe_log_index, &StorageDefinitions::U32, ctx.storage_types.U32.element,
+                                                   ctx.u32_zero_value, ctx.Const(at))};
                     ctx.OpAtomicIAdd(ctx.U32[1], counter, ctx.Const(static_cast<u32>(spv::Scope::Device)), ctx.u32_zero_value,
                                      ctx.Const(1U));
                 }
