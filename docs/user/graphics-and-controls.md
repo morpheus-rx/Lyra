@@ -55,6 +55,9 @@ previous resolution. Other mode changes apply after a restart.
 
 - **Keep the frame rate cap at 60.** Caps from 90 to 240 and Uncapped are experimental: some bosses and cutscenes
   still count frames and can misbehave. For smoother motion, use frame generation instead.
+  A cap of 60 holds in play, not in the movies: while one plays (the title screen loops several), the game is paced at
+  up to 240 FPS so the movie loses fewer pictures, and the FPS counter shows it. That is meant. To keep 60 through
+  movies, put `HOS_MOVIE_PACE=0` in `longshot_env.txt`; a movie then skips the pictures it would have lost.
 - **Frame generation** adds frames between the game's own. Motion is smoother, but the game itself doesn't run any
   faster and input delay goes up a little. **Auto** matches your display's refresh rate. **NVIDIA Reflex** and **AMD
   Anti-Lag 2** cut the added delay.
@@ -245,6 +248,8 @@ helper asks you to.
 - **Game frame rate cap** limits the frames the game renders: with a cap of 60 and Frame generation at 2x, the output
   reaches 120 FPS. A cap above 60 is experimental: the game keeps real time, but some cutscenes and bosses count frames
   and can misbehave. **Uncapped** renders as fast as the PC can; with V-Sync on, the display's refresh still holds it.
+  At a cap of 60, a movie that plays is paced at up to 240 FPS (the game still keeps real time) and the cap is back a
+  quarter second after the movie stops; a cap of 30 or above 60 is left as chosen.
 - **V-Sync:** Auto is mailbox where the driver has it (no tearing, no wait), else On, or Off on Windows. On waits for
   each refresh; Off shows each frame at once and can tear.
 - **HDR:** Expanded expands the game's SDR picture; Native is the game's own HDR, with the **HDR tone mapper** row.
