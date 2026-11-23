@@ -6914,6 +6914,7 @@ void mesh_batch_emit() {
         }
     }
     list_copied();
+    diag_mesh_step(l, 0, "1. the headers and counts copied in");   // (RX_D3D12_GPU_TIMES=<presents>,draws: each step timed)
     for (const MeshMember& x : ms) {
         br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (x.indirect) br.use(x.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);   // (as the pools' views take it)
@@ -6940,6 +6941,7 @@ void mesh_batch_emit() {
                 compute_runtime(l, x.task_groups, 1, 1);
                 l->Dispatch(x.task_groups, 1, 1);
             }
+            diag_mesh_step(l, x.p->key, x.indirect ? "2. task stage (indirect)" : "2. task stage");
         }
         // 3. the mesh stages' dispatches, as the task stages counted them (after their payloads and maps: the UAV barrier)
         br.uav(nullptr);
@@ -6954,6 +6956,7 @@ void mesh_batch_emit() {
                 l->CopyBufferRegion(indirect_args.get(), at, records(x), MESH_FALLBACK_DISPATCH_WORD * 4, 12);
         }
         list_copied();
+        diag_mesh_step(l, 0, "3. the mesh dispatches' counts copied out");
         br.use(indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         for (const MeshMember& x : ms)
             if (x.p->mesh_task) br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6972,6 +6975,8 @@ void mesh_batch_emit() {
             compute_runtime(l, x.groups, 1, 1);
             l->Dispatch(x.groups, 1, 1);
         }
+        diag_mesh_step(l, x.p->key, x.p->mesh_task ? "4. mesh stage (after a task stage)" : x.indirect ? "4. mesh stage (indirect)"
+                                                                                                      : "4. mesh stage");
     }
     if (aside) diag_aside_end();
     const bool drawn_aside = diag_aside("the mesh fallback: its draw");
@@ -6984,6 +6989,7 @@ void mesh_batch_emit() {
         l->CopyBufferRegion(indirect_args.get(), x.draw_at, records(x), MESH_FALLBACK_DRAW_WORD * 4, 16);
     }
     list_copied();
+    diag_mesh_step(l, 0, "5. the draws' arguments copied out");
     br.use(indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     for (const MeshMember& x : ms) br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     br.send(l);
@@ -7006,6 +7012,7 @@ void mesh_batch_emit() {
         l->SetGraphicsRoot32BitConstants(1, kRuntimeWords, words, 0);
         set_tables(l, false, *x.p, x.gt);
         l->ExecuteIndirect(draw_signature.get(), 1, indirect_args.get(), x.draw_at, nullptr, 0);
+        diag_mesh_step(l, x.p->key, "6. draw");
     }
     if (drawn_aside) diag_aside_end();
     ms.clear(), b.payload_used = 0;

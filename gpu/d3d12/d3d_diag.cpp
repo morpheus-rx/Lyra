@@ -893,6 +893,26 @@ bool draw_name(uint32_t i) {
     return names[i].compare(0, 6, "draw: ") == 0;
 }
 
+/// (draw_times) a span of one step of a mesh batch's (diag_mesh_step), not a pass's
+bool mesh_name(uint32_t i) {
+    return names[i].compare(0, 6, "mesh: ") == 0;
+}
+
+/// (draw_times) the mesh batches' steps: their time by step and program
+void mesh_times_report(std::vector<uint32_t>& steps, double f, double ms) {
+    uint64_t all = 0;
+    for (const uint32_t i : steps) all += sums[i].ticks;
+    if (!all) return;
+    std::sort(steps.begin(), steps.end(), [](uint32_t a, uint32_t b) { return sums[a].ticks > sums[b].ticks; });
+    logf("d3d12: GPU times of the mesh batches' steps, each timed alone: %.2f ms a frame; the %zu longest of %zu:",
+         (double)all * ms / f, std::min<size_t>(steps.size(), 24), steps.size());
+    for (size_t k = 0; k < steps.size() && k < 24; k++) {
+        const Sum& s = sums[steps[k]];
+        logf("d3d12:   %7.3f ms %5.1f%%  x%-7.1f %7.1f us  %s", (double)s.ticks * ms / f, 100.0 * (double)s.ticks / (double)all,
+             (double)s.count / f, (double)s.ticks * ms * 1000.0 / (double)s.count, names[steps[k]].c_str() + 6);
+    }
+}
+
 /// (draw_times) the draws' report: their time by where they read, then by program
 void draw_times_report(const std::vector<uint32_t>& drawn, double f, double ms) {
     std::vector<uint32_t> where, programs;
@@ -922,11 +942,12 @@ void draw_times_report(const std::vector<uint32_t>& drawn, double f, double ms) 
 void times_report() {
     if (!window_frames || !ticks_per_s) return;
     const double f = (double)window_frames, ms = 1000.0 / (double)ticks_per_s;
-    std::vector<uint32_t> order, drawn;
+    std::vector<uint32_t> order, drawn, meshed;
     uint64_t passes = 0, pass_count = 0;
     for (uint32_t i = 1; i < sums.size(); i++) {
         if (!sums[i].count) continue;
         if (draw_name(i)) drawn.push_back(i);
+        else if (mesh_name(i)) meshed.push_back(i);
         else order.push_back(i), passes += sums[i].ticks, pass_count += sums[i].count;
     }
     std::sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) { return sums[a].ticks > sums[b].ticks; });
@@ -940,7 +961,7 @@ void times_report() {
         logf("d3d12:   %7.3f ms %5.1f%%  x%-5.1f %s", (double)s.ticks * ms / f, passes ? 100.0 * (double)s.ticks / (double)passes : 0.0,
              (double)s.count / f, names[order[i]].c_str());
     }
-    if (draw_times) draw_times_report(drawn, f, ms);
+    if (draw_times) draw_times_report(drawn, f, ms), mesh_times_report(meshed, f, ms);
     if (idle.gaps) {   // (the GPU's idle between the lists)
         std::vector<uint32_t> by;
         for (uint32_t i = 0; i < idle.before.size(); i++)
@@ -1129,6 +1150,20 @@ void diag_draw_done(ID3D12GraphicsCommandList* l, uint64_t key, bool copied, int
                                       name_id("draw: geometry in place, each pool read through its VRAM mirror"),
                                       name_id("draw: geometry or a storage buffer read in a pool in system memory")};
     open_list.spans.push_back({where[sysmem > 0 ? 2 : copied ? 0 : 1], s.q0, s.q1});
+    draw_prev = q;
+}
+
+void diag_mesh_step(ID3D12GraphicsCommandList* l, uint64_t key, const char* step) {
+    if (!draw_times || !aside.on || draw_prev < 0) return;
+    const int64_t q = stamp(l);
+    if (q < 0) {
+        draw_prev = -1;   // (the ring full: none of the batch's later steps)
+        return;
+    }
+    char b[96];
+    if (key) snprintf(b, sizeof b, "mesh: %s, program %016llx", step, (unsigned long long)key);
+    else snprintf(b, sizeof b, "mesh: %s", step);
+    open_list.spans.push_back({name_id(b), (uint64_t)draw_prev, (uint64_t)q});
     draw_prev = q;
 }
 

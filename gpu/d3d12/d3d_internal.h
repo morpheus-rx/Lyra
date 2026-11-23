@@ -217,6 +217,9 @@ void diag_aside_end();
 /// (replay_mu; RX_D3D12_GPU_TIMES=<presents>,draws) a draw of this program was recorded on the open list, its geometry copied or
 /// read where it is, and `sysmem` of its reads (geometry or storage buffers) left in the pools in system memory: timed alone
 void diag_draw_done(ID3D12GraphicsCommandList* l, uint64_t key, bool copied, int64_t sysmem);
+/// (replay_mu; RX_D3D12_GPU_TIMES=<presents>,draws) a step of a mesh batch was recorded on the open list, in its aside (`step`:
+/// what, `key`: the member's program, 0 for the batch's copies): timed alone, from the step before it
+void diag_mesh_step(ID3D12GraphicsCommandList* l, uint64_t key, const char* step);
 /// (replay_mu) n barriers recorded, of a kind: counted for the replay's 5 s line (rings_line), to tell how many a frame takes
 enum BarrierKind { kBarrierBuffer, kBarrierGeoStorage, kBarrierTexture, kBarrierGameUav, kBarrierUav, kBarrierKinds };
 void count_barriers(BarrierKind kind, int64_t n);

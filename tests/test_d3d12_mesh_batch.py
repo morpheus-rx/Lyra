@@ -259,6 +259,7 @@ std::string* dlog = nullptr;
 int markers = 0;
 bool diag_aside(const char*) { return false; }
 void diag_aside_end() {}
+void diag_mesh_step(ID3D12GraphicsCommandList*, uint64_t, const char*) {}
 MkwVkHost host_table{};
 const MkwVkHost* host = &host_table;
 
