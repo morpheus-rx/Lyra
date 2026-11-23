@@ -13,8 +13,10 @@
 #include "../vk/vk_present_rect.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <thread>
@@ -136,6 +138,22 @@ struct FrameTrace {
         last_draws = draws, last_dispatches = dispatches;
     }
 };
+
+/// RX_VK_FRAME_LOG=<file> (the Vulkan back end's switch: the Test Farm's frame-time probe sets it and reads the file): one
+/// CSV line a present, the frame, the seconds since the first and the frame time in ms, as gpu/vk/vk_replay.cpp
+/// frame_log_present writes it; taken once the present is on the swapchain
+void frame_log_present() {
+    static FILE* fl = getenv("RX_VK_FRAME_LOG") ? std::fopen(getenv("RX_VK_FRAME_LOG"), "w") : nullptr;
+    static std::chrono::steady_clock::time_point first, prev;
+    static uint64_t frames;
+    if (!fl) return;
+    const auto t = std::chrono::steady_clock::now();
+    if (!frames) first = prev = t, std::fputs("frame,time_s,frametime_ms\n", fl);
+    std::fprintf(fl, "%llu,%.4f,%.3f\n", (unsigned long long)frames, std::chrono::duration<double>(t - first).count(),
+                 std::chrono::duration<double, std::milli>(t - prev).count());
+    prev = t;
+    if (++frames % 60 == 0) std::fflush(fl);
+}
 
 FrameTrace frame_trace_open() {
     FrameTrace t;
@@ -559,6 +577,7 @@ void present(const nvn_tex* t, const int crop[4]) {
             xell_present_ends();
             xefg_presented();
             if (hr != DXGI_STATUS_OCCLUDED) device_ok(hr, "IDXGISwapChain::Present");
+            frame_log_present();   // (RX_VK_FRAME_LOG)
         }
         debug_messages();
         presents.store(number);
@@ -594,6 +613,10 @@ void present(const nvn_tex* t, const int crop[4]) {
                      (long long)number, (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20),
                      (unsigned long long)(system.CurrentUsage >> 20), (unsigned long long)(system.Budget >> 20),
                      textures_line().c_str(), targets_line().c_str());
+            // (the same in the Vulkan back end's words, which the Test Farm's VRAM probe reads: gpu/vk/vk_texture.cpp)
+            if (local.Budget)
+                logf("vk: VRAM: %llu MB used of %llu MB allowed (Direct3D 12: the process's, as DXGI says)",
+                     (unsigned long long)(local.CurrentUsage >> 20), (unsigned long long)(local.Budget >> 20));
         }
         shown_w = (int)(picture ? r.w : sw_w), shown_h = (int)(picture ? r.h : sw_h);
         retire_add(value, gpu, std::move(after));

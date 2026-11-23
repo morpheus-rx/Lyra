@@ -33,6 +33,7 @@ SW(HOS_CORES, tune, int, "6 (or the game's own count where it is set up for more
 SW(HOS_CRASH_MINIDUMP, diag, bool, "off: no minidump", "=1 has a worker made at startup write a Windows minidump when the game crashes.")
 SW(HOS_CRASH_TEST, diag, string, "off", "Crashes the game on purpose (=start, or after <seconds>) to see its crash record and the builder's crash window.")
 SW(HOS_CV_SIGNAL_ALWAYS, kill, bool, "off: a signal with no waiter returns at once", "SignalConditionVariable always takes its lock and wakes, as before.")
+SW(HOS_D3D12, attempt, bool, "off: as RX_D3D12", "=1 as RX_D3D12=1 when RX_D3D12 is unset (host/rx_backend.c rx_start): the Direct3D 12 back end, for the Test Farm, whose scenarios set only RX_VK_, HOS_ and LONGSHOT_ names (docs/d3d12.md).")
 SW(HOS_DAV1D_THREADS, hw, int, "dav1d's own (one per logical core); 2 on a PC with 4 or fewer", "Sets dav1d's decoder thread count.")
 SW(HOS_DECK_IMU, kill, bool, "on: the Steam Deck's own gyroscope and accelerometer, read from the controller when no open pad has any", "=0: no gyro on a Deck started from Steam, where SDL opens only Steam Input's stand-in pad, which has no sensors.")
 SW(HOS_DISCORD, kill, bool, "on: the Discord presence thread starts", "=0 starts no Discord rich presence thread at all.")
