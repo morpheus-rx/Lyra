@@ -462,8 +462,9 @@ void translator_init() {
         Shader::Backend::SPIRV::global_table_loop = env_int("RX_D3D12_GM_LOOP", 1) != 0;
         // (mma_layout.h storage_search_loop: a stage's single storage buffers one descriptor array, so that the search over them
         // at each global access is a loop, as the tables' is, not each buffer's test written out: the largest compute stages
-        // carried 13 of them at each of 49 accesses. Registers as before (registers_of). RX_D3D12_SSBO_LOOP=0: written out)
-        Shader::Backend::SPIRV::storage_search_loop = env_int("RX_D3D12_SSBO_LOOP", 1) != 0;
+        // carried 13 of them at each of 49 accesses. Registers as before (registers_of). Off until its GPU A/B in the game:
+        // RX_D3D12_SSBO_LOOP=1 turns it on)
+        Shader::Backend::SPIRV::storage_search_loop = env_int("RX_D3D12_SSBO_LOOP", 0) != 0;
         // (mma_layout.h graphics_table_loads: a global load reads the guest page table alone, as the Vulkan back end's do on
         // this GPU, not after a search of the program's storage buffers and their tables. RX_D3D12_GP_TABLE=4, the default:
         // two programs, the table alone (T) and the search (S), each draw's pipeline choosing, a mesh program's fallback
