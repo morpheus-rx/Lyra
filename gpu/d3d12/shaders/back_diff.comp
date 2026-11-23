@@ -3,8 +3,9 @@
 // back_diff, docs/d3d12.md section 5.1). home: the live copy in VRAM the views wrote; shadow: the home as its pool has it (its
 // copies in, and what went back); pool: the range in guest memory. Each from the range's start, count words. Each block of 64
 // words (256 bytes) where the home differs from its shadow is written whole to the pool and to the shadow; the others are left
-// as the pool has them. A group compares a tile of 4096 words (16 KB, 64 blocks), 16 words an invocation, a wave's lanes at
-// words side by side: the reads are the work (in Castle Town's market 68 MB a frame were compared, and 0.9 MB had changed).
+// as the pool has them. A group compares a tile of 4096 words (16 KB, 64 blocks), 16 words an invocation in 4 runs of 4 words,
+// a wave's lanes at runs side by side (its word k at ((k >> 2) * 256 + lane) * 4 + (k & 3) of the tile, so that a run is one
+// load of 16 bytes): the reads are the work (in Castle Town's market 68 MB a frame were compared, and 0.9 MB had changed).
 // A tile inside the range, as each is but a range's last, has all its reads issued before any is compared (docs/d3d12.md
 // section 5.1)
 layout(local_size_x = 256) in;
@@ -21,11 +22,11 @@ void main() {
     uint w[16];   // (the home's words this invocation read: those of a changed block are written from here)
     uint s[16];   // (and its shadow's)
     if (tile + 4096u <= pc.count) {   // (the whole tile in the range: every read issued, then the compares)
-        for (uint k = 0u; k < 16u; k++) w[k] = home.w[tile + k * 256u + lane];
-        for (uint k = 0u; k < 16u; k++) s[k] = shadow.w[tile + k * 256u + lane];
+        for (uint k = 0u; k < 16u; k++) w[k] = home.w[tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u)];
+        for (uint k = 0u; k < 16u; k++) s[k] = shadow.w[tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u)];
     } else {   // (a range's last tile, partly past its end, or a group past it all)
         for (uint k = 0u; k < 16u; k++) {
-            const uint i = tile + k * 256u + lane;
+            const uint i = tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u);
             w[k] = 0u;
             s[k] = 0u;
             if (i < pc.count) {
@@ -35,11 +36,11 @@ void main() {
         }
     }
     for (uint k = 0u; k < 16u; k++)
-        if (w[k] != s[k]) atomicOr(changed[(k * 256u + lane) >> 6], 1u);
+        if (w[k] != s[k]) atomicOr(changed[(((k >> 2u) * 256u + lane) * 4u + (k & 3u)) >> 6], 1u);
     barrier();
     for (uint k = 0u; k < 16u; k++) {
-        const uint i = tile + k * 256u + lane;
-        if (i < pc.count && changed[(k * 256u + lane) >> 6] != 0u) {
+        const uint i = tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u);
+        if (i < pc.count && changed[(((k >> 2u) * 256u + lane) * 4u + (k & 3u)) >> 6] != 0u) {
             pool.w[i] = w[k];
             shadow.w[i] = w[k];
         }
