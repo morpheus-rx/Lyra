@@ -195,8 +195,16 @@ struct PoolView {
     ID3D12Resource* buf = nullptr;
     uint64_t offset = 0, bytes = 0;
     uint64_t mirror = 0;   // (the view slot of the same bytes of the pool's mirror; 0: none)
+    // (not 0: the twin keeps the pool until the GPU passed this value, the list open when the mirror's view was written. A
+    // list that began before may hold the slot's old view in a GPU cache line it read for a neighbour: mirror_pages_due)
+    uint64_t mirror_at = 0;
 };
 std::vector<PoolView> pool_views;   // (by slot - kPoolViews)
+// (mirrors made whose views the twin takes once the GPU passed `at`: their guest ranges, mirror_pages_due)
+struct TwinDue {
+    uint64_t at, lo, hi;
+};
+std::vector<TwinDue> mirror_twin_due;
 std::vector<uint64_t> mirror_views_free;   // (slots from kMirrorViews no entry points into)
 std::vector<std::pair<uint64_t, uint64_t>> mirror_views_dying;   // (a slot given up, free once the GPU passed this timeline value)
 uint64_t mirror_views_made = 0;   // (of kMirrorViewsMax)
@@ -2712,7 +2720,7 @@ int64_t mirror_view_take() {
 /// the mirror) or given up (those views go, free again once the GPU passed the open list): then the twin's entries over it
 void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {
     if (!mirror_pages_cpu) return;
-    bool changed = false;
+    bool changed = false, waiting = false;
     for (PoolView& v : pool_views) {
         if (v.buf != pool) continue;
         if (made && !v.mirror && m.buf && v.offset + v.bytes <= m.hi - m.lo) {
@@ -2729,16 +2737,32 @@ void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {
             u.Buffer.NumElements = (UINT)(v.bytes / 4);
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             view_uav(m.buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)s * view_step});
-            v.mirror = (uint64_t)s, changed = true;
+            v.mirror = (uint64_t)s, v.mirror_at = dev.signaled + 1, waiting = true;
         } else if (!made && v.mirror) {
             mirror_views_dying.push_back({dev.signaled + 1, v.mirror});
-            v.mirror = 0, changed = true;
+            v.mirror = 0, v.mirror_at = 0, changed = true;
         }
     }
-    if (changed) {
-        if (made) rec::settle();   // (RX_D3D12_RECORDER: the views made before the twin points at them, which the GPU reads at once)
-        mirror_pages_range(m.lo, m.hi);
-    }
+    // (made: the twin takes the views at a present once the GPU passed the open list, mirror_pages_due. By then the recorder
+    // made them too, RX_D3D12_RECORDER: they were handed to it before that list's signal)
+    if (waiting) mirror_twin_due.push_back({dev.signaled + 1, m.lo, m.hi});
+    if (changed) mirror_pages_range(m.lo, m.hi);
+}
+
+/// (RX_D3D12_MIRROR_PAGES, mirrors_make at each present) The twin's entries over the mirrors made whose views every list in
+/// flight began after: D3D12 lets no descriptor change that work in flight may read, and a mirror's slot is one given up
+/// before, whose old view (of a mirror released since) a list may hold in a GPU cache line it read for a neighbouring slot
+void mirror_pages_due() {
+    if (mirror_twin_due.empty()) return;
+    const uint64_t done = dev.fence->GetCompletedValue();
+    if (mirror_twin_due.front().at > done) return;   // (pushed in the order of the values sent)
+    for (PoolView& v : pool_views)
+        if (v.mirror_at && v.mirror_at <= done) v.mirror_at = 0;
+    size_t kept = 0;
+    for (const TwinDue& d : mirror_twin_due)
+        if (d.at > done) mirror_twin_due[kept++] = d;
+        else mirror_pages_range(d.lo, d.hi);
+    mirror_twin_due.resize(kept);
 }
 
 /// Where a read of [lo, hi) of the pool whose buffer is `pool` (the guest range [plo, phi) from its start) goes: the pool's
@@ -2912,6 +2936,7 @@ void mirrors_make() {
     }();
     uint8_t* const g = host->guest_base();
     if (!heap || !g) return;
+    mirror_pages_due();   // (RX_D3D12_MIRROR_PAGES: the twin takes the views of mirrors made at earlier presents)
     static int64_t made_all = 0, refused_all = 0, dropped_all = 0;
     static uint64_t held = 0;   // (the bytes of the mirrors there are)
     // (given up: the buffer released once the GPU passed the open list, which may read it: the open list's timeline value)
@@ -4915,7 +4940,8 @@ void mirror_pages_range(uint64_t lo, uint64_t hi) {
             if (e && !marked) {
                 const uint64_t s = e >> 32;
                 if (s >= kPoolViews && s - kPoolViews < pool_views.size())
-                    if (const uint64_t m = pool_views[s - kPoolViews].mirror) v = m << 32 | (e & 0xFFFFFFFFull);
+                    if (const PoolView& pv = pool_views[s - kPoolViews]; pv.mirror && !pv.mirror_at)
+                        v = pv.mirror << 32 | (e & 0xFFFFFFFFull);
             }
             mirror_pages_cpu[i] = v;
         }

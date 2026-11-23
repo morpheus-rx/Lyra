@@ -251,6 +251,7 @@ namespace {
 void mirror_pages_range(uint64_t, uint64_t) {}
 struct Mirror;
 void mirror_pages_mirror(ID3D12Resource*, const Mirror&, bool) {}
+void mirror_pages_due() {}
 
 // ---- the mirrors, as the source has them
 @mirrors@

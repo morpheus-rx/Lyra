@@ -28,9 +28,8 @@ recorder makes what it was handed, and whenever the recorder is settled:
     descriptor change that work in flight may read), so a slot taken again would read the mirror released before. The
     model runs mirror_pages_due, which mirrors_make runs at each present (an empty stand-in where the source has none).
 Broken variants must fail, each for its reason: page_view's slot handed back before its view is made (the code before
-the fix), the twin pointed at a mirror's views before they are made, or before the views are settled, a slot given up
-free at the value sent, mirror_view_take not asking the GPU how far it is, and the twin blind to the pages GPU work
-writes.
+the fix), the twin taking a mirror's views at once, or one value early, or never, a slot given up free at the value
+sent, mirror_view_take not asking the GPU how far it is, and the twin blind to the pages GPU work writes.
 
     python -I -B tests/test_d3d12_page_views_made.py [--cxx clang++]
 """
@@ -394,19 +393,19 @@ int main() {
 
 FIX_VIEW = ("    rec::settle();   // (RX_D3D12_RECORDER: the view made before the page table points at it, which the GPU reads "
             "at once)\n")
-FIX_TWIN = ("        if (made) rec::settle();   // (RX_D3D12_RECORDER: the views made before the twin points at them, which "
-            "the GPU reads at once)\n")
 
 # (name, the cut, its text, the broken text, what the model must say, whether the text is the fix's own: with the fix not in
 # the source, the source as it is is that variant, and fails)
 BROKEN = [
     ("page_view's slot handed back before its view is made", "page_view", FIX_VIEW, "",
      "the page table points at a view the recorder has not made yet", True),
-    ("the twin pointed at a mirror's views before they are made", "mirror_pages_mirror", FIX_TWIN, "",
-     "the twin points at a mirror's view the recorder has not made yet", True),
-    ("the twin pointed at a mirror's views, then the views settled", "mirror_pages_mirror",
-     FIX_TWIN + "        mirror_pages_range(m.lo, m.hi);\n", "        mirror_pages_range(m.lo, m.hi);\n" + FIX_TWIN,
-     "still packed as the recorder settles", True),
+    ("the twin taking a mirror's views at once", "mirror_pages_range", "pv.mirror && !pv.mirror_at", "pv.mirror",
+     "written after a list in flight began", True),
+    ("the twin taking a mirror's views one value early", "mirror_pages_due",
+     "const uint64_t done = dev.fence->GetCompletedValue();", "const uint64_t done = dev.fence->GetCompletedValue() + 1;",
+     "written after a list in flight began", True),
+    ("the twin never taking a mirror's views", "mirror_pages_due", "if (v.mirror_at && v.mirror_at <= done) v.mirror_at = 0;",
+     "if (v.mirror_at && false) v.mirror_at = 0;", "the twin does not point into the pool's mirror", True),
     ("a mirror's slot given up free at the value sent", "mirror_pages_mirror",
      "mirror_views_dying.push_back({dev.signaled + 1, v.mirror});", "mirror_views_dying.push_back({dev.signaled, v.mirror});",
      "taken again before the GPU passed the list it was given up in", False),
@@ -436,7 +435,7 @@ def cuts():
         "mirror_pages_range": block(draw, "void mirror_pages_range(uint64_t lo, uint64_t hi) {"),
         "mirror_pages_mirror": block(draw, "void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {"),
         "pages_map": block(memory, "void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {"),
-        # (none in the source: the twin takes a mirror's views where mirror_pages_mirror makes them)
+        # (none in the source before the fix: the twin took a mirror's views where mirror_pages_mirror made them)
         "mirror_pages_due": block(draw, DUE) if DUE in draw else "static void mirror_pages_due() {}",
     }
 
