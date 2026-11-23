@@ -274,6 +274,7 @@ int markers = 0;
 void diag_mark(const char*) {}
 bool diag_aside(const char*) { return false; }
 void diag_aside_end() {}
+void diag_mesh_step(ID3D12GraphicsCommandList*, uint64_t, const char*) {}
 std::atomic<int64_t> st_other{0}, st_drawn{0}, st_mesh_native{0};
 const char* left_why = nullptr;
 bool left(std::atomic<int64_t>& counter, const char* why) {

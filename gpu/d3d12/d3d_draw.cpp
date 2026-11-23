@@ -6844,6 +6844,9 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     }
     if (indirect) l->ExecuteIndirect(mesh_signature.get(), 1, indirect_args.get(), slot, nullptr, 0);
     else l6->DispatchMesh(groups, 1, 1);
+    // (RX_D3D12_GPU_TIMES=<presents>,draws: timed by program, beside the fallback's steps)
+    diag_mesh_step(l, p.key,
+                   indirect ? "native mesh draw (indirect)" : as ? "native mesh draw (with its task stage)" : "native mesh draw");
     serial_barrier(l);
     if (aside) diag_aside_end();
     st_drawn++;
