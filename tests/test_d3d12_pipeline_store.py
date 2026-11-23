@@ -1054,7 +1054,8 @@ def wiring(fails, bodies, draw, store, internal, present):
         if "std::lock_guard<std::mutex> lk(store_mu);" not in block(store, fn, STORE):
             fails.append("d3d_pipestore.cpp %s: the file is not used under store_mu" % fn.split("(")[0])
     return {
-        "ref.inc": "template <class T>\n" + block(internal, "struct Ref {", INTERNAL) + ";\n",
+        "ref.inc": between(internal, "inline bool process_ending", "\n", INTERNAL) + "\ntemplate <class T>\n" +
+        block(internal, "struct Ref {", INTERNAL) + ";\n",
         "pipekey.inc": block(internal, "struct PipeKey {", INTERNAL) + ";\n",
         "hash.inc": block(draw, "uint64_t hash_bytes(const void* p, size_t n, uint64_t h", DRAW) +
         "\ntemplate <class T>\n" + block(draw, "uint64_t hash_of(const T& v, uint64_t h) {", DRAW) + "\n",

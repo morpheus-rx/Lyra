@@ -69,14 +69,21 @@ void replay_thread_priority(const char* what);
 std::string narrow(const wchar_t* text);  // UTF-16 to UTF-8
 std::wstring widen(const char* text);     // UTF-8 to UTF-16
 
-// A COM reference: released when it goes
+// (d3d_device.cpp DllMain: set in the DLL's DLL_PROCESS_DETACH when the process ends, before the static destructors run.
+// Longshot leaves through ExitProcess, and a global's release in DXGI then raised exception 0x87a: a crash at each quit.
+// Windows' rule for that detach: no clean-up, the process's end frees it all. tests/test_d3d12_exit_release.py)
+inline bool process_ending = false;
+
+// A COM reference: released when it goes (not once the process ends: process_ending)
 template <class T>
 struct Ref {
     T* p = nullptr;
     Ref() = default;
     Ref(const Ref&) = delete;
     Ref& operator=(const Ref&) = delete;
-    ~Ref() { reset(); }
+    ~Ref() {
+        if (!process_ending) reset();
+    }
     void reset() {
         if (p) p->Release(), p = nullptr;
     }

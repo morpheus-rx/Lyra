@@ -13,6 +13,13 @@
 #include <cstdlib>
 #include <cstring>
 
+// (the DLL's entry, called before its static destructors run at a detach: when the process ends (lpvReserved not null),
+// the Refs those destructors would release are left to the process's end, d3d_internal.h process_ending)
+extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
+    if (reason == DLL_PROCESS_DETACH && reserved) d3d::process_ending = true;
+    return TRUE;
+}
+
 namespace d3d {
 
 const MkwVkHost* host;
