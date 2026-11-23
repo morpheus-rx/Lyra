@@ -30,6 +30,8 @@ __pycache__/
 *.obj
 *.exe
 *.dll
+# (Mesa's spirv_to_dxil.dll, which the Direct3D 12 back end loads: in the repository, its bytes pinned by its PROVENANCE.md)
+!third_party/mesa-spirv-to-dxil/bin/spirv_to_dxil.dll
 *.lib
 *.exp
 *.pdb

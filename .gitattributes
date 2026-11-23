@@ -2,3 +2,4 @@
 *.bat text eol=crlf
 *.xz binary
 *.vec binary
+*.dll binary
