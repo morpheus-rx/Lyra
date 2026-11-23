@@ -6166,9 +6166,10 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // presents are on the replay's queue, which runs the probe's first submit after the copy; on the presents' own, none (said
 // once).
 // The reader writes the file out every 64 lines, and once no line has come for 250 ms. At the window's close
-// (present_probe_close, from mkwvk_close_asked) no present is probed any more, and the reader writes the lines queued (each
-// fence waited for 100 ms at most, so the close is not held), flushes and closes the file and ends; the log counts the lines
-// written and not
+// (present_probe_close, from mkwvk_close_asked) no probe is made nor present probed any more, and the reader writes the
+// lines queued, flushes and closes the file and ends; the log counts the lines written and not. A line's fences and copy
+// are waited for 2 s at most, and from the close only until 500 ms after it (the waits in steps of 50 ms), so the close
+// is held 500 ms at most past a line whose fence never signals; fences signalled are still seen after that
 constexpr int kProbeSlots = 32, kProbeCopies = 64;
 struct ProbeLine {
     int slot = 0, queue = 0, copy_query = -1, copy_at_call = -1, copy_at_return = -1;
@@ -6198,6 +6199,7 @@ struct PresentProbe {
     bool stamp_copies = true;   // (present_image_mu: false on the presents' own queue without hostQueryReset)
     std::atomic<bool> off{false};   // (closed, or a submit of its refused: no present probed nor copy stamped from then on)
     bool stopping = false;          // (mu: closed; the reader writes the lines queued and ends)
+    std::atomic<int64_t> drain_until{0};   // (closed: the steady clock's ns past which the reader waits for nothing)
     std::thread* reader = nullptr;  // (mu: never deleted, so a reader still running as the process ends is never destroyed joinable)
     uint64_t written = 0, unwritten = 0;   // (the reader's: lines written, and given up, their fences not seen)
     VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
@@ -6227,7 +6229,6 @@ void probe_main() {
     int unflushed = 0;
     for (;;) {
         ProbeLine l;
-        bool stopping;
         {
             std::unique_lock lk(probe.mu);
             if (unflushed && !probe.cv.wait_for(lk, std::chrono::milliseconds(250), ready)) {   // (none for 250 ms: written out)
@@ -6240,11 +6241,22 @@ void probe_main() {
             if (probe.lines.empty()) break;   // (closed, every line queued written)
             l = probe.lines.front();
             probe.lines.pop_front();
-            stopping = probe.stopping;
         }
-        const uint64_t wait_ns = stopping ? 100000000ull : 2000000000ull;   // (at the close, 100 ms at most a fence)
-        const auto seen = [wait_ns](VkFence f) {
-            return (::vkx::vkWaitForFences)(dev.device, 1, &f, VK_TRUE, wait_ns) == VK_SUCCESS ? probe_clock() : int64_t(-1);
+        const auto line_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const auto until = [line_until] {   // (2 s a line; once closed, the drain's end if sooner)
+            const int64_t d = probe.drain_until.load();
+            const auto drain = std::chrono::steady_clock::time_point(
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(d)));
+            return d && drain < line_until ? drain : line_until;
+        };
+        const auto seen = [&until](VkFence f) {
+            for (;;) {   // (in steps of 50 ms at most, so a close cuts a wait short; past the end, signalled or not at once)
+                const int64_t left = std::chrono::duration_cast<std::chrono::nanoseconds>(until() - std::chrono::steady_clock::now()).count();
+                const uint64_t ns = left > 0 ? (uint64_t)std::min<int64_t>(left, 50000000) : 0;
+                const VkResult r = (::vkx::vkWaitForFences)(dev.device, 1, &f, VK_TRUE, ns);
+                if (r == VK_SUCCESS) return probe_clock();
+                if (r != VK_TIMEOUT || !ns) return int64_t(-1);
+            }
         };
         const int64_t before_seen = seen(probe.fb[l.slot]);
         const int64_t after_seen = seen(probe.fa[l.slot]);
@@ -6260,13 +6272,12 @@ void probe_main() {
         long long copy_ns = -1;   // (none: no query free for the copy, or its timestamp not written in 2 s)
         bool copy_run = false;    // (its copy seen run: its query free for another)
         if (l.copy_query >= 0) {
-            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             for (;;) {   // (its value, and whether it is written yet)
                 uint64_t c[2] = {0, 0};
                 const VkResult r = (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c,
                                                                   c, sizeof c, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
                 if (r >= 0 && c[1]) copy_ns = (long long)(c[0] * period), copy_run = true;
-                if (r < 0 || c[1] || std::chrono::steady_clock::now() >= until) break;
+                if (r < 0 || c[1] || std::chrono::steady_clock::now() >= until()) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -6367,6 +6378,11 @@ bool probe_ready(uint32_t family) {
             logf("vk: present probe: no copy timestamps: the presents' own queue does not wait for the copies, and this device "
                  "cannot reset queries from the CPU (hostQueryReset): gpu_copy_ns -1");
         std::lock_guard lk(probe.mu);
+        if (probe.stopping) {   // (closed while it was being made: no reader, no file)
+            std::fclose(probe.file);
+            probe.file = nullptr;
+            return false;
+        }
         probe.reader = new std::thread(probe_main);
     }
     return probe.file && family == probe.family;
@@ -6475,18 +6491,21 @@ void probe_note(bool probed) {
     }
     count[probed]++;
 }
-/// RX_VK_PRESENT_PROBE at the window's close: no present probed from now on, the lines queued written by the reader (each fence
-/// waited for 100 ms at most), the file flushed and closed, the reader joined, and the counts in the log. Nothing when the
-/// probe was not made, or once closed
+/// RX_VK_PRESENT_PROBE at the window's close: no present probed from now on, the lines queued written by the reader (the
+/// fences waited for 500 ms at most in all, probe.drain_until), the file flushed and closed, the reader joined, and the
+/// counts in the log. Nothing when the probe was not made, or once closed
 void probe_close() {
+    probe.off = true;   // (first: none made nor probed from now on, whether it was made or not)
     std::thread* reader;
     {
         std::lock_guard lk(probe.mu);
-        if (!probe.reader || probe.stopping) return;
-        probe.stopping = true;
+        const bool closed = probe.stopping;
+        probe.stopping = true;   // (also for a probe being made now: probe_ready then makes no reader)
+        if (!probe.reader || closed) return;
         reader = probe.reader;
     }
-    probe.off = true;
+    probe.drain_until = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            (std::chrono::steady_clock::now() + std::chrono::milliseconds(500)).time_since_epoch()).count();
     probe.cv.notify_all();
     reader->join();
     logf("vk: present probe: closed: %llu lines written, %llu not (their fences not seen in time); %llu copies without their "
