@@ -19,8 +19,12 @@ shipped with it; the DLL is mesa-dist-win's build of the same tag, placed beside
 (10,407,936 bytes, SHA-256 `8c6e6f8e1810c8aa530a9266ee8125af7b1d394608bbfbdbace0463c40fcff6a`) of
 <https://github.com/pal1000/mesa-dist-win/releases/download/26.2.6/mesa3d-26.2.6-release-msvc.7z> (55,964,101 bytes,
 SHA-256 `b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877`, the digest the release gives it). The bench
-(`gpu/d3d12/bench`) measured that route against the others.
+(`gpu/d3d12/bench`) measured that route against the others. `LICENSE` here: the licenses of the Mesa sources the DLL is
+built from (`src/microsoft/spirv_to_dxil`, `src/microsoft/compiler`, `src/compiler`, `src/util`, `src/c11` at the tag:
+MIT; Berkeley SoftFloat's BSD-3-Clause; xxHash's BSD-2-Clause; BSL-1.0 in `src/c11`; two files in the public domain),
+with Mesa's `licenses/MIT` and `licenses/BSL-1.0` texts and the two BSD notices as those files carry them, to go beside
+the DLL as `spirv_to_dxil-LICENSE.txt`. The DLL imports only `KERNEL32.dll`.
 
 Nothing in this folder is edited. A change belongs in a new folder with its own note, per `CONTRIBUTING.md`.
 
-tree-sha256: 561202c19b2c5ceb81b6067240fffc5e060d000bfca25365b331c9ba2000316b
+tree-sha256: 9f60a8a023870a0838052c32cb950dc3f7b64701c0384cfe8a5e15d077c32a10
