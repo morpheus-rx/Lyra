@@ -65,8 +65,8 @@ int fg_mult_ui = 2;    // (UI-only mirror of active fixed multiplier 2..8; unsav
 #ifndef MENU_LAYOUT_ONLY
 /// The Frame generation row's notes a back end gives (framegen_note): the Direct3D 12 back end's XeSS-FG
 const char* const kFramegenNotes[] = {
-    "XeSS Frame Generation makes its frames from Intel XeSS's depth and motion: choose Intel XeSS on the Upscaler row. Only "
-    "the game's own frames show now.",
+    ("XeSS Frame Generation makes its frames from Intel XeSS's depth and motion: choose Intel XeSS on the Upscaler row. "
+     "Only the game's own frames show now."),   // (in parentheses: one element, for clang's -Wstring-concatenation)
     "Applies at the next start: XeSS Frame Generation starts with the game when this row is on.",
     "XeSS Frame Generation did not start on this GPU (the log says why): only the game's own frames show.",
     "One made frame between each two of the game's: XeSS Frame Generation makes a fixed number.",
