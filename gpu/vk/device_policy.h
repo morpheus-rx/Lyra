@@ -294,6 +294,12 @@ inline bool queue_priority_listed(uint32_t level, const VkQueueGlobalPriorityKHR
         if ((uint32_t)levels[i] == level) return true;
     return false;
 }
+/// Whether vkCreateDevice's result, with a level asked, is the level refused, as the spec gives it: VK_ERROR_NOT_PERMITTED_KHR
+/// (no privilege for it) or VK_ERROR_INITIALIZATION_FAILED (no resources for it, or a level the family does not list). Any
+/// other failure may have another cause; create_device makes the device again without the level either way, and says which
+inline bool queue_priority_refused(VkResult made) {
+    return made == VK_ERROR_NOT_PERMITTED_KHR || made == VK_ERROR_INITIALIZATION_FAILED;
+}
 
 }  // namespace policy_rule
 
