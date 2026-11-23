@@ -41,12 +41,12 @@ UINT swap_buffers() {
 }
 
 // RX_D3D12_FRAME_LATENCY: the frames the swapchain lets wait on the GPU and the screen before the present waits (its frame
-// latency waitable object), 2 by default, 1 to 16; HOS_AB may flip it (host->ab_value), the swapchain given it again at the
-// present that sees it change
+// latency waitable object), 2 by default, 1 to 16; 0: the present does not wait for it (the rings' own waits hold the CPU
+// back). HOS_AB may flip it (host->ab_value), the swapchain given it again at the present that sees it change
 UINT frame_latency() {
-    static const int env = std::clamp(env_int("RX_D3D12_FRAME_LATENCY", 2), 1, 16);
+    static const int env = std::clamp(env_int("RX_D3D12_FRAME_LATENCY", 2), 0, 16);
     const bool ab = host->version >= 36 && host->ab_value;
-    return (UINT)(ab ? std::clamp(host->ab_value("RX_D3D12_FRAME_LATENCY", env), 1, 16) : env);
+    return (UINT)(ab ? std::clamp(host->ab_value("RX_D3D12_FRAME_LATENCY", env), 0, 16) : env);
 }
 std::atomic<int64_t> presents{0};
 std::atomic<int> shown_w{0}, shown_h{0};
@@ -192,7 +192,7 @@ bool swap_make(UINT w, UINT h) {
         !device_ok(s1->QueryInterface(IID_PPV_ARGS(swap.put())), "IDXGISwapChain3"))
         return false;
     dev.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);   // (the host's fullscreen)
-    latency_set = frame_latency();
+    latency_set = std::max(1u, frame_latency());
     swap->SetMaximumFrameLatency(latency_set);
     waitable = swap->GetFrameLatencyWaitableObject();
     sw_w = w, sw_h = h;
@@ -464,8 +464,8 @@ void present(const nvn_tex* t, const int crop[4]) {
     xell_present_begins();   // (XeLL: the frame's simulation ends, its submission starts)
     // (at most RX_D3D12_FRAME_LATENCY frames queued, 2 by default: the swapchain's latency. Not with XeLL's latency reduction
     // on, which paces the frames: Intel asks for no other pacing beside it)
-    if (waitable && !xell_paces()) {
-        if (const UINT n = frame_latency(); n != latency_set && SUCCEEDED(swap->SetMaximumFrameLatency(n))) latency_set = n;
+    if (const UINT n = waitable && !xell_paces() ? frame_latency() : 0) {
+        if (n != latency_set && SUCCEEDED(swap->SetMaximumFrameLatency(n))) latency_set = n;
         // (the FPS counter's Breakdown: the frames before on the GPU, as the Vulkan back end's frame fence; Present(0, 0): no
         // vsync to wait for here)
         mkwvk::FpsWait fw(mkwvk::fps_stats::kGpuWait);
