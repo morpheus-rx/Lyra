@@ -18,6 +18,13 @@ which writes the probe's file and prints it; the file's rows are then read here:
   makes no Vulkan call, no file and no log line.
 - unread: the probe's own timestamps not given by the driver are -1, not 0.
 - reuse: 200 presents, each line read before the next copy: every copy has its timestamp (a query read is free again).
+- close: the game closes right after its last presents (the window's close, then the process ends as the game's does,
+  no stdio flushed): the file holds its # line, its columns' names and every row, the lines still queued written; the
+  log's closing line counts them.
+- stuck: a line whose fence never signals, queued at the close: the close still ends, the others written, the log
+  counting the one not written.
+- after: a present after the close is made, not probed, and the log does not say the presents are not probed.
+- and the window's close (vk_main.cpp mkwvk_close_asked) closes the probe (present_probe_close) before its first return.
 - late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own):
   the reader waits for it to be written, and writes its value, never 0.
 
@@ -102,6 +109,7 @@ std::map<VkFence, bool> signalled;
 uint64_t tick = 5000000, next_copy = 0;
 int late_ms = 0;             // (a copy's timestamp written this long after it is recorded)
 bool probes_unread = false;  // (the probe's own two queries' results not given)
+int unsignalled = -1;        // (the submit, counted from 1, whose fence is never signalled)
 std::atomic<int> vk_calls{0}, presents{0}, submits{0};
 const VkCommandBuffer COPY_CMD = handle<VkCommandBuffer>(0x7000);
 void run_op(int kind, uint32_t q, uint64_t value) {
@@ -165,10 +173,11 @@ VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCal
     return VK_SUCCESS;
 }
 VkResult vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* si, VkFence f) {
-    ++vk_calls, ++submits;
+    ++vk_calls;
+    const int n = ++submits;
     std::lock_guard lk(gpu_mu);
     for (const auto& [kind, q] : recorded[si->pCommandBufferInfos[0].commandBuffer]) run_op(kind, q, ++tick);
-    signalled[f] = true;
+    if (n != unsignalled) signalled[f] = true;
     return VK_SUCCESS;
 }
 VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) { ++vk_calls, ++presents; return VK_SUCCESS; }
@@ -245,9 +254,13 @@ bool idle() {
     std::printf("STUCK the probe's lines not written in 5 s\n");
     return false;
 }
-// (the run's end: what is in the file then, printed)
-void finish(const char* path) {
+// (the run's end: what is in the file then, printed. game_end: as the game ends, through the window's close alone)
+void finish(const char* path, bool game_end = false) {
+    if (game_end) {
+@@CLOSE@@
+    } else {
 @@FINISH@@
+    }
     if (FILE* f = std::fopen(path, "r")) {
         char line[1024];
         while (std::fgets(line, sizeof line, f)) std::printf("ROW %s", line);
@@ -258,6 +271,9 @@ void finish(const char* path) {
     std::printf("CALLS %d PRESENTS %d SUBMITS %d\n", vk_calls.load(), presents.load(), submits.load());
     std::fflush(stdout);
     std::_Exit(0);   // (as the game's end: ExitProcess, _exit on Linux; no stdio flushed for the probe)
+}
+void finish_close_only() {
+@@CLOSE@@
 }
 void warm_up() {   // (the probe made, and its first set's lines written)
     copy(0, true, 1);
@@ -325,6 +341,28 @@ int main(int argc, char** argv) {
             present(k % 3, 100 + k);
             idle();
         }
+    } else if (c == "close") {   // (the game closed right after its last presents: their lines maybe still queued)
+        warm_up();
+        for (int k = 0; k < 3; k++) {
+            copy(k % 3, true, 100 + k);
+            present(k % 3, 100 + k);
+        }
+        finish(path, true);
+    } else if (c == "stuck") {   // (a line whose fence is never signalled, queued at the close)
+        warm_up();
+        unsignalled = submits + 2;   // (the next present's second probe)
+        copy(0, true, 100);
+        present(0, 100);
+        copy(1, true, 101);
+        present(1, 101);
+        finish(path, true);
+    } else if (c == "after") {   // (a present after the close: made, not probed)
+        warm_up();
+        finish_close_only();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5100));   // (past the 5 s between two of probe_note's lines)
+        copy(0, true, 100);
+        if (present(0, 100) != VK_SUCCESS) std::printf("PRESENT failed\n");
+        finish(path, true);
     } else if (c == "late") {
         warm_up();
         late_ms = 50;
@@ -351,18 +389,39 @@ def cut(source):
     return probe, "    " + stamps[0]
 
 
+def close_code(probe):
+    """The window's close, as mkwvk_close_asked makes it: the probe's close where there is one, else nothing for the probe"""
+    if re.search(r"^void probe_close\(\) \{", probe, re.M):
+        return "        probe_close();"
+    return "        // (no probe_close: the window's close does nothing for the probe)"
+
+
+def check_close_wiring(source):
+    """The window's close (vk_main.cpp mkwvk_close_asked) closes the probe before its first way out, and
+    present_probe_close (vk_replay.cpp) is the probe's close"""
+    main = (source / "gpu" / "vk" / "vk_main.cpp").read_text(encoding="utf-8")
+    close = between(main, "void mkwvk_close_asked(void) {", "\n}\n", "vk_main.cpp")
+    at, out = close.find("present_probe_close();"), close.find("return;")
+    if at < 0 or (0 <= out < at):
+        return ["the window's close (mkwvk_close_asked) does not close RX_VK_PRESENT_PROBE's file before its first return"]
+    replay = (source / "gpu" / "vk" / "vk_replay.cpp").read_text(encoding="utf-8")
+    if not re.search(r"^void present_probe_close\(\) \{\s*probe_close\(\);\s*\}", replay, re.M):
+        return ["vk_replay.cpp's present_probe_close is not the probe's close (probe_close)"]
+    return []
+
+
 def finish_code(probe):
     """The run's end: the probe closed where it can be; on the code before that, its lines waited for and its file flushed
     by hand, so the rows the reader wrote are all in the file"""
     if re.search(r"^void probe_close\(\) \{", probe, re.M):
-        return "    probe_close();"
-    return "    if (probe.file && idle()) std::fflush(probe.file);"
+        return "        probe_close();"
+    return "        if (probe.file && idle()) std::fflush(probe.file);"
 
 
 def build(args, tmp):
     probe, stamp = cut(args.source)
     source = FIXTURE.replace("@@PROBE@@", probe).replace("@@STAMP@@", stamp).replace("@@COPY@@", str(COPY))
-    source = source.replace("@@FINISH@@", finish_code(probe))
+    source = source.replace("@@FINISH@@", finish_code(probe)).replace("@@CLOSE@@", close_code(probe))
     cpp, exe = tmp / "fixture.cpp", tmp / ("fixture.exe" if sys.platform == "win32" else "fixture")
     cpp.write_text(source, encoding="utf-8")
     r = subprocess.run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
@@ -386,7 +445,7 @@ def run(exe, tmp, case):
 
 
 def by_set(table):
-    return {int(row["set"]): row for row in table}
+    return {int(row["set"]): row for row in table if (row.get("set") or "").isdigit()}   # (a row cut short: none)
 
 
 def main():
@@ -456,6 +515,34 @@ def main():
             failures.append("reuse: 200 presents, each line read before the next copy: a copy's query not given back once "
                             "read leaves the later copies without (expected each row's own): %s; exit %d"
                             % (", ".join(wrong[:6]) or "rows missing", code))
+
+        code, out, rows, logs, table = run(exe, tmp, "close")
+        sets = by_set(table)
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        if code or not rows or not rows[0].startswith("#") or sorted(sets) != [1, 2, 100, 101, 102]:
+            failures.append("close: the game closed right after its last presents: its file holds %d lines (%s), expected "
+                            "its # line, the columns' names and 5 rows, sets 1, 2, 100 to 102: the lines queued written, the "
+                            "file flushed and closed; exit %d" % (len(rows), sorted(sets), code))
+        if len(closed) != 1 or "5 lines written, 0 not" not in closed[0]:
+            failures.append("close: the log's closing line is %s, expected one saying 5 lines written, 0 not" % (closed or "none"))
+
+        code, out, rows, logs, table = run(exe, tmp, "stuck")
+        sets = by_set(table)
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        if code or sorted(sets) != [1, 2, 101] or len(closed) != 1 or "3 lines written, 1 not" not in closed[0]:
+            failures.append("stuck: a line whose fence never signals, queued at the close: the rows are %s and the log %s, "
+                            "expected sets 1, 2 and 101 written and the closing line saying 3 written, 1 not; exit %d"
+                            % (sorted(sets), closed or "none", code))
+
+        code, out, rows, logs, table = run(exe, tmp, "after")
+        sets = by_set(table)
+        calls = [line for line in out if line.startswith("CALLS ")]
+        if code or sorted(sets) != [1, 2] or "PRESENT failed" in out or not calls or not calls[0].endswith(" PRESENTS 3 SUBMITS 4") \
+                or [line for line in logs if "not probed" in line]:
+            failures.append("after: a present after the close: rows %s, %s, logs %s; expected it made (3 presents), not "
+                            "probed (4 submits, the first set's), no row and no line saying the presents are not probed" % (sorted(sets), calls, logs[-2:]))
+
+        failures += check_close_wiring(args.source)
 
         code, out, rows, logs, table = run(exe, tmp, "late")
         sets = by_set(table)
