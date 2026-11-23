@@ -1520,6 +1520,7 @@ struct LiveRange {
     bool dirty = true;     // (a view of it was written, or may have been: it goes back to its pool)
     bool fresh = false;    // (made live for the draw being taken: it stays live past a list sent on the way (copy_split),
                            // the take made again on the next list uses it; live_settle once the draw is drawn or left out)
+    uint64_t wlo = ~0ull, whi = 0;   // (the span of the views bound as written into it, guest addresses: RX_D3D12_BACK_CENSUS)
 };
 
 /// The live copies: no two over the same byte
@@ -1994,6 +1995,7 @@ void home_check_frame() {
 // the GPU ran them: how much of each range the frame changed, what a copy back of the changed parts alone would move
 struct BackCounted {
     uint64_t lo, hi, at, list;
+    uint64_t wlo, whi;   // (the span of the views bound as written into it: LiveRange's)
 };
 constexpr uint64_t kCensusHalf = 128ull << 20;
 Ref<ID3D12Resource> census_buf;
@@ -2043,7 +2045,7 @@ void back_census(ID3D12GraphicsCommandList* l, const LiveRange& r) {
     buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
     l->CopyBufferRegion(census_buf.get(), census_used, pool, r.pool_off, n);
     l->CopyBufferRegion(census_buf.get(), kCensusHalf + census_used, copy_buf(r), r.at, n);
-    census.push_back({r.lo, r.hi, census_used, flushes});
+    census.push_back({r.lo, r.hi, census_used, flushes, r.wlo, r.whi});
     census_used += (n + 255) & ~255ull;
     census_value = dev.signaled + 1;   // (the open list's: cmd_flush signals it)
 }
@@ -2052,7 +2054,7 @@ void back_census(ID3D12GraphicsCommandList* l, const LiveRange& r) {
 void back_census_frame() {
     if (census_done || census.empty() || home_frame <= census_at() || dev.fence->GetCompletedValue() < census_value) return;
     census_done = true;
-    uint64_t all = 0, changed = 0, blocks = 0, pages = 0, chunks = 0, span = 0;
+    uint64_t all = 0, changed = 0, blocks = 0, pages = 0, chunks = 0, span = 0, viewed = 0, outside = 0;
     std::map<uint64_t, int> times;
     std::set<uint64_t> lists;
     for (const BackCounted& c : census) {
@@ -2071,6 +2073,12 @@ void back_census_frame() {
             p4k += memcmp(was + g, now + g, std::min(n, g + 4096) - g) != 0;
         for (uint64_t g = 0; g < n; g += 65536)
             c64k += memcmp(was + g, now + g, std::min(n, g + 65536) - g) != 0;
+        // (the views bound as written: their span in the range, and the bytes changed outside it)
+        const uint64_t vlo = c.whi > c.wlo ? std::max(c.wlo, c.lo) - c.lo : 0, vhi = c.whi > c.wlo ? std::min(c.whi, c.hi) - c.lo : 0;
+        uint64_t out = 0;
+        for (uint64_t i = 0; i < n; i++)
+            if ((i < vlo || i >= vhi) && was[i] != now[i]) out++;
+        viewed += vhi > vlo ? vhi - vlo : 0, outside += out;
         all += n, changed += bytes, blocks += b256, pages += p4k, chunks += c64k;
         span += bytes ? last - first + 1 : 0;
         times[c.lo]++;
@@ -2078,19 +2086,23 @@ void back_census_frame() {
         static int told;
         if (told++ < 80)
             logf("d3d12: back census: a range of %.1f KB (list %llu): %llu bytes changed (%.1f %%), in %llu blocks of 256 B, "
-                 "%llu pages of 4 KB, %llu of 64 KB; from +%#llx to +%#llx",
+                 "%llu pages of 4 KB, %llu of 64 KB; from +%#llx to +%#llx; views written over +%#llx to +%#llx (%.1f KB), %llu "
+                 "bytes changed outside them",
                  (double)n / 1024.0, (unsigned long long)c.list, (unsigned long long)bytes, 100.0 * (double)bytes / (double)n,
                  (unsigned long long)b256, (unsigned long long)p4k, (unsigned long long)c64k,
-                 (unsigned long long)(bytes ? first : 0), (unsigned long long)(bytes ? last : 0));
+                 (unsigned long long)(bytes ? first : 0), (unsigned long long)(bytes ? last : 0), (unsigned long long)vlo,
+                 (unsigned long long)vhi, (double)(vhi > vlo ? vhi - vlo : 0) / 1024.0, (unsigned long long)out);
     }
     int most = 0;
     for (const auto& [lo, k] : times) most = std::max(most, k);
     logf("d3d12: back census of the frame after present %llu: %zu copies back of %zu ranges (one went back %d times) in %zu "
          "lists, %.1f MB; changed %.2f MB of it, in blocks of 256 B %.2f MB, in pages of 4 KB %.2f MB, in 64 KB %.2f MB, from "
-         "first to last changed byte %.2f MB; %.1f MB not counted (no room)",
+         "first to last changed byte %.2f MB; the views bound as written span %.2f MB, %llu bytes changed outside them; %.1f "
+         "MB not counted (no room)",
          (unsigned long long)census_at(), census.size(), times.size(), most, lists.size(), (double)all / 1048576.0,
          (double)changed / 1048576.0, (double)blocks * 256 / 1048576.0, (double)pages * 4096 / 1048576.0,
-         (double)chunks * 65536 / 1048576.0, (double)span / 1048576.0, (double)census_left_out / 1048576.0);
+         (double)chunks * 65536 / 1048576.0, (double)span / 1048576.0, (double)viewed / 1048576.0,
+         (unsigned long long)outside, (double)census_left_out / 1048576.0);
     census.clear();
     census_buf.reset(), census_map = nullptr;
 }
@@ -3164,7 +3176,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
                 viewed = copy_buf(*r);
                 if (gp_on) gp_live_copy(d.is_written, st.info.stores_global_memory, r->dirty, base, end);
-                if (d.is_written) r->dirty = true;
+                if (d.is_written) r->dirty = true, r->wlo = std::min(r->wlo, base), r->whi = std::max(r->whi, end);
                 else if (st.info.stores_global_memory && home_check_on()) {   // (its global stores may reach the copy unmarked)
                     static int64_t seen;
                     static int told;
