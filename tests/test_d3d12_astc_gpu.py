@@ -37,11 +37,12 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 TEXTURE = ROOT / "gpu" / "d3d12" / "d3d_texture.cpp"
 INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
+VK_TEXTURE = ROOT / "gpu" / "vk" / "vk_texture.cpp"   # (astc_nvn_srgb: which formats the Vulkan back end decodes as sRGB)
 SHADER = ROOT / "gpu" / "vk" / "host_shaders" / "astc_decoder.comp"   # (the decoder: ASTC_DECODER_COMP_SPV is built from it)
 
 # What gpu/vk/vk_texture.cpp upload_astc_gpu gives each of the decoder's push constants (its AstcPush), for one level, in
 # the harness's terms: tw and th, the level's blocks across and down; t, its block height (log2 GOBs); stride, the bytes
-# from a layer to the next; gobs_x and x_shift, as upload_astc_gpu works them out
+# from a layer to the next; gobs_x and x_shift, as upload_astc_gpu works them out; astc_nvn_srgb, vk_texture.cpp's own (cut)
 VULKAN_PUSH = {
     "block_dims": ["(uint32_t)host->bw", "(uint32_t)host->bh"],
     "layer_stride": ["(uint32_t)stride"],
@@ -52,6 +53,7 @@ VULKAN_PUSH = {
     "native_tiling": ["1u"],
     "blocks_x": ["tw"],
     "blocks_y": ["th"],
+    "srgb": ["astc_nvn_srgb(x.d.format) ? 1u : 0u"],
 }
 WORDS = {"uint": 1, "uvec2": 2}
 
@@ -112,6 +114,9 @@ Host* host = &the_host;
 
 %(level_geo_struct)s;
 %(level_geo)s
+
+// (gpu/vk/vk_texture.cpp's: the NVN ASTC formats decoded in the sRGB mode)
+%(nvn_srgb)s
 
 // What upload_astc reaches: its timing, the guest memory it reads, the ring, the decoder
 int64_t work_clock() { return 0; }
@@ -226,6 +231,17 @@ int main() {
               "each level's offset, groups and push block are the Vulkan back end's");
         check(reads.size() == 1 && reads[0].gpu == x.gpu && reads[0].n == chain && reads[0].held == x.L.size,
               "a 2D texture's storage is read from its start, as far as its levels go");
+        // (an sRGB ASTC format and a linear one beside it: the decoder's sRGB mode as the Vulkan back end sets it)
+        for (int format : {0x8D, 0x87, 0x94, 0x86, 0x79, 0x95}) {
+            x.d.format = format;
+            runs.clear(), reads.clear();
+            const bool made = upload_astc(&x);
+            const bool srgb = format >= 0x87 && format <= 0x94;
+            check(made && runs.size() == 1 && pushed_as_vulkan(x, runs[0], chain) &&
+                      runs[0].levels[0].push[sizeof runs[0].levels[0].push / sizeof(uint32_t) - 1] == (srgb ? 1u : 0u),
+                  srgb ? "an sRGB ASTC format is decoded in the sRGB mode, as on the Vulkan back end"
+                       : "a linear ASTC format is not decoded in the sRGB mode");
+        }
     }
     // a 2D array: 1365 x 1365 in 8 x 8 blocks, 11 levels, 90 layers 64 KB apart past their levels
     {
@@ -340,6 +356,7 @@ def main():
         "run_bytes": between(internal, "constexpr uint64_t kAstcRunBytes", ";"),
         "level_geo_struct": block(src, "struct LevelGeo {"),
         "level_geo": block(src, "LevelGeo level_geo("),
+        "nvn_srgb": block(VK_TEXTURE.read_text(encoding="utf-8"), "bool astc_nvn_srgb(int nvn) {"),
         "astc_stride": block(src, "uint64_t astc_stride("),
         "astc_fits": block(src, "bool astc_fits("),
         "upload_astc": block(src, "bool upload_astc(Tex* x) {"),
