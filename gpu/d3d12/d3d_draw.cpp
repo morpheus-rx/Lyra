@@ -2735,7 +2735,10 @@ void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {
             v.mirror = 0, changed = true;
         }
     }
-    if (changed) mirror_pages_range(m.lo, m.hi);
+    if (changed) {
+        if (made) rec::settle();   // (RX_D3D12_RECORDER: the views made before the twin points at them, which the GPU reads at once)
+        mirror_pages_range(m.lo, m.hi);
+    }
 }
 
 /// Where a read of [lo, hi) of the pool whose buffer is `pool` (the guest range [plo, phi) from its start) goes: the pool's
@@ -4933,6 +4936,7 @@ int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
     u.Buffer.NumElements = (UINT)(bytes / 4);
     u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     view_uav(buf, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
+    rec::settle();   // (RX_D3D12_RECORDER: the view made before the page table points at it, which the GPU reads at once)
     return (int64_t)slot;
 }
 
