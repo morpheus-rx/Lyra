@@ -3074,7 +3074,7 @@ void mirrors_make() {
     }
 }
 
-// doc: docs/d3d12.md#38-global-memory
+// doc: docs/d3d12.md#38-the-storage-buffer-tables-in-a-loop
 /// (replay_mu; RX_D3D12_GP_TABLE=3) Whether the draw or dispatch being taken must search the storage buffers for its global
 /// loads, which otherwise read the guest page table alone (its pushed word's bit 0, push_block). storage_view sets it for a
 /// binding of a stage that loads global memory whose memory is not what the table gives: a live copy written (by an earlier
