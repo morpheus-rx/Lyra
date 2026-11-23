@@ -108,13 +108,21 @@ STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp"
 def shader_stamp():
     """LONGSHOT_D3D12_SHADER_STAMP's 16 hex digits: the translator's sources (gpu/vk's eden, sirit and compat folders, as
     nx2/translator_files.py has them) and what drives it here (STAMPED). The program cache (d3d_progcache.cpp) is dropped whole
-    when one changes, and translator_stamp (d3d_shader.cpp) adds what the translator is told of the GPU and the environment"""
+    when one changes, and translator_stamp (d3d_shader.cpp) adds what the translator is told of the GPU and the environment.
+    A C or C++ file by its tokens, as the Vulkan back end's stamp reads it (translator_files.normal): a comment, a blank line
+    or indentation leaves the stamp, as it leaves the compiled translator (tests/test_d3d12_shader_stamp.py)"""
+    sys.path.insert(0, NX2)
+    try:
+        import translator_files
+    finally:
+        sys.path.remove(NX2)
     found = [os.path.join(d, f) for top in ("eden", "sirit", "compat") for d, _, fs in os.walk(os.path.join(VK, top)) for f in fs]
     found.append(os.path.join(SPIRV_CROSS, "PROVENANCE.md"))   # (SPIRV-Cross's version: its tree-sha256)
     h = hashlib.sha1(usedforsecurity=False)
     for f in sorted(found) + [os.path.join(HERE, n) for n in STAMPED]:
+        rel = os.path.relpath(f, GPU).replace("\\", "/")
         with open(f, "rb") as src:
-            h.update(os.path.relpath(f, GPU).replace("\\", "/").encode() + src.read().replace(b"\r\n", b"\n"))
+            h.update(rel.encode() + translator_files.normal(rel, src.read().replace(b"\r\n", b"\n")))
     return h.hexdigest()[:16]
 
 
