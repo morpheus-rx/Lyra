@@ -354,6 +354,9 @@ WIRED = {
     # (RX_D3D12_GP_TABLE=3: whether a draw's global loads read the page table alone, search the storage buffers, or as the rule
     # says, read once a command list (list_switches): the programs are the same on both sides, each draw's pushed word
     # choosing at record time: tests/test_d3d12_gp_table_rule.py)
+    # (the swapchain's frame latency, read at each present (frame_latency): the swapchain given it again at the present that
+    # sees it change, the waitable waited or not by the value of that present; nothing is set up once by it)
+    "RX_D3D12_FRAME_LATENCY": "gpu/d3d12/d3d_present.cpp",
     "RX_D3D12_GP_TABLE_DRAWS": "gpu/d3d12/d3d_draw.cpp",
     # (the bounce's homes live past a list sent on the way, read once a command list (list_switches) at the list's end
     # (draws_list_closing): tests/test_d3d12_keep_live.py)
