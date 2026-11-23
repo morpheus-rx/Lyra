@@ -573,7 +573,7 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c);
 static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
     if (!owed) { mutex_lock(m, guest, NULL); return; }
     HosThread *self = hos_self();
-    if (mutex_take_owed(m, self)) { m->count = 1; return; }
+    if (mutex_take_owed(m, self)) { m->count = 1; hos_thread_lock_enter(); return; }
 #ifdef TRACY_ENABLE
     HT_WAIT(tz, "mutex wait (after a cv)");
     HT_GUEST_TEXT(tz, m->key);
@@ -586,6 +586,7 @@ static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
     ReleaseSRWLockExclusive(&m->lk);
     HOS_CHAIN(HOS_CHAIN_WOKE, m->key);
     m->count = 1;
+    hos_thread_lock_enter();
 }
 static int handoff_on(void) {   /* HOS_NO_HANDOFF=1: the old way (any thread may take a mutex a signal's waiter is owed) */
     static int v = -1;
@@ -652,10 +653,12 @@ static void cv_reserve(Obj *cv) {
 }
 static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     HosThread *self = hos_self();
+    /* A guest mutex owned defers a core move until the outermost unlock (vc_lock_depth counts distinct objects; the
+       recursive relock below adds none). enter only where the object goes 0 -> 1. */
     if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { m->count++; return; }
-    if (mutex_take(m, self)) { m->count = 1; return; }
+    if (mutex_take(m, self)) { m->count = 1; hos_thread_lock_enter(); return; }
     spin_until_free(m);
-    if (mutex_take(m, self)) { m->count = 1; return; }
+    if (mutex_take(m, self)) { m->count = 1; hos_thread_lock_enter(); return; }
     /* HOS_MUTEX_TRACE=<ms> (diagnostic): waits longer than that are logged with the thread that held the mutex */
     static int trace_ms = -1;
     if (trace_ms < 0) { const char *e = getenv("HOS_MUTEX_TRACE"); trace_ms = e ? atoi(e) : 0; }
@@ -686,6 +689,7 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     ReleaseSRWLockExclusive(&m->lk);
     if (chain) hos_chain_note(HOS_CHAIN_WOKE, m->key, c ? c->x[30] : 0);
     m->count = 1;
+    hos_thread_lock_enter();
     if (t0) {
         const int64_t waited = hos_now_ns() - t0;
         static volatile LONG logged;
@@ -698,14 +702,25 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
 static int mutex_unlock(Obj *m) {   /* returns the count it had */
     if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) != hos_self()) return m->count;
     const int had = m->count;
-    if (--m->count == 0) mutex_give(m);
+    if (--m->count == 0) {
+        mutex_give(m);
+        /* (the outermost unlock: the object is no longer owned, so a core move asked for while it was held may run now;
+           mutex_give has dropped m->lk, so the retry does not wait for a lock it holds) */
+        hos_thread_lock_leave();
+        hos_thread_lock_retry();
+    }
     return had;
 }
 /* a condition variable's wait: the mutex given back whatever its count; the count it had */
 static int mutex_release_all(Obj *m) {
     const int count = m->count;
+    const int owned = __atomic_load_n(&m->owner, __ATOMIC_RELAXED) == hos_self();
     m->count = 0;
     mutex_give(m);
+    /* (the caller retries only after cv->lk is dropped: a checkpoint under cv->lk would wait for a core while holding
+       it. count 0, or an owner other than this thread, is a wait without the mutex, guest misuse: nothing was entered
+       for it, so nothing is left) */
+    if (count > 0 && owned) hos_thread_lock_leave();
     return count;
 }
 
@@ -756,7 +771,7 @@ HLE(_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE) {
     HosThread *self = hos_self();
     if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { m->count++; RET(1); return; }
     const int ok = mutex_take(m, self);
-    if (ok) m->count = 1;
+    if (ok) m->count = 1, hos_thread_lock_enter();   /* (a recursive relock above adds no depth) */
     if (watched(ARG(0))) watch_log(ok ? "trylock ok" : "trylock failed", ARG(0), 0, c, m);
     RET(ok);
 }
@@ -845,13 +860,18 @@ HLE(_ZN2nn2os21WaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTyp
     while (cv->gen == gen && cv_same_life(cv, life)) hos_cv_sleep(&cv->cv, &cv->lk, INFINITE);
     const int owed = cv_leave(cv, m, gen, life);
     ReleaseSRWLockExclusive(&cv->lk);
+    /* (a core move asked for while the mutex was held waits for this point: cv->lk is dropped, so the checkpoint does
+       not wait for a core while holding it) */
+    hos_thread_lock_retry();
 #ifdef TRACY_ENABLE
     HT_ZONE_END(tz);
 #endif
     HOS_CHAIN(HOS_CHAIN_WOKE, cv->key);
     if (w) watch_log(owed ? "cv woken, owed the mutex" : "cv woken", ARG(1), ARG(0), c, m);
     mutex_lock_owed(m, ARG(1), owed);
-    m->count = count;
+    /* (count 0 is a wait without the mutex, guest misuse: the relock entered the object once, so leave it owned once;
+       count 0 here would make its unlock count -1, and vc_lock_depth would leak) */
+    m->count = count ? count : 1;
     if (w) watch_log("cv relocked", ARG(1), ARG(0), c, m);
 }
 
@@ -1596,12 +1616,15 @@ HLE(_ZN2nn2os26TimedWaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9Mut
     }
     const int owed = cv_leave(cv, m, gen, life);
     ReleaseSRWLockExclusive(&cv->lk);
+    /* (as in WaitConditionVariable: the deferred core move, after cv->lk is dropped) */
+    hos_thread_lock_retry();
 #ifdef TRACY_ENABLE
     HT_ZONE_END(tz);
 #endif
     HOS_CHAIN(HOS_CHAIN_WOKE, cv->key);
     mutex_lock_owed(m, ARG(1), owed);
-    m->count = count;
+    /* (count 0, a wait without the mutex: as in WaitConditionVariable, leave the relocked object owned once) */
+    m->count = count ? count : 1;
     RET(signaled);
 }
 

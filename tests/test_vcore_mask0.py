@@ -269,6 +269,27 @@ int main(void) {
     vc_take(&t, 0);
     check(t.tls_slots[0] == 1, "the pinned thread's cell is its core + 1");
 
+    /* H11: a mask-0 preferred-core move waits for the outermost guest mutex unlock (hos_thread_lock_retry) */
+    wrapper_valid = 1, wrapper_mask = 0, alias_now = 0;
+    thread(&t, "lockmask0", 16, 0);
+    t.tls_slots[0] = 0;   /* (the guest cached no entry core) */
+    memset(vc_owner, 0, sizeof vc_owner);
+    vc_nq = 0;
+    vc_take(&t, 0);
+    check(t.vc_held == 1 && t.tls_slots[0] == 1, "the mask-0 thread holds core 0 and its cell is 1");
+    t.tls_slots[0] = 0;   /* (and its cell is stale) */
+    t.vc_last = 2;        /* (its last core was 1: the preferred one) */
+    cur = &t;
+    hos_thread_lock_enter();
+    vc_note_mask_change(&t);
+    check(t.vc_kick == 2, "a mask-0 preferred-core change queues a move");
+    hos_vcore_checkpoint();
+    check(t.vc_held == 1 && t.tls_slots[0] == 0, "while a mutex is held no checkpoint moves the mask-0 thread");
+    hos_thread_lock_leave();
+    hos_thread_lock_retry();
+    check(t.vc_held == 2, "the outermost unlock moves it to the preferred core");
+    check(t.tls_slots[0] == 2, "and updates its TLS cell");
+
     if (!bad) puts("ok");
     return bad;
 }

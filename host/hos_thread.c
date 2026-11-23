@@ -50,6 +50,11 @@ struct HosThread {
        hos_vcore_back); vc_starved: waiting longer than HOS_VCORE_STARVE_US (it goes first at the next release) */
     int vc_held, vc_last, vc_queued, vc_escaped, vc_starved;
     volatile int vc_kick;
+    /* guest nn::os::Mutex objects this thread owns (distinct objects, not acquisitions; host/nn_os_sync.c enters on a
+       0->1 acquisition and leaves at the outermost unlock): a scheduler move at a checkpoint and an explicit vcore
+       yield wait for the outermost unlock (hos_thread_lock_retry). A block still gives the core up, and the count does
+       not cover svcArbitrateLock, reader/writer locks or other guest locks (tests/test_vcore_mutex.py). */
+    int vc_lock_depth;
     int64_t vc_since;
     /* (longshot) a long wait's cause (HOS_VCORE_LOG_MS, vc_long_wait): when it took the core it holds and when a waiter asked
        for it; and, as a grant ends its wait, the thread that let the core go, its priority, how long it had held it and how
@@ -2164,6 +2169,10 @@ static void vc_release(HosThread *t) {
 /* gives the core to a waiter allowed on it that is better than t (strict) or as good (a yield), or starved */
 static void vc_yield(HosThread *t, int strict) {
     if (!t->vc_held) return;
+    /* A guest mutex held: a move now would run the rest of the critical section on another core, which the guest's
+       per-core data (and the core it reports) does not allow. The request stays pending (vc_kick is not cleared) and
+       the outermost unlock's retry takes it (hos_thread_lock_retry). Blocks still give the core up (hos_vcore_away). */
+    if (__atomic_load_n(&t->vc_lock_depth, __ATOMIC_RELAXED) > 0) return;
     /* An empty queue has nobody to yield to. A later waiter can still request a checkpoint.
        A stale kick goes through the lock so it is cleared without losing a newer request. */
     if (!__atomic_load_n(&vc_nq, __ATOMIC_ACQUIRE) && !__atomic_load_n(&t->vc_kick, __ATOMIC_RELAXED)) return;
@@ -2232,6 +2241,24 @@ void hos_vcore_yield(void) {
     HosThread *t = cur;
     if (hos_vcores_on() && t) vc_yield(t, 0);
 }
+/* A guest mutex's outermost acquisition and release (host/nn_os_sync.c). enter/leave are the counter alone: a thread
+   owning vc_lock_depth distinct mutexes defers every core move until the last one is released (vc_yield). leave does not
+   retry by itself: the caller retries once it holds no host lock the move would wait under (mutex_unlock after the
+   mutex's own lock is dropped; a condition variable's wait only after cv->lk; never under cv->lk, m->lk or vc_lock). */
+void hos_thread_lock_enter(void) {
+    HosThread *t = cur;
+    if (t) __atomic_add_fetch(&t->vc_lock_depth, 1, __ATOMIC_RELAXED);
+}
+void hos_thread_lock_leave(void) {
+    HosThread *t = cur;
+    if (t) __atomic_sub_fetch(&t->vc_lock_depth, 1, __ATOMIC_RELAXED);
+}
+void hos_thread_lock_retry(void) {
+    HosThread *t = cur;
+    if (!t || __atomic_load_n(&t->vc_lock_depth, __ATOMIC_RELAXED) != 0) return;
+    if (!__atomic_load_n(&t->vc_kick, __ATOMIC_RELAXED)) return;   /* (no request: nothing deferred) */
+    hos_vcore_checkpoint();
+}
 /* SleepConditionVariableSRW for guest threads: the core given up for the wait; after it the lock is let go while a
    core is taken again (waiting for a core while holding it could stall the thread that will wake the next waiter),
    so callers see a spurious wake-up and look at their condition again, as they do anyway */
@@ -2257,6 +2284,9 @@ int hos_vcore_away(void) { return 0; }
 void hos_vcore_back(void) {}
 void hos_vcore_checkpoint(void) {}
 void hos_vcore_yield(void) {}
+void hos_thread_lock_enter(void) {}
+void hos_thread_lock_leave(void) {}
+void hos_thread_lock_retry(void) {}
 int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
     return SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
 }

@@ -113,6 +113,8 @@ enum { HOS_CHAIN_WAIT = 1, HOS_CHAIN_WOKE, HOS_CHAIN_SIGNAL };
 #define ARG(i) (c->x[i])
 #define RET(v) (c->x[0] = (uint64_t)(v))
 #define HLE(name) static void name(Ctx *c)
+/* (the virtual cores are not modelled here: a condition variable wait retries no core move) */
+static void hos_thread_lock_retry(void) {}
 static int mutex_release_all(Obj *m) { const int n = m->count; m->count = 0; pthread_mutex_unlock(&m->guest); return n; }
 static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
     (void)guest;

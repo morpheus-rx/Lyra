@@ -208,6 +208,10 @@ static const char *hos_thread_name(HosThread *t) { (void)t; return "thread"; }
 static void hos_log(const char *fmt, ...) { va_list a; va_start(a, fmt); vfprintf(stderr, fmt, a); va_end(a); fputc('\n', stderr); }
 static int hos_chain_on;
 static void hos_chain_note(int kind, uint64_t key, uint64_t lr) { (void)kind, (void)key, (void)lr; }
+/* (the virtual cores are not modelled here: a guest mutex defers no core move) */
+static void hos_thread_lock_enter(void) {}
+static void hos_thread_lock_leave(void) {}
+static void hos_thread_lock_retry(void) {}
 enum { HOS_CHAIN_WAIT = 1, HOS_CHAIN_WOKE, HOS_CHAIN_SIGNAL };
 #define HOS_CHAIN(kind, key) ((void)(kind), (void)(key))   /* (HOS_CHAIN off: host/hos.h) */
 typedef struct { uint64_t x[31]; } Ctx;
