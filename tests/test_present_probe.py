@@ -30,8 +30,21 @@ which writes the probe's file and prints it; the file's rows are then read here:
 - refused_memory_before, refused_memory_after: a probe's submit is refused otherwise (out of host memory): the present is
   still made once, its own result returned; one log line says the probe's submit was refused and the probe is off: no row
   for that present, and no probe's submit, stamp nor row for the next.
-- late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own):
-  the reader waits for it to be written, and writes its value, never 0.
+- late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own),
+  in a query an earlier copy used and the reader read: the reader waits for the copy to run, and writes its value, never
+  0 nor the earlier copy's. The made-up GPU runs such a copy's reset when the copy runs, not when it is recorded: until
+  then the query holds the earlier copy's value, available (each query handed to a copy is reset from the CPU first).
+- lost_copy: a copy that never runs: its line has -1 once the reader gives up, and its query is set aside, never handed
+  to another copy (its copy may still write it); the closing line counts it.
+- recopy: an image copied again before its present: its present's line has the second copy's timestamp, and the first
+  copy's query is set aside (that copy may not have run).
+- nohost_own: the presents on a queue of their own, on a device that cannot reset queries from the CPU
+  (hostQueryReset): nothing orders the probe's fences after the copies, so no copy is stamped; every gpu_copy_ns is -1,
+  and the log says why, once.
+- nohost_replay: the same device, the presents on the replay's queue: the probe's first submit follows the copy on that
+  queue, so every copy is stamped and read.
+- full, stuck: the closing line also counts the copies without a timestamp (18) and the queries set aside (stuck's line
+  never written: its query, 1).
 
     python -I -B tests/test_present_probe.py --headers <Vulkan-Headers/include> [--cxx g++]
 """
@@ -98,7 +111,7 @@ struct Dev {
     VkDevice device = handle<VkDevice>(0x10);
     VkPhysicalDevice physical = handle<VkPhysicalDevice>(0x20);
     uint32_t queue_family = 0, present_family = 0;
-    bool present_queue_supported = false;
+    bool present_queue_supported = false, host_query_reset = true;
     VkQueue queue = handle<VkQueue>(0x30), present_queue = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
 } dev;
@@ -113,7 +126,8 @@ Query queries[512];
 std::map<VkCommandBuffer, std::vector<std::pair<int, uint32_t>>> recorded;   // (0 a reset, 1 a timestamp; the query)
 std::map<VkFence, bool> signalled;
 uint64_t tick = 5000000, next_copy = 0;
-int late_ms = 0;             // (a copy's timestamp written this long after it is recorded)
+int late_ms = 0;             // (a copy run this long after it is recorded, its reset with it; -1 never)
+std::atomic<int> host_resets{0};
 bool probes_unread = false;  // (the probe's own two queries' results not given)
 int unsignalled = -1;        // (the submit, counted from 1, whose fence is never signalled)
 int refused = -1;            // (the submit, counted from 1, the driver refuses with refusal: nothing run, nothing signalled)
@@ -126,12 +140,14 @@ void run_op(int kind, uint32_t q, uint64_t value) {
 void op(VkCommandBuffer cb, int kind, uint32_t q) {
     std::unique_lock lk(gpu_mu);
     if (cb != COPY_CMD) { recorded[cb].push_back({kind, q}); return; }
-    if (kind == 1 && late_ms) {
+    if (late_ms) {   // (the copy run later: its reset and its timestamp both then)
+        if (kind == 0 || late_ms < 0) return;
         const uint64_t value = next_copy;
         const int ms = late_ms;
         std::thread([q, value, ms] {
             std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             std::lock_guard lk(gpu_mu);
+            run_op(0, q, value);
             run_op(1, q, value);
         }).detach();
         return;
@@ -173,6 +189,11 @@ void vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool, uint32_t first, uint32
     for (uint32_t i = 0; i < count; i++) op(cb, 0, first + i);
 }
 void vkCmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2, VkQueryPool, uint32_t q) { ++vk_calls; op(cb, 1, q); }
+void vkResetQueryPool(VkDevice, VkQueryPool, uint32_t first, uint32_t count) {   // (from the CPU: at once)
+    ++vk_calls, ++host_resets;
+    std::lock_guard lk(gpu_mu);
+    for (uint32_t i = 0; i < count; i++) run_op(0, first + i, 0);
+}
 VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* out) {
     static uintptr_t n = 0x3000;
     ++vk_calls;
@@ -232,14 +253,15 @@ void copy(uint32_t index, bool ahead, uint64_t id) {
     struct { VkCommandBuffer cmd; } f{COPY_CMD};
 @@STAMP@@
 }
-// (a present of present_commit's, as present_out makes it: on the replay's queue, family 0)
+// (a present of present_commit's, as present_out makes it: on the replay's queue, or the presents' own; family 0)
 VkResult present(uint32_t index, uint64_t set, int game = 0) {
     probe.copy_fence = handle<VkFence>(0x9000);
     probe.game = game, probe.set = set;
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const VkQueue queue = dev.present_queue_supported ? dev.present_queue : dev.queue;
     const bool probed = probe_ready(0);
     probe_note(probed);
-    const VkResult res = probed ? probe_present(dev.queue, pi, index, 0) : vkQueuePresentKHR(dev.queue, &pi);
+    const VkResult res = probed ? probe_present(queue, pi, index, 0) : vkQueuePresentKHR(queue, &pi);
     probe.copy_fence = VK_NULL_HANDLE;
     probe.game = -1, probe.set = 0;
     return res;
@@ -390,6 +412,31 @@ int main(int argc, char** argv) {
         copy(0, true, 100);
         present(0, 100);
         idle();
+    } else if (c == "lost_copy") {   // (a copy that never runs; then 70 presents, each read before the next copy)
+        warm_up();
+        late_ms = -1;
+        copy(0, true, 100);
+        present(0, 100);
+        idle();
+        late_ms = 0;
+        for (int k = 0; k < 70; k++) {
+            copy(k % 3, true, 200 + k);
+            present(k % 3, 200 + k);
+            idle();
+        }
+    } else if (c == "recopy") {   // (image 0 copied twice before its present)
+        warm_up();
+        copy(0, true, 100);
+        copy(0, true, 101);
+        present(0, 101);
+        idle();
+    } else if (c == "nohost_own" || c == "nohost_replay") {
+        dev.host_query_reset = false;
+        if (c == "nohost_own") dev.present_queue_supported = true, dev.present_queue = handle<VkQueue>(0x31);
+        warm_up();
+        copy(0, true, 100);
+        present(0, 100);
+        idle();
     } else {
         return 2;
     }
@@ -503,6 +550,10 @@ def main():
         if sets.get(459, {}).get("gpu_copy_ns") != "-1":
             failures.append("full: the present of a copy that had no query free has gpu_copy_ns %s, expected -1 (none)"
                             % sets.get(459, {}).get("gpu_copy_ns", "(no row)"))
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        if len(closed) != 1 or "; 18 copies without their timestamp (no query free), 0 queries set aside" not in closed[0]:
+            failures.append("full: the closing line is %s, expected it to count 18 copies without their timestamp and 0 "
+                            "queries set aside" % (closed or "none"))
 
         code, out, rows, logs, table = run(exe, tmp, "first")
         sets = by_set(table)
@@ -550,9 +601,11 @@ def main():
         code, out, rows, logs, table = run(exe, tmp, "stuck")
         sets = by_set(table)
         closed = [line for line in logs if line.startswith("vk: present probe: closed")]
-        if code or sorted(sets) != [1, 2, 101] or len(closed) != 1 or "3 lines written, 1 not" not in closed[0]:
+        if code or sorted(sets) != [1, 2, 101] or len(closed) != 1 or "3 lines written, 1 not" not in closed[0] \
+                or "0 copies without their timestamp (no query free), 1 queries set aside" not in closed[0]:
             failures.append("stuck: a line whose fence never signals, queued at the close: the rows are %s and the log %s, "
-                            "expected sets 1, 2 and 101 written and the closing line saying 3 written, 1 not; exit %d"
+                            "expected sets 1, 2 and 101 written and the closing line saying 3 written, 1 not, and its "
+                            "copy's query set aside (1); exit %d"
                             % (sorted(sets), closed or "none", code))
 
         code, out, rows, logs, table = run(exe, tmp, "after")
@@ -595,11 +648,51 @@ def main():
         code, out, rows, logs, table = run(exe, tmp, "late")
         sets = by_set(table)
         if code or sets.get(100, {}).get("gpu_copy_ns") != str(COPY + 100):
-            failures.append("late: a copy's timestamp written after the probe's fences were seen is %s, expected %d "
-                            "(waited for)" % (sets.get(100, {}).get("gpu_copy_ns", "(no row)"), COPY + 100))
+            failures.append("late: a copy run after the probe's fences were seen, in a query an earlier copy used: its line "
+                            "has %s, expected %d (its own, waited for; not the earlier copy's)"
+                            % (sets.get(100, {}).get("gpu_copy_ns", "(no row)"), COPY + 100))
+
+        code, out, rows, logs, table = run(exe, tmp, "lost_copy")
+        sets = by_set(table)
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        wrong = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items())
+                 if 200 <= s and row["gpu_copy_ns"] != str(COPY + s)]
+        if code or sets.get(100, {}).get("gpu_copy_ns") != "-1":
+            failures.append("lost_copy: a copy that never runs: its line has %s, expected -1"
+                            % sets.get(100, {}).get("gpu_copy_ns", "(no row)"))
+        if len([s for s in sets if s >= 200]) != 70 or wrong or len(closed) != 1 or "1 queries set aside" not in closed[0]:
+            failures.append("lost_copy: after a copy that never ran, 70 presents: %s, closing line %s; expected each its own "
+                            "copy's timestamp, the lost copy's query set aside (1), never handed out again"
+                            % (", ".join(wrong[:4]) or "%d rows" % len(sets), closed or "none"))
+
+        code, out, rows, logs, table = run(exe, tmp, "recopy")
+        sets = by_set(table)
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        if code or sets.get(101, {}).get("gpu_copy_ns") != str(COPY + 101) or len(closed) != 1 \
+                or "1 queries set aside" not in closed[0]:
+            failures.append("recopy: an image copied again before its present: its line has %s, closing line %s; expected "
+                            "%d (the second copy's) and the first copy's query set aside (1)"
+                            % (sets.get(101, {}).get("gpu_copy_ns", "(no row)"), closed or "none", COPY + 101))
+
+        code, out, rows, logs, table = run(exe, tmp, "nohost_own")
+        sets = by_set(table)
+        said = [line for line in logs if "hostQueryReset" in line]
+        stamped = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items()) if row["gpu_copy_ns"] != "-1"]
+        if code or sorted(sets) != [1, 2, 100] or stamped or len(said) != 1:
+            failures.append("nohost_own: the presents on their own queue, no reset of queries from the CPU: rows %s, %s, log "
+                            "%s; expected every gpu_copy_ns -1 (no copy stamped: nothing orders the probe after the copies) "
+                            "and one line saying why" % (sorted(sets), ", ".join(stamped[:3]) or "none stamped", said))
+
+        code, out, rows, logs, table = run(exe, tmp, "nohost_replay")
+        sets = by_set(table)
+        wrong = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items()) if row["gpu_copy_ns"] != str(COPY + s)]
+        if code or sorted(sets) != [1, 2, 100] or wrong or [line for line in logs if "hostQueryReset" in line]:
+            failures.append("nohost_replay: the presents on the replay's queue, no reset of queries from the CPU: rows %s, "
+                            "%s; expected each its own copy's timestamp, and no line about hostQueryReset"
+                            % (sorted(sets), ", ".join(wrong[:3]) or "-"))
     if failures:
         raise SystemExit("FAIL:\n  " + "\n  ".join(failures))
-    print("ok: the probe's lines read their own copies' timestamps: held, full, reused and late")
+    print("ok: the probe's lines read their own copies' timestamps: held, full, reused, late, lost and copied again")
 
 
 if __name__ == "__main__":
