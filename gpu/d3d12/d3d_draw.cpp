@@ -305,8 +305,11 @@ const ListSwitches& list_switches() {
     static const int every = getenv("RX_D3D12_SEND_EVERY") ? std::max(0, atoi(getenv("RX_D3D12_SEND_EVERY"))) : 256;
     static const bool mirror = env_int("RX_D3D12_MIRRORS", 1) != 0, pointers = env_int("RX_D3D12_POINTER_MARKS", 0) != 0;
     static const bool stores = env_int("RX_D3D12_STORE_MARKS", 1) != 0, backs = env_int("RX_D3D12_BACK_MARKS", 1) != 0;
-    static const bool keep = env_on("RX_D3D12_KEEP_LIVE");
-    static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", 0));
+    // (with the recorder on, RX_D3D12_RECORDER's default: the homes live past a list sent on the way, and the list sent once
+    // it holds 12 draws while the GPU is idle; measured together, docs/d3d12.md section 6)
+    static const bool recorder = env_int("RX_D3D12_RECORDER", 1) != 0;
+    static const bool keep = env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0) != 0;
+    static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
     static const int memos = env_int("RX_D3D12_MEMOS", 7) & 7;
     static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");

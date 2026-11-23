@@ -5,8 +5,9 @@ The ring, its packets (rec::Pack), the recorder's thread and its sleep, publish,
 the switch (recorder_list_opens) are cut out of the source and run against stand-ins for the system (no game, no GPU):
 the ring's memory with a guard after its end, a WaitOnAddress that never wakes by its timeout (a lost wake hangs, and a
 watchdog fails the run) and a host whose A/B side the program sets. It checks:
-  - with RX_D3D12_RECORDER unset the recorder stays off, no thread starts, and a call is made at once on the producer's thread;
-  - with it set, every packed call is made on the recorder's thread, in the order packed, over the ring's end three
+  - with RX_D3D12_RECORDER=0 the recorder stays off, no thread starts, and a call is made at once on the producer's thread;
+    unset, it is on (its default);
+  - with it on, every packed call is made on the recorder's thread, in the order packed, over the ring's end three
     times, with pauses the recorder sleeps through (the producer wakes it); the arrays a call points at are its own copies
     (the producer's storage is overwritten at once); a packet that does not fit before the ring's end goes to its start,
     and nothing is written past the end;
@@ -15,7 +16,8 @@ watchdog fails the run) and a host whose A/B side the program sets. It checks:
   - the host's A/B is asked once a list; a list it turns off settles the recorder first (every call packed before it made
     when it returns), and then calls are made at once; on again, they are packed.
 Broken variants (arrays not copied, no marker at the ring's end, a settle that does not wait, the sleeping recorder not woken,
-turned off without settling, a big call made before those packed before it, the switch read once a run) must fail.
+turned off without settling, a big call made before those packed before it, the switch read once a run, off unless set)
+must fail.
 And read from the sources: no descriptor write in gpu/d3d12 but through the recorder's (d3d_recorder.h: a create and the copy
 of its slot must keep their order); a list the recorder takes is reset, closed, executed and signaled through it, the value
 signaled whether the list closed or not (a wait on it would never end); the present settles the recorder before XeLL's mark,
@@ -139,6 +141,10 @@ bool env_on(const char* name) {
     const char* v = getenv(name);
     return v && *v && strcmp(v, "0") != 0;
 }
+int env_int(const char* name, int otherwise) {
+    const char* e = getenv(name);
+    return e && *e ? atoi(e) : otherwise;
+}
 struct Host {
     int version;
     int (*ab_value)(const char* name, int normal);
@@ -234,8 +240,12 @@ int main(int argc, char** argv) {
         std::_Exit(3);
     }).detach();
     if (mode == "unset") {
-        CHECK(!recorder_list_opens(), "the recorder is on with RX_D3D12_RECORDER unset");
-        CHECK(!started, "the recorder's thread started with RX_D3D12_RECORDER unset");
+        CHECK(recorder_list_opens(), "the recorder is off with RX_D3D12_RECORDER unset (on is its default)");
+        return fails ? 1 : 0;
+    }
+    if (mode == "off") {
+        CHECK(!recorder_list_opens(), "the recorder is on with RX_D3D12_RECORDER=0");
+        CHECK(!started, "the recorder's thread started with RX_D3D12_RECORDER=0");
         bool here = false;
         bool* h = &here;
         rec::Pack(0).call([h] { *h = std::this_thread::get_id() == producer_id; });
@@ -342,9 +352,10 @@ BROKEN = [
      'bool want = (ab ? host->ab_value("RX_D3D12_RECORDER", env) != 0 : env) && !unusable;',
      'static const bool first = ab ? host->ab_value("RX_D3D12_RECORDER", env) != 0 : env;\n'
      '    bool want = first && !unusable;'),
+    ("off unless set", "opens", 'env_int("RX_D3D12_RECORDER", 1) != 0', 'env_on("RX_D3D12_RECORDER")'),
 ]
 
-MODES = ("main", "unset")
+MODES = ("main", "off", "unset")
 
 DESCRIPTOR_WRITE = re.compile(r"->(Create(ConstantBuffer|ShaderResource|UnorderedAccess|RenderTarget|DepthStencil)View|"
                               r"CreateSampler|CopyDescriptors(Simple)?)\s*\(")
@@ -414,7 +425,7 @@ def run(cxx, parts, tmp, name):
         env = dict(__import__("os").environ)
         env.pop("RX_D3D12_RECORDER", None)
         if mode != "unset":
-            env["RX_D3D12_RECORDER"] = "1"
+            env["RX_D3D12_RECORDER"] = "0" if mode == "off" else "1"
         try:
             r = subprocess.run([str(exe), mode], capture_output=True, text=True, env=env, timeout=60)
             out += r.stdout + r.stderr
@@ -462,7 +473,7 @@ def main():
     for p in problems:
         print("FAIL: " + p)
     if not problems:
-        print("ok: with RX_D3D12_RECORDER=1 (off unless set) the replay's calls are made on the recorder's thread in the order "
+        print("ok: with RX_D3D12_RECORDER on (unless =0) the replay's calls are made on the recorder's thread in the order "
               "packed, their arrays copied, round the ring and through a full one, a big call at once after those before it, "
               "the recorder settled when the A/B turns it off; every descriptor write goes through it, the list's value "
               "signaled whether it closed or not, the present and XeSS settle it; %d broken variants fail" % len(BROKEN))

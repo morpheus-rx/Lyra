@@ -11,8 +11,9 @@ with an environment of its own (the switches' values are read once). It checks:
   - with no A/B host (one older than version 36, or without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
     unset and 0 for a count below 1, RX_D3D12_MIRRORS on unless 0, and the host never asked;
   - with one, the host asked for each switch once a list (flushes), with the environment's value as the normal one (side 0
-    and the warm-up answer it); a side flipped within a list changes nothing until the next list; a count below 0 from the
-    host taken as 0;
+    and the warm-up answer it; RX_D3D12_KEEP_LIVE on and RX_D3D12_SEND_IDLE 12 when unset with the recorder on, its
+    default, and both off with RX_D3D12_RECORDER=0); a side flipped within a list changes nothing until the next list; a
+    count below 0 from the host taken as 0;
   - send_if_long: the open list sent after the list's count of draws (none by count at 0), by the host's count on side 1;
   - setup makes the ring in VRAM (upload_vram_wanted) when RX_D3D12_UPLOAD_VRAM is on or HOS_AB flips it, else not;
   - a list's draws take the ring in VRAM when the list's RX_D3D12_UPLOAD_VRAM is on and the ring was made (the card has GPU
@@ -123,7 +124,8 @@ struct Fence {
 struct Device {
     bool lost = false;
     Fence* fence = nullptr;
-    uint64_t signaled = 0;   // (send_if_long's RX_D3D12_SEND_IDLE: off here)
+    // (send_if_long's RX_D3D12_SEND_IDLE: the GPU never past every list sent here, so it never sends; test_d3d12_keep_live.py's)
+    uint64_t signaled = ~0ull;
 };
 Fence fence_table;
 Device dev{false, &fence_table};
@@ -219,9 +221,9 @@ using namespace d3d;
 
 // argv: the host's version; 1 when it has ab_value; the environment's RX_D3D12_WHOLE_CBUFS (0 or 1), RX_D3D12_SEND_EVERY and
 // RX_D3D12_UPLOAD_VRAM (0 or 1) as the run reads them; 1 when the card has GPU upload heaps; 1 when setup is to make the ring
-// in VRAM; the environment's RX_D3D12_MIRRORS (0 or 1)
+// in VRAM; the environment's RX_D3D12_MIRRORS (0 or 1); RX_D3D12_RECORDER as the environment has it (0 or 1)
 int main(int argc, char** argv) {
-    if (argc < 9) return 2;
+    if (argc < 10) return 2;
     host_table.version = (uint32_t)atoi(argv[1]);
     host_table.ab_value = atoi(argv[2]) ? host_ab_value : nullptr;
     const bool live = host_table.version >= 36 && atoi(argv[2]);
@@ -229,6 +231,7 @@ int main(int argc, char** argv) {
     const int env_every = atoi(argv[4]);
     const bool env_vram = atoi(argv[5]) != 0, heap = atoi(argv[6]) != 0, wanted = atoi(argv[7]) != 0;
     const bool env_mirrors = atoi(argv[8]) != 0;
+    const bool recorder = atoi(argv[9]) != 0;   // (RX_D3D12_RECORDER as the environment has it: on unless 0)
     const auto sw = [](bool whole, int every, bool vram, bool mirrors) {
         const ListSwitches& w = list_switches();
         return w.whole_cbufs == whole && w.send_every == every && w.upload_vram == vram && w.mirrors == mirrors;
@@ -248,8 +251,8 @@ int main(int argc, char** argv) {
                   asked[4].name == "RX_D3D12_POINTER_MARKS" && asked[4].normal == 0 &&
                   asked[5].name == "RX_D3D12_STORE_MARKS" && asked[5].normal == 1 &&
                   asked[6].name == "RX_D3D12_BACK_MARKS" && asked[6].normal == 1 &&
-                  asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == 0 &&
-                  asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == 0 &&
+                  asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == (recorder ? 1 : 0) &&
+                  asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == (recorder ? 12 : 0) &&
                   asked[9].name == "RX_D3D12_GP_TABLE_DRAWS" && asked[9].normal == 0 &&
                   asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 7 &&
                   asked[11].name == "RX_D3D12_NO_FADD_DISPATCH" && asked[11].normal == 0,
@@ -311,6 +314,7 @@ RUNS = [
     ({}, 36, 1, 0, 256, 0, 1, 0, 1),
     ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 36, 1, 1, 64, 0, 1, 0, 1),
     ({"RX_D3D12_SEND_EVERY": "0"}, 36, 1, 0, 0, 0, 1, 0, 1),
+    ({"RX_D3D12_RECORDER": "0"}, 36, 1, 0, 256, 0, 1, 0, 1),
     ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 36, 1, 0, 0, 0, 1, 0, 1),
     ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 35, 1, 1, 32, 0, 1, 0, 1),
     ({"RX_D3D12_SEND_EVERY": "100"}, 36, 0, 0, 100, 0, 1, 0, 1),
@@ -357,6 +361,10 @@ BROKEN = [
     ("the ring in VRAM taken where none was made", "upload_take", TAKE_VRAM, "const bool vram = list_switches().upload_vram;"),
     ("a draw's address in the other ring", "upload_take", "*va = (vram ? upload_vram_va : upload_va) + at;",
      "*va = upload_va + at;"),
+    ("RX_D3D12_SEND_IDLE off with the recorder on", "list_switches", 'env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0)',
+     'env_int("RX_D3D12_SEND_IDLE", 0)'),
+    ("RX_D3D12_KEEP_LIVE on with the recorder off", "list_switches", 'env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0)',
+     'env_int("RX_D3D12_KEEP_LIVE", 1)'),
     ("a texture's copy in the list's ring", "ring_upload", "const uint64_t at = upload.alloc(n, align);",
      "const uint64_t at = (upload_vram.size && list_switches().upload_vram ? upload_vram : upload).alloc(n, align);"),
     ("the ring in VRAM never freed", "rings_flushed", "    upload_vram.flushed(value);\n", ""),
@@ -380,10 +388,11 @@ def check(cxx, folder, cuts, name):
         return ["it does not build:\n" + out[:3000]]
     problems = []
     for env, version, has_ab, whole, every, vram, heap, wanted, mirrors in RUNS:
+        recorder = 0 if env.get("RX_D3D12_RECORDER") == "0" else 1
         e = {k: v for k, v in os.environ.items() if not k.startswith("RX_D3D12_") and k != "HOS_AB"}
         e.update(env)
         rc, out = run([str(exe), str(version), str(has_ab), str(whole), str(every), str(vram), str(heap), str(wanted),
-                       str(mirrors)], env=e)
+                       str(mirrors), str(recorder)], env=e)
         if rc:
             problems.append("%s, a host of version %d%s, %s: %s" % (
                 env or "no switches set", version, "" if has_ab else " without ab_value",

@@ -461,13 +461,13 @@ void translator_init() {
         // out, as before)
         Shader::Backend::SPIRV::global_table_loop = env_int("RX_D3D12_GM_LOOP", 1) != 0;
         // (mma_layout.h graphics_table_loads: a global load reads the guest page table alone, as the Vulkan back end's do on
-        // this GPU, not after a search of the program's storage buffers and their tables. RX_D3D12_GP_TABLE=3, the default:
-        // each load both ways, the draw's pushed word choosing (d3d_draw.cpp push_block, RX_D3D12_GP_TABLE_DRAWS), so only a
-        // draw whose bindings the table does not give searches. =1: the table alone, a timing bound: a pointer into a range a
-        // stage binds while its copy is live in VRAM (a home, §5.1) reads the pool, which is behind the copy; the search found
-        // the copy. =4: two programs, the table alone (T) and the search (S), each draw's pipeline choosing, a mesh
-        // program's fallback too; a native half's stages as 3, each emission's mode set for it (emit_spirv). =0, or another
-        // value: the search in every draw, as before)
+        // this GPU, not after a search of the program's storage buffers and their tables. RX_D3D12_GP_TABLE=4, the default:
+        // two programs, the table alone (T) and the search (S), each draw's pipeline choosing, a mesh program's fallback
+        // too; a native half's stages as 3, each emission's mode set for it (emit_spirv). =3: each load both ways, the
+        // draw's pushed word choosing (d3d_draw.cpp push_block, RX_D3D12_GP_TABLE_DRAWS), so only a draw whose bindings the
+        // table does not give searches. =1: the table alone, a timing bound: a pointer into a range a stage binds while its
+        // copy is live in VRAM (a home, §5.1) reads the pool, which is behind the copy; the search found the copy. =0, or
+        // another value: the search in every draw, as before)
         const int gp_table = gp_table_mode();
         Shader::Backend::SPIRV::graphics_table_loads = gp_table == 4 ? 3 : gp_table;
         if (gp_table == 1)
@@ -2492,7 +2492,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
 
 int gp_table_mode() {
     static const int mode = [] {
-        const int m = env_int("RX_D3D12_GP_TABLE", 3);
+        const int m = env_int("RX_D3D12_GP_TABLE", 4);
         return m == 1 || m == 3 || m == 4 ? m : 0;
     }();
     return mode;
