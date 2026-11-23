@@ -307,7 +307,8 @@ def wiring():
     temporal = TEMPORAL.read_text(encoding="utf-8")
     problems = []
     body = block(present, "void present(const nvn_tex* t, const int crop[4]) {", where=PRESENT)
-    problems += in_order(body, ["xell_present_begins();", "if (waitable && !xell_paces()) {", "WaitForSingleObjectEx(waitable",
+    problems += in_order(body, ["xell_present_begins();",
+                                "if (const UINT n = waitable && !xell_paces() ? frame_latency() : 0) {", "WaitForSingleObjectEx(waitable",
                                 "std::unique_lock<std::mutex> lk(replay_mu);", "const uint64_t gpu = cmd_flush();",
                                 "pipes_remade(number);", "xell_submitted();", "xefg_present(xell_frame(),",
                                 "xell_present_starts();",
