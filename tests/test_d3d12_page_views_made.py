@@ -61,6 +61,11 @@ HEAD = r"""
 #include <random>
 #include <string>
 #include <utility>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>   // (page_view's _mm_sfence)
+#else
+static inline void _mm_sfence() {}
+#endif
 #include <vector>
 #include "page_table_census.h"
 

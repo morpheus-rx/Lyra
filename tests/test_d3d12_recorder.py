@@ -65,6 +65,7 @@ PROGRAM = r"""
 #include <immintrin.h>
 #else
 static inline void _mm_pause() {}
+static inline void _mm_sfence() {}
 #endif
 
 // ---- the system's, stood in for ----

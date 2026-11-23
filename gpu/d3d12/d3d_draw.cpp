@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <array>
+#include <immintrin.h>   // (_mm_sfence: page_view)
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
@@ -4963,6 +4964,9 @@ int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
     u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     view_uav(buf, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
     rec::settle();   // (RX_D3D12_RECORDER: the view made before the page table points at it, which the GPU reads at once)
+    // (the view, write-combined like the page table, in memory before the entry: such stores to two lines may land in
+    // either order)
+    _mm_sfence();
     return (int64_t)slot;
 }
 

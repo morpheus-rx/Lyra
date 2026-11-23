@@ -83,6 +83,9 @@ void recorder_main() {
             if (p->run) p->run(p);
             r += p->size;
         }
+        // (the views it made are in the shader-visible heap, write-combined memory, whose stores a release store does not
+        // order: in memory before settle's thread points the page table at them, which the GPU reads at once)
+        _mm_sfence();
         made.store(r, std::memory_order_release);
         busy_ns.fetch_add(work_clock() - t0, std::memory_order_relaxed);
     }
