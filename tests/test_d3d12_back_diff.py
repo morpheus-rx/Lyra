@@ -162,13 +162,13 @@ def run_shader(cxx, text, fails):
         return
     tile = re.search(r"const uint tile = \(gl_WorkGroupID\.x \+ gl_WorkGroupID\.y \* 65535u\) \* (\d+)u;", text)
     if int(group.group(1)) != 256 or int(shared.group(1)) != 64 or not tile or int(tile.group(1)) != 4096 or \
-            "changed[(((k >> 2u) * 256u + lane) * 4u + (k & 3u)) >> 6]" not in text or "for (uint k = 0u; k < 16u; k++) {" not in text:
-        fails.append("back_diff.comp: 256 invocations a group, 16 words each in 4 runs of 4, a tile of 4096 words in 64 blocks "
-                     "of 64 words (256 bytes)")
+            "changed[(k * 256u + lane) >> 6]" not in text or "for (uint k = 0u; k < 16u; k++) {" not in text:
+        fails.append("back_diff.comp: 256 invocations a group, 16 words each, a tile of 4096 words in 64 blocks of 64 words "
+                     "(256 bytes)")
         return
     whole = "if (tile + 4096u <= pc.count) {"
     reads = block(text, whole) if whole in text else ""
-    if "home.w[tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u)]" not in reads or "shadow.w[tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u)]" not in reads or \
+    if "home.w[tile + k * 256u + lane]" not in reads or "shadow.w[tile + k * 256u + lane]" not in reads or \
             any(x in reads for x in ("!=", "atomicOr", "pool.", "changed", "= w[")):
         fails.append("back_diff.comp: a tile inside the range has a path of its own that reads the home's and the shadow's "
                      "words, every one before the compares, and does nothing else")
@@ -216,7 +216,7 @@ def dispatch_checks(text, fails):
     xy = re.search(r"gx = \(uint32_t\)std::min<uint64_t>\(groups, (\d+)\), gy = \(uint32_t\)\(\(groups \+ (\d+)\) / (\d+)\);",
                    diffs)
     index = re.search(r"const uint tile = \(gl_WorkGroupID\.x \+ gl_WorkGroupID\.y \* (\d+)u\) \* (\d+)u;", text)
-    if not g or not xy or not index or "const uint i = tile + ((k >> 2u) * 256u + lane) * 4u + (k & 3u);" not in text:
+    if not g or not xy or not index or "const uint i = tile + k * 256u + lane;" not in text:
         fails.append("back_diffs: its group counts, and the shader's index, as this check reads them")
         return
     per, row = int(index.group(2)), int(index.group(1))
