@@ -3,6 +3,7 @@
 // picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
 // with the first shaders (M2).
 #include "d3d_draw.h"
+#include "d3d_options.h"
 #include "d3d_recorder.h"
 #include "d3d_ui.h"
 #include "d3d_xefg.h"
@@ -465,7 +466,8 @@ bool present_start(void* hwnd) {
     // (XeSS Frame Generation, which starts XeLL for itself, then XeLL as RX_D3D12_XELL asks: before the swapchain, which
     // XeSS-FG makes)
     xefg_start();
-    const int xell = env_int("RX_D3D12_XELL", 0);
+    // (RX_D3D12_XELL over the Intel XeLL row: 1 latency reduction, 2 its markers alone, 0 none; XeSS-FG started it already)
+    const int xell = getenv("RX_D3D12_XELL") ? env_int("RX_D3D12_XELL", 0) : options_xell() ? 1 : 0;
     xell_start(xell == 1 ? XellMode::kReduce : xell == 2 ? XellMode::kMarkers : XellMode::kOff);
     RECT rc{};
     GetClientRect(window, &rc);
@@ -573,7 +575,11 @@ void present(const nvn_tex* t, const int crop[4]) {
             HRESULT hr;
             {
                 mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);   // (the FPS counter's Breakdown: the present itself)
-                hr = swap->Present(0, 0);
+                // (the V-Sync row, read at each present: Auto as before, On a refresh's wait, Off tearing where it can)
+                unsigned sync = 0;
+                bool tear = false;
+                options_vsync_now(dev.tearing && !xefg_proxy(), &sync, &tear);
+                hr = swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
             }
             xell_present_ends();
             xefg_presented();

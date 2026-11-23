@@ -8,6 +8,7 @@
 
 #include "upscaler_rows.h"
 #include "vk_api.h"     // (HOS_OPT_*)
+#include "menu_module.h"   // (display_vsync_env: the V-Sync switch)
 #include "vk_menu.h"
 #include "xess_rules.h"   // (env_mode: RX_VK_XESS)
 
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace d3d {
 namespace {
@@ -151,6 +153,18 @@ bool options_framegen_env() {
     static const char* const e = getenv("RX_D3D12_XEFG");
     return e && *e;
 }
+
+void options_vsync_present(int row, const char* env, bool tearing, unsigned* sync, bool* tear) {
+    if (env) row = !strcmp(env, "RX_VK_FIFO") ? 1 : 2;   // (RX_VK_FIFO: On; RX_VK_IMMEDIATE: Off)
+    *sync = row == 1 ? 1u : 0u;
+    *tear = row == 2 && tearing;
+}
+
+void options_vsync_now(bool tearing, unsigned* sync, bool* tear) {
+    options_vsync_present(opts.vsync, mkwvk::display_vsync_env(), tearing, sync, tear);
+}
+
+bool options_xell() { return opts.xell != 0; }
 
 int options_framegen() {
     if (options_framegen_env()) return std::clamp(atoi(getenv("RX_D3D12_XEFG")), 0, 3);

@@ -395,6 +395,7 @@ MENU_MODULE(upscaler) {
               .value = &opts.sharpness,
               .lo = 0, .hi = 100, .step = 10,
               .wraps = true,   // (100% goes round to 0%, as it always has: tests/test_menu_slider_ends.py)
+              .shown = MENU_HOOK([] { return window_filters_shown(); }),   // (not on Direct3D 12: vk_menu.h)
               .text = menu_text::percent,
               .hint = MENU_HOOK(hn_sharpness)}, menu::after("handheld_profile").order(50));
 }

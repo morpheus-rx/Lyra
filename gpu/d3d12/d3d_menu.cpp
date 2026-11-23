@@ -13,6 +13,7 @@
 #include "d3d_ui.h"
 #include "d3d_xefg.h"
 #include "d3d_xess.h"
+#include "d3d_xell.h"
 
 #include "vk_antilag.h"
 #include "vk_draw.h"
@@ -230,7 +231,9 @@ bool dlss_built() { return false; }
 void dlss_probe() {}
 DlssWhy dlss_why() { return DLSS_NOT_BUILT; }
 bool dlss_fg_forced() { return false; }
-int dlss_fg_most() { return 0; }
+// (the Frame generation row's top, framegen_capped's: XeSS-FG's most made frames + 1 here, its place on the Vulkan back end
+// DLSS FG's; 3 until XeSS-FG says, RX_D3D12_XEFG's own top. The row's FSR 3.1 line needs a 0 here, and FSR 3.1 FG is not)
+int dlss_fg_most() { return d3d::xefg_most(); }
 void dlss_fg_probe() {}
 int dlss_fg_skip(unsigned* most) {
     if (most) *most = 0;
@@ -252,6 +255,28 @@ uint32_t frames_wanted() { return 0; }
 }  // namespace fsr3fi
 bool reflex_available() { return false; }
 bool antilag_available() { return false; }
+// (Intel XeLL's row: here where its library is; on while XeSS-FG runs, which paces through it)
+bool xell_available() { return d3d::intel_library_found("libxell.dll"); }
+const char* xell_locked() {
+    return d3d::xefg_state() == 1 ? "On while XeSS Frame Generation runs, which paces the frames through it." : nullptr;
+}
+bool window_filters_shown() { return false; }   // (the scaling pass has no sharpening and no filter to choose: d3d_present.cpp)
+// (the Frame generation row: where XeSS-FG can run; its top what this GPU makes, dlss_fg_most's place in framegen_capped)
+bool framegen_shown() { return d3d::xefg_built() && d3d::intel_library_found("libxess_fg.dll"); }
+/// (pure: tests/test_d3d12_frame_rows.py) The Frame generation row's note (menu/framegen.cpp kFramegenNotes, -1 none) for its
+/// value v, XeSS-FG's state (xefg_state: 0 not started, 1 started, 2 failed) and whether XeSS draws the gameplay upscale now:
+/// not started, it applies at the next start (1); failed, why none (2); without XeSS, none made (0); Auto, a fixed one (3)
+int framegen_note_for(int v, int fg, bool xess) {
+    if (v <= 0) return -1;
+    if (fg == 0) return 1;
+    if (fg == 2) return 2;
+    if (!xess) return 0;
+    return v == 1 ? 3 : -1;
+}
+int framegen_note(int v) {
+    const int m = temporal_mode();
+    return framegen_note_for(v, d3d::xefg_state(), m == upscaler_rows::XESS || m == upscaler_rows::XESS_AA);
+}
 int framegen_capped(int framegen, int dlss_most) {   // (vk_framegen.cpp's rule)
     return framegen >= 2 && dlss_most > 0 ? std::min(framegen, dlss_most + 1) : framegen;
 }

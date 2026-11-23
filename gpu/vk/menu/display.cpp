@@ -145,6 +145,7 @@ MENU_MODULE(display) {
               .help = "How the finished picture is scaled to the window, when its size differs from the Output resolution.",
               .value = &opts.upscale,
               .lo = 0, .hi = 2,
+              .shown = MENU_HOOK([] { return window_filters_shown(); }),   // (not on Direct3D 12: vk_menu.h)
               .text = [](int v) { return std::string(tx_filter(v)); },
               .hint = hn_filter}, menu::after("fullscreen_monitor").order(20));
 }

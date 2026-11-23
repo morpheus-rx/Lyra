@@ -47,6 +47,7 @@ struct Options {
     int crt_lines = 0;    // virtual raster: 0 240, 1 480, 2 720 lines; at most half the destination height, at least one line
     int reflex = 0;       // NVIDIA Reflex: 0 off, 1 on, 2 on + boost (vk_reflex.cpp; NVIDIA GPUs with VK_NV_low_latency2)
     int antilag = 0;      // AMD Anti-Lag 2: 0 off, 1 on (vk_antilag.cpp; AMD GPUs with VK_AMD_anti_lag)
+    int xell = 0;         // Intel XeLL: 0 off, 1 latency reduction (the Direct3D 12 back end's d3d_xell.cpp, with libxell.dll)
     int dlss = 0;         // the Upscaler (its name from before FSR: options files and the tests' stand-ins keep it): 0 the game's
                           // own network, 1 NVIDIA DLSS, 2 NVIDIA DLAA (a build with NVIDIA's SDK only), 3 AMD FSR 3.1 (vk_fsr3.cpp),
                           // 4 AMD FSR 4, 5 its native AA (a build with FSR 4 only). upscaler_rows.h; vk_temporal.cpp. Saved as dlss
@@ -212,6 +213,9 @@ std::string driver_text();   // (vk_main.cpp: the driver as it names itself, for
 std::string device_name_text();   // (vk_main.cpp: the GPU the game runs on, as its driver names it)
 bool output_preview_request(uint32_t width, uint32_t height);
 int output_preview_seconds();
+/// Whether the Sharpness and Window scaling filter rows show: the Vulkan back end's present draws them; the Direct3D 12 back
+/// end's scaling pass has neither (d3d_menu.cpp)
+bool window_filters_shown();
 bool output_preview_answer(bool keep);
 uint64_t output_preview_take_rebuilt_size();
 void menu_tick();             // (each frame shown: the keys, while the game's window has the focus)

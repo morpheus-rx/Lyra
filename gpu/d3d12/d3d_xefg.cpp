@@ -107,6 +107,8 @@ constexpr uint32_t kInitFlags = XEFG_SWAPCHAIN_INIT_FLAG_NONE;
 struct Fg {
     std::mutex mu;
     bool started = false, ok = false, proxy = false;
+    bool tried = false;          // (asked for, Intel's file here: a false since is a failure, xefg_state)
+    uint32_t most = 0;           // (Intel's properties: the most frames made on this GPU, xefg_most)
     HMODULE lib = nullptr;
     xefg_swapchain_handle_t h = nullptr;
     decltype(&xefgSwapChainD3D12CreateContext) create = nullptr;
@@ -195,12 +197,17 @@ bool xefg_start() {
     std::lock_guard<std::mutex> lk(g.mu);
     if (g.started) return g.ok;
     g.started = true;
-    // (RX_D3D12_XEFG chooses for the run, its 0 none at all; else made whenever Intel's library is here, the row choosing in
-    // the game: a PC without Intel's file starts as before, with nothing logged)
+    // (RX_D3D12_XEFG chooses for the run, its 0 none at all; else made when the Frame generation row asks for frames at the
+    // start and Intel's library is here, the row choosing in the game from then on. Off at the start: no proxy swapchain and no
+    // XeLL forced on, the presents as without Intel's file; turned on later, it applies at the next start (the row says so))
     const bool env = options_framegen_env();
     const int want = xefg_wanted();
-    if (env && !want) return false;
-    if (!env && !intel_library_found(kLibrary)) return false;
+    if (!want) return false;
+    if (!env && !intel_library_found(kLibrary)) {
+        logf("d3d12: Intel XeSS-FG: the Frame generation row asks for frames, and no %s is beside the game: none made", kLibrary);
+        return false;
+    }
+    g.tried = true;   // (from here a false is a failure: xefg_state 2)
     xell_start(XellMode::kReduce);   // (XeSS-FG paces through XeLL and does not run without it)
     void* xell = xell_context();
     if (!xell) {
@@ -248,6 +255,7 @@ bool xefg_start() {
     xefg_swapchain_properties_t props{};
     uint32_t most = 1;
     if (g.properties(h, &props) >= 0 && props.maxSupportedInterpolations) most = props.maxSupportedInterpolations;
+    g.most = most;
     // (made for the most this GPU makes, so the row can go up to it in the game; RX_D3D12_XEFG's own number for its run, or
     // without Intel's call that sets how many, the row's number now)
     g.frames = env || !g.set_count ? std::min<uint32_t>((uint32_t)std::max(want, 1), most) : most;
@@ -259,6 +267,18 @@ bool xefg_start() {
          b < 0 ? "; its pipelines not built ahead" : "");
     g.h = h, g.ok = true;
     return true;
+}
+
+int xefg_state() {
+    Fg& g = fg();
+    std::lock_guard<std::mutex> lk(g.mu);
+    return g.ok ? 1 : g.tried ? 2 : 0;
+}
+
+int xefg_most() {
+    Fg& g = fg();
+    std::lock_guard<std::mutex> lk(g.mu);
+    return g.ok && g.most ? (int)g.most : 3;
 }
 
 bool xefg_swap_make(HWND window, const DXGI_SWAP_CHAIN_DESC1& d, IDXGISwapChain3** out) {
@@ -396,6 +416,8 @@ bool xefg_start() {
     return false;
 }
 
+int xefg_state() { return 0; }
+int xefg_most() { return 3; }
 bool xefg_swap_make(HWND, const DXGI_SWAP_CHAIN_DESC1&, IDXGISwapChain3**) { return false; }
 bool xefg_proxy() { return false; }
 void xefg_tag(const XefgFrame&) {}

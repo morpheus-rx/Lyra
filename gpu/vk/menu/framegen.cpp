@@ -62,6 +62,17 @@ bool framegen_by_fixed() { return dlss_fg_forced(); }
 
 namespace {
 int fg_mult_ui = 2;    // (UI-only mirror of active fixed multiplier 2..8; unsaved, synced from opts.framegen)
+#ifndef MENU_LAYOUT_ONLY
+/// The Frame generation row's notes a back end gives (framegen_note): the Direct3D 12 back end's XeSS-FG
+const char* const kFramegenNotes[] = {
+    "XeSS Frame Generation makes its frames from Intel XeSS's depth and motion: choose Intel XeSS on the Upscaler row. Only "
+    "the game's own frames show now.",
+    "Applies at the next start: XeSS Frame Generation starts with the game when this row is on.",
+    "XeSS Frame Generation did not start on this GPU (the log says why): only the game's own frames show.",
+    "One made frame between each two of the game's: XeSS Frame Generation makes a fixed number.",
+};
+constexpr int kFramegenNoteCount = (int)(sizeof kFramegenNotes / sizeof kFramegenNotes[0]);
+#endif
 MODULE_HINTS(hn_pace, 0,
              "As soon as it is ready. Frame generation's fixed multipliers show each frame at its own time.",
              "At an even interval: less stutter, at up to one frame of delay. Frame generation's fixed multipliers show each "
@@ -70,6 +81,13 @@ MODULE_HINTS(hn_pace, 0,
 int fg_last_fixed = 2; // (remembered fixed multiplier across Off/Auto/Fixed mode switches)
 /// Frame generation mode: Off, Auto, or Fixed
 const char* hn_framegen(int v, int variant) {
+    // (a back end's note first: framegen_note; variants 2 and on are the notes, for the translations)
+    if (variant < 0) {
+        const int note = framegen_note(v);
+        if (note >= 0 && note < kFramegenNoteCount) return kFramegenNotes[note];
+    } else if (variant >= 2) {
+        return variant - 2 < kFramegenNoteCount ? kFramegenNotes[variant - 2] : nullptr;
+    }
     if (variant > 0) return nullptr;
     if (v <= 0) return "Only the game's own frames: no added delay.";
     if (v == 1) return "A frame for each of the display's refreshes: none made when the game keeps up. Frame pacing does not apply.";
@@ -207,6 +225,13 @@ const char* hn_antilag(int v, int variant) {
     static const char* const t[] = {"The game as without it.", "The driver delays each frame's start for less latency."};
     return variant <= 0 ? t[v ? 1 : 0] : nullptr;
 }
+const char* tx_xell(int v) { return v ? "On" : "Off"; }
+/// Intel XeLL: on the value, or that XeSS-FG keeps it on (xell_locked's line is the row's then)
+const char* hn_xell(int v, int variant) {
+    static const char* const t[] = {"The game as without it.",
+                                    "Each frame starts as late as the GPU allows, for less input delay. Applies at the next start."};
+    return variant <= 0 ? t[v ? 1 : 0] : nullptr;
+}
 /// Steps the Frame generation Mode row (Off / Auto / Fixed, wrapping), remembering the last fixed multiplier.
 int framegen_step(int now, int dir) {
     return fgr::step_mode(now, dir, &fg_last_fixed, dlss_fg_most());
@@ -233,6 +258,7 @@ MENU_MODULE(framegen) {
               .value = &opts.framegen,
               .lo = 0, .hi = 8,
               .preset_exempt = true,
+              .shown = MENU_HOOK([] { return framegen_shown(); }),   // (Direct3D 12: where XeSS FG can run)
               .text = MENU_HOOK([](int v) { return std::string(tx_framegen(v)); }),
               .hint = MENU_HOOK(hn_framegen),
               .step_fn = MENU_HOOK(framegen_step),
@@ -302,7 +328,18 @@ MENU_MODULE(framegen) {
               .shown = MENU_HOOK([] { return antilag_available(); }),
               .text = MENU_HOOK([](int v) { return std::string(tx_antilag(v)); }),
               .hint = MENU_HOOK(hn_antilag),
-              .on_change = MENU_HOOK(menu_antilag_changed)});
+              .on_change = MENU_HOOK(menu_antilag_changed)})
+        .row({.key = "intel_xell",
+              .label = "Intel XeLL",
+              .help = "Intel's latency reduction (Direct3D 12): each frame starts as late as it can, for less input delay. XeSS "
+                      "Frame Generation keeps it on.",
+              .value = &opts.xell,
+              .lo = 0, .hi = 1,
+              .preset_exempt = true,
+              .shown = MENU_HOOK([] { return xell_available(); }),
+              .locked = MENU_HOOK([] { return xell_locked(); }),
+              .text = MENU_HOOK([](int v) { return std::string(tx_xell(v)); }),
+              .hint = MENU_HOOK(hn_xell)});
     menu::tab("debug")
         .row({.key = "frame_pacing",
               .label = "Frame pacing",

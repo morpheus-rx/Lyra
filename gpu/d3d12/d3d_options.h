@@ -34,6 +34,17 @@ bool options_upscaler_off();
 /// The frames XeSS-FG makes between two of the game's (d3d_xefg.cpp): RX_D3D12_XEFG over the Frame generation row (0 to 3:
 /// an RX_D3D12_XEFG of 0 never); the row's Off none, Auto and 2x one, 3x two, 4x and up three. Read at each present
 int options_framegen();
+/// (pure: tests/test_d3d12_frame_rows.py) The V-Sync row's present on this back end, for its value (0 Auto, 1 On, 2 Off) or
+/// the environment's switch over it (env: RX_VK_FIFO, RX_VK_IMMEDIATE, or nullptr): the sync interval, and whether the
+/// present tears (DXGI_PRESENT_ALLOW_TEARING). Auto: no wait and no tearing (the flip model drops a frame the display did not take), as before the row was read;
+/// On: each present waits for a refresh; Off: at once, tearing where the swapchain allows it (tearing) and no proxy of the
+/// frame generation's is in between
+void options_vsync_present(int row, const char* env, bool tearing, unsigned* sync, bool* tear);
+/// options_vsync_present for the V-Sync row now (opts.vsync) and the switch over it (display_vsync_env): here, as
+/// d3d_present.cpp is built without Vulkan's headers
+void options_vsync_now(bool tearing, unsigned* sync, bool* tear);
+/// Intel XeLL's row at the start: whether latency reduction is asked for (opts.xell); RX_D3D12_XELL over it (d3d_present.cpp)
+bool options_xell();
 /// RX_D3D12_XEFG is set for this run: it chooses over the Frame generation row (its 0: no XeSS-FG at all)
 bool options_framegen_env();
 /// The Insert menu is open (the host's option 1): any thread

@@ -1159,6 +1159,10 @@ FgMaker framegen_maker() {
     if (p > b && p > d && p > f) return FgMaker::DlssPaused;
     return d >= b && d >= f ? FgMaker::Dlss : f >= b ? FgMaker::Fsr3 : FgMaker::BuiltIn;
 }
+bool framegen_shown() { return true; }
+int framegen_note(int) { return -1; }   // (the reasons are the Frame generation by row's line here)
+bool xell_available() { return false; }   // (Intel XeLL: the Direct3D 12 back end's)
+const char* xell_locked() { return nullptr; }
 bool framegen_by_shown() { return true; }   // (DLSS FG, Built-in FG and FSR 3.1 FG to choose from: vk_framegen.h)
 
 // The Insert menu's Frame generation is off at 0. While it was ignored, every present still copied the frame and

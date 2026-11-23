@@ -39,6 +39,16 @@ FgMaker framegen_maker();
 /// (longshot) Whether the Insert menu shows the Frame generation by row: this back end's engines to choose from (DLSS FG,
 /// Built-in FG, FSR 3.1 FG). The Direct3D 12 back end has Intel XeSS-FG alone, and no such row
 bool framegen_by_shown();
+/// Whether the Frame generation row shows: always on Vulkan; on Direct3D 12 where XeSS-FG can run (built with Intel's headers,
+/// libxess_fg.dll beside the game: d3d_menu.cpp)
+bool framegen_shown();
+/// The Frame generation row's note for value v now (menu/framegen.cpp kFramegenNotes), -1 none: the Direct3D 12 back end's
+/// reasons XeSS-FG makes no frames, or makes a fixed number at Auto; none on Vulkan
+int framegen_note(int v);
+/// Intel XeLL's row (the Direct3D 12 back end's, d3d_xell.cpp): whether it shows (libxell.dll here), and why it can't change
+/// now (XeSS-FG paces through it: on while XeSS-FG runs), or nullptr. Vulkan: never shown
+bool xell_available();
+const char* xell_locked();
 /// The first frame the last framegen_record made (null when it made none), w x h, GENERAL; with RX_VK_SHOT_MADE=all, each
 /// call the next of its made frames in turn, its place in the set in index
 VkImage framegen_made_image(uint32_t* w, uint32_t* h, int* index = nullptr);

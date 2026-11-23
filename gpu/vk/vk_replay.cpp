@@ -5864,6 +5864,8 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
 
 } // namespace
 
+bool window_filters_shown() { return true; }   // (the present's Sharpness and Window scaling filter: vk_menu.h)
+
 bool output_preview_request(uint32_t width, uint32_t height) {
     std::lock_guard settings(menu_mu);
     if (opts.hdr || opts.reflex || opts.dlss || framegen_on()) return false;

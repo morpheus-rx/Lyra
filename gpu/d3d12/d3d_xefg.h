@@ -16,6 +16,14 @@ bool xefg_built();
 /// (xefg_present). false: no frame generation this run (the log says why; nothing when Intel's file is not there). Once
 bool xefg_start();
 
+/// (any thread) XeSS-FG this run: 0 not started (the row was Off at the start, no Intel file, or a build without it), 1
+/// started (its context made: the row's frames are made while XeSS draws), 2 asked for and failed (the log says why)
+int xefg_state();
+
+/// (any thread) The most frames XeSS-FG makes between two of the game's on this GPU (Intel's properties, once started), else
+/// 3, RX_D3D12_XEFG's top: the Frame generation row's top is this + 1
+int xefg_most();
+
 /// (swap_make, replay_mu) The swapchain made through XeSS-FG's proxy for window, d as the plain one would be made (its flags
 /// swap_flags' with xefg_proxy: no frame latency waitable object). false: XeSS-FG off or its proxy not made (logged; frame
 /// generation off from then on), the caller makes the plain one
