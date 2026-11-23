@@ -1,6 +1,8 @@
-"""The overlays (the start-up screen, the menu, the FPS counter) over the window's image: menu_record draws them with Dear ImGui
-in one frame and one recording, the start-up screen under the menu and the counter over both; nothing at all (no ImGui frame,
-no render pass, only ui::idle letting old textures go) while none shows (but one frame that bakes the glyphs after a resize), and no "0 FPS" over the start-up screen.
+"""The overlays (the start-up screen, the menu, the FPS counter, a shader preparation's note) over the window's image:
+menu_record draws them with Dear ImGui in one frame and one recording, the start-up screen under the menu and the counter over
+both, the note last and only over the game (not over the start-up screen or the open menu); nothing at all (no ImGui frame,
+no render pass, only ui::idle letting old textures go) while none shows (but one frame that bakes the glyphs after a resize),
+and no "0 FPS" over the start-up screen.
 
 python -I -B tests/test_fps_overlay_order.py [--cxx g++] [--source path/to/vk_menu.cpp]
 Executes the real menu_record with recording stubs; no GPU or game data.
@@ -29,10 +31,13 @@ def main():
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include "shader_note.h"
+namespace shader_note = mkwvk::shader_note;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using VkCommandBuffer = int;
 struct { bool show_fps = false; } opts;
 std::atomic<bool> open_now{false}, startup_on{false};
+std::atomic<int64_t> note_done{0}, note_total{0}, note_until{0};
 std::string calls;
 bool can_draw = true;
 float ease_step = 0;
@@ -58,16 +63,20 @@ bool prebake_needed(uint32_t, uint32_t) { return resized; }
 void draw_startup(ui::Ctx&) { calls += "s"; }
 void draw_menu(ui::Ctx&) { calls += "m"; }
 void draw_fps(ui::Ctx&, bool under_banner) { calls += under_banner ? "F" : "f"; }
+void draw_shader_note(ui::Ctx&, shader_note::State st, int pct) { CHECK(st == shader_note::kPreparing && pct == 40); calls += "n"; }
 ''' + fn + r'''
 int main() {
-    for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) for (bool can : {true, false}) {
+    for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) for (bool can : {true, false})
+    for (bool note : {false, true}) {
+        note_done = 4, note_total = note ? 10 : 0;   // (a preparation at 40 %, or none)
         opts.show_fps = fps;
         open_now = menu;
         startup_on = startup;
         can_draw = can;
         calls.clear();
         menu_record(1, 2, 640, 360);
-        if (!startup && !fps && !menu) {   // (nothing shows: no ImGui frame at all, only the reaping; after a resize, one bake)
+        const bool shows_note = note && !startup && !menu;
+        if (!startup && !fps && !menu && !note) {   // (nothing shows: no ImGui frame at all, only the reaping; after a resize, one bake)
             CHECK(calls == "i");
             calls.clear(), resized = true;
             menu_record(1, 2, 640, 360);
@@ -80,6 +89,7 @@ int main() {
         if (startup) want += "s";
         if (menu) want += "m";
         if (fps && !startup) want += menu ? "F" : "f";
+        if (shows_note) want += "n";   // (over the game alone, the last)
         want += "dr";   // (the recorder boundary right before the recording)
         CHECK(calls == want);
     }
@@ -92,7 +102,8 @@ int main() {
         if colour_mode:
             fixture = fixture.replace("menu_record(1, 2, 640, 360)", "menu_record(1, 2, 640, 360, EXPECTED_COLOUR_MODE)")
         cpp.write_text(fixture, encoding="utf-8")
-        subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
+        subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "gpu" / "vk"), str(cpp), "-o",
+                        str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 
 

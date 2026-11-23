@@ -42,6 +42,7 @@
 #include "vk_texture.h"   // (the FPS counter's Dev level: texture_count, texture_bytes, texture_stats)
 #include "../../game/game.h"   // (the game's: the Debug tab's inventory items, OOT_CHEAT_ITEMS; its menu rows, GameMenuRow)
 #include "vk_progress.h"   // (StartupView, version_text: the start-up screen)
+#include "shader_note.h"   // (longshot: a shader preparation beside the game, its corner note)
 #include "vk_imgui.h"   // (the renderer's side of the overlay: begin, fonts, logo, record)
 #include "vk_ui.h"
 #include "vk_menu_keys.h"   // (which gamepad buttons confirm and go back: those A and B are bound to)         // (how it looks: Dear ImGui, vk_imgui.h)
@@ -4089,7 +4090,41 @@ void draw_startup(ui::Ctx& c) {
         c.d->AddRectFilled(ImVec2(0, 0), ImVec2(w, h), ui::rgba(0, 0, 0, (int)(std::min(f, 1.0f) * 255 + 0.5f)));
 }
 
+// (longshot) A shader preparation beside the game (menu_shader_progress): the programs looked at, the list's size (0: none
+// running) and when "Shaders prepared" stops showing (prof_now's ns)
+std::atomic<int64_t> note_done{0}, note_total{0}, note_until{0};
+
+/// (longshot) The shader preparation's note, while it runs and for a moment after (shader_note.h): a box at the top left of
+/// the safe area, at the bottom left while the FPS counter is in the top left; its words, a bar and the programs' count. Not
+/// while the menu is open (menu_record)
+void draw_shader_note(ui::Ctx& c, shader_note::State st, int pct) {
+    const float s = fps_scale(c), pad = 10 * s, w = 250 * s, bar = 6 * s, big = 15 * s, small = 12.5f * s;
+    char head[96], count[48] = "";
+    snprintf(head, sizeof head, "%s %d%%", i18n::tr(st == shader_note::kPreparing ? "Preparing shaders" : "Shaders prepared"), pct);
+    if (st == shader_note::kPreparing)
+        shader_note::count_text(count, sizeof count, note_done.load(std::memory_order_relaxed),
+                                note_total.load(std::memory_order_relaxed));
+    const float h = pad + big + 6 * s + bar + (count[0] ? 6 * s + small : 0) + pad;
+    const bool fps_top_left = opts.show_fps && std::clamp(opts.fps_corner, 0, 3) == 1;
+    const float x0 = c.safe, y0 = fps_top_left ? c.h - c.safe - h : c.safe;
+    const float r = ui::kRound > 0 ? ui::kRound * s : 0;
+    c.d->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), ui::kCellDark, r);
+    c.d->AddRect(ImVec2(x0, y0), ImVec2(x0 + w, y0 + h), ui::kEdge, r, 0, std::max(1.0f, s));
+    c.d->AddText(c.f.strong, big, ImVec2(x0 + pad, y0 + pad), ui::kInkBright, head);   // (translated above: not through ui::text)
+    const float by = y0 + pad + big + 6 * s, bx1 = x0 + w - pad;
+    c.d->AddRectFilled(ImVec2(x0 + pad, by), ImVec2(bx1, by + bar), ui::kCellName, bar * 0.5f);
+    const float fx = x0 + pad + (bx1 - x0 - pad) * (float)pct / 100.0f;
+    if (fx > x0 + pad) ui::gold(c, ImVec2(x0 + pad, by), ImVec2(fx, by + bar));
+    if (count[0]) c.d->AddText(c.f.body, small, ImVec2(x0 + pad, by + bar + 6 * s), ui::kSoft, count);
+}
+
 } // namespace
+
+void menu_shader_progress(int64_t done, int64_t total, bool finished) {
+    note_done.store(done, std::memory_order_relaxed);
+    if (finished) note_until.store(prof_now() + shader_note::kShownAfter, std::memory_order_relaxed);
+    note_total.store(finished ? 0 : total, std::memory_order_relaxed);
+}
 
 // (#1633) What modules ask the renderer (menu_module.h): the HDR row's hint, why HDR on stays SDR, which the device
 // knows; the Motion controls row's text, which asks the host about the controller; the display rows' (menu/display.cpp)
@@ -5838,7 +5873,11 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, in
     const bool start = startup_on.load(std::memory_order_acquire);
     const bool fps = opts.show_fps && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)
     const bool open = open_now.load(std::memory_order_relaxed);
-    if (!start && !fps && !open) {   // (nothing shows: no ImGui frame, no render pass)
+    int note_pct = 0;   // (longshot: a shader preparation beside the game, its note over the game, not over the menu)
+    const shader_note::State note = start || open ? shader_note::kNone
+        : shader_note::state(note_done.load(std::memory_order_relaxed), note_total.load(std::memory_order_relaxed),
+                             note_until.load(std::memory_order_relaxed), prof_now(), &note_pct);
+    if (!start && !fps && !open && !note) {   // (nothing shows: no ImGui frame, no render pass)
         // (but a new window size or Menu size since the last bake: one frame with nothing drawn that bakes the menu's glyphs
         // and measures its page for the new size, so the next open has no hitch whatever was resized while nothing showed)
         if (prebake_needed(w, h) && ui::begin(w, h)) {
@@ -5863,6 +5902,7 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, in
     if (start) draw_startup(c);   // (under the menu)
     if (open) draw_menu(c);
     if (fps) draw_fps(c, open);
+    if (note) draw_shader_note(c, note, note_pct);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
     ui::record(cmd, index, w, h, colour_vision);
 }

@@ -424,6 +424,10 @@ void perf_phases() {
     }
 }
 
+void menu_prepare_progress(int64_t done, int64_t total, bool finished) {
+    mkwvk::menu_shader_progress(done, total, finished);
+}
+
 void menu_frame(ID3D12Resource* buffer, D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT format, uint32_t w, uint32_t h,
                 uint32_t picture_w, uint32_t picture_h) {
     mkwvk::dev.swap_extent = {w, h};   // (the mouse's place on the buffer: menu_tick maps the window's pixels to it)

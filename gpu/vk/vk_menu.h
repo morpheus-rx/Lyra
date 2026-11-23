@@ -251,6 +251,10 @@ void menu_note_present_sizes(uint32_t picture_w, uint32_t picture_h, uint32_t wi
 /// counter, drawn with Dear ImGui (vk_imgui.h, vk_ui.h). Nothing recorded while none of them shows
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_vision);
 void menu_rumble_tick();   // (once a present: the Rumble strength row's own rumble)
+/// (longshot) A shader preparation beside the game (the Direct3D 12 back end's RX_D3D12_PREPARE, d3d_prepare.cpp): done of
+/// total programs, shown in a corner over the game (menu_record) until finished, then "Shaders prepared" for a few seconds
+/// (shader_note.h). Any thread
+void menu_shader_progress(int64_t done, int64_t total, bool finished);
 /// (headless shots, RX_VK_SHOT_MENU) The menu and the counter over another image: TRANSFER_DST_OPTIMAL before and after,
 /// R8G8B8A8_UNORM with colour-attachment use, view a view of it
 void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uint32_t w, uint32_t h);

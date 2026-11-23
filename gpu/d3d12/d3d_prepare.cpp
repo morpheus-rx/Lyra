@@ -16,9 +16,11 @@
 // mesh program is keyed as a draw of it with float colour outputs (no per-primitive map: the game's list has none), its two
 // halves let go once both are made. Left to play: a program whose translation asks whether any other constant-buffer word
 // holds a storage buffer's address (the bound state's answer, which a draw does not ask again), and one that fails here (a
-// draw's state may translate it).
+// draw's state may translate it). Its progress shows over the game in a corner (vk_menu.cpp menu_shader_progress), short of
+// 100 % until the last back halves are made, then "Shaders prepared" for a few seconds.
 #include "d3d_prepare.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <deque>
@@ -27,6 +29,7 @@
 
 #include "d3d_internal.h"
 #include "d3d_shader.h"
+#include "d3d_ui.h"   // (menu_prepare_progress: the note over the game)
 #include "../vk/vk_paths.h"
 
 namespace d3d {
@@ -127,6 +130,8 @@ void run() {
     logf("d3d12: the preparation: %zu programs of %zu stages in %s, each translated into the program cache unless it is kept "
          "already",
          list.programs.size(), list.stages.size(), path.c_str());
+    const int64_t total = (int64_t)list.programs.size();
+    menu_prepare_progress(0, total, false);
     Counts c;
     std::deque<std::unique_ptr<Program>> flight;
     // (the back halves done let go, whichever end first: a mesh program's once its native half is made too, which writes into
@@ -162,6 +167,7 @@ void run() {
             stages[k] = {bytes[k].data(), bytes[k].data() + s.control_bytes, s.code_bytes};
         }
         c.looked++;
+        menu_prepare_progress(std::min((int64_t)c.looked, total - 1), total, false);   // (all looked at: settle's wait still to come)
         if (!read) {
             c.odd++;
             continue;
@@ -194,9 +200,11 @@ void run() {
     settle(0);
     fclose(f);
     if (stopped) {
+        menu_prepare_progress(0, 0, false);   // (nothing kept: the note goes)
         logf("d3d12: the preparation: the program cache is off (RX_D3D12_NO_PROGRAM_CACHE, or no Mesa): nothing to keep it in");
         return;
     }
+    menu_prepare_progress(total, total, true);
     logf("d3d12: the preparation: done in %.0f s: of %zu programs, %zu variants translated into the program cache (%zu for "
          "bone indices, %zu for packed attributes 1 and 2, %zu mesh programs; %zu failed in their back half, not kept), %zu "
          "kept already; left to play: %zu that ask whether a constant-buffer word is a storage buffer's address, %zu that fail "
