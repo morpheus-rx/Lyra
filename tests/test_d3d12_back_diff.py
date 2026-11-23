@@ -4,11 +4,12 @@ the shadow each block of 256 bytes, from the range's start, where the home diffe
 A home of the bounce goes back to its pool as far as the views changed it (gpu/d3d12/d3d_draw.cpp back_diffs, docs/d3d12.md
 section 5.1): in Zora's River the homes went back whole, 68 MB a frame over PCIe, where the views had changed 1.4 MB in 2.8 MB
 of blocks. The shader's own main() is compiled as C++ here and run as the GPU runs it, a thread for each of a group's 256
-invocations and a std::barrier for barrier(), on ranges of 1 word to several groups' tiles of 4096 words (the last block or
-tile partly past the end, and a group past it all), with blocks that differ in one word (the first, the last, one between)
-or in all of them. Then back_diffs' dispatch: its count of words and group counts reach each word once through the shader's
-index (more than 65535 groups in rows), and its views are the shader's bindings in order (u0 the home, u1 its shadow, u2 the
-pool).
+invocations and a std::barrier for barrier(), on ranges of 1 word to several groups' tiles of 4096 words (tiles inside the
+range, the last block or tile partly past the end, and a group past it all), with blocks that differ in one word (the first,
+the last, one between) or in all of them. A tile inside the range has a path of its own that only reads, every read before
+the compares (the GPU then has them all under way at once). Then back_diffs' dispatch: its count of words and group counts
+reach each word once through the shader's index (more than 65535 groups in rows), and its views are the shader's bindings in
+order (u0 the home, u1 its shadow, u2 the pool).
 
 back_diff_comp_spv.h names the hash of the back_diff.comp it was made from (its first line), checked against the shader as it
 is now with or without glslang; with glslangValidator the shader compiles, and with the version the header names, the rest of
@@ -165,6 +166,12 @@ def run_shader(cxx, text, fails):
         fails.append("back_diff.comp: 256 invocations a group, 16 words each, a tile of 4096 words in 64 blocks of 64 words "
                      "(256 bytes)")
         return
+    whole = "if (tile + 4096u <= pc.count) {"
+    reads = block(text, whole) if whole in text else ""
+    if "home.w[tile + k * 256u + lane]" not in reads or "shadow.w[tile + k * 256u + lane]" not in reads or \
+            any(x in reads for x in ("!=", "atomicOr", "pool.", "changed", "= w[")):
+        fails.append("back_diff.comp: a tile inside the range has a path of its own that reads the home's and the shadow's "
+                     "words, every one before the compares, and does nothing else")
     body = block(text, "void main() {")[len("void main() "):]
     src = HARNESS % {"shared": "static uint changed[%s];" % shared.group(1), "body": body, "group": group.group(1),
                      "tile": tile.group(1)}
