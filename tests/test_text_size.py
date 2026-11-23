@@ -131,8 +131,15 @@ def main():
     check("rx_option(HOS_OPT_TEXT_SIZE, 0)" in host, "the host does not read the menu's row")
     check('getenv("HOS_TEXT_SIZE")' in host, "no HOS_TEXT_SIZE switch")
 
-    snippet = oot_patches.TEXT_NEW[len(oot_patches.TEXT_OLD):]
-    check(snippet.count("hos_oot_text_pane(c, c->x[19]);") == 1, "the letters' block does not call the text size hook")
+    first = ("L_80b1e178:;\nif (((c->x[8] >> 3) & 1)) { goto L_80b1e18c; }\n"
+             "if (((c->x[9] >> 0) & 1)) { goto L_80b1e1b4; }\n")
+    lifted = '#include "a64.h"\n' + oot_patches.TEXT_HEAD + "\n" + first + oot_patches.TEXT_OLD + "}\n"
+    patched = oot_patches.patch_text_speed(lifted)
+    hook = "hos_oot_text_pane(c, c->x[19]);"
+    check(patched.count(hook) == 1, "the text size hook is missing or duplicated")
+    check(patched.index("L_80b1e178:;") < patched.index(hook) < patched.index("if (((c->x[8] >> 3)"),
+          "the first text pane update can return before the size hook")
+    check(oot_patches.patch_text_speed(patched) == patched, "patching twice changes the text hooks")
     check("extern void hos_oot_text_pane(Ctx *c, uint64_t anim);" in oot_patches.TEXT_DECL,
           "the lifted file does not declare the hook")
     check("void hos_oot_text_pane(Ctx *c, uint64_t anim)" in host, "the host's hook has another signature")
