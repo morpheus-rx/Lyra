@@ -744,6 +744,9 @@ pub struct Record {
     pub game: GameSource,
     /// The upscalers built in.
     pub upscalers: Vec<Upscaler>,
+    /// Whether the Linux MFG companion was staged.
+    #[serde(default)]
+    pub dlss_mfg: bool,
     /// What play's fast check compares with now (crate::play::check): written by a build or an update for a profile
     /// (play, `build`/`update --profile`); none from one without, which the next play updates again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,6 +783,7 @@ impl Record {
             builder: builder.to_string(),
             game: game.clone(),
             upscalers: upscalers.to_vec(),
+            dlss_mfg: false,
             stamp: None,
             features: Vec::new(),
         }

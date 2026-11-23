@@ -68,6 +68,7 @@ const USAGE: &str =
                             [--root <tools>] [--jobs N] [--language <code>] [--upscaler dlss,fsr4,xess|none]
                             [--compile-shaders most|all] [--no-prepare-shaders] [--log <file>]
                             [--accept-licenses nvidia,amd,intel]
+                            [--experimental-linux-dlssg-mfg | --no-experimental-linux-dlssg-mfg]
                             [--guest-profile <file> | generate]
        longshot-builder build --profile <dir> [--game <file.nup | dump folder>] [the same options]
                             (the profile's profile.json written from --game and --upscaler, then its game folder
@@ -75,6 +76,7 @@ const USAGE: &str =
        longshot-builder update <folder> [--work <dir>] [--store <dir>] [--root <tools>] [--jobs N]
                             [--upscaler ..] [--compile-shaders most|all] [--no-prepare-shaders] [--log <file>]
                             [--accept-licenses ..]
+                            [--experimental-linux-dlssg-mfg | --no-experimental-linux-dlssg-mfg]
        longshot-builder update --profile <dir> [the same options]
        longshot-builder check --game <file.nup | dump folder>
        longshot-builder image --game <...> --work <dir> [--out <folder>] [--root <tools>]
@@ -137,6 +139,7 @@ struct Args {
     output: Option<output::Output>,
     language: Option<String>,
     upscalers: Option<Vec<Upscaler>>,
+    dlss_mfg: Option<bool>,
     compile_shaders: Option<CompileShaders>,
     no_prepare: bool,
     /// `--accept-licenses`: the vendors whose licenses the player accepted (build_driver::runtimes).
@@ -219,6 +222,12 @@ fn parse(args: &[String]) -> std::result::Result<Args, Usage> {
                         all.push(u);
                     }
                 }
+            }
+            "--experimental-linux-dlssg-mfg" if matches!(a.command.as_str(), "build" | "update") => {
+                a.dlss_mfg = Some(true)
+            }
+            "--no-experimental-linux-dlssg-mfg" if matches!(a.command.as_str(), "build" | "update") => {
+                a.dlss_mfg = Some(false)
             }
             "--compile-shaders" => a.compile_shaders = Some(CompileShaders::parse(&value()?).map_err(player)?),
             "--no-prepare-shaders" => a.no_prepare = true,
@@ -414,6 +423,11 @@ fn build_options(a: &Args, builder: &str, version: &Path) -> Result<BuildOptions
     };
     if let Some(u) = &a.upscalers {
         o.upscalers = u.clone(); // (an update given --upscaler changes the folder's)
+    }
+    if let Some(mfg) = a.dlss_mfg {
+        o.dlss_mfg = mfg;
+    } else if o.update {
+        o.dlss_mfg |= o.out.join(".longshot_linux_dlssg_mfg").is_file();
     }
     // (a profile's are in its file now, these among them; a build for no profile takes them for this run only)
     for v in a.licenses.iter().flatten() {
@@ -1128,6 +1142,16 @@ mod tests {
             assert_eq!(e.code(), "disk_full", "{code}");
         }
         assert_eq!(drive_error(Error::io("/g/x", std::io::Error::from_raw_os_error(2))).code(), "io");
+    }
+
+    #[test]
+    fn mfg_flags_apply_only_to_builds_and_updates() {
+        assert_eq!(
+            args("build --game g.nup --out o --experimental-linux-dlssg-mfg").ok().unwrap().dlss_mfg,
+            Some(true)
+        );
+        assert_eq!(args("update o --no-experimental-linux-dlssg-mfg").ok().unwrap().dlss_mfg, Some(false));
+        assert!(args("compile --work w --experimental-linux-dlssg-mfg").is_err());
     }
 
     #[test]

@@ -1428,9 +1428,56 @@ static void driver_env_choose(void) {
     }
     fprintf(stderr, "%s\n", driver_env_said);
 }
+/* The build marker is beside image.bin. Relaunch before SDL or NGX starts so the companion's
+   dlopen interposer is present from process startup, even when bin/longshot is run directly. */
+static void linux_mfg_autoload(char **argv) {
+    char path[MAX_PATH + 96];
+    DWORD n = hos_game_path_a(path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    char exe[MAX_PATH];
+    DWORD exe_n = GetModuleFileNameA(NULL, exe, MAX_PATH);
+    if (!exe_n || exe_n >= MAX_PATH) return;
+    const char *token = !strcmp(exe, path) ? "$ORIGIN/liblongshot_dlssg_unlocker.so"
+                                           : "$ORIGIN/../liblongshot_dlssg_unlocker.so";
+    char *slash = strrchr(path, '/');
+    if (!slash) return;
+    strcpy(slash + 1, ".longshot_linux_dlssg_mfg");
+    if (access(path, F_OK) != 0) return;
+    strcpy(slash + 1, "liblongshot_dlssg_unlocker.so");
+    if (access(path, R_OK) != 0) {
+        fprintf(stderr, "DLSS MFG: build marker exists but companion is missing: %s\n", path);
+        return;
+    }
+    if (env_on("LONGSHOT_DLSSG_AUTOLOADED")) {
+        setenv("LONGSHOT_DLSSG_UNLOCK", "1", 1);
+        setenv("LONGSHOT_DLSSG_MFG_PROBE", "1", 1);
+        return;
+    }
+    const char *old = getenv("LD_PRELOAD");
+    size_t length = strlen(token) + (old && *old ? strlen(old) + 2 : 1);
+    char *preload = malloc(length);
+    if (!preload) return;
+    char *previous_preload = old && *old ? strdup(old) : NULL;
+    if (old && *old && !previous_preload) { free(preload); return; }
+    snprintf(preload, length, "%s%s%s", token, old && *old ? ":" : "", old && *old ? old : "");
+    setenv("LD_PRELOAD", preload, 1);
+    setenv("LONGSHOT_DLSSG_UNLOCK", "1", 1);
+    setenv("LONGSHOT_DLSSG_MFG_PROBE", "1", 1);
+    setenv("LONGSHOT_DLSSG_AUTOLOADED", "1", 1);
+    execv("/proc/self/exe", argv);
+    fprintf(stderr, "DLSS MFG: could not reload game with companion: %s\n", strerror(errno));
+    unsetenv("LONGSHOT_DLSSG_UNLOCK");
+    unsetenv("LONGSHOT_DLSSG_MFG_PROBE");
+    unsetenv("LONGSHOT_DLSSG_AUTOLOADED");
+    if (previous_preload) setenv("LD_PRELOAD", previous_preload, 1);
+    else unsetenv("LD_PRELOAD");
+    free(previous_preload);
+    free(preload);
+}
 int main(int argc, char **argv) {
     hand_over(argc, argv);   /* (started by itself in a version folder: the builder's to start, host/longshot_exit.h) */
-    bc_claim();   /* (the builder's channel ends kept from what the game starts, after the hand-over read them) */
+    linux_mfg_autoload(argv);
+    bc_claim();   /* Keep the builder channel across the MFG exec, then make its ends private. */
 #ifdef TRACY_ENABLE
     hos_tracy_start();   /* (LONGSHOT_TRACY: the profiler's client, in the game alone: host/hos_tracy.h) */
 #endif

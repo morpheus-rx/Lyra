@@ -109,8 +109,13 @@ static void WaitForSingleObject(HANDLE h, unsigned timeout) {
 }
 static void hand_over(int, char**) {}   // (host/hos_main.c: started by itself in a version folder, the builder's to start)
 static int bc_claim() { return 0; }   // (host/builder_channel.c: the builder's channel ends kept; none here)
-static void load_longshot_env() {}
+static unsigned env_loads;
+static void load_longshot_env() { ++env_loads; }
 static void profile_start_slot() {}   // (host/hos_main.c: the profile's start_slot handed on)
+static void linux_mfg_autoload(char**) {
+    require(env_loads == 0, "MFG auto-load after longshot_env.txt");
+    require(!loads && !inits && !windows && !threads, "MFG auto-load after display startup");
+}
 static void hos_game_layout() {}   // (game/game_layout.c: the game folder's cache/ and logs/)
 static void hos_options_choose() {}   // (host/options_path.c: the settings file, the profile's)
 static void driver_cache_room() {}   // (host/hos_main.c: the drivers' shader caches' size, #2033)

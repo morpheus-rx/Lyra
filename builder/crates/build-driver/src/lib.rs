@@ -24,6 +24,7 @@ pub mod folder;
 pub mod hle;
 pub mod layout;
 pub mod log;
+pub mod mfg;
 pub mod modhook;
 pub mod options;
 pub mod perf;
