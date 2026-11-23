@@ -8,8 +8,9 @@
 namespace mkwvk::menu_restart {
 
 // (rows that take a restart: the modules', the Mods tab's and Frame generation's where the replay's queue's priority follows
-// it, 15; a row past kMax has no slot. tests/test_menu_restart_slots.py counts them)
-constexpr int kMax = 16;
+// it, 16, with room for more (a slot is a bit of pending's mask: 32 at most); a row past kMax has no slot.
+// tests/test_menu_restart_slots.py counts them)
+constexpr int kMax = 20;
 
 struct State {
     int n = 0;

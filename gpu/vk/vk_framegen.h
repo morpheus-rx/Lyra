@@ -19,9 +19,9 @@ int framegen_now();
 /// up), 0 at Off and Auto (menu/framegen.cpp)
 int framegen_restart_value(int v);
 /// (longshot) At the start, where the Frame generation row takes a restart (vk_main.cpp create_device: the replay's queue's
-/// global priority follows it with NVIDIA's driver on Windows, and the device keeps it): from then on turning frame
-/// generation on or off, from a fixed multiplier to Off or Auto or back, waits for the restart as the row says; a change
-/// within either runs at once
+/// global priority follows it with the Game queue priority row at Low and NVIDIA's driver on Windows, and the device keeps
+/// it; with the row at Off, the default, never): from then on turning frame generation on or off, from a fixed multiplier
+/// to Off or Auto or back, waits for the restart as the row says; a change within either runs at once
 void framegen_hold();
 /// (longshot) The Insert menu's Frame generation as it runs: opts.framegen, or after framegen_hold, while the menu's value is
 /// of another kind than the start's (framegen_restart_value), the last of the start's kind it had. What the renderer reads

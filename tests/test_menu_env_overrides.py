@@ -2,8 +2,9 @@
 
 RX_VK_FRAMEGEN_MULT, RX_VK_PACE, RX_VK_UPSCALE, HOS_REALTIME_STEP, HOS_DYNRES and HOS_OUTPUT_RES are applied to the
 rows in menu_init, and so is RX_VK_QUEUE_PRIORITY to the Debug tab's Game queue priority row (a level Low, an off word Off,
-read by device_policy.h's parse_queue_priority as the device reads it). They used to be copied into the rows as if chosen, so the next save (any row changed in the menu)
-wrote them into the player's options for good. Compile the menu's real save() and the overrides' part of menu_init with
+read by device_policy.h's queue_priority_switch_row, by parse_queue_priority as the device reads it). They used to be
+copied into the rows as if chosen, so the next save (any row changed in the menu) wrote them into the player's options
+for good. Compile the menu's real save() and the overrides' part of menu_init with
 small stand-ins and check what the file gets. No game or GPU is needed.
 """
 import argparse
@@ -104,6 +105,9 @@ std::mutex options_save_mu;
 const char* tx(int) { return ""; }
 // (the FSR 4 model row is gpu/vk/menu/upscaler.cpp's: saved under its module's key)
 const menu::Setting fsr4_model_setting{.key = "fsr4_model", .label = "FSR 4 model", .value = &opts.fsr4_model};
+// (the Game queue priority row is gpu/vk/menu/threads.cpp's: saved under its module's key)
+const menu::Setting game_queue_setting{.key = "game_queue_priority", .label = "Game queue priority",
+                                       .value = &opts.game_queue_priority};
 Row rows[] = {
     {TAB_GRAPHICS, "Frame generation", &opts.framegen, 0, 8, 1, tx, ""},
     {TAB_GRAPHICS, "Frame pacing", &opts.pace, 0, 1, 1, tx, ""},
@@ -113,6 +117,8 @@ Row rows[] = {
     {TAB_GRAPHICS, "Sharpness", &opts.sharpness, 0, 100, 10, tx, ""},
     {TAB_GRAPHICS, "FSR 4 model", &opts.fsr4_model, 0, 1, 1, tx, "", nullptr, false, false, -1, false, &fsr4_model_setting},
     {TAB_GAMEPLAY, "Game speed", &opts.realtime, 0, 1, 1, tx, ""},
+    {TAB_DEBUG, "Game queue priority", &opts.game_queue_priority, 0, 1, 1, tx, "", nullptr, false, false, -1, false,
+     &game_queue_setting},
 };
 std::string ini_file;
 std::string ini_path() { return ini_file; }
@@ -137,10 +143,14 @@ bool toggle_on(int b) { return ((opts.hold_toggle >> b) & 1) != 0; }   // (the C
 void logf(const char*, ...) {}   // (save()'s line when the file cannot be written)
 /* INI_KEY */
 /* SAVE */
-// (device_policy.h's read of a global priority switch, its own text, over VkQueueGlobalPriorityKHR's levels)
+// (device_policy.h's read of a global priority switch and of the row RX_VK_QUEUE_PRIORITY holds, its own text, over
+// VkQueueGlobalPriorityKHR's levels)
 namespace mkwvk::policy_rule {
 constexpr uint32_t kPriorityLow = 128, kPriorityMedium = 256, kPriorityHigh = 512, kPriorityRealtime = 1024;
 /* QUEUE_PRIORITY */
+}
+namespace mkwvk {
+/* QUEUE_SWITCH_ROW */
 }
 void env_part() {
 /* ENV */
@@ -257,12 +267,13 @@ def fixture(source):
                  "RX_VK_ASTC_RGBA8"):
         if '"%s"' % name not in env:
             raise SystemExit("menu_init no longer reads %s with the other overrides" % name)
-    if '"RX_VK_QUEUE_PRIORITY"' not in env or "game_queue_priority" not in options.group(0):
+    if "queue_priority_switch_row(" not in env or "&opts.game_queue_priority" not in env:
         raise SystemExit("menu_init does not hold the Debug tab's Game queue priority row (opts.game_queue_priority) with "
                          "RX_VK_QUEUE_PRIORITY for the run, as the device reads it")
     policy = (source / "gpu" / "vk" / "device_policy.h").read_text(encoding="utf-8")
     queue_priority = (definition(policy, "inline const char* queue_priority_name") + "\n" +
                       definition(policy, "inline bool parse_queue_priority"))
+    switch_row = definition(policy, "template <class Get> int queue_priority_switch_row")
     if re.search(r"opts\.\w+\s*=", env):
         raise SystemExit("an environment override is copied into a row as if chosen: use env_override")
     replacements = {
@@ -274,6 +285,7 @@ def fixture(source):
         "/* SAVE */": unbroken(menu[helpers_from:menu.index("std::string ini_path() {")]) + save,
         "/* ENV */": env,
         "/* QUEUE_PRIORITY */": queue_priority,
+        "/* QUEUE_SWITCH_ROW */": switch_row,
     }
     result = FIXTURE
     for marker, value in replacements.items():

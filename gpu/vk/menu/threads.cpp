@@ -1,9 +1,14 @@
 // The Insert menu's rows for the renderer's threads and queues (#1633), in the Debug tab's Developer section: Threaded
 // rendering (threaded_rendering.h: the render thread and the recorder thread, one row: On both, Auto by the cores, Off; its
-// texts V-Sync's, tx_vsync; read once at the start, vk_menu.cpp threaded_choice) and Present queue (the presents on a queue of
+// texts V-Sync's, tx_vsync; read once at the start, vk_menu.cpp threaded_choice), Present queue (the presents on a queue of
 // their own, vk_main.cpp create_device; off by default since #1549, here so a player can try it; RX_VK_PRESENT_QUEUE holds it
-// for the run).
+// for the run) and Game queue priority (the replay's queue at global priority low, device_policy.h replay_queue_priority:
+// none by default, Low here for a player to try where it was measured; RX_VK_QUEUE_PRIORITY holds it for the run).
 #include "menu_module.h"
+
+#ifndef MENU_LAYOUT_ONLY
+#include "device_policy.h"   // (queue_priority_switch_row: RX_VK_QUEUE_PRIORITY read as the device reads it)
+#endif
 
 #include "threaded_rendering.h"
 #include <string>
@@ -43,6 +48,26 @@ const char* hn_present_queue(int, int variant) {
     return variant <= 0 && e && *e ? "Set by RX_VK_PRESENT_QUEUE (longshot_env.txt or the environment): remove that line to choose here."
                                    : nullptr;
 }
+/// (RX_VK_QUEUE_PRIORITY set to a value the device takes (device_policy_env: a level's name or an off word): it chooses the
+/// replay's queue's level for the run, over the Game queue priority row. A layout-only build takes any value)
+bool queue_priority_env() {
+#ifndef MENU_LAYOUT_ONLY
+    return queue_priority_switch_row([](const char* name) -> const char* { return getenv(name); }) >= 0;
+#else
+    const char* e = getenv("RX_VK_QUEUE_PRIORITY");
+    return e && *e;
+#endif
+}
+/// (the Game queue priority row's line: each value's, or while RX_VK_QUEUE_PRIORITY holds it, the switch's)
+const char* hn_game_queue(int v, int variant) {
+    if (variant <= 0 && queue_priority_env())
+        return "Set by RX_VK_QUEUE_PRIORITY (longshot_env.txt or the environment): remove that line to choose here.";
+    static const char* const t[] = {
+        "No priority asked: the game's GPU work at the driver's own, as on every PC by default.",
+        "With NVIDIA's driver on Windows and frame generation at 2x or more at the start: its frames more even, but the game "
+        "much slower while another program uses the GPU. Nothing is asked elsewhere."};
+    return menu_text::hint_in(t, 2, 0, v, variant);
+}
 } // namespace
 
 MENU_MODULE(threads) {
@@ -67,7 +92,18 @@ MENU_MODULE(threads) {
               .restart = true,
               .preset_exempt = true,
               .locked = []() -> const char* { return hn_present_queue(0, -1); },   // (why: its line while RX_VK_PRESENT_QUEUE holds it)
-              .hint = hn_present_queue}, menu::after("save_pipeline_list").order(60));
+              .hint = hn_present_queue}, menu::after("save_pipeline_list").order(60))
+        .row({.key = "game_queue_priority",
+              .label = "Game queue priority",
+              .help = "The GPU priority asked for the game's own work. Low can make frame generation's frames more even with NVIDIA's "
+                      "driver on Windows, at a large cost while another program uses the GPU. Applies after a restart.",
+              .value = &opts.game_queue_priority,
+              .lo = 0, .hi = 1,
+              .choices = {"Off", "Low"},
+              .restart = true,
+              .preset_exempt = true,
+              .locked = []() -> const char* { return queue_priority_env() ? hn_game_queue(0, -1) : nullptr; },   // (why: the switch's line)
+              .hint = hn_game_queue}, menu::after("save_pipeline_list").order(65));
 }
 
 } // namespace mkwvk

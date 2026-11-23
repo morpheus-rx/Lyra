@@ -192,6 +192,7 @@ These override a menu row for the run only (kind `player`).
 | `RX_VK_COMPILE_SHADERS=most\|all` | Compile shaders |
 | `RX_VK_NO_INTEL_SERIAL=1/0` | Intel shader compiles: Side by side, One at a time ([below](#intels-compiler-on-windows)) |
 | `RX_VK_ASTC_RGBA8=1` | ASTC as RGBA8 (Debug tab): ASTC textures decoded to RGBA8 instead of BC, which takes much more memory |
+| `RX_VK_QUEUE_PRIORITY=low\|medium\|high\|realtime\|off` | Game queue priority (Debug tab): the replay's queue's global priority for the run, at any level its queue family lists and on any driver, frame generation's row then taking no restart; the row is locked while it is set |
 
 ### The controller speaker
 

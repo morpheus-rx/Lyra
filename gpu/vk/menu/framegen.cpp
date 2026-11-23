@@ -223,8 +223,9 @@ const char* tx_fps_cap(int v) {
 } // namespace
 
 /// (Frame generation's value as a restart compares it, where the row takes one: 1 at a fixed multiplier, 2x and up, else 0.
-/// The replay's queue's global priority follows it at the start with NVIDIA's driver on Windows (device_policy.h
-/// replay_queue_priority), and the device keeps it: vk_main.cpp create_device makes the row take a restart there
+/// The replay's queue's global priority follows it at the start with the Debug tab's Game queue priority row at Low and
+/// NVIDIA's driver on Windows (device_policy.h replay_queue_priority; never with the row at Off, the default), and the
+/// device keeps it: vk_main.cpp create_device makes the row take a restart there
 /// (menu_row_takes_restart; the menu's own lines say it: After restart, Restart needed). Off and Auto run with the same
 /// priority, as do 2x to 8x. Turned from one kind to the other, frame generation waits for the restart too (vk_framegen.cpp
 /// framegen_hold, framegen_running); a change within a kind runs at once)
