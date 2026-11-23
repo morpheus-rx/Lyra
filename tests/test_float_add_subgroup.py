@@ -61,6 +61,9 @@ using Shader::Stage;
 struct NotImplementedException : std::runtime_error {
     template <typename... A> explicit NotImplementedException(const char* what, A&&...) : std::runtime_error(what) {}
 };
+struct LogicError : std::logic_error {
+    template <typename... A> explicit LogicError(const char* what, A&&...) : std::logic_error(what) {}
+};
 static bool g_result_read = false;   // (the add's result read: ATOM; not read: RED)
 namespace IR {
 struct Value {   // (immediate binding and offset only: what the fixture's one add uses)
@@ -91,7 +94,18 @@ struct EmitContext : Sirit::Module {
     std::array<StorageDefinitions, 1> ssbos{};
     Id f32_add_cas{};
     Id f32_red_cas{};
+    Id f32_add_combined{};
+    Id f32_zero_value{};
     bool native_f32_add{};
+    struct GroupF32Adds {   // (spirv_emit_context.h: the workgroup's float adds; off here, as the profile leaves them)
+        bool active{};
+        u32 next{};
+        std::vector<u32> bindings;
+        std::vector<Id> adds;
+        Id keys{}, sums{};
+        Id word_pointer{};
+        Id local_index{};
+    } group_f32;
     Id Const(u32 value) { return Constant(U32[1], value); }
     Id Def(const IR::Value&) { return u32_zero_value; }
     void define_storage_buffers(const Info& info);
@@ -122,6 +136,7 @@ int main(int argc, char** argv) {
     ctx.F32[1] = ctx.TypeFloat(32);
     ctx.F32[2] = ctx.TypeVector(ctx.F32[1], 2);
     ctx.u32_zero_value = ctx.Constant(ctx.U32[1], 0u);
+    ctx.f32_zero_value = ctx.Constant(ctx.F32[1], 0.0f);
     std::vector<Id> interfaces;
     {   // (the u32 view, as DefineSsbos)
         const Id array{ctx.TypeRuntimeArray(ctx.U32[1])};

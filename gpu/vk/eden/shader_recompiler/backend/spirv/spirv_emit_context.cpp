@@ -575,6 +575,73 @@ Id CombinedF32Add(EmitContext& ctx, Id cas_func, Id array_pointer) {
     return func;
 }
 
+// (longshot) Slot `slot` of the workgroup's float adds (profile.group_f32_adds, GroupF32Adds): the add of the workgroup that
+// finds the slot free claims it for its word (keys[slot] = index + 1), and an add to the slot's word adds into sums[slot], a
+// compare-exchange loop on workgroup memory, which takes the place of the loop on the storage buffer: EmitGroupF32End adds
+// the sum to the word once. An add to another word runs the storage buffer's loop (f32_add_cas) as before. Returns 0: an
+// add takes this only where its result goes unused (DefineGroupF32Adds)
+Id GroupF32Add(EmitContext& ctx, u32 slot) {
+    const Id func_type{ctx.TypeFunction(ctx.F32[1], ctx.U32[1], ctx.F32[1], ctx.storage_types.U32.array)};
+    const Id func{ctx.OpFunction(ctx.F32[1], spv::FunctionControlMask::MaskNone, func_type)};
+    const Id index{ctx.OpFunctionParameter(ctx.U32[1])};
+    const Id value{ctx.OpFunctionParameter(ctx.F32[1])};
+    const Id base{ctx.OpFunctionParameter(ctx.storage_types.U32.array)};
+    ctx.AddLabel();
+    const Id expected_var{ctx.AddLocalVariable(ctx.TypePointer(spv::StorageClass::Function, ctx.U32[1]),
+                                               spv::StorageClass::Function)};
+    const Id tries_var{CasTriesVariable(ctx)};   // (with the other variable, before any other instruction)
+    const Id workgroup{ctx.Const(static_cast<u32>(spv::Scope::Workgroup))};
+    const Id zero{ctx.u32_zero_value};
+    const Id at{ctx.Const(slot)};
+    const Id key_pointer{ctx.OpAccessChain(ctx.group_f32.word_pointer, ctx.group_f32.keys, at)};
+    const Id sum_pointer{ctx.OpAccessChain(ctx.group_f32.word_pointer, ctx.group_f32.sums, at)};
+    const Id key{ctx.OpIAdd(ctx.U32[1], index, ctx.Const(1U))};
+    const Id found{ctx.OpAtomicCompareExchange(ctx.U32[1], key_pointer, workgroup, zero, zero, key, zero)};
+    const Id mine{ctx.OpLogicalOr(ctx.U1, ctx.OpIEqual(ctx.U1, found, zero), ctx.OpIEqual(ctx.U1, found, key))};
+    const Id here_block{ctx.OpLabel()};
+    const Id loop_header{ctx.OpLabel()};
+    const Id continue_block{ctx.OpLabel()};
+    const Id loop_merge{ctx.OpLabel()};
+    const Id direct_block{ctx.OpLabel()};
+    const Id merge_block{ctx.OpLabel()};
+    ctx.OpSelectionMerge(merge_block, spv::SelectionControlMask::MaskNone);
+    ctx.OpBranchConditional(mine, here_block, direct_block);
+
+    ctx.AddLabel(here_block);
+    ctx.OpStore(expected_var, ctx.OpLoad(ctx.U32[1], sum_pointer));
+    ctx.OpBranch(loop_header);
+    ctx.AddLabel(loop_header);
+    ctx.OpLoopMerge(loop_merge, continue_block, spv::LoopControlMask::MaskNone);
+    ctx.OpBranch(continue_block);
+    ctx.AddLabel(continue_block);
+    const Id expected{ctx.OpLoad(ctx.U32[1], expected_var)};
+    const Id sum{ctx.OpFAdd(ctx.F32[1], ctx.OpBitcast(ctx.F32[1], expected), value)};
+    const Id result{ctx.OpAtomicCompareExchange(ctx.U32[1], sum_pointer, workgroup, zero, zero,
+                                                ctx.OpBitcast(ctx.U32[1], sum), expected)};
+    ctx.OpStore(expected_var, result);
+    ctx.OpBranchConditional(CasLoopDone(ctx, tries_var, ctx.OpIEqual(ctx.U1, result, expected)), loop_merge,
+                            loop_header);
+    ctx.AddLabel(loop_merge);
+    ctx.OpBranch(merge_block);
+
+    ctx.AddLabel(direct_block);
+    ctx.OpFunctionCall(ctx.F32[1], ctx.f32_add_cas, index, value, base);
+    ctx.OpBranch(merge_block);
+
+    ctx.AddLabel(merge_block);
+    ctx.OpReturnValue(ctx.f32_zero_value);
+    ctx.OpFunctionEnd();
+    return func;
+}
+
+// (longshot) A group barrier that makes the workgroup's writes to workgroup memory before it seen after it (GroupF32Adds)
+void GroupF32Barrier(EmitContext& ctx) {
+    const Id workgroup{ctx.Const(static_cast<u32>(spv::Scope::Workgroup))};
+    const u32 semantics{static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease) |
+                        static_cast<u32>(spv::MemorySemanticsMask::WorkgroupMemory)};
+    ctx.OpControlBarrier(workgroup, workgroup, ctx.Const(semantics));
+}
+
 template <typename Desc>
 std::string NameOf(Stage stage, const Desc& desc, std::string_view prefix) {
     if (desc.count > 1) {
@@ -717,6 +784,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineConstantBuffers(program.info, uniform_binding);
     DefineConstantBufferIndirectFunctions(program.info);
     DefineStorageBuffers(program.info, storage_binding);
+    DefineGroupF32Adds(program);
     DefineTextureBuffers(program.info, texture_binding);
     DefineImageBuffers(program.info, image_binding);
     DefineTextures(program.info, texture_binding, bindings.texture_scaling_index);
@@ -729,6 +797,203 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
 }
 
 EmitContext::~EmitContext() = default;
+
+namespace {
+thread_local const char* group_f32_verdict{};   // (GroupF32Verdict: the stage this thread emitted last)
+} // Anonymous namespace
+
+const char* GroupF32Verdict() {
+    return group_f32_verdict;
+}
+
+// (longshot) profile.group_f32_adds (GroupF32Adds in spirv_emit_context.h). The program takes it when it is a compute stage
+// with the subgroup's sums (f32_add_combined) whose float adds to storage buffers all discard their results and name their
+// buffer, at most 8 of them, to buffers no other instruction reads or writes (and no global memory instruction, which could
+// name the same words), and whose syntax list starts with a block, ends with its one return at the top level and returns
+// nowhere else but inside ifs outside any loop, with no unreachable end at the top level: each such return (and an
+// unreachable end outside any loop) can leave the loop that runs once (EmitGroupF32Start), so every invocation passes the
+// first barrier before any add and reaches the second after its last, and after that nothing reads a word the adds left in
+// workgroup memory
+void EmitContext::DefineGroupF32Adds(const IR::Program& program) {
+    group_f32_verdict = nullptr;
+    if (!profile.group_f32_adds || stage != Stage::Compute || mesh_fallback || !Sirit::ValidId(f32_add_combined)) {
+        return;
+    }
+    const auto& list{program.syntax_list};
+    if (list.empty() || list.front().type != IR::AbstractSyntaxNode::Type::Block) {
+        group_f32_verdict = "not summed by workgroup: its code does not start with a block";
+        return;
+    }
+    if (list.back().type != IR::AbstractSyntaxNode::Type::Return) {
+        group_f32_verdict = "not summed by workgroup: its code does not end with a return";
+        return;
+    }
+    u32 depth{}, loops{}, early{};
+    for (size_t i = 0; i < list.size(); ++i) {
+        switch (list[i].type) {
+        case IR::AbstractSyntaxNode::Type::If:
+            ++depth;
+            break;
+        case IR::AbstractSyntaxNode::Type::Loop:
+            ++depth;
+            ++loops;
+            break;
+        case IR::AbstractSyntaxNode::Type::EndIf:
+            depth -= depth ? 1 : 0;
+            break;
+        case IR::AbstractSyntaxNode::Type::Repeat:
+            depth -= depth ? 1 : 0;
+            loops -= loops ? 1 : 0;
+            break;
+        case IR::AbstractSyntaxNode::Type::Return:
+            if (loops != 0) {
+                group_f32_verdict = "not summed by workgroup: it returns inside a loop";
+                return;
+            }
+            if ((depth == 0) != (i + 1 == list.size())) {
+                group_f32_verdict = "not summed by workgroup: it returns at the top level before its end";
+                return;
+            }
+            early += depth != 0 ? 1 : 0;
+            break;
+        case IR::AbstractSyntaxNode::Type::Unreachable:
+            // (an end no invocation reaches, as after an indirect branch's targets: outside any loop it leaves the loop that
+            // runs once as a return does, inside one it stays as it is; at the top level the code after it would be cut off)
+            if (depth == 0) {
+                group_f32_verdict = "not summed by workgroup: its code has an unreachable end at the top level";
+                return;
+            }
+            early += loops == 0 ? 1 : 0;
+            break;
+        default:
+            break;
+        }
+    }
+    std::vector<u32> sites, others;   // (the adds' buffers in emission order; those other storage instructions name)
+    for (const IR::AbstractSyntaxNode& node : list) {
+        if (node.type != IR::AbstractSyntaxNode::Type::Block) {
+            continue;
+        }
+        for (const IR::Inst& inst : node.data.block->Instructions()) {
+            const IR::Opcode opcode{inst.GetOpcode()};
+            if (opcode == IR::Opcode::StorageAtomicAddF32) {
+                if (inst.HasUses()) {
+                    group_f32_verdict = "not summed by workgroup: an add's result is read";
+                    return;
+                }
+                if (!inst.Arg(0).IsImmediate()) {
+                    group_f32_verdict = "not summed by workgroup: an add's buffer is chosen as it runs";
+                    return;
+                }
+                sites.push_back(inst.Arg(0).U32());
+                continue;
+            }
+            const std::string_view name{IR::NameOf(opcode)};
+            if (name.starts_with("LoadGlobal") || name.starts_with("WriteGlobal") || name.starts_with("GlobalAtomic")) {
+                group_f32_verdict = "not summed by workgroup: it reaches global memory";
+                return;
+            }
+            if (name.starts_with("LoadStorage") || name.starts_with("WriteStorage") || name.starts_with("StorageAtomic")) {
+                if (!inst.Arg(0).IsImmediate()) {
+                    group_f32_verdict = "not summed by workgroup: a storage buffer is chosen as it runs";
+                    return;
+                }
+                others.push_back(inst.Arg(0).U32());
+            }
+        }
+    }
+    if (sites.empty() || sites.size() > 8) {
+        group_f32_verdict = sites.empty() ? "not summed by workgroup: no add in its blocks"
+                                          : "not summed by workgroup: more than 8 adds";
+        return;
+    }
+    for (const u32 binding : sites) {
+        if (std::find(others.begin(), others.end(), binding) != others.end()) {
+            group_f32_verdict = "not summed by workgroup: an add's buffer is also read or written otherwise";
+            return;
+        }
+    }
+    // (Direct3D 12's 32 KB of group shared memory, the slots' 8 bytes each beside the program's own)
+    if (program.shared_memory_size + 8 * sites.size() > 32768) {
+        group_f32_verdict = "not summed by workgroup: its shared memory leaves no room for the slots";
+        return;
+    }
+    const u32 slots{static_cast<u32>(sites.size())};
+    const Id array_type{TypeArray(U32[1], Const(slots))};
+    group_f32.word_pointer = TypePointer(spv::StorageClass::Workgroup, U32[1]);
+    group_f32.keys = DefineVariable(*this, array_type, std::nullopt, spv::StorageClass::Workgroup);
+    group_f32.sums = DefineVariable(*this, array_type, std::nullopt, spv::StorageClass::Workgroup);
+    Name(group_f32.keys, "group_f32_keys");
+    Name(group_f32.sums, "group_f32_sums");
+    group_f32.local_index = DefineInput(*this, U32[1], false, spv::BuiltIn::LocalInvocationIndex);
+    group_f32.bindings = sites;
+    for (u32 slot = 0; slot < slots; ++slot) {
+        // (as f32_add_cas: one invocation of the subgroup at a time, and the subgroup's adds to one word summed first)
+        const Id add{SubgroupCasLoop(*this, GroupF32Add(*this, slot), storage_types.U32.array)};
+        group_f32.adds.push_back(CombinedF32Add(*this, add, storage_types.U32.array));
+    }
+    group_f32.active = true;
+    group_f32_verdict = early ? "summed by workgroup first (it returns early too)" : "summed by workgroup first";
+}
+
+// (longshot) GroupF32Adds at the top of the entry point, before the block labelled `first` (the program's first): in a block of
+// its own, every invocation zeroes the slots, then a group barrier, before any add; then the loop that runs once, whose
+// header branches to `first`. The program's blocks keep their labels, which their phis name
+void EmitContext::EmitGroupF32Start(Id first) {
+    AddLabel();
+    for (u32 slot = 0; slot < group_f32.bindings.size(); ++slot) {
+        const Id at{Const(slot)};
+        OpStore(OpAccessChain(group_f32.word_pointer, group_f32.keys, at), u32_zero_value);
+        OpStore(OpAccessChain(group_f32.word_pointer, group_f32.sums, at), u32_zero_value);
+    }
+    GroupF32Barrier(*this);
+    group_f32.header = OpLabel();
+    group_f32.continue_label = OpLabel();
+    group_f32.merge = OpLabel();
+    OpBranch(group_f32.header);
+    AddLabel(group_f32.header);
+    OpLoopMerge(group_f32.merge, group_f32.continue_label, spv::LoopControlMask::MaskNone);
+    OpBranch(first);
+}
+
+// (longshot) GroupF32Adds: a return of the program leaves the loop that runs once, the last (the end of its code, at the top
+// level) through the loop's continue block, an early one (inside an if) straight to its merge
+void EmitContext::EmitGroupF32Return(bool last) {
+    OpBranch(last ? group_f32.continue_label : group_f32.merge);
+}
+
+// (longshot) GroupF32Adds after the program's code: the loop's continue block, which does not loop, then at its merge, which
+// every invocation reaches, a group barrier, after which every add of the workgroup is in its slot, and the first invocation
+// adds each claimed slot's sum to its word (the storage buffer's loop, once a workgroup); then the entry point's one return
+void EmitContext::EmitGroupF32End() {
+    AddLabel(group_f32.continue_label);
+    OpBranchConditional(false_value, group_f32.header, group_f32.merge);
+    AddLabel(group_f32.merge);
+    GroupF32Barrier(*this);
+    const Id first{OpIEqual(U1, OpLoad(U32[1], group_f32.local_index), u32_zero_value)};
+    const Id flush_block{OpLabel()};
+    const Id end_block{OpLabel()};
+    OpSelectionMerge(end_block, spv::SelectionControlMask::MaskNone);
+    OpBranchConditional(first, flush_block, end_block);
+    AddLabel(flush_block);
+    for (u32 slot = 0; slot < group_f32.bindings.size(); ++slot) {
+        const Id at{Const(slot)};
+        const Id key{OpLoad(U32[1], OpAccessChain(group_f32.word_pointer, group_f32.keys, at))};
+        const Id claimed{OpINotEqual(U1, key, u32_zero_value)};   // (before the merge, which must come right before the branch)
+        const Id add_block{OpLabel()};
+        const Id next_block{OpLabel()};
+        OpSelectionMerge(next_block, spv::SelectionControlMask::MaskNone);
+        OpBranchConditional(claimed, add_block, next_block);
+        AddLabel(add_block);
+        const Id sum{OpBitcast(F32[1], OpLoad(U32[1], OpAccessChain(group_f32.word_pointer, group_f32.sums, at)))};
+        OpFunctionCall(F32[1], f32_add_cas, OpISub(U32[1], key, Const(1U)), sum, ssbos[group_f32.bindings[slot]].U32);
+        OpBranch(next_block);
+        AddLabel(next_block);
+    }
+    OpBranch(end_block);
+    AddLabel(end_block);
+    OpReturn();
+}
 
 void EmitContext::HlslGroupBarrier(const char* what) const {
     if (!profile.hlsl_mesh || (stage != Stage::Task && stage != Stage::Mesh)) {

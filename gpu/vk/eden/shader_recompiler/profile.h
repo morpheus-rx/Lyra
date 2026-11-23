@@ -54,6 +54,12 @@ struct Profile {
     /// their subgroup's adds to one word first, and one invocation's loop adds them all (CombinedF32Add: the Direct3D 12
     /// back end, whose DXIL has no float atomic add)
     bool combine_f32_adds{};
+    /// (longshot) With combine_f32_adds: a compute stage whose float adds to storage buffers all discard their results, at
+    /// most 8 of them in its code and to buffers nothing else in it reads or writes, and which returns inside no loop, adds
+    /// each workgroup's sum to a word once (GroupF32Adds): its waves add into workgroup memory, and after a group barrier
+    /// every invocation reaches one invocation's loop adds the sum to the word. The waves' loops on one word each were the
+    /// Direct3D 12 back end's slowest dispatch (a frame's light measure, 16 waves a workgroup on 4 words)
+    bool group_f32_adds{};
     bool support_shared_int64_atomics{};
     bool support_derivative_control{};
     bool support_geometry_shader_passthrough{};

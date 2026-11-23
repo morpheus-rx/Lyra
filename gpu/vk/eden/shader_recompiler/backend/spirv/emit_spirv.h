@@ -125,6 +125,10 @@ enum class MeshFallbackLayout : u32 { Aos = 0, Soa = 1 };
 }
 
 [[nodiscard]] std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings);
+
+/// (longshot) For the stage this thread emitted last: why its float adds are or are not summed by workgroup first
+/// (profile.group_f32_adds, DefineGroupF32Adds), or nullptr when the profile does not ask or the stage has none to sum
+[[nodiscard]] const char* GroupF32Verdict();
 [[nodiscard]] inline std::vector<u32> EmitSPIRV(const Profile& profile, IR::Program& program) {
     Bindings binding;
     return EmitSPIRV(profile, {}, program, binding);

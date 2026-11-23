@@ -349,6 +349,14 @@ bool wave_fadd() {
     return on;
 }
 
+/// Whether a compute stage whose float adds to storage buffers discard their results, and which returns inside no loop, adds
+/// each workgroup's sum to a word once (profile.group_f32_adds, Eden's GroupF32Adds; docs/d3d12.md section 3.4): with the
+/// subgroup's sums (wave_fadd), unless RX_D3D12_NO_GROUP_FADD=1. In translator_stamp
+bool group_fadd() {
+    static const bool on = wave_fadd() && !env_on("RX_D3D12_NO_GROUP_FADD");
+    return on;
+}
+
 const Shader::Profile& profile() {
     static const Shader::Profile p = [] {
         Shader::Profile q{};
@@ -371,6 +379,7 @@ const Shader::Profile& profile() {
         q.support_int64_atomics = dev.caps.int64_atomics;
         q.support_float32_atomic_add = false;   // (DXIL has no float atomic add: Eden's compare-exchange loop)
         q.combine_f32_adds = wave_fadd();        // (one loop for a subgroup's adds to a word)
+        q.group_f32_adds = group_fadd();         // (and one for a workgroup's, where the program allows)
         q.support_derivative_control = true;
         q.support_native_ndc = false;   // (the vertex stage converts NVN's -1..1 depth: RuntimeInfo::convert_depth_mode)
         q.support_scaled_attributes = false;
@@ -1758,6 +1767,10 @@ void translate_back(Program& p, Back& b) {
             Back::One& o = b.stages[k];
             Shader::Backend::Bindings bindings{};
             std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings);
+            if (const char* verdict = Shader::Backend::SPIRV::GroupF32Verdict()) {   // (a compute stage's float adds)
+                static std::atomic<int> told{0};
+                if (told++ < 40) logf("d3d12: program %016llx's float adds: %s", (unsigned long long)p.key, verdict);
+            }
             o.t.reset();   // (the IR's pools: done with)
             if (o.packed) {
                 std::string not_why;
@@ -2422,8 +2435,8 @@ uint64_t translator_stamp() {
             (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5 |
             (uint64_t)graphics_table_loads << 6,
         (uint64_t)frag_z_nudge,
-        // (and the profile's own switch: RX_D3D12_NO_WAVE_FADD)
-        (uint64_t)wave_fadd(),
+        // (and the profile's own switches: RX_D3D12_NO_WAVE_FADD, RX_D3D12_NO_GROUP_FADD)
+        (uint64_t)wave_fadd() | (uint64_t)group_fadd() << 1,
         // (the records keep Shader::Info and the descriptors as they lie: another C++ library's layouts are another file)
         sizeof(Shader::Info), sizeof(Program), sizeof(Stage), sizeof(std::vector<uint32_t>),
 #if defined(_LIBCPP_VERSION)

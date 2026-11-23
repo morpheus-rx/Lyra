@@ -145,6 +145,8 @@ Id TypeId(const EmitContext& ctx, IR::Type type) {
 
 void Traverse(EmitContext& ctx, IR::Program& program) {
     IR::Block* current_block{};
+    bool group_started{};   // (longshot: GroupF32Adds' start emitted, in the first block)
+    u32 loop_depth{};       // (longshot: the program's loops around the node, for GroupF32Adds' unreachable ends)
     // (EvilOOT, RX_VK_BLOCK_PROBE=1 with RX_VK_MISS_LOG=1 and RX_VK_MISS_LOG_PROG=<key>: each block's entries counted, by
     // invocation, in the miss log's words 128 + the block's index in program.blocks: IR::DumpProgram's "Block $n")
     static const bool probe_env{std::getenv("RX_VK_BLOCK_PROBE") != nullptr};
@@ -161,6 +163,10 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                 ctx.OpBranch(label);
             }
             current_block = node.data.block;
+            if (ctx.group_f32.active && !group_started) {   // (longshot) GroupF32Adds' slots zeroed and its loop, first of all
+                group_started = true;
+                ctx.EmitGroupF32Start(label);
+            }
             ctx.AddLabel(label);
             bool probed{!probe};
             for (IR::Inst& inst : node.data.block->Instructions()) {
@@ -206,6 +212,7 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             ctx.OpLoopMerge(endloop_label, continue_label, spv::LoopControlMask::MaskNone);
             ctx.OpBranch(body_label);
             ++ctx.cf_depth;
+            ++loop_depth;
             break;
         }
         case IR::AbstractSyntaxNode::Type::Break: {
@@ -242,10 +249,15 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
             const Id merge_label{node.data.repeat.merge->Definition<Id>()};
             ctx.OpBranchConditional(cond, loop_header_label, merge_label);
             ctx.cf_depth -= ctx.cf_depth ? 1 : 0;
+            loop_depth -= loop_depth ? 1 : 0;
             break;
         }
         case IR::AbstractSyntaxNode::Type::Return:
             ctx.cf_early_exit = ctx.cf_early_exit || ctx.cf_depth > 0;
+            if (ctx.group_f32.active) {   // (longshot) out of GroupF32Adds' loop, to its end (DefineGroupF32Adds)
+                ctx.EmitGroupF32Return(&node == &program.syntax_list.back());
+                break;
+            }
             ctx.OpReturn();
             break;
         case IR::AbstractSyntaxNode::Type::Unreachable:
@@ -258,6 +270,9 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
                 ctx.mesh_zero_outputs_marker = true;
                 ctx.cf_early_exit = ctx.cf_early_exit || ctx.cf_depth > 0;
                 ctx.OpReturn();
+            } else if (ctx.group_f32.active && loop_depth == 0) {   // (longshot) out of GroupF32Adds' loop, as a return
+                ctx.cf_early_exit = ctx.cf_early_exit || ctx.cf_depth > 0;
+                ctx.EmitGroupF32Return(false);
             } else {
                 ctx.OpUnreachable();
             }
@@ -266,6 +281,9 @@ void Traverse(EmitContext& ctx, IR::Program& program) {
         if (node.type != IR::AbstractSyntaxNode::Type::Block) {
             current_block = nullptr;
         }
+    }
+    if (ctx.group_f32.active) {   // (longshot) GroupF32Adds' end, after the program's code: its barrier, sums and return
+        ctx.EmitGroupF32End();
     }
 }
 

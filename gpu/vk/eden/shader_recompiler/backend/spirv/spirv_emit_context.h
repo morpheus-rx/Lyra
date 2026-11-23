@@ -471,6 +471,27 @@ public:
     u32 cf_depth{};
     bool cf_early_exit{};
 
+    /// (longshot) profile.group_f32_adds in a stage that has it (DefineGroupF32Adds): a slot of workgroup memory for each
+    /// float add in the code (StorageAtomicAddF32, in the syntax list's order), keys[j] the word index + 1 its first add
+    /// claimed (0: none yet) and sums[j] the bits of the workgroup's sum. An add to another word than its slot's takes the
+    /// storage buffer's loop at once. Emitted: the slots zeroed and a group barrier in a block of its own at the top of the
+    /// entry point, then the program's body inside a loop that runs once (EmitGroupF32Start). Each return leaves that loop
+    /// (EmitGroupF32Return: the last through its continue block), and after it, where every invocation arrives, come a group
+    /// barrier, the first invocation's loops and the one return (EmitGroupF32End)
+    struct GroupF32Adds {
+        bool active{};
+        u32 next{};                  ///< (the next add's slot: EmitStorageAtomicAddF32)
+        std::vector<u32> bindings;   ///< (each slot's storage buffer)
+        std::vector<Id> adds;        ///< (each slot's add: (word index, value, buffer) -> f32, the subgroup's sum first)
+        Id keys{}, sums{};           ///< (Workgroup u32[slots])
+        Id word_pointer{};           ///< (Workgroup u32 pointer)
+        Id local_index{};            ///< (LocalInvocationIndex)
+        Id header{}, continue_label{}, merge{};   ///< (the loop that runs once)
+    } group_f32;
+    void EmitGroupF32Start(Id first);
+    void EmitGroupF32Return(bool last);
+    void EmitGroupF32End();
+
     /// (longshot) Profile::hlsl_mesh: a group barrier (`what`) in a task or mesh stage is emitted where every thread reaches
     /// it, at the entry point's top level before any return, else NotImplementedException (the compute fallback draws the
     /// program). The GPU may run the workgroup as waves of 16 (the B580): a barrier one wave does not reach holds the other,
@@ -541,6 +562,7 @@ private:
     void DefineConstantBuffers(const Info& info, u32& binding);
     void DefineConstantBufferIndirectFunctions(const Info& info);
     void DefineStorageBuffers(const Info& info, u32& binding);
+    void DefineGroupF32Adds(const IR::Program& program);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
     void DefineTextures(const Info& info, u32& binding, u32& scaling_index);

@@ -166,7 +166,8 @@ every draw wait for its own (§3.6 there). `RX_D3D12_COMPUTE_WAIT=1` has every d
 sampler that samples no border (no address mode of `BORDER`) with a zero border colour; `static` does that, and gives
 one that does the nearest of transparent black, opaque black and opaque white. Off by default, the game's colours; the
 log names the mode, or says a value is not one. `RX_D3D12_NO_WAVE_FADD=1` gives each invocation's float add to a storage
-buffer its own compare-exchange loop ([d3d12.md](d3d12.md) §3.4); the program cache is made again when it changes.
+buffer its own compare-exchange loop ([d3d12.md](d3d12.md) §3.4), and `RX_D3D12_NO_GROUP_FADD=1` each subgroup's sum its
+own (no workgroup's sum first); the program cache is made again when either changes.
 
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's

@@ -3,8 +3,8 @@
 Under robust buffer access an atomic on a word out of bounds need not return what it was given, so a loop that only
 leaves on success can spin for ever. On an Intel Arc B390 that hung the frame after the intro movie (issue 17), with no
 device loss. Every failed attempt on a real word means another invocation's succeeded, so the ceiling is far above what
-contention needs. Every loop (CasLoop, the shared-memory, storage-buffer and global byte and halfword stores) counts its
-attempts. python -I -B tests/test_cas_loop_ceiling.py
+contention needs. Every loop (CasLoop, the shared-memory, storage-buffer and global byte and halfword stores, the sums of
+a workgroup's float adds) counts its attempts. python -I -B tests/test_cas_loop_ceiling.py
 """
 import re
 from pathlib import Path
@@ -60,6 +60,18 @@ def main():
     marker = "// (longshot) ATOMG.CAS's:"
     if marker in source:
         single = block(source[source.index(marker):], "const auto cas{[&](Id pointer)").count("OpAtomicCompareExchange(")
+    # (GroupF32Add: the claim of its workgroup slot is one compare-exchange, no loop; its loop on the slot's sum ends at the
+    # ceiling like the rest)
+    marker = "Id GroupF32Add(EmitContext& ctx"
+    if marker in source:
+        group = block(source, marker)
+        claim = group.count("OpAtomicCompareExchange(ctx.U32[1], key_pointer,")
+        if claim != 1:
+            raise SystemExit("GroupF32Add does not claim its slot with one compare-exchange")
+        if group.count("OpAtomicCompareExchange(") - claim != group.count("CasLoopDone(ctx, tries_var,") or \
+                "CasTriesVariable(ctx)" not in group:
+            raise SystemExit("GroupF32Add's loop on its slot's sum leaves only on success")
+        single += claim
     exchanges = source.count("OpAtomicCompareExchange(") - single
     if exchanges != source.count("CasLoopDone(") - 1:
         raise SystemExit("a compare-exchange loop without the ceiling (%d exchanges in loops, %d ceilings)"

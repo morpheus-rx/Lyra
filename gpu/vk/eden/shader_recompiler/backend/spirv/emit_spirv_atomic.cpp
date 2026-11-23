@@ -380,6 +380,13 @@ Id EmitStorageAtomicAddF32(EmitContext& ctx, const IR::Value& binding, const IR:
     }
     const Id ssbo{ctx.ssbos[binding.U32()].U32};
     const Id base_index{StorageIndex(ctx, offset, sizeof(u32))};
+    if (ctx.group_f32.active) {   // (longshot) into the workgroup's sum first (GroupF32Adds: the adds in emission order)
+        const u32 slot{ctx.group_f32.next++};
+        if (slot >= ctx.group_f32.adds.size() || ctx.group_f32.bindings[slot] != binding.U32()) {
+            throw LogicError("Float add {} is not the one its workgroup slot was made for", slot);
+        }
+        return ctx.OpFunctionCall(ctx.F32[1], ctx.group_f32.adds[slot], base_index, value, ssbo);
+    }
     // Reducing operands first can overflow even when adding each to the stored value would not. (longshot) The
     // subgroup's adds to the word summed first all the same where the profile asks (CombinedF32Add: Direct3D 12)
     const Id add{Sirit::ValidId(ctx.f32_add_combined) ? ctx.f32_add_combined : ctx.f32_add_cas};

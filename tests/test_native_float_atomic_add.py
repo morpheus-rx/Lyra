@@ -81,6 +81,9 @@ using Shader::Stage;
 struct NotImplementedException : std::runtime_error {
     template <typename... A> explicit NotImplementedException(const char* what, A&&...) : std::runtime_error(what) {}
 };
+struct LogicError : std::logic_error {
+    template <typename... A> explicit LogicError(const char* what, A&&...) : std::logic_error(what) {}
+};
 namespace IR {
 struct Value {   // (immediate binding and offset only: what the fixture's one add uses)
     u32 value;
@@ -109,6 +112,15 @@ struct EmitContext : Sirit::Module {
     Id f32_add_combined{};
     bool native_f32_add{};
     Id f32_zero_value{};
+    struct GroupF32Adds {   // (spirv_emit_context.h: the workgroup's float adds; off here, as the profile leaves them)
+        bool active{};
+        u32 next{};
+        std::vector<u32> bindings;
+        std::vector<Id> adds;
+        Id keys{}, sums{};
+        Id word_pointer{};
+        Id local_index{};
+    } group_f32;
     Id Const(u32 value) { return Constant(U32[1], value); }
     Id Def(const IR::Value&) { return u32_zero_value; }
     void define_storage_buffers(const Info& info);
@@ -253,19 +265,25 @@ def check_source():
     stamp = shader[shader.index("uint64_t translator_stamp() {"):]
     if "profile().support_float32_atomic_add" not in stamp[:stamp.index("return h;")]:
         raise SystemExit("FAIL: programs made with OpAtomicFAddEXT stay in the program cache for a GPU without it")
-    if "combine_f32_adds" in shader:
-        raise SystemExit("FAIL: the Vulkan back end asks for the subgroup's float adds summed (combine_f32_adds): its "
-                         "emission was to stay as it is")
+    if "combine_f32_adds" in shader or "group_f32_adds" in shader:
+        raise SystemExit("FAIL: the Vulkan back end asks for the subgroup's or the workgroup's float adds summed "
+                         "(combine_f32_adds, group_f32_adds): its emission was to stay as it is")
     d3d = (ROOT / "gpu" / "d3d12" / "d3d_shader.cpp").read_text(encoding="utf-8")
     wave = cut(d3d, "bool wave_fadd() {", "d3d_shader.cpp")
     if 'static const bool on = !env_on("RX_D3D12_NO_WAVE_FADD");' not in wave:
         raise SystemExit("FAIL: wave_fadd: on unless RX_D3D12_NO_WAVE_FADD=1")
+    group = cut(d3d, "bool group_fadd() {", "d3d_shader.cpp")
+    if 'static const bool on = wave_fadd() && !env_on("RX_D3D12_NO_GROUP_FADD");' not in group:
+        raise SystemExit("FAIL: group_fadd: on with wave_fadd unless RX_D3D12_NO_GROUP_FADD=1")
     d3d_profile = cut(d3d, "const Shader::Profile& profile() {", "d3d_shader.cpp")
     if "q.combine_f32_adds = wave_fadd();" not in d3d_profile or "q.support_float32_atomic_add = false;" not in d3d_profile:
         raise SystemExit("FAIL: the D3D12 profile does not take the loop with the subgroup's adds summed (wave_fadd)")
+    if "q.group_f32_adds = group_fadd();" not in d3d_profile:
+        raise SystemExit("FAIL: the D3D12 profile does not take the workgroup's float adds summed (group_fadd)")
     d3d_stamp = cut(d3d, "uint64_t translator_stamp() {", "d3d_shader.cpp")
-    if "(uint64_t)wave_fadd()," not in d3d_stamp:
-        raise SystemExit("FAIL: the D3D12 program cache keeps programs made with one RX_D3D12_NO_WAVE_FADD for the other")
+    if "(uint64_t)wave_fadd() | (uint64_t)group_fadd() << 1," not in d3d_stamp:
+        raise SystemExit("FAIL: the D3D12 program cache keeps programs made with one RX_D3D12_NO_WAVE_FADD or "
+                         "RX_D3D12_NO_GROUP_FADD for the other")
 
 
 # RX_VK_NATIVE_FADD's value (None: unset), the driver (VkDriverId: the Vulkan specification's numbers), the GPU (PCI

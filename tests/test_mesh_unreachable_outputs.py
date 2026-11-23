@@ -5,7 +5,8 @@ OpUnreachable. Mesa compiles that as a return, and RADV's mesh lowering then rea
 before anything set them: GS_ALLOC_REQ asks for a garbage count and the GPU waits for primitives that never come (seen
 on a PS5 with RADV, the code shared with Mesa on PC; issue 1000). Executing OpUnreachable is undefined anyway. In a
 native mesh shader the case now stores the zero-outputs marker and returns, and PatchMeshInstructions turns the marker
-into OpSetMeshOutputsEXT 0 0. The compute fallback and the other stages keep OpUnreachable.
+into OpSetMeshOutputsEXT 0 0. The compute fallback and the other stages keep OpUnreachable (a compute program that sums
+its workgroup's float adds first leaves the loop around its code instead, GroupF32Adds: never in a mesh shader).
 
 Traverse's case and PatchMeshInstructions are cut into a Sirit fixture: a mesh shader with one branch to that case and
 one to an epilogue (its own OpSetMeshOutputsEXT marker). Its SPIR-V must have no OpUnreachable, two
@@ -58,8 +59,11 @@ struct EmitContext : Sirit::Module {
     std::array<Id, 4> mesh_tasks_marker{};
     u32 cf_depth{};         // (the syntax list's nesting, and whether a return was emitted inside it: the case keeps the
     bool cf_early_exit{};   // second, for the D3D12 back end's warp in the workgroup, emit_spirv_warp.cpp)
+    struct { bool active{}; } group_f32;   // (GroupF32Adds, a compute program's: off in a mesh shader)
+    void EmitGroupF32Return(bool) { throw LogicError("a mesh shader left the workgroup float adds' loop"); }
 };
 static void unreachable_case(EmitContext& ctx) {
+    const u32 loop_depth{};   // (Traverse's: the program's loops around the node)
 @@CASE@@
 }
 @@PATCH@@
@@ -120,8 +124,10 @@ def main():
     if not emit[emit.index("\n", case):].lstrip().startswith(guard):
         raise SystemExit("FAIL: the Unreachable case does not start with the native mesh shader's exit")
     at, end = block(emit, guard, case)
-    _, end = block(emit, "else", end)
-    if "ctx.OpUnreachable();" not in emit[at:end]:
+    while emit[end:].lstrip().startswith("else if"):   # (a compute program's own ends: GroupF32Adds' way out of its loop)
+        _, end = block(emit, "else if", end)
+    other, end = block(emit, "else", end)
+    if "ctx.OpUnreachable();" not in emit[other:end]:
         raise SystemExit("FAIL: the other stages lost OpUnreachable")
     patch_at, patch_end = block(emit, "void PatchMeshInstructions(")
     if "bool mesh_zero_outputs_marker{};" not in (SPIRV / "spirv_emit_context.h").read_text(encoding="utf-8"):

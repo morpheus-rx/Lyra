@@ -66,7 +66,8 @@ NOT_TRANSLATION = {
     "RX_D3D12_PROGRAM_CACHE_FILE": "the cache's own switch: which file of cache/ it keeps",
 }
 # Switches the stamped sources read whose value the stamp holds: the reader it calls for it, and that reader's first line
-IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd(),", "bool wave_fadd() {"),
+IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd() |", "bool wave_fadd() {"),
+            "RX_D3D12_NO_GROUP_FADD": ("(uint64_t)group_fadd() << 1,", "bool group_fadd() {"),
             "RX_D3D12_GM_LOOP": ("(uint64_t)global_table_loop << 5", "void translator_init() {"),
             "RX_D3D12_GP_TABLE": ("(uint64_t)graphics_table_loads << 6", "void translator_init() {"),
             "RX_D3D12_FRAGZ_NUDGE": ("(uint64_t)frag_z_nudge,", "uint32_t frag_z_nudge_for(uint32_t vendor) {")}

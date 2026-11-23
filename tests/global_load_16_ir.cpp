@@ -808,6 +808,275 @@ static void check_vertex_load_controls(bool inline_128, const char* name) {
     std::printf("PASS: %s\n", name);
 }
 
+// (spirv_emit_context.cpp DefineGroupF32Adds, profile.group_f32_adds: the Direct3D 12 back end, whose DXIL has no float atomic
+// add) a compute program whose float adds to a storage buffer discard their results, which ends with its return and returns
+// nowhere else but inside ifs outside any loop, adds each workgroup's sum to the word once: in a block of its own the slots in
+// workgroup memory zeroed and a group barrier, then the program inside a loop that runs once, each return a way out of it,
+// and after it a group barrier, the first invocation's loop on the word and the one return. The program: an add inside an
+// if (as the guest's elected lane adds), then the return. Variants: a return inside the if too (taken: it leaves the loop
+// for the barrier); an unreachable end inside the if (as after an indirect branch's targets; taken, a way out as a return
+// is); another buffer read (taken); a loop around the add with an unreachable end inside it (taken, the end kept as it is);
+// and, keeping the loop on the word for each subgroup and no barrier, the profile's switch off, the add's result read, the
+// add's buffer also read, a loop around the add with a return inside it, and an unreachable end at the top level. Each with
+// the verdict the D3D12 back end logs (GroupF32Verdict). CI validates every module
+enum class GroupCase {
+    Grouped,
+    Off,
+    ResultUsed,
+    EarlyReturn,
+    ReturnInLoop,
+    BufferLoaded,
+    OtherBufferLoaded,
+    UnreachableInIf,
+    UnreachableInLoop,
+    UnreachableTop,
+};
+
+static void check_group_f32_adds(GroupCase c, const char* name) {
+    ObjectPool<IR::Inst> inst_pool;
+    IR::Block entry{inst_pool}, body{inst_pool}, merge{inst_pool};
+    IR::Block header{inst_pool}, after{inst_pool}, cont{inst_pool}, loop_merge{inst_pool};   // (the loop cases')
+    IR::Block dead{inst_pool};                                                              // (UnreachableTop's)
+    const bool in_loop = c == GroupCase::ReturnInLoop || c == GroupCase::UnreachableInLoop;
+    IR::Program program;
+    program.stage = Stage::Compute;
+    program.workgroup_size = {16, 16, 1};
+    IR::IREmitter ir{entry};
+    const IR::U1 cond{ir.ILessThan(ir.LocalInvocationIdX(), ir.Imm32(8u), false)};
+    const auto node = [](IR::AbstractSyntaxNode::Type type) {
+        IR::AbstractSyntaxNode n{};
+        n.type = type;
+        return n;
+    };
+    const auto block_node = [&](IR::Block* block) {
+        IR::AbstractSyntaxNode n{node(IR::AbstractSyntaxNode::Type::Block)};
+        n.data.block = block;
+        program.syntax_list.push_back(n);
+    };
+    const auto if_node = [&](IR::Block* if_body, IR::Block* if_merge) {
+        IR::AbstractSyntaxNode n{node(IR::AbstractSyntaxNode::Type::If)};
+        n.data.if_node.cond = cond;
+        n.data.if_node.body = if_body;
+        n.data.if_node.merge = if_merge;
+        program.syntax_list.push_back(n);
+    };
+    const auto end_if = [&](IR::Block* if_merge) {
+        IR::AbstractSyntaxNode n{node(IR::AbstractSyntaxNode::Type::EndIf)};
+        n.data.end_if.merge = if_merge;
+        program.syntax_list.push_back(n);
+    };
+    if (in_loop) {
+        // (entry; header, the loop: body with the add, an if with a return or an unreachable end, after, cont repeating while
+        // cond; the merge's return. As Eden's structurizer lays a loop out: the header's block, then the Loop node)
+        program.blocks = {&entry, &header, &body, &merge, &after, &cont, &loop_merge};
+        program.post_order_blocks = {&loop_merge, &cont, &after, &merge, &body, &header, &entry};
+        entry.AddBranch(&header);
+        header.AddBranch(&body);
+        body.AddBranch(&merge);
+        body.AddBranch(&after);
+        after.AddBranch(&cont);
+        cont.AddBranch(&header);
+        cont.AddBranch(&loop_merge);
+        body.AppendNewInst(IR::Opcode::StorageAtomicAddF32, {ir.Imm32(0u), ir.Imm32(8u), ir.Imm32(1.0f)});
+        IR::IREmitter tail{loop_merge};
+        tail.Epilogue();
+        block_node(&entry);
+        block_node(&header);
+        IR::AbstractSyntaxNode n{node(IR::AbstractSyntaxNode::Type::Loop)};
+        n.data.loop.body = &body;
+        n.data.loop.continue_block = &cont;
+        n.data.loop.merge = &loop_merge;
+        program.syntax_list.push_back(n);
+        block_node(&body);
+        if_node(&merge, &after);
+        block_node(&merge);
+        program.syntax_list.push_back(node(c == GroupCase::ReturnInLoop ? IR::AbstractSyntaxNode::Type::Return
+                                                                         : IR::AbstractSyntaxNode::Type::Unreachable));
+        end_if(&after);
+        block_node(&after);
+        block_node(&cont);
+        n = node(IR::AbstractSyntaxNode::Type::Repeat);
+        n.data.repeat.cond = cond;
+        n.data.repeat.loop_header = &header;
+        n.data.repeat.merge = &loop_merge;
+        program.syntax_list.push_back(n);
+        block_node(&loop_merge);
+        program.syntax_list.push_back(node(IR::AbstractSyntaxNode::Type::Return));
+    } else {
+        program.blocks = {&entry, &body, &merge};
+        program.post_order_blocks = {&merge, &body, &entry};
+        if (c == GroupCase::UnreachableTop) {   // (the block after the top level's unreachable end: no way in)
+            program.blocks.push_back(&dead);
+            program.post_order_blocks.push_back(&dead);
+        }
+        entry.AddBranch(&body);
+        entry.AddBranch(&merge);
+        body.AddBranch(&merge);
+        // (the add: binding 0, byte 8; its result read where the case says, into binding 1)
+        body.AppendNewInst(IR::Opcode::StorageAtomicAddF32, {ir.Imm32(0u), ir.Imm32(8u), ir.Imm32(1.0f)});
+        if (c == GroupCase::ResultUsed) {
+            IR::IREmitter at{body};
+            const IR::Value result{&body.Instructions().back()};
+            body.AppendNewInst(IR::Opcode::WriteStorage32, {at.Imm32(1u), at.Imm32(0u), at.BitCast<IR::U32>(IR::F32{result})});
+        }
+        if (c == GroupCase::BufferLoaded || c == GroupCase::OtherBufferLoaded) {
+            IR::IREmitter at{merge};
+            const u32 binding{c == GroupCase::BufferLoaded ? 0u : 1u};
+            merge.AppendNewInst(IR::Opcode::LoadStorage32, {at.Imm32(binding), at.Imm32(0u)});
+        }
+        IR::IREmitter tail{c == GroupCase::UnreachableTop ? dead : merge};
+        tail.Epilogue();
+        block_node(&entry);
+        if_node(&body, &merge);
+        block_node(&body);
+        if (c == GroupCase::EarlyReturn) program.syntax_list.push_back(node(IR::AbstractSyntaxNode::Type::Return));
+        if (c == GroupCase::UnreachableInIf) program.syntax_list.push_back(node(IR::AbstractSyntaxNode::Type::Unreachable));
+        end_if(&merge);
+        block_node(&merge);
+        if (c == GroupCase::UnreachableTop) {
+            program.syntax_list.push_back(node(IR::AbstractSyntaxNode::Type::Unreachable));
+            block_node(&dead);
+        }
+        program.syntax_list.push_back(node(IR::AbstractSyntaxNode::Type::Return));
+    }
+
+    TestEnvironment env;
+    Optimization::CollectShaderInfoPass(env, program);
+    if (!program.info.uses_atomic_f32_add) fail("CollectShaderInfoPass did not see the float add");
+    program.info.constant_buffer_descriptors.push_back({0, 1});
+    program.info.storage_buffers_descriptors.push_back({0, 0, 1, true});
+    program.info.storage_buffers_descriptors.push_back({0, 16, 1, true});
+    program.info.used_constant_buffer_types |= IR::Type::U32 | IR::Type::U32x2;
+    Profile profile{};
+    profile.supported_spirv = 0x00010600;
+    profile.support_int64 = true;
+    profile.support_descriptor_aliasing = true;
+    profile.min_ssbo_alignment = 16;
+    profile.supported_subgroup_stages = 0x7FFFFFFF;   // (as the D3D12 profile's: the subgroup's sums and admission)
+    profile.support_vote = true;
+    profile.combine_f32_adds = true;
+    profile.group_f32_adds = c != GroupCase::Off;
+    const auto module = inspect(save_module(name, EmitSPIRV(profile, program)));
+
+    // (the verdict the D3D12 back end logs for the stage just emitted)
+    const char* verdict = Shader::Backend::SPIRV::GroupF32Verdict();
+    const char* const wanted =
+        c == GroupCase::Off                                                ? nullptr
+        : c == GroupCase::EarlyReturn || c == GroupCase::UnreachableInIf ? "summed by workgroup first (it returns early too)"
+        : c == GroupCase::ResultUsed                                       ? "not summed by workgroup: an add's result is read"
+        : c == GroupCase::ReturnInLoop                                     ? "not summed by workgroup: it returns inside a loop"
+        : c == GroupCase::BufferLoaded   ? "not summed by workgroup: an add's buffer is also read or written otherwise"
+        : c == GroupCase::UnreachableTop ? "not summed by workgroup: its code has an unreachable end at the top level"
+                                         : "summed by workgroup first";
+    if ((verdict == nullptr) != (wanted == nullptr) || (verdict && std::strcmp(verdict, wanted) != 0))
+        fail((std::string("the verdict is '") + (verdict ? verdict : "none") + "', not '" + (wanted ? wanted : "none") + "'").c_str());
+
+    // (main's instructions; the barriers, the workgroup variables and the invocation index)
+    u32 main_id{}, local_index{};
+    for (const auto& inst : module.instructions) {
+        if (inst.op == spv::Op::OpEntryPoint) main_id = inst.words[1];
+        if (inst.op == spv::Op::OpDecorate && inst.words.size() >= 3 && inst.words[1] == u32(spv::DecorationBuiltIn) &&
+            inst.words[2] == u32(spv::BuiltInLocalInvocationIndex))
+            local_index = inst.words[0];
+    }
+    std::vector<const Instruction*> body_insts;
+    bool in_main = false;
+    u32 workgroup_vars = 0;
+    for (const auto& inst : module.instructions) {
+        if (inst.op == spv::Op::OpVariable && inst.words.size() >= 3 && inst.words[2] == u32(spv::StorageClassWorkgroup))
+            workgroup_vars++;
+        if (inst.op == spv::Op::OpFunction) in_main = inst.words[1] == main_id;
+        if (in_main) body_insts.push_back(&inst);
+        if (inst.op == spv::Op::OpFunctionEnd) in_main = false;
+    }
+    const auto index_of = [&](spv::Op op, bool last) -> int {
+        int found = -1;
+        for (int i = 0; i < int(body_insts.size()); i++)
+            if (body_insts[i]->op == op && (found < 0 || last)) found = i;
+        return found;
+    };
+    const auto count_of = [&](spv::Op op) {
+        int n = 0;
+        for (const Instruction* inst : body_insts) n += inst->op == op;
+        return n;
+    };
+    int barriers = 0;
+    for (const Instruction* inst : body_insts) {
+        if (inst->op != spv::Op::OpControlBarrier) continue;
+        barriers++;
+        const u32 workgroup = u32(spv::ScopeWorkgroup);
+        const u32 semantics = u32(spv::MemorySemanticsAcquireReleaseMask) | u32(spv::MemorySemanticsWorkgroupMemoryMask);
+        if (constant(module, inst->words[0], "barrier scope") != workgroup ||
+            constant(module, inst->words[1], "barrier memory scope") != workgroup ||
+            constant(module, inst->words[2], "barrier semantics") != semantics)
+            fail("a workgroup float add's barrier is not a workgroup barrier over workgroup memory");
+    }
+    const bool grouped = c == GroupCase::Grouped || c == GroupCase::OtherBufferLoaded || c == GroupCase::EarlyReturn ||
+                         c == GroupCase::UnreachableInIf || c == GroupCase::UnreachableInLoop;
+    const bool leaves_early = c == GroupCase::EarlyReturn || c == GroupCase::UnreachableInIf;
+    if (!grouped) {
+        if (barriers || workgroup_vars || local_index)
+            fail("a program the workgroup's float adds may not take has their barriers, slots or invocation index");
+        std::printf("PASS: %s keeps each subgroup's loop on the word\n", name);
+        return;
+    }
+    if (barriers != 2 || workgroup_vars != 2 || !local_index)
+        fail("the workgroup's float adds want 2 group barriers, 2 workgroup slots and the invocation index");
+    // (the first barrier before main's first branch on the guest's condition; the second after the add's call and before the
+    // first invocation's loop, which comes last; then the return)
+    int first_barrier = index_of(spv::Op::OpControlBarrier, false), last_barrier = index_of(spv::Op::OpControlBarrier, true);
+    int first_branch = index_of(spv::Op::OpBranchConditional, false);
+    int first_call = index_of(spv::Op::OpFunctionCall, false), last_call = index_of(spv::Op::OpFunctionCall, true);
+    int ret = index_of(spv::Op::OpReturn, true);
+    if (first_barrier < 0 || first_branch < 0 || first_barrier > first_branch)
+        fail("the workgroup's slots are not zeroed behind a barrier before the program's first branch");
+    if (first_call < 0 || last_barrier < first_call || last_call < last_barrier || ret < last_call)
+        fail("the workgroup's sums are not added after a barrier that follows every add, before the return");
+    int stores_before = 0;
+    for (int i = 0; i < first_barrier; i++)
+        if (body_insts[i]->op == spv::Op::OpStore) stores_before++;
+    if (stores_before != 2) fail("the slot's key and sum are not both zeroed before the first barrier");
+    bool index_tested = false;
+    for (int i = last_barrier; i < last_call; i++)
+        if (body_insts[i]->op == spv::Op::OpLoad && body_insts[i]->words.size() >= 3 && body_insts[i]->words[2] == local_index)
+            index_tested = true;
+    if (!index_tested) fail("the sums are not added by the invocation the invocation index picks");
+    // (the loop that runs once: main's first loop merge (and the program's own loop's), its continue block's branch back to
+    // the header on a constant false; one return in main, after the last barrier; an early return, or an unreachable end
+    // outside the program's loop, a branch to the loop's merge, which holds that barrier; an unreachable end inside the
+    // program's loop kept)
+    if (count_of(spv::Op::OpLoopMerge) != (in_loop ? 2 : 1) || count_of(spv::Op::OpReturn) != 1)
+        fail("the program's code is not in one loop that runs once, with the entry point's one return after it");
+    if (count_of(spv::Op::OpUnreachable) != (c == GroupCase::UnreachableInLoop ? 1 : 0))
+        fail("an unreachable end is not a way out of the loop that runs once outside the program's loop, or not kept inside it");
+    const Instruction* loop_merge_inst = body_insts[index_of(spv::Op::OpLoopMerge, false)];
+    const u32 merge_id = loop_merge_inst->words[0], continue_id = loop_merge_inst->words[1];
+    int to_merge = 0, merge_label = -1, continue_label = -1;
+    for (int i = 0; i < int(body_insts.size()); i++) {
+        const Instruction* inst = body_insts[i];
+        if (inst->op == spv::Op::OpBranch && inst->words[0] == merge_id) to_merge++;
+        if (inst->op == spv::Op::OpLabel && inst->words[0] == merge_id) merge_label = i;
+        if (inst->op == spv::Op::OpLabel && inst->words[0] == continue_id) continue_label = i;
+    }
+    if (to_merge != (leaves_early ? 1 : 0))
+        fail("an early return is not a branch out of the loop that runs once (or the end of the code is)");
+    u32 header_id = 0;   // (the label of the block that holds the loop merge)
+    for (int i = index_of(spv::Op::OpLoopMerge, false); i >= 0 && !header_id; i--)
+        if (body_insts[i]->op == spv::Op::OpLabel) header_id = body_insts[i]->words[0];
+    if (merge_label < 0 || continue_label < 0 || continue_label > merge_label || merge_label > last_barrier ||
+        body_insts[continue_label + 1]->op != spv::Op::OpBranchConditional ||
+        body_insts[continue_label + 1]->words[1] != header_id || body_insts[continue_label + 1]->words[2] != merge_id)
+        fail("the loop's continue block does not leave it, or its merge does not come before the last barrier");
+    {
+        const u32 cond_id = body_insts[continue_label + 1]->words[0];
+        bool is_false = false;
+        for (const auto& inst : module.instructions)
+            if (inst.op == spv::Op::OpConstantFalse && inst.words.size() >= 2 && inst.words[1] == cond_id) is_false = true;
+        if (!is_false) fail("the loop's continue block may run the program again (its condition is not a constant false)");
+    }
+    std::printf("PASS: %s adds each workgroup's sum once, behind two group barriers\n", name);
+}
+
 // (mma_layout.h global_table_loop, RX_VK_GM_LOOP=1) a global load whose only storage buffer is a table of 16 entries, searched in
 // the loop: CI validates the module, the return inside the loop's body with it
 static void check_table_loop() {
@@ -1181,4 +1450,14 @@ int main(int argc, char** argv) {
     check_mesh_num_workgroups(false, true, "mesh-num-workgroups-native");
     check_mesh_num_workgroups(false, false, "mesh-num-workgroups-unaffected");
     check_mesh_num_workgroups(true, true, "mesh-num-workgroups-fallback");
+    check_group_f32_adds(GroupCase::Grouped, "group-f32-adds");
+    check_group_f32_adds(GroupCase::OtherBufferLoaded, "group-f32-adds-other-buffer-read");
+    check_group_f32_adds(GroupCase::Off, "group-f32-adds-off");
+    check_group_f32_adds(GroupCase::ResultUsed, "group-f32-adds-result-read");
+    check_group_f32_adds(GroupCase::EarlyReturn, "group-f32-adds-early-return");
+    check_group_f32_adds(GroupCase::ReturnInLoop, "group-f32-adds-return-in-loop");
+    check_group_f32_adds(GroupCase::BufferLoaded, "group-f32-adds-buffer-read");
+    check_group_f32_adds(GroupCase::UnreachableInIf, "group-f32-adds-unreachable-in-if");
+    check_group_f32_adds(GroupCase::UnreachableInLoop, "group-f32-adds-unreachable-in-loop");
+    check_group_f32_adds(GroupCase::UnreachableTop, "group-f32-adds-unreachable-top");
 }
