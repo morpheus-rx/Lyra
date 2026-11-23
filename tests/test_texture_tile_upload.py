@@ -1,5 +1,4 @@
-"""Compare the CPU texture upload path to the reference decoder: complete tiles through texture_tiles.h, the rest through
-suyu's Tegra::Texture::UnswizzleTexture (its calls counted). Run with --cxx clang++ or g++."""
+"""Compare the CPU texture upload path to the reference decoder. Run with --cxx clang++ or g++."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -14,7 +13,6 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 HARNESS = r"""
 #include "texture_tiles.h"
-#include "asm/texture.h"
 #include "video_core/textures/decoders.h"
 #include <cassert>
 #include <random>
@@ -87,10 +85,8 @@ def main():
         # C++23 is needed for the vendor reference. Older Clang releases use its draft spelling.
         flags = [args.cxx, '-std=c++2b', '-O2', '-I', gpu/'vk', '-isystem', suyu]
         decoder = Path(folder)/'reference.o'
-        kernel = Path(folder)/'texture.o'
-        subprocess.run([args.cxx, '-c', gpu/'vk/asm/texture.S', '-o', kernel], check=True)
         subprocess.run([*flags, '-c', suyu/'video_core/textures/decoders.cpp', '-o', decoder], check=True)
-        subprocess.run([*flags, '-Wall', '-Wextra', '-Werror', cpp, decoder, kernel, '-o', exe], check=True)
+        subprocess.run([*flags, '-Wall', '-Wextra', '-Werror', cpp, decoder, '-o', exe], check=True)
         subprocess.run([exe],check=True)
 
 if __name__ == '__main__':

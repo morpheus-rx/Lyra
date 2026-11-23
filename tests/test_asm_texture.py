@@ -1,19 +1,20 @@
-"""The CPU texture uploads' kernels (gpu/vk/asm/texture.S) are byte for byte what they stand for in gpu/vk/vk_texture.cpp.
+"""The CPU texture write-backs' and uploads' kernels (gpu/vk/asm/texture.S) are byte for byte what they stand for in
+gpu/vk/vk_texture.cpp.
 
-lsasm_unswizzle and lsasm_swizzle against suyu's own Tegra::Texture::UnswizzleTexture / SwizzleTexture
-(gpu/third_party/suyu/video_core/textures/decoders.cpp, built here as the reference), stride_alignment 0: a row of
-ceil(width * bytes / 64) GOBs, as the hardware lays it out and level_geo sizes it (1, a log2 to suyu, aligns to 2 blocks
-and differs for the 3-, 6- and 12-byte formats' odd widths: shown here too). Every bytes-per-block a format has (1, 2, 3,
-4, 6, 8, 12, 16), widths across and off the GOB's 64 bytes, heights across and off its 8 rows and the GOB blocks, block
-heights 0-5, and 3D surfaces with block depths. The swizzled side ends at a guard page where suyu's reads end, so a read
-past them faults; the linear side and the swizzled padding are compared whole, so a stray write shows.
+lsasm_swizzle against suyu's own Tegra::Texture::SwizzleTexture (gpu/third_party/suyu/video_core/textures/decoders.cpp,
+built here as the reference), stride_alignment 0: a row of ceil(width * bytes / 64) GOBs, as the hardware lays it out and
+level_geo sizes it (1, a log2 to suyu, aligns to 2 blocks and differs for the 3-, 6- and 12-byte formats' odd widths:
+shown here too). Every bytes-per-block a format has (1, 2, 3, 4, 6, 8, 12, 16), widths across and off the GOB's 64
+bytes, heights across and off its 8 rows and the GOB blocks, block heights 0-5, and 3D surfaces with block depths. The
+linear side ends at a guard page where its rows end, so a read past them faults; the swizzled side, its padding with it,
+is compared whole, so a stray write shows.
 
 Cut from vk_texture.cpp and run here: widen_rows, whose three alphas the kernel appends (UNORM8 0xFF, half 1.0, float
 1.0) go to lsasm_widen_rows and every other one to its own loop, against that loop (also cut from it), the source at a
 guard page; and flush_finish's swizzle of a write-back, against the SwizzleTexture(..., 1) it was, for every bytes per
 block a write-back has (1, 2, 4, 8, 16: flushable() keeps the widened 3-, 6- and 12-byte formats out), odd widths too.
-unswizzle_upload's call is tests/test_texture_tile_upload.py's. Each at the SSE2 and AVX2 levels, in the Windows and
-System V conventions (tests/asm_kit.py).
+unswizzle_upload calls suyu's UnswizzleTexture (tests/test_texture_tile_upload.py). Each at the SSE2 and AVX2 levels, in
+the Windows and System V conventions (tests/asm_kit.py).
 
 python -I -B tests/test_asm_texture.py --cxx <compiler>
 """
@@ -44,9 +45,7 @@ FIXTURE = r'''
 #include <sys/mman.h>
 #endif
 
-namespace Tegra::Texture {   // (decoders.h's declarations: its headers want C++23 of g++, the fixture is C++20)
-void UnswizzleTexture(std::span<uint8_t> output, std::span<const uint8_t> input, uint32_t bytes_per_pixel, uint32_t width,
-                      uint32_t height, uint32_t depth, uint32_t block_height, uint32_t block_depth, uint32_t stride_alignment);
+namespace Tegra::Texture {   // (decoders.h's declaration: its headers want C++23 of g++, the fixture is C++20)
 void SwizzleTexture(std::span<uint8_t> output, std::span<const uint8_t> input, uint32_t bytes_per_pixel, uint32_t width,
                     uint32_t height, uint32_t depth, uint32_t block_height, uint32_t block_depth, uint32_t stride_alignment);
 }
@@ -122,14 +121,8 @@ static void fail(const char* what, const LsasmTexShape& s, const std::vector<uin
 }
 static void check(const LsasmTexShape& s) {
     const unsigned k = cases++;
-    const size_t W = (size_t)s.width * s.bytes_per_block, out = W * s.height * s.depth, span = extent(s);
-    const size_t slack = k % 3 ? k % 61 : 0, off = 1 + k % 63;   // (the swizzled side flush against the guard a third of the time)
-    const uint8_t* swz = at_end(span, slack);
-    std::vector<uint8_t> want(out + 128, 0xA5), got(out + 128, 0xA5);
-    Tegra::Texture::UnswizzleTexture(std::span<uint8_t>(want.data() + off, out), std::span<const uint8_t>(swz, span),
-                                     s.bytes_per_block, s.width, s.height, s.depth, s.block_height, s.block_depth, 0);
-    lsasm_unswizzle(got.data() + off, swz, &s);
-    if (want != got) fail("unswizzle", s, want, got);
+    const size_t out = (size_t)s.width * s.bytes_per_block * s.height * s.depth, span = extent(s);
+    const size_t slack = k % 3 ? k % 61 : 0, off = 1 + k % 63;   // (the linear side flush against the guard a third of the time)
     const uint8_t* lin = at_end(out, slack);
     std::vector<uint8_t> want_s(region + 7, region + 7 + span + 128), got_s = want_s;   // (the padding: bytes to keep)
     Tegra::Texture::SwizzleTexture(std::span<uint8_t>(want_s.data() + off, span), std::span<const uint8_t>(lin, out),
@@ -184,15 +177,15 @@ int main() {
     check({3, 2047, 129, 1, 5, 0});
     check({16, 64, 64, 32, 2, 2});
     {   // (stride_alignment 1: 12 bytes x 5 wide, 60 bytes, is 2 GOBs a row to suyu against the 1 the hardware and
-        // level_geo's sizing have, so past the first GOB-block row it reads the wrong bytes)
+        // level_geo's sizing have, so past the first GOB-block row it writes other bytes)
         const LsasmTexShape s{12, 5, 20, 1, 0, 0};
-        const size_t row = 60, rows = 20;
-        std::vector<uint8_t> zero(row * rows), one(row * rows), got(row * rows);
-        const std::span<const uint8_t> swz(region, 2 * 512 * 3);   // (what 1 reads: 3 GOB rows of 2)
-        Tegra::Texture::UnswizzleTexture(zero, swz, 12, 5, 20, 1, 0, 0, 0);
-        Tegra::Texture::UnswizzleTexture(one, swz, 12, 5, 20, 1, 0, 0, 1);
-        lsasm_unswizzle(got.data(), region, &s);
-        if (std::memcmp(zero.data(), one.data(), row * 8) || !std::memcmp(zero.data() + row * 8, one.data() + row * 8, row * 8) ||
+        const size_t n = 2 * 512 * 3;   // (what 1 writes: 3 GOB rows of 2)
+        const uint8_t* lin = at_end(60 * 20, 0);
+        std::vector<uint8_t> zero(region, region + n), one = zero, got = zero;
+        Tegra::Texture::SwizzleTexture(zero, std::span<const uint8_t>(lin, 60 * 20), 12, 5, 20, 1, 0, 0, 0);
+        Tegra::Texture::SwizzleTexture(one, std::span<const uint8_t>(lin, 60 * 20), 12, 5, 20, 1, 0, 0, 1);
+        lsasm_swizzle(got.data(), lin, &s);
+        if (std::memcmp(zero.data(), one.data(), 512) || !std::memcmp(zero.data() + 512, one.data() + 512, n - 512) ||
             got != zero) {
             std::fprintf(stderr, "FAIL: 12 x 5 x 20: alignment 1 not the same first GOB row and different after, or the kernel not 0's\n");
             return 1;
@@ -200,7 +193,7 @@ int main() {
         check(s);
         std::printf("stride_alignment: 12 bytes x 5 wide, 20 rows: 1 differs from 0 past the first GOB row; the kernel is 0's\n");
     }
-    std::printf("unswizzle, swizzle: %u surfaces (%u 2D, %u 3D and big) as suyu's\n", cases, flat, cases - flat);
+    std::printf("swizzle: %u surfaces (%u 2D, %u 3D and big) as suyu's\n", cases, flat, cases - flat);
 
     for (uint32_t bpb : {1u, 2u, 4u, 8u, 16u})
         for (uint32_t w : {1u, 3u, 5u, 15u, 16u, 17u, 31u, 33u, 63u, 65u, 129u})

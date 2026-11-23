@@ -1,5 +1,5 @@
-/* The CPU texture uploads' kernels (texture.h; tests/test_asm_texture.py): suyu's block-linear unswizzle and swizzle,
-   the widening of 3-, 6- and 12-byte texels (gpu/vk/vk_texture.cpp). */
+/* The CPU texture write-backs' and uploads' kernels (texture.h; tests/test_asm_texture.py): suyu's block-linear
+   swizzle, the widening of 3-, 6- and 12-byte texels (gpu/vk/vk_texture.cpp). */
 #include "../../asm/lsasm.h"
 
 #if defined(__AVX2__)
@@ -14,59 +14,30 @@
    48, 128, 144, 160 or 176. suyu's elements (1 to 16 bytes, what divides the row) never cross a sector, so copying the
    row's bytes sector by sector is what it does, and reads and writes the bytes it does, no more.
 
-   The bodies' registers: rdi the linear base, rsi the swizzled base, rdx the shape, r8 the row's bytes (W), r9 3W, r10 a
+   The body's registers: rdi the linear base, rsi the swizzled base, rdx the shape, r8 the row's bytes (W), r9 3W, r10 a
    GOB column's stride in the swizzled layout (1 << (9 + block_height + block_depth)), rbp the slice, r12 the GOB row,
    rbx the swizzled offset of a line (from rsi), r11 the linear pointer of it, r13 / r14 the swizzled / linear pointers,
-   r15 a count. dir 0: swizzled to linear (unswizzle), 1: linear to swizzled */
+   r15 a count. Linear to swizzled */
 
-.macro TEX_MV16 dir, s, l
-    .if \dir == 0
-    MOVU xmm0, \s
-    MOVU \l, xmm0
-    .else
+.macro TEX_MV16 s, l
     MOVU xmm0, \l
     MOVU \s, xmm0
-    .endif
 .endm
-.macro TEX_MVG dir, s, l, reg
-    .if \dir == 0
-    mov \reg, \s
-    mov \l, \reg
-    .else
+.macro TEX_MVG s, l, reg
     mov \reg, \l
     mov \s, \reg
-    .endif
 .endm
 
-/* one line's 64 bytes of a GOB: [r13 + 0, 64, 256, 320] <-> [r14 + 0, 16, 32, 48] */
-.macro TEX_LINE64 dir
+/* one line's 64 bytes of a GOB: [r14 + 0, 16, 32, 48] -> [r13 + 0, 64, 256, 320] */
+.macro TEX_LINE64
 #if defined(__AVX2__)
-    .if \dir == 0
-    vmovdqu xmm0, [r13]
-    vinserti128 ymm0, ymm0, [r13 + 64], 1
-    vmovdqu xmm1, [r13 + 256]
-    vinserti128 ymm1, ymm1, [r13 + 320], 1
-    vmovdqu [r14], ymm0
-    vmovdqu [r14 + 32], ymm1
-    .else
     vmovdqu ymm0, [r14]
     vmovdqu ymm1, [r14 + 32]
     vmovdqu [r13], xmm0
     vextracti128 [r13 + 64], ymm0, 1
     vmovdqu [r13 + 256], xmm1
     vextracti128 [r13 + 320], ymm1, 1
-    .endif
 #else
-    .if \dir == 0
-    movdqu xmm0, [r13]
-    movdqu xmm1, [r13 + 64]
-    movdqu xmm2, [r13 + 256]
-    movdqu xmm3, [r13 + 320]
-    movdqu [r14], xmm0
-    movdqu [r14 + 16], xmm1
-    movdqu [r14 + 32], xmm2
-    movdqu [r14 + 48], xmm3
-    .else
     movdqu xmm0, [r14]
     movdqu xmm1, [r14 + 16]
     movdqu xmm2, [r14 + 32]
@@ -75,21 +46,12 @@
     movdqu [r13 + 64], xmm1
     movdqu [r13 + 256], xmm2
     movdqu [r13 + 320], xmm3
-    .endif
 #endif
 .endm
 
 /* a whole GOB: r13 its swizzled bytes, r14 / rcx its linear lines 0 / 4 (lines at + 0, W, 2W, 3W from each) */
 #if defined(__AVX2__)
-.macro TEX_ROW yb, lr   /* (one line to linear: two 32-byte stores) */
-    vmovdqu xmm0, [r13 + \yb]
-    vinserti128 ymm0, ymm0, [r13 + \yb + 64], 1
-    vmovdqu xmm1, [r13 + \yb + 256]
-    vinserti128 ymm1, ymm1, [r13 + \yb + 320], 1
-    vmovdqu [\lr], ymm0
-    vmovdqu [\lr + 32], ymm1
-.endm
-.macro TEX_PAIR1 yb, so, lo, ly, ly1   /* (one sector of two lines to swizzled: they are adjacent there) */
+.macro TEX_PAIR1 yb, so, lo, ly, ly1   /* (one sector of two lines: they are adjacent in the swizzled layout) */
     vmovdqu xmm0, [\ly + \lo]
     vinserti128 ymm0, ymm0, [\ly1 + \lo], 1
     vmovdqu [r13 + \yb + \so], ymm0
@@ -100,35 +62,14 @@
     TEX_PAIR1 \yb, 256, 32, \ly, \ly1
     TEX_PAIR1 \yb, 320, 48, \ly, \ly1
 .endm
-.macro TEX_GOB dir
-    .if \dir == 0
-    TEX_ROW 0, r14
-    TEX_ROW 16, r14+r8
-    TEX_ROW 32, r14+r8*2
-    TEX_ROW 48, r14+r9
-    TEX_ROW 128, rcx
-    TEX_ROW 144, rcx+r8
-    TEX_ROW 160, rcx+r8*2
-    TEX_ROW 176, rcx+r9
-    .else
+.macro TEX_GOB
     TEX_PAIR 0, r14, r14+r8
     TEX_PAIR 32, r14+r8*2, r14+r9
     TEX_PAIR 128, rcx, rcx+r8
     TEX_PAIR 160, rcx+r8*2, rcx+r9
-    .endif
 .endm
 #else
-.macro TEX_CHUNK dir, c, lb, lo   /* (the GOB's 64 bytes from 64c: one sector of four lines) */
-    .if \dir == 0
-    movdqu xmm0, [r13 + 64 * \c]
-    movdqu xmm1, [r13 + 64 * \c + 16]
-    movdqu xmm2, [r13 + 64 * \c + 32]
-    movdqu xmm3, [r13 + 64 * \c + 48]
-    movdqu [\lb + \lo], xmm0
-    movdqu [\lb + r8 + \lo], xmm1
-    movdqu [\lb + r8 * 2 + \lo], xmm2
-    movdqu [\lb + r9 + \lo], xmm3
-    .else
+.macro TEX_CHUNK c, lb, lo   /* (the GOB's 64 bytes from 64c: one sector of four lines) */
     movdqu xmm0, [\lb + \lo]
     movdqu xmm1, [\lb + r8 + \lo]
     movdqu xmm2, [\lb + r8 * 2 + \lo]
@@ -137,30 +78,29 @@
     movdqu [r13 + 64 * \c + 16], xmm1
     movdqu [r13 + 64 * \c + 32], xmm2
     movdqu [r13 + 64 * \c + 48], xmm3
-    .endif
 .endm
-.macro TEX_GOB dir
-    TEX_CHUNK \dir, 0, r14, 0
-    TEX_CHUNK \dir, 1, r14, 16
-    TEX_CHUNK \dir, 2, rcx, 0
-    TEX_CHUNK \dir, 3, rcx, 16
-    TEX_CHUNK \dir, 4, r14, 32
-    TEX_CHUNK \dir, 5, r14, 48
-    TEX_CHUNK \dir, 6, rcx, 32
-    TEX_CHUNK \dir, 7, rcx, 48
+.macro TEX_GOB
+    TEX_CHUNK 0, r14, 0
+    TEX_CHUNK 1, r14, 16
+    TEX_CHUNK 2, rcx, 0
+    TEX_CHUNK 3, rcx, 16
+    TEX_CHUNK 4, r14, 32
+    TEX_CHUNK 5, r14, 48
+    TEX_CHUNK 6, rcx, 32
+    TEX_CHUNK 7, rcx, 48
 .endm
 #endif
 
 /* eax lines of a GOB row, one at a time from rbx / r11 (a short last row, or the last column's bytes): each line across
    the row's whole GOBs (gobs 1), then its bytes past them (W mod 64: whole sectors, then 8, 4, 2, 1) */
-.macro TEX_LINES dir, gobs
+.macro TEX_LINES gobs
 1:  lea r13, [rsi + rbx]
     mov r14, r11
     .if \gobs
     mov r15, r8
     shr r15, 6
     jz 3f
-2:  TEX_LINE64 \dir
+2:  TEX_LINE64
     add r13, r10
     add r14, 64
     dec r15
@@ -172,40 +112,40 @@
     jz 9f
     cmp ecx, 16
     jb 5f
-    TEX_MV16 \dir, [r13], [r14]
+    TEX_MV16 [r13], [r14]
     add r13, 64
     add r14, 16
     sub ecx, 16
     cmp ecx, 16
     jb 5f
-    TEX_MV16 \dir, [r13], [r14]
+    TEX_MV16 [r13], [r14]
     add r13, 192
     add r14, 16
     sub ecx, 16
     cmp ecx, 16
     jb 5f
-    TEX_MV16 \dir, [r13], [r14]
+    TEX_MV16 [r13], [r14]
     add r13, 64
     add r14, 16
     sub ecx, 16
 5:  test ecx, 8
     jz 6f
-    TEX_MVG \dir, [r13], [r14], r15
+    TEX_MVG [r13], [r14], r15
     add r13, 8
     add r14, 8
 6:  test ecx, 4
     jz 7f
-    TEX_MVG \dir, [r13], [r14], r15d
+    TEX_MVG [r13], [r14], r15d
     add r13, 4
     add r14, 4
 7:  test ecx, 2
     jz 8f
-    TEX_MVG \dir, [r13], [r14], r15w
+    TEX_MVG [r13], [r14], r15w
     add r13, 2
     add r14, 2
 8:  test ecx, 1
     jz 9f
-    TEX_MVG \dir, [r13], [r14], r15b
+    TEX_MVG [r13], [r14], r15b
 9:  add rbx, 16          /* (the next line: 16 on, 80 from line 3 to 4. rbx's low 9 bits are the line's: GOBs are 512s) */
     test bl, 0x30
     jnz 4f
@@ -215,7 +155,7 @@
     jnz 1b
 .endm
 
-.macro TEX_BODY dir
+.macro TEX_BODY
     mov eax, [rdx]
     imul eax, [rdx + 4]
     mov r8d, eax                 /* (W, suyu's pitch: width * bytes_per_pixel in 32 bits) */
@@ -290,7 +230,7 @@
     mov r14, r11
 .Ltex_gob\@:
     lea rcx, [r14 + r8 * 4]
-    TEX_GOB \dir
+    TEX_GOB
     add r13, r10
     add r14, 64
     dec r15
@@ -302,10 +242,10 @@
     test r8d, 63
     jz .Ltex_next\@
     mov eax, 8
-    TEX_LINES \dir, 0
+    TEX_LINES 0
     jmp .Ltex_next\@
 .Ltex_part\@:
-    TEX_LINES \dir, 1
+    TEX_LINES 1
 .Ltex_next\@:
     inc r12d
     lea eax, [r12 * 8]
@@ -316,26 +256,6 @@
     jb .Ltex_slice\@
 .Ltex_done\@:
 .endm
-
-/* void lsasm_unswizzle(uint8_t* dst, const uint8_t* src, const LsasmTexShape* shape) */
-LSASM_FUNC lsasm_unswizzle
-    LSASM_ARGS 3
-    LSASM_PUSH rbx
-    LSASM_PUSH rbp
-    LSASM_PUSH r12
-    LSASM_PUSH r13
-    LSASM_PUSH r14
-    LSASM_PUSH r15
-    LSASM_END_PROLOGUE
-    TEX_BODY 0
-    LSASM_POP r15
-    LSASM_POP r14
-    LSASM_POP r13
-    LSASM_POP r12
-    LSASM_POP rbp
-    LSASM_POP rbx
-    LSASM_RET
-LSASM_ENDFUNC lsasm_unswizzle
 
 /* void lsasm_swizzle(uint8_t* dst, const uint8_t* src, const LsasmTexShape* shape) */
 LSASM_FUNC lsasm_swizzle
@@ -348,7 +268,7 @@ LSASM_FUNC lsasm_swizzle
     LSASM_PUSH r15
     LSASM_END_PROLOGUE
     xchg rdi, rsi                /* (the body's rdi is the linear side) */
-    TEX_BODY 1
+    TEX_BODY
     LSASM_POP r15
     LSASM_POP r14
     LSASM_POP r13
