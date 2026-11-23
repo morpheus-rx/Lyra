@@ -6159,7 +6159,11 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // present: the image's query, never read then, is used again), then the line's until the reader has read it; never reset
 // nor written before. None free (kProbeCopies held): the copy goes without, its line's gpu_copy_ns -1, said once in the
 // log. The reader waits up to 2 s for a copy's timestamp to be written (on the presents' own queue the copy can end after
-// the probe's fences), and writes -1 if it is not
+// the probe's fences), and writes -1 if it is not.
+// The reader writes the file out every 64 lines, and once no line has come for 250 ms. At the window's close
+// (present_probe_close, from mkwvk_close_asked) no present is probed any more, and the reader writes the lines queued (each
+// fence waited for 100 ms at most, so the close is not held), flushes and closes the file and ends; the log counts the lines
+// written and not
 constexpr int kProbeSlots = 32, kProbeCopies = 64;
 struct ProbeLine {
     int slot = 0, queue = 0, copy_query = -1, copy_at_call = -1, copy_at_return = -1;
@@ -6171,7 +6175,7 @@ struct ProbeLine {
 };
 struct PresentProbe {
     bool tried = false;
-    FILE* file = nullptr;   // (none: off, or not made)
+    FILE* file = nullptr;   // (none: off, or not made. The reader's to write, flush and close)
     uint32_t family = 0;    // (the queue family its command buffers are for: the presents' queue as the device was made)
     VkQueryPool pool = VK_NULL_HANDLE;   // (2 a slot, before and after; then kProbeCopies for the copies)
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
@@ -6185,6 +6189,10 @@ struct PresentProbe {
     std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none; the image's until
                                    // its present's line takes it)
     std::atomic<uint64_t> copies_unstamped{0};   // (copies that went without: no query free)
+    std::atomic<bool> off{false};   // (closed: no present probed nor copy stamped from then on)
+    bool stopping = false;          // (mu: closed; the reader writes the lines queued and ends)
+    std::thread* reader = nullptr;  // (mu: never deleted, so a reader still running as the process ends is never destroyed joinable)
+    uint64_t written = 0, unwritten = 0;   // (the reader's: lines written, and given up, their fences not seen)
     VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
     int game = -1;      // (present_image_mu: present_commit's frame, while present_out runs: ProbeLine's)
     uint64_t set = 0;   // (present_image_mu: the same)
@@ -6208,27 +6216,42 @@ void probe_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk present probe");
 #endif
     const double period = dev.props.limits.timestampPeriod;
-    for (uint64_t n = 1;; n++) {
+    const auto ready = [] { return !probe.lines.empty() || probe.stopping; };
+    int unflushed = 0;
+    for (;;) {
         ProbeLine l;
+        bool stopping;
         {
             std::unique_lock lk(probe.mu);
-            probe.cv.wait(lk, [] { return !probe.lines.empty(); });
+            if (unflushed && !probe.cv.wait_for(lk, std::chrono::milliseconds(250), ready)) {   // (none for 250 ms: written out)
+                lk.unlock();
+                std::fflush(probe.file);
+                unflushed = 0;
+                lk.lock();
+            }
+            probe.cv.wait(lk, ready);
+            if (probe.lines.empty()) break;   // (closed, every line queued written)
             l = probe.lines.front();
             probe.lines.pop_front();
+            stopping = probe.stopping;
         }
-        const auto seen = [](VkFence f) {
-            return (::vkx::vkWaitForFences)(dev.device, 1, &f, VK_TRUE, 2000000000ull) == VK_SUCCESS ? probe_clock() : int64_t(-1);
+        const uint64_t wait_ns = stopping ? 100000000ull : 2000000000ull;   // (at the close, 100 ms at most a fence)
+        const auto seen = [wait_ns](VkFence f) {
+            return (::vkx::vkWaitForFences)(dev.device, 1, &f, VK_TRUE, wait_ns) == VK_SUCCESS ? probe_clock() : int64_t(-1);
         };
         const int64_t before_seen = seen(probe.fb[l.slot]);
         const int64_t after_seen = seen(probe.fa[l.slot]);
-        if (before_seen < 0 || after_seen < 0) continue;   // (not signalled in 2 s, or the device lost: the slot is not used again)
+        if (before_seen < 0 || after_seen < 0) {   // (not signalled in time, or the device lost: the slot is not used again)
+            probe.unwritten++;
+            continue;
+        }
         uint64_t t[2] = {0, 0};
         long long before_ns = -1, after_ns = -1;   // (none: not given by the driver)
         if ((::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * l.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             before_ns = (long long)(t[0] * period), after_ns = (long long)(t[1] * period);
         long long copy_ns = -1;   // (none: no query free for the copy, or its timestamp not written in 2 s)
         if (l.copy_query >= 0) {
-            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            const auto until = std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
             for (;;) {   // (its value, and whether it is written yet)
                 uint64_t c[2] = {0, 0};
                 const VkResult r = (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c,
@@ -6242,20 +6265,22 @@ void probe_main() {
                      (unsigned long long)l.reflex_frame, l.copy_at_call, l.copy_at_return, (long long)l.before_submit, (long long)l.call,
                      (long long)l.ret, (long long)l.after_submit, (long long)before_seen, (long long)after_seen,
                      copy_ns, before_ns, after_ns, l.game, (unsigned long long)l.set);
-        if (n % 64 == 0) std::fflush(probe.file);
+        probe.written++;
+        if (++unflushed == 64) std::fflush(probe.file), unflushed = 0;
         VkFence both[2] = {probe.fb[l.slot], probe.fa[l.slot]};
         (::vkx::vkResetFences)(dev.device, 2, both);
         std::lock_guard lk(probe.mu);
         probe.free.push_back(l.slot);
         if (l.copy_query >= 0) probe.copies_free.push_back(l.copy_query);   // (read: free for another copy)
     }
+    std::fclose(probe.file);   // (flushed first)
 }
 /// The queue family of present_out's presents: the presents' own queue's, else the replay's
 uint32_t probe_family() { return dev.present_queue_supported ? dev.present_family : dev.queue_family; }
 /// Whether present_out's present on a queue of `family` is probed: the probe made at the first ask, the first copy presented
-/// ahead's (present_image_mu held)
+/// ahead's (present_image_mu held). None once closed
 bool probe_ready(uint32_t family) {
-    if (!probe_on()) return false;
+    if (!probe_on() || probe.off) return false;
     if (!probe.tried) {
         probe.tried = true;
         uint32_t n = 0;
@@ -6327,7 +6352,8 @@ bool probe_ready(uint32_t family) {
 #endif
         logf("vk: present probe: %s, presents on the %s queue (family %u), clock %lld Hz", path,
              dev.present_queue_supported ? "presents' own" : "replay's", family, (long long)hz);
-        std::thread(probe_main).detach();
+        std::lock_guard lk(probe.mu);
+        probe.reader = new std::thread(probe_main);
     }
     return probe.file && family == probe.family;
 }
@@ -6389,7 +6415,7 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
     if (l.copy_query >= 0) probe.copy_query[index] = -1;   // (the line's now, until the reader has read it)
     {
         std::lock_guard lk(probe.mu);
-        probe.lines.push_back(l);
+        if (!probe.stopping) probe.lines.push_back(l);   // (closed meanwhile: not written)
     }
     probe.cv.notify_one();
     return res;
@@ -6398,7 +6424,7 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
 /// with the presents of each kind since then. Only present_commit's are (a fixed multiplier's sets presented ahead);
 /// present_image's go to the presenter thread first (present_image_mu held)
 void probe_note(bool probed) {
-    if (!probe_on() || (probe.tried && !probe.file)) return;   // (off, or not made: its own line said so)
+    if (!probe_on() || (probe.tried && !probe.file) || probe.off) return;   // (off, not made or closed: its own line said so)
     static int last = -1;
     static uint64_t count[2] = {};
     static std::chrono::steady_clock::time_point line_at;
@@ -6414,6 +6440,24 @@ void probe_note(bool probed) {
         last = probed, count[0] = count[1] = 0, line_at = now;
     }
     count[probed]++;
+}
+/// RX_VK_PRESENT_PROBE at the window's close: no present probed from now on, the lines queued written by the reader (each fence
+/// waited for 100 ms at most), the file flushed and closed, the reader joined, and the counts in the log. Nothing when the
+/// probe was not made, or once closed
+void probe_close() {
+    std::thread* reader;
+    {
+        std::lock_guard lk(probe.mu);
+        if (!probe.reader || probe.stopping) return;
+        probe.stopping = true;
+        reader = probe.reader;
+    }
+    probe.off = true;
+    probe.cv.notify_all();
+    reader->join();
+    logf("vk: present probe: closed: %llu lines written, %llu not (their fences not seen in time); %llu copies without their "
+         "timestamp (no query free)", (unsigned long long)probe.written, (unsigned long long)probe.unwritten,
+         (unsigned long long)probe.copies_unstamped.load());
 }
 }  // namespace
 // doc: docs/dev/reference/architecture.md#frame-generations-presents (rule 4: a frame slot per frame of both sets)
@@ -7053,6 +7097,9 @@ static void acquire_ahead(VkSwapchainKHR sc, uint64_t generation) {
     image_waits.ahead++;
 }
 } // namespace
+
+/// (vk_internal.h) RX_VK_PRESENT_PROBE's file written out and closed, at the window's close (mkwvk_close_asked)
+void present_probe_close() { probe_close(); }
 
 bool present_commit(const PendingPresent& p) {
     if (!p.used) return false;
