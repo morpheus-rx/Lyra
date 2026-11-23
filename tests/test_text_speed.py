@@ -62,6 +62,15 @@ def main():
           "a build without polls is not patched")
     check(oot_patches.patch_text_speed(out) == out and oot_patches.patch_text_speed(bare) == bare,
           "a second run changed a patched file (either shape)")
+    legacy_size_hook = (
+        "    hos_oot_text_pane(c, c->x[19]);   /* (nx2/oot_patches.py: text size; x19 the LetterAnimControl) */\n"
+    )
+    for fresh, expected in ((LIFTED, out), (LIFTED_NO_POLLS, bare)):
+        letters = oot_patches.TEXT_OLD_POLLED if fresh == LIFTED else oot_patches.TEXT_OLD
+        legacy = fresh.replace(letters, letters + oot_patches.TEXT_ADD + legacy_size_hook, 1)
+        legacy = legacy.replace('#include "a64.h"\n', '#include "a64.h"\n' + oot_patches.TEXT_DECL, 1)
+        check(oot_patches.patch_text_speed(legacy) == expected,
+              "upgrading an existing lift must match patching a clean lift")
     check(oot_patches.patch_text_speed(LIFTED.replace("f_80b1e140", "f_80b1e150")) is None, "a file without the function changed")
     other = LIFTED.replace("+ 110);", "+ 112);")   # (another game version)
     check(oot_patches.patch_text_speed(other) == other, "a different function was patched")

@@ -409,8 +409,8 @@ def patch_zstd_frames(source):
 
 TEXT_HEAD = "void f_80b1e140(Ctx *__restrict A64_NOESC c) {"
 TEXT_SIZE_OLD = "L_80b1e178:;\nif (((c->x[8] >> 3) & 1)) { goto L_80b1e18c; }\n"
-TEXT_SIZE_NEW = ("L_80b1e178:;\n"
-                 "    hos_oot_text_pane(c, c->x[19]);   /* (nx2/oot_patches.py: text size; x19 the LetterAnimControl) */\n"
+TEXT_SIZE_CALL = "    hos_oot_text_pane(c, c->x[19]);   /* (nx2/oot_patches.py: text size; x19 the LetterAnimControl) */\n"
+TEXT_SIZE_NEW = ("L_80b1e178:;\n" + TEXT_SIZE_CALL
                  + TEXT_SIZE_OLD.split("\n", 1)[1])
 # (the letters' block: past the early returns, the auto-advance timer and the hidden / no-text checks; reached once a call)
 TEXT_OLD = ("L_80b1e1b4:;\n"
@@ -1388,18 +1388,24 @@ def patch_text_speed(s):
     if head < 0:
         return None
     end = s.find("\nvoid f_", head + len(TEXT_HEAD))
-    body = s[head:end if end >= 0 else len(s)]
+    if end < 0:
+        end = len(s)
+    body = s[head:end]
     for old in (TEXT_OLD_POLLED, TEXT_OLD):   # (with the interrupt poll before the block's backward goto, or without: a lift run by hand with nx2/lift.py --no-polls)
-        if old + TEXT_ADD in body:   # (applied already: a second run)
-            return s
         if body.count(old) == 1:
             break
     else:
         return s
     if body.count("goto L_80b1e1b4;") != 1 or body.count(TEXT_SIZE_OLD) != 1:
         return s
-    patched = body.replace(old, old + TEXT_ADD, 1).replace(TEXT_SIZE_OLD, TEXT_SIZE_NEW, 1)
-    s = s[:head] + patched + s[head + len(body):]
+    letters = old + TEXT_ADD
+    if letters + TEXT_SIZE_CALL in body:   # (upgrade a lift patched by the old combined hook)
+        body = body.replace(letters + TEXT_SIZE_CALL, letters, 1)
+        return s[:head] + body.replace(TEXT_SIZE_OLD, TEXT_SIZE_NEW, 1) + s[end:]
+    if letters in body:   # (unrecognized combination of hooks)
+        return s
+    patched = body.replace(old, letters, 1).replace(TEXT_SIZE_OLD, TEXT_SIZE_NEW, 1)
+    s = s[:head] + patched + s[end:]
     return s.replace('#include "a64.h"\n', '#include "a64.h"\n' + TEXT_DECL, 1)
 
 
