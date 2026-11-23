@@ -100,7 +100,13 @@ def main():
                      where="gpu/vk/vk_framegen.cpp")
     wanted = between(framegen, "bool framegen_wanted(int menu_value, int allow) {", "void framegen_idle(bool recorded) {",
                      where="gpu/vk/vk_framegen.cpp")
-    start = between(main_cpp, "if (fg_restart", "\n", where="gpu/vk/vk_main.cpp")
+    start = between(main_cpp, "if (fg_restart && menu_row_takes_restart", "\n", where="gpu/vk/vk_main.cpp")
+    # (with no slot left for the row, the device keeps the start's level while frame generation changes at once: the log
+    # says so, so a run where the level and frame generation disagree can be read)
+    after = between(main_cpp, start, ";\n", where="gpu/vk/vk_main.cpp")[len(start):]
+    if not re.match(r"\s*else if \(fg_restart\)\s*logf\(\"vk: frame generation's row has no slot left", after):
+        raise SystemExit("FAIL: create_device: where frame generation's row takes no restart for want of a slot, the log does "
+                         "not say that the replay's queue keeps its level while frame generation changes at once")
     source_text = FIXTURE.replace("RESTART_VALUE", restart_value.group(0)).replace("CAPPED", capped) \
         .replace("WANTED", wanted).replace("START", start)
     with tempfile.TemporaryDirectory(prefix="framegen-hold-") as tmp:

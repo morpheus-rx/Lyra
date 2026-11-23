@@ -1031,6 +1031,10 @@ bool create_device() {
     // keeps the level it was made with, and frame generation keeps the kind it started with until then (framegen_hold).
     // With no room left in the menu for the row, each change runs at once, as without the level
     if (fg_restart && menu_row_takes_restart(&opts.framegen)) framegen_hold();
+    else if (fg_restart)
+        logf("vk: frame generation's row has no slot left in the menu to take a restart: turning frame generation on or off "
+             "applies at once, and the replay's queue keeps the global priority it was made with (%s) until the next start",
+             policy_rule::queue_priority_name(dev.policy.replay_queue_priority));
 
 
     load_device(dev.device);
