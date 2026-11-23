@@ -244,6 +244,19 @@ int main(int argc, char** argv) {
     live_model = FSR4_MODEL_AUTO;
     env_part();
     CHECK(live_model == FSR4_MODEL_LITE);
+    {   // (the Game queue priority row as RX_VK_QUEUE_PRIORITY holds it, read as device_policy_env reads it: a level Low, an
+        // off word Off, and a value the device ignores, or none, holds nothing: the row stays the player's)
+        static const char* value;
+        const auto get = [](const char*) -> const char* { return value; };
+        const char* const low[] = {"low", "LOW", "medium", "high", "realtime"};
+        for (const char* v : low) { value = v; CHECK(queue_priority_switch_row(get) == 1); }
+        const char* const off[] = {"0", "off", "Off"};
+        for (const char* v : off) { value = v; CHECK(queue_priority_switch_row(get) == 0); }
+        const char* const none[] = {"", "bogus", "2", "lowest"};
+        for (const char* v : none) { value = v; CHECK(queue_priority_switch_row(get) == -1); }
+        value = nullptr;
+        CHECK(queue_priority_switch_row(get) == -1);
+    }
     std::puts("PASS: the environment's rows last for the run; the options file keeps the player's");
 }
 """

@@ -9,11 +9,14 @@ rows in their order with their ini keys, its sections). So:
 - Frame generation's row compares a restart by on at 2x and up (where the replay's queue's priority follows it: Off and Auto
   alike, 2x to 8x alike), and takes none by its own setting;
 - the Debug tab's Game queue priority row is right after Present queue, Off by default or Low, takes a restart, is left
-  alone by the presets, and is held by RX_VK_QUEUE_PRIORITY when that is set, its line naming the switch.
+  alone by the presets, and is held by RX_VK_QUEUE_PRIORITY when that is set, its line naming the switch. The game's
+  build reads the switch as the device does (device_policy.h queue_priority_switch_row), which this layout-only build
+  cannot compile: that read is checked in menu/threads.cpp's text.
 
     python -I -B tests/test_menu_modules.py [--cxx g++]
 """
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -147,6 +150,14 @@ def main():
     modules = sorted((VK / "menu").glob("*.cpp"))
     if not modules:
         raise SystemExit("gpu/vk/menu/: no module")
+    threads = (VK / "menu" / "threads.cpp").read_text(encoding="utf-8")
+    env = re.search(r"\nbool queue_priority_env\(\) \{\n(.*?)\n\}\n", threads, re.S)
+    game = env and re.search(r"#ifndef MENU_LAYOUT_ONLY\n(.*?)\n#else\n", env.group(1), re.S)
+    if not game or not re.fullmatch(r"\s*return queue_priority_switch_row\(\[\]\(const char\* name\) -> const char\* "
+                                    r"\{ return getenv\(name\); \}\) >= 0;\s*", game.group(1)):
+        raise SystemExit("FAIL: menu/threads.cpp queue_priority_env: in the game's build the Game queue priority row is not "
+                         "held by RX_VK_QUEUE_PRIORITY as the device reads it (queue_priority_switch_row(...) >= 0 under "
+                         "#ifndef MENU_LAYOUT_ONLY)")
     with tempfile.TemporaryDirectory(prefix="menu-modules-") as tmp:
         subprocess.run([str(compile_menu(args.cxx, MAIN, tmp))], check=True)
     print("PASS: the menu's modules (%s)" % ", ".join(m.stem for m in modules))
