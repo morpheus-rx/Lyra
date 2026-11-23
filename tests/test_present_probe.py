@@ -1,0 +1,421 @@
+"""RX_VK_PRESENT_PROBE's copy timestamps (gpu/vk/vk_replay.cpp's probe block): each probed present's line reads its own
+copy's timestamp, never one a later copy wrote over it.
+
+The probe's code is cut from vk_replay.cpp (from `constexpr int kProbeSlots` to the end of its namespace) with the copy's
+call to probe_copy_stamp cut from present_image_with_trial, and compiled with stand-ins: the Vulkan calls it makes run on a
+made-up GPU in the test (a copy's timestamp written as it is recorded, the probe's own as they are submitted), and the
+probe's thread can be held at its fences, as a reader behind the presents is. Each case runs in a process of its own,
+which writes the probe's file and prints it; the file's rows are then read here:
+
+- own: a present's line waits while 70 more copies and presents are made (the reader held). Its row, and every row
+  after it, has its own copy's timestamp: a copy's query is the image's until its present's line takes it, then the
+  line's until the reader has read it, never reset or written again before.
+- full: 32 lines wait (the reader held) while 50 more images are copied: no copy's query is taken from a line; the copies
+  with no query free go without, and the log says so once. Such a copy's present, once probed, has -1, not a value.
+- reuse: 200 presents, each line read before the next copy: every copy has its timestamp (a query read is free again).
+- late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own):
+  the reader waits for it to be written, and writes its value, never 0.
+
+    python -I -B tests/test_present_probe.py --headers <Vulkan-Headers/include> [--cxx g++]
+"""
+import argparse
+import csv
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from srccut import between   # noqa: E402
+
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]
+
+ROOT = Path(__file__).resolve().parents[1]
+COPY = 1000000   # (a copy's timestamp: COPY + the id the case gives it, its present's set the same id)
+
+FIXTURE = r"""
+#define VK_NO_PROTOTYPES
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+#include <vulkan/vulkan.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// (stand-ins for the renderer's)
+std::mutex out_mu;
+void logf(const char* fmt, ...) {
+    std::lock_guard lk(out_mu);
+    va_list ap;
+    va_start(ap, fmt);
+    std::printf("LOG ");
+    std::vprintf(fmt, ap);
+    std::printf("\n");
+    std::fflush(stdout);
+    va_end(ap);
+}
+int64_t gtl_now() { return (int64_t)std::chrono::steady_clock::now().time_since_epoch().count(); }
+[[noreturn]] void device_lost(const char* = nullptr) {
+    std::printf("LOST\n");
+    std::fflush(stdout);
+    std::_Exit(3);
+}
+template <class H> H handle(uintptr_t v) { return reinterpret_cast<H>(v); }
+struct Dev {
+    VkDevice device = handle<VkDevice>(0x10);
+    VkPhysicalDevice physical = handle<VkPhysicalDevice>(0x20);
+    uint32_t queue_family = 0, present_family = 0;
+    bool present_queue_supported = false;
+    VkQueue queue = handle<VkQueue>(0x30), present_queue = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props{};
+} dev;
+struct PendingPresent { int unused = 0; };
+
+// (the made-up GPU: a copy's commands run as they are recorded, the probe's own when they are submitted)
+struct Query { uint64_t value = 0; bool avail = false; };
+std::mutex gpu_mu;
+std::condition_variable gate_cv;
+bool gate_open = true;       // (the probe's thread held at its fences while false)
+Query queries[512];
+std::map<VkCommandBuffer, std::vector<std::pair<int, uint32_t>>> recorded;   // (0 a reset, 1 a timestamp; the query)
+std::map<VkFence, bool> signalled;
+uint64_t tick = 5000000, next_copy = 0;
+int late_ms = 0;             // (a copy's timestamp written this long after it is recorded)
+std::atomic<int> vk_calls{0}, presents{0}, submits{0};
+const VkCommandBuffer COPY_CMD = handle<VkCommandBuffer>(0x7000);
+void run_op(int kind, uint32_t q, uint64_t value) {
+    if (kind == 0) queries[q].avail = false;
+    else queries[q].value = value, queries[q].avail = true;
+}
+void op(VkCommandBuffer cb, int kind, uint32_t q) {
+    std::unique_lock lk(gpu_mu);
+    if (cb != COPY_CMD) { recorded[cb].push_back({kind, q}); return; }
+    if (kind == 1 && late_ms) {
+        const uint64_t value = next_copy;
+        const int ms = late_ms;
+        std::thread([q, value, ms] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+            std::lock_guard lk(gpu_mu);
+            run_op(1, q, value);
+        }).detach();
+        return;
+    }
+    run_op(kind, q, next_copy);
+}
+namespace vkx {
+void vkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t* n, VkQueueFamilyProperties* p) {
+    ++vk_calls;
+    if (p) {
+        p[0] = {};
+        p[0].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+        p[0].queueCount = 1;
+        p[0].timestampValidBits = 64;
+    }
+    *n = 1;
+}
+VkResult vkCreateQueryPool(VkDevice, const VkQueryPoolCreateInfo* ci, const VkAllocationCallbacks*, VkQueryPool* out) {
+    ++vk_calls;
+    if (ci->queryCount > 512) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = handle<VkQueryPool>(0x100);
+    return VK_SUCCESS;
+}
+VkResult vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool* out) {
+    ++vk_calls;
+    *out = handle<VkCommandPool>(0x200);
+    return VK_SUCCESS;
+}
+VkResult vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* out) {
+    static uintptr_t n = 0x1000;
+    ++vk_calls;
+    *out = handle<VkCommandBuffer>(n += 16);
+    return VK_SUCCESS;
+}
+VkResult vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { ++vk_calls; return VK_SUCCESS; }
+VkResult vkEndCommandBuffer(VkCommandBuffer) { ++vk_calls; return VK_SUCCESS; }
+void vkCmdResetQueryPool(VkCommandBuffer cb, VkQueryPool, uint32_t first, uint32_t count) {
+    ++vk_calls;
+    for (uint32_t i = 0; i < count; i++) op(cb, 0, first + i);
+}
+void vkCmdWriteTimestamp2(VkCommandBuffer cb, VkPipelineStageFlags2, VkQueryPool, uint32_t q) { ++vk_calls; op(cb, 1, q); }
+VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* out) {
+    static uintptr_t n = 0x3000;
+    ++vk_calls;
+    *out = handle<VkFence>(n += 16);
+    return VK_SUCCESS;
+}
+VkResult vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* si, VkFence f) {
+    ++vk_calls, ++submits;
+    std::lock_guard lk(gpu_mu);
+    for (const auto& [kind, q] : recorded[si->pCommandBufferInfos[0].commandBuffer]) run_op(kind, q, ++tick);
+    signalled[f] = true;
+    return VK_SUCCESS;
+}
+VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) { ++vk_calls, ++presents; return VK_SUCCESS; }
+VkResult vkWaitForFences(VkDevice, uint32_t, const VkFence* f, VkBool32, uint64_t timeout) {
+    ++vk_calls;
+    if (!timeout) return VK_SUCCESS;   // (the copy's fence, read at the present's call and return: done)
+    std::unique_lock lk(gpu_mu);
+    gate_cv.wait(lk, [] { return gate_open; });
+    return signalled[*f] ? VK_SUCCESS : VK_TIMEOUT;
+}
+VkResult vkResetFences(VkDevice, uint32_t n, const VkFence* f) {
+    ++vk_calls;
+    std::lock_guard lk(gpu_mu);
+    for (uint32_t i = 0; i < n; i++) signalled[f[i]] = false;
+    return VK_SUCCESS;
+}
+VkResult vkGetQueryPoolResults(VkDevice, VkQueryPool, uint32_t first, uint32_t count, size_t, void* data, VkDeviceSize stride,
+                               VkQueryResultFlags flags) {
+    ++vk_calls;
+    std::lock_guard lk(gpu_mu);
+    bool all = true;
+    for (uint32_t i = 0; i < count; i++) {
+        const Query& q = queries[first + i];
+        uint64_t* at = (uint64_t*)((char*)data + i * stride);
+        if (q.avail) at[0] = q.value;
+        if (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) at[1] = q.avail;
+        all = all && q.avail;
+    }
+    return all ? VK_SUCCESS : VK_NOT_READY;
+}
+}  // namespace vkx
+using namespace vkx;
+
+// (the probe, cut from vk_replay.cpp)
+@@PROBE@@
+
+// (the copy's end, as present_image_with_trial stamps it)
+void copy(uint32_t index, bool ahead, uint64_t id) {
+    next_copy = @@COPY@@ + id;
+    PendingPresent pending;
+    PendingPresent* present_defer_into = ahead ? &pending : nullptr;
+    (void)present_defer_into;
+    struct { VkCommandBuffer cmd; } f{COPY_CMD};
+@@STAMP@@
+}
+// (a present of present_commit's, as present_out makes it: on the replay's queue, family 0)
+VkResult present(uint32_t index, uint64_t set, int game = 0) {
+    probe.copy_fence = handle<VkFence>(0x9000);
+    probe.game = game, probe.set = set;
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    const bool probed = probe_ready(0);
+    probe_note(probed);
+    const VkResult res = probed ? probe_present(dev.queue, pi, index, 0) : vkQueuePresentKHR(dev.queue, &pi);
+    probe.copy_fence = VK_NULL_HANDLE;
+    probe.game = -1, probe.set = 0;
+    return res;
+}
+void hold(bool held) {
+    std::lock_guard lk(gpu_mu);
+    gate_open = !held;
+    gate_cv.notify_all();
+}
+// (the lines queued so far written: none left, every slot back)
+bool idle() {
+    for (int i = 0; i < 5000; i++) {
+        {
+            std::lock_guard lk(probe.mu);
+            if (probe.lines.empty() && probe.free.size() == (size_t)kProbeSlots) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::printf("STUCK the probe's lines not written in 5 s\n");
+    return false;
+}
+// (the run's end: what is in the file then, printed)
+void finish(const char* path) {
+@@FINISH@@
+    if (FILE* f = std::fopen(path, "r")) {
+        char line[1024];
+        while (std::fgets(line, sizeof line, f)) std::printf("ROW %s", line);
+        std::fclose(f);
+    } else {
+        std::printf("NOFILE\n");
+    }
+    std::printf("CALLS %d PRESENTS %d SUBMITS %d\n", vk_calls.load(), presents.load(), submits.load());
+    std::fflush(stdout);
+    std::_Exit(0);   // (as the game's end: ExitProcess, _exit on Linux; no stdio flushed for the probe)
+}
+void warm_up() {   // (the probe made, and its first set's lines written)
+    copy(0, true, 1);
+    present(0, 1, 0);
+    copy(1, true, 2);
+    present(1, 2, 1);
+    idle();
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 2;
+    const std::string c = argv[1];
+    const char* path = argv[2];
+#ifdef _WIN32
+    _putenv_s("RX_VK_PRESENT_PROBE", path);
+#else
+    setenv("RX_VK_PRESENT_PROBE", path, 1);
+#endif
+    dev.props.limits.timestampPeriod = 1.0f;
+    if (c == "own") {
+        warm_up();
+        hold(true);
+        copy(0, true, 100);
+        present(0, 100);
+        for (int k = 0; k < 70; k++) {
+            copy(k % 3, true, 200 + k);
+            present(k % 3, 200 + k);
+        }
+        hold(false);
+        idle();
+    } else if (c == "full") {
+        warm_up();
+        hold(true);
+        for (int k = 0; k < 32; k++) {
+            copy(k % 3, true, 100 + k);
+            present(k % 3, 100 + k);
+        }
+        for (int i = 10; i < 60; i++) copy(i, true, 400 + i);
+        hold(false);
+        idle();
+        present(59, 459);   // (its copy had no query free)
+        idle();
+    } else if (c == "reuse") {
+        warm_up();
+        for (int k = 0; k < 200; k++) {
+            copy(k % 3, true, 100 + k);
+            present(k % 3, 100 + k);
+            idle();
+        }
+    } else if (c == "late") {
+        warm_up();
+        late_ms = 50;
+        copy(0, true, 100);
+        present(0, 100);
+        idle();
+    } else {
+        return 2;
+    }
+    finish(path);
+}
+"""
+
+
+def cut(source):
+    text = (source / "gpu" / "vk" / "vk_replay.cpp").read_text(encoding="utf-8")
+    probe = between(text, "constexpr int kProbeSlots = 32",
+                    "}  // namespace\n// doc: docs/dev/reference/architecture.md#frame-generations-presents", "vk_replay.cpp")
+    present = between(text, "bool source_srgb, bool allow_scale, OutputTrialSource trial) {\n",
+                      "\nbool present_commit(const PendingPresent& p) {", "vk_replay.cpp")
+    stamps = re.findall(r"^\s*(probe_copy_stamp\([^;]*\);)", present, re.M)
+    if len(stamps) != 1:
+        raise SystemExit("FAIL: present_image_with_trial stamps its copy for RX_VK_PRESENT_PROBE %d times, not once" % len(stamps))
+    return probe, "    " + stamps[0]
+
+
+def finish_code(probe):
+    """The run's end: the probe closed where it can be; on the code before that, its lines waited for and its file flushed
+    by hand, so the rows the reader wrote are all in the file"""
+    if re.search(r"^void probe_close\(\) \{", probe, re.M):
+        return "    probe_close();"
+    return "    if (idle() && probe.file) std::fflush(probe.file);"
+
+
+def build(args, tmp):
+    probe, stamp = cut(args.source)
+    source = FIXTURE.replace("@@PROBE@@", probe).replace("@@STAMP@@", stamp).replace("@@COPY@@", str(COPY))
+    source = source.replace("@@FINISH@@", finish_code(probe))
+    cpp, exe = tmp / "fixture.cpp", tmp / ("fixture.exe" if sys.platform == "win32" else "fixture")
+    cpp.write_text(source, encoding="utf-8")
+    r = subprocess.run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-function",
+                        "-pthread", "-I" + str(args.headers), str(cpp), "-o", str(exe)],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode:
+        print(r.stdout + r.stderr)
+        raise SystemExit("the fixture did not build")
+    return exe
+
+
+def run(exe, tmp, case):
+    path = tmp / (case + ".csv")
+    r = subprocess.run([str(exe), case, str(path)], capture_output=True, text=True, timeout=60)
+    out = r.stdout.splitlines()
+    rows = [line[4:] for line in out if line.startswith("ROW ")]
+    logs = [line[4:] for line in out if line.startswith("LOG ")]
+    data = [row for row in rows if not row.startswith("#")]
+    table = list(csv.DictReader(data)) if data else []
+    return r.returncode, out, rows, logs, table
+
+
+def by_set(table):
+    return {int(row["set"]): row for row in table}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--headers", type=Path, required=True)
+    parser.add_argument("--cxx", default="g++")
+    parser.add_argument("--source", type=Path, default=ROOT)
+    args = parser.parse_args()
+    failures = []
+    with tempfile.TemporaryDirectory(prefix="present-probe-") as tmp:
+        tmp = Path(tmp)
+        exe = build(args, tmp)
+
+        code, out, rows, logs, table = run(exe, tmp, "own")
+        sets = by_set(table)
+        wrong = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items())
+                 if s >= 100 and row["gpu_copy_ns"] != str(COPY + s)]
+        if code or 100 not in sets or wrong:
+            failures.append("own: a line held by the reader while 70 more copies were made has another copy's timestamp, "
+                            "or none (expected each row's own, %d + its set): %s; exit %d, rows for %s"
+                            % (COPY, ", ".join(wrong[:6]) or "-", code, sorted(sets)[:6]))
+
+        code, out, rows, logs, table = run(exe, tmp, "full")
+        sets = by_set(table)
+        wrong = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items())
+                 if 100 <= s < 132 and row["gpu_copy_ns"] != str(COPY + s)]
+        full = [line for line in logs if "no copy timestamp free" in line]
+        if code or len([s for s in sets if 100 <= s < 132]) != 32 or wrong:
+            failures.append("full: 32 lines held by the reader while 50 more images were copied lost their copies' "
+                            "timestamps to them: %s; exit %d" % (", ".join(wrong[:6]) or "rows missing", code))
+        if len(full) != 1:
+            failures.append("full: the log says %d times that a copy had no timestamp free (expected once): %s"
+                            % (len(full), full[:2]))
+        if sets.get(459, {}).get("gpu_copy_ns") != "-1":
+            failures.append("full: the present of a copy that had no query free has gpu_copy_ns %s, expected -1 (none)"
+                            % sets.get(459, {}).get("gpu_copy_ns", "(no row)"))
+
+        code, out, rows, logs, table = run(exe, tmp, "reuse")
+        sets = by_set(table)
+        wrong = ["set %d: %s" % (s, row["gpu_copy_ns"]) for s, row in sorted(sets.items())
+                 if s >= 100 and row["gpu_copy_ns"] != str(COPY + s)]
+        if code or len([s for s in sets if s >= 100]) != 200 or wrong:
+            failures.append("reuse: 200 presents, each line read before the next copy: a copy's query not given back once "
+                            "read leaves the later copies without (expected each row's own): %s; exit %d"
+                            % (", ".join(wrong[:6]) or "rows missing", code))
+
+        code, out, rows, logs, table = run(exe, tmp, "late")
+        sets = by_set(table)
+        if code or sets.get(100, {}).get("gpu_copy_ns") != str(COPY + 100):
+            failures.append("late: a copy's timestamp written after the probe's fences were seen is %s, expected %d "
+                            "(waited for)" % (sets.get(100, {}).get("gpu_copy_ns", "(no row)"), COPY + 100))
+    if failures:
+        raise SystemExit("FAIL:\n  " + "\n  ".join(failures))
+    print("ok: the probe's lines read their own copies' timestamps: held, full, reused and late")
+
+
+if __name__ == "__main__":
+    main()
