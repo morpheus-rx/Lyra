@@ -146,17 +146,23 @@ enum class Prepared {
     kQueued,      // translated: its back half on a worker (*out), kept in the program cache once whole (a mesh program's two
                   // halves: the one that ends last keeps it)
     kKept,        // the cache has its key, or this run's draws have it
-    kNoVariant,   // the variant asked for reads nothing the plain one does not (no attribute 6, or 7, read; a compute or mesh
-                  // program)
+    kNoVariant,   // the variant asked for reads nothing the plain one does not (no attribute 6, or 7, read; not both 1 and 2
+                  // for kPrepareSnorm; a compute or mesh program)
     kFailed,      // a stage does not parse, or its front end fails with nothing bound: left to play
     kAsksState,   // it asks whether a constant-buffer word holds a storage buffer's address, which only a draw's state answers
     kNotOne,      // not a program this back end draws: a stage cut short or twice, no vertex, compute or mesh stage, other
                   // stages; a mesh program with a per-primitive map (a header alone: a draw's key has it)
     kNoCache,     // the program cache is off or did not open: nothing to keep it in
 };
+/// prepare_program's `inputs` bit for vertex attributes 1 and 2 as RGB10A2SN (with 0 to 2, the bone indices' variants)
+constexpr int kPrepareSnorm = 4;
+/// prepare_program's vertex attributes (vattr: 0 each, read as float, but those the variant sets) for the variant `inputs` of
+/// a vertex stage that reads the generic attributes `reads` (a bit each). False: it reads nothing its plain one does not
+bool prepare_attributes(int inputs, uint32_t reads, uint32_t vattr[16]);
 /// (d3d_prepare.cpp's thread) A program of the shader list (its n stages) translated as a draw with nothing bound would
 /// translate it, unless the cache or this run has it: float colour outputs and vertex inputs, but for inputs 1 (attribute 6
-/// as RGBA8UI) and 2 (6 and 7): the skinned models' bone indices; each texture as its stage reads it, which still_valid
+/// as RGBA8UI) and 2 (6 and 7): the skinned models' bone indices, and with kPrepareSnorm attributes 1 and 2 as RGB10A2SN
+/// (prepare_attributes); each texture as its stage reads it, which still_valid
 /// checks at play; for a compute stage, c0's uniform and storage buffer tables as its control section lays them out, which
 /// hold buffers' addresses in play; a mesh program with no per-primitive map, as the game's list has them. kQueued: *out's
 /// back half is on a worker, kept in the cache once whole; let it go once program_made and its native half's job_done say so

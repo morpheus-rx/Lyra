@@ -2713,6 +2713,30 @@ void memo_counts(int64_t out[4]) {
 }
 
 // doc: docs/d3d12.md#35-signing-and-the-cache
+/// The skinned models read their bone indices as unsigned integers from attribute 6, or 6 and 7 (inputs 1, 2: RGBA8UI, as the
+/// Vulkan back end's seed_program); most of the game's models store attributes 1 and 2 as packed signed normalized 10:10:10:2
+/// (kPrepareSnorm: RGB10A2SN, which graphics_key keys apart and unpack_patch decodes). Only the format is set: a draw's offset
+/// and stream do not key its program
+bool prepare_attributes(int inputs, uint32_t reads, uint32_t vattr[16]) {
+    const int bones = inputs & 3;
+    const bool snorm = (inputs & kPrepareSnorm) != 0;
+    if ((bones >= 1 && !(reads >> 6 & 1)) || (bones >= 2 && !(reads >> 7 & 1)) || (snorm && (reads & 6u) != 6u)) return false;
+    for (int i = 0; i < 16; i++) vattr[i] = 0;
+    nvn_va_st a{};
+    static_assert(sizeof a == sizeof vattr[0], "a vertex attribute's word");
+    if (bones) {
+        a.fmt = NVN_FORMAT_RGBA8UI;
+        std::memcpy(&vattr[6], &a, sizeof a);
+        if (bones >= 2) vattr[7] = vattr[6];
+    }
+    if (snorm) {
+        a.fmt = NVN_FORMAT_RGB10A2SN;
+        std::memcpy(&vattr[1], &a, sizeof a);
+        vattr[2] = vattr[1];
+    }
+    return true;
+}
+
 Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::unique_ptr<Program>* out) {
     // (each stage by its NVN stage, its code area as far as its control section says: what read_code reads of a draw's)
     const PrepareStage* by[8]{};
@@ -2751,16 +2775,12 @@ Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::
     uint32_t vattr[16]{};
     if (inputs) {   // (a variant only where it changes what the vertex stage reads: gpu/vk/vk_shader.cpp seed_program)
         if (compute || mesh) return Prepared::kNoVariant;
-        const auto read = [&](size_t g) {
+        uint32_t reads = 0;
+        for (size_t g = 0; g < 16; g++) {
             const auto used = header_of(head[0]).vtg.InputGeneric(g);
-            return used[0] || used[1] || used[2] || used[3];
-        };
-        if (!read(6) || (inputs == 2 && !read(7))) return Prepared::kNoVariant;
-        nvn_va_st a{};
-        a.fmt = NVN_FORMAT_RGBA8UI;
-        static_assert(sizeof a == sizeof vattr[0], "a vertex attribute's word");
-        std::memcpy(&vattr[6], &a, sizeof a);
-        if (inputs == 2) vattr[7] = vattr[6];
+            if (used[0] || used[1] || used[2] || used[3]) reads |= 1u << g;
+        }
+        if (!prepare_attributes(inputs, reads, vattr)) return Prepared::kNoVariant;
     }
     static const uint8_t float_outputs[8]{};   // (Shader::AttributeType::Float each)
     const Code* fs_head = by[1] ? &head[1] : nullptr;
