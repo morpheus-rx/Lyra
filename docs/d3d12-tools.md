@@ -176,7 +176,8 @@ switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM`, 
 `RX_D3D12_NO_FADD_DISPATCH` (a diagnosis that draws wrong: the dispatches with float adds to storage buffers left out, what
 they cost the frame) take part: each is
 read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value.
-`RX_D3D12_MIRROR_PAGES` too, read once a command list (`mirror_pages_on`).
+`RX_D3D12_MIRROR_PAGES` too, read once a command list (`mirror_pages_on`), and `RX_D3D12_RECORDER` (`recorder_list_opens`:
+a list that turns it off settles it first).
 `RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and
 `RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). So do
 `RX_D3D12_MESH_BATCH` and `RX_D3D12_MESH_NATIVE`, read once a command list (`mesh_batch_most`, `mesh_native_on`; the

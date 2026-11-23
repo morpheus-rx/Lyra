@@ -16,6 +16,7 @@
 //    back end does (gpu/vk/vk_texture.cpp texture_read_texels).
 #include "d3d_internal.h"
 #include "d3d_draw.h"
+#include "d3d_recorder.h"
 
 #include <span>
 
@@ -703,7 +704,7 @@ Target* target_for(const nvn_tex* t) {
         else if (samples > 1) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
         else if (array) dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
         else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        dev.dev->CreateDepthStencilView(x->res.get(), &dv, x->view);
+        view_dsv(x->res.get(), &dv, x->view);
         if (c) target_state(x.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);   // (a pooled one from where its last target left it)
         if (c)
             c->ClearDepthStencilView(x->view, (D3D12_CLEAR_FLAGS)(D3D12_CLEAR_FLAG_DEPTH | (stencil ? D3D12_CLEAR_FLAG_STENCIL : 0)),
@@ -718,7 +719,7 @@ Target* target_for(const nvn_tex* t) {
         else if (array) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY, rv.Texture2DArray.ArraySize = rd.DepthOrArraySize;
         else if (volume) rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.WSize = rd.DepthOrArraySize;
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        dev.dev->CreateRenderTargetView(x->res.get(), &rv, x->view);
+        view_rtv(x->res.get(), &rv, x->view);
         const float zero[4] = {0, 0, 0, 0};
         if (c) target_state(x.get(), D3D12_RESOURCE_STATE_RENDER_TARGET);   // (a castable one from COMMON, a pooled one from its last)
         if (c) c->ClearRenderTargetView(x->view, zero, 0, nullptr);
@@ -801,7 +802,7 @@ Attachment target_view(Target* t, const nvn_view* v) {
             dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.MipSlice = level,
             dv.Texture2DArray.FirstArraySlice = first, dv.Texture2DArray.ArraySize = count;
         else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D, dv.Texture2D.MipSlice = level;
-        dev.dev->CreateDepthStencilView(t->res.get(), &dv, h);
+        view_dsv(t->res.get(), &dv, h);
     } else {
         D3D12_RENDER_TARGET_VIEW_DESC rv{};
         rv.Format = f;
@@ -816,7 +817,7 @@ Attachment target_view(Target* t, const nvn_view* v) {
             rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D, rv.Texture3D.MipSlice = level, rv.Texture3D.FirstWSlice = first,
             rv.Texture3D.WSize = count;
         else rv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D, rv.Texture2D.MipSlice = level;
-        dev.dev->CreateRenderTargetView(t->res.get(), &rv, h);
+        view_rtv(t->res.get(), &rv, h);
     }
     t->views.emplace_back(key, h);
     static const bool log_views = env_on("RX_D3D12_LOG_TEXTURES");
@@ -873,7 +874,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE depth_view_read_only(const Attachment& a) {
         dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY, dv.Texture2DArray.MipSlice = level,
         dv.Texture2DArray.FirstArraySlice = first, dv.Texture2DArray.ArraySize = count;
     else dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D, dv.Texture2D.MipSlice = level;
-    dev.dev->CreateDepthStencilView(t->res.get(), &dv, h);
+    view_dsv(t->res.get(), &dv, h);
     t->read_only.emplace_back(a.view.ptr, h);
     return h;
 }
@@ -1666,7 +1667,7 @@ bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view*
     if (kept)
         for (const SrvCache::Entry& e : kept->e)
             if (e.round == srv_store.round && e.format == format && e.map == map && e.dim == dim && e.levels == lv && e.layers == ly) {
-                dev.dev->CopyDescriptorsSimple(1, at, e.at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                view_copy(1, at, e.at, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 return true;
             }
     const D3D12_RESOURCE_DESC rd = desc_of(res);
@@ -1725,11 +1726,11 @@ bool make_srv(ID3D12Resource* res, DXGI_FORMAT format, UINT map, const nvn_view*
     }
     D3D12_CPU_DESCRIPTOR_HANDLE own{};
     if (!kept || !srv_slot(&own)) {
-        dev.dev->CreateShaderResourceView(res, &d, at);
+        view_srv(res, &d, at);
         return true;
     }
-    dev.dev->CreateShaderResourceView(res, &d, own);
-    dev.dev->CopyDescriptorsSimple(1, at, own, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    view_srv(res, &d, own);
+    view_copy(1, at, own, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const SrvCache::Entry made{format, map, dim, lv, ly, srv_store.round, own};
     for (SrvCache::Entry& e : kept->e)
         if (e.round != srv_store.round) {   // (one the heap went round past: its place)
@@ -2061,7 +2062,7 @@ bool texture_uav(const nvn_tex* t, const nvn_view* v, const ImageUse& u, D3D12_C
         d.Texture2DArray.ArraySize =
             std::clamp<uint32_t>(v && v->set_layers && v->nlayers ? v->nlayers : layers - first, 1, layers - first);
     }
-    dev.dev->CreateUnorderedAccessView(x->res.get(), nullptr, &d, at);
+    view_uav(x->res.get(), nullptr, &d, at);
     return true;
 }
 

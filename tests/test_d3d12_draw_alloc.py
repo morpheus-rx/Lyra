@@ -134,6 +134,8 @@ struct {
     Device* dev = &device_object;
     Fence* fence = &fence_object;
 } dev;
+// (gpu/d3d12/d3d_recorder.h's, with the recorder off: the view made at once)
+void view_sampler(const D3D12_SAMPLER_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) { dev.dev->CreateSampler(d, h); }
 D3D12_CPU_DESCRIPTOR_HANDLE samp_cpu{0};
 unsigned samp_step = 1;
 void sampler_heap_use(uint32_t k) { samp_cpu.ptr = (size_t)k * kSamplers; }

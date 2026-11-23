@@ -63,6 +63,9 @@ int env_int(const char* name, int otherwise);
 // The calling thread named "mkw_vk d3d12 <what>": the host's samplers (HOS_SAMPLE_ALL, HOS_SLOW_FRAMES, host/mkw_glue.c) take
 // the renderer's threads by the Vulkan back end's prefix, and leave a thread without it out
 void thread_named(const wchar_t* what);
+/// (d3d_replay.cpp, at a thread's start) RX_D3D12_REPLAY_PRIORITY: the watcher's, the retire thread's and the recorder's priority
+/// and cores, logged
+void replay_thread_priority(const char* what);
 std::string narrow(const wchar_t* text);  // UTF-16 to UTF-8
 std::wstring widen(const char* text);     // UTF-8 to UTF-16
 
@@ -119,6 +122,9 @@ extern Device dev;
 bool device_create();                   // (mkwvk_init) false when there is no usable D3D12 device
 ID3D12GraphicsCommandList* cmd();       // the open command list (one is opened when none is); null once the device is lost
 ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none is open (none is opened)
+/// The open command list itself, for another library to record on (Intel's XeSS): cmd's, the recorder settled first when it
+/// takes the list (RX_D3D12_RECORDER, d3d_recorder.h), which goes on after it
+ID3D12GraphicsCommandList* cmd_direct();
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
 int64_t submit_ns();                    // (any thread) the time in ExecuteCommandLists so far: the FPS counter's Submits
 /// (any thread) The GPU's time in the command lists timed so far, ns: a timestamp at each list's start and end while the FPS

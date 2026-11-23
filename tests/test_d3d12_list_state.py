@@ -152,6 +152,20 @@ struct Device {
 struct {
     Device* dev = new Device;
 } dev;
+// (gpu/d3d12/d3d_recorder.h's, with the recorder off: the view made at once)
+void view_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateConstantBufferView(d, h);
+}
+void view_uav(ID3D12Resource* r, ID3D12Resource* counter, const D3D12_UNORDERED_ACCESS_VIEW_DESC* d,
+              D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateUnorderedAccessView(r, counter, d, h);
+}
+void view_srv(ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateShaderResourceView(r, d, h);
+}
+void view_copy(UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE t) {
+    dev.dev->CopyDescriptorsSimple(n, dst, src, t);
+}
 template <class T>
 struct Ref {
     T* p = nullptr;

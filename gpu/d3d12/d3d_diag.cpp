@@ -11,6 +11,7 @@
 //  - captures of the draw log's frame: PIX (RX_D3D12_PIX=<file.wpix>) and RenderDoc (RX_D3D12_RENDERDOC=<path template>)
 // No tool is a dependency: each is loaded when a switch asks for it, and one that is missing is logged and left out.
 #include "d3d_internal.h"
+#include "d3d_recorder.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -96,6 +97,7 @@ void pix_load() {
 void pix_present(int64_t number, int64_t logged) {
     static int stage;   // (0 waiting for the frame, 1 capturing it, 2 done)
     if (!pix_dll || logged < 0 || stage == 2) return;
+    rec::settle();   // (RX_D3D12_RECORDER: the lists before the capture's start or end executed)
     if (stage == 0 && number == logged) {
         // (PIXCaptureParameters: a union whose GPU member is the file's name, and whose timing member is larger)
         union {
@@ -204,6 +206,7 @@ void rdoc_load() {
 void rdoc_present(int64_t number, int64_t logged) {
     static int stage;   // (0 waiting for the frame, 1 capturing it, 2 done)
     if (!rdoc || !rdoc_capture || logged < 0 || stage == 2) return;
+    rec::settle();   // (RX_D3D12_RECORDER: the lists before the capture's start or end executed)
     if (stage == 0 && number == logged) {
         rdoc->start_frame_capture(dev.dev.get(), nullptr);
         logf("d3d12: RX_D3D12_RENDERDOC: the capture of the frame after present %lld begins", (long long)number);
@@ -1128,8 +1131,9 @@ void diag_mark(const char* text, const std::string* detail) {
         std::string kept = text;
         if (!now.text.empty()) kept += " (in pass \"" + now.text + "\")";
         if (detail && !detail->empty()) kept += ";" + *detail;
+        ID3D12GraphicsCommandList* real = recorder_real(l);   // (DRED names the real list, not the recorder's proxy)
         std::lock_guard<std::mutex> g(marks_mu);
-        auto& recordings = marks_of[l];
+        auto& recordings = marks_of[real];
         if (recordings.empty()) recordings.emplace_back();
         recordings.back().push_back(std::move(kept));
     }
@@ -1143,8 +1147,9 @@ void diag_list_named(ID3D12GraphicsCommandList* l, const char* name) {
 void diag_list_opened(ID3D12GraphicsCommandList* l) {
     gbv_list_opened(l);
     if (markers >= 2) {
+        ID3D12GraphicsCommandList* real = recorder_real(l);
         std::lock_guard<std::mutex> g(marks_mu);
-        auto& recordings = marks_of[l];
+        auto& recordings = marks_of[real];
         recordings.emplace_back();
         while (recordings.size() > 16) recordings.pop_front();
     }

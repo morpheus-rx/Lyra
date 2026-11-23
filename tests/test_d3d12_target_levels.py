@@ -142,6 +142,13 @@ struct {
     Device* dev;
     bool lost;
 } dev = {new Device, false};
+// (gpu/d3d12/d3d_recorder.h's, with the recorder off: the view made at once)
+void view_rtv(ID3D12Resource* r, const D3D12_RENDER_TARGET_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateRenderTargetView(r, d, h);
+}
+void view_dsv(ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateDepthStencilView(r, d, h);
+}
 struct ViewHeap {   // (d3d_device.cpp's: a handle each, never given twice)
     SIZE_T first, next;
     bool alloc(D3D12_CPU_DESCRIPTOR_HANDLE* h) {

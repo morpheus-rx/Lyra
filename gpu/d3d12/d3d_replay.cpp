@@ -959,8 +959,6 @@ void apply(const Retire& r) {
     }
 }
 
-void replay_thread_priority(const char* what);   // (RX_D3D12_REPLAY_PRIORITY: below)
-
 void retirer() {
     thread_named(L"retire");
     replay_thread_priority("retire");
@@ -1129,8 +1127,6 @@ RunDetail::Took RunDetail::took() const {
 }
 void run_detail_on() { run_detail.store(true); }
 
-namespace {
-
 // doc: docs/d3d12.md#6-sync
 // RX_D3D12_REPLAY_PRIORITY (experiment): 1, the watcher and the retire thread above normal priority, as the Vulkan back end's
 // replay thread (vk_replay.cpp replay_thread_main); 2, that and kept to the cores of the fastest kind (a hybrid CPU's
@@ -1157,6 +1153,8 @@ void replay_thread_priority(const char* what) {
     else
         logf("d3d12: the %s thread runs %s normal priority (RX_D3D12_REPLAY_PRIORITY=%d)", what, raised ? "above" : "at", level);
 }
+
+namespace {
 
 // The watcher: the replay a CPU signal left here (RX_D3D12_SIGNAL_THREAD) as soon as it is left, and every millisecond while a
 // queue is parked, the queues stopped too long (settle, overdue)

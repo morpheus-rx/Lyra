@@ -24,6 +24,7 @@
 #include "d3d_shader.h"
 
 #include "d3d_draw.h"
+#include "d3d_recorder.h"
 #include "d3d_pipeline.h"
 #include "d3d_temporal.h"
 
@@ -719,7 +720,7 @@ bool setup() {
         u.Format = DXGI_FORMAT_R32_TYPELESS;
         u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-        dev.dev->CreateUnorderedAccessView(nullptr, nullptr, &u, view_cpu);   // (slot 0)
+        view_uav(nullptr, nullptr, &u, view_cpu);   // (slot 0)
     }
     // Guest memory's page table (gpu/vk/vk_memory.cpp memory_guest_pages; page_table_census.h's two windows): a 4 KB page's entry
     // is Mesa's pointer into a view of the pool opened in place that holds it (page_view); 0: none, and the shader reads 0 as
@@ -740,7 +741,7 @@ bool setup() {
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
             u.Buffer.NumElements = (UINT)(pd.Width / 4);
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            dev.dev->CreateUnorderedAccessView(pages_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kPagesView * view_step});
+            view_uav(pages_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kPagesView * view_step});
             logf("d3d12: draws: guest memory's page table made (%llu MB): shaders follow pointers into the pools opened in place",
                  (unsigned long long)(pd.Width >> 20));
             if (mirror_pages_wanted() &&
@@ -748,7 +749,7 @@ bool setup() {
                                                            IID_PPV_ARGS(mirror_pages_buf.put()))) &&
                 SUCCEEDED(mirror_pages_buf->Map(0, &none, reinterpret_cast<void**>(&mirror_pages_cpu)))) {
                 name_object(mirror_pages_buf.get(), "guest memory's page table, over the VRAM mirrors");
-                dev.dev->CreateUnorderedAccessView(mirror_pages_buf.get(), nullptr, &u,
+                view_uav(mirror_pages_buf.get(), nullptr, &u,
                                                    {view_cpu.ptr + (SIZE_T)kMirrorPagesView * view_step});
                 pages_shadow.assign(mkwvk::kPageTableEntries, 0);
                 logf("d3d12: RX_D3D12_MIRROR_PAGES: the page table's twin made (%llu MB): pointers no bound buffer holds read the "
@@ -791,7 +792,7 @@ bool setup() {
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
             u.Buffer.NumElements = (UINT)kBlocksMax;
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            dev.dev->CreateUnorderedAccessView(blocks_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kBlocksView * view_step});
+            view_uav(blocks_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kBlocksView * view_step});
             logf("d3d12: draws: RX_D3D12_BLOCKS: program %016llx's shader counts the threads that start each of its blocks",
                  (unsigned long long)blocks_key());
             if (getenv("RX_D3D12_PROBE")) {   // (and stores the values RX_D3D12_PROBE names, by thread)
@@ -822,7 +823,7 @@ bool setup() {
                     pu.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
                     pu.Buffer.NumElements = (UINT)(kProbeBytes / 4);
                     pu.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                    dev.dev->CreateUnorderedAccessView(probe_buf.get(), nullptr, &pu, {view_cpu.ptr + (SIZE_T)kProbeView * view_step});
+                    view_uav(probe_buf.get(), nullptr, &pu, {view_cpu.ptr + (SIZE_T)kProbeView * view_step});
                 } else {
                     probe_buf.reset(), probe_fill.reset(), probe_seen.reset(), probe_seen_map = nullptr;
                     logf("d3d12: draws: RX_D3D12_PROBE: no buffer for the values");
@@ -844,7 +845,7 @@ bool setup() {
     D3D12_RENDER_TARGET_VIEW_DESC nd{};
     nd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     nd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    dev.dev->CreateRenderTargetView(nullptr, &nd, null_rtv);
+    view_rtv(nullptr, &nd, null_rtv);
     given_up = false;
     ready = true;
     logf("d3d12: draws: a %llu MB upload ring, %u views, %u heaps of %u samplers; storage buffers: %s",
@@ -973,7 +974,7 @@ uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {
     }
     const uint32_t first = samplers.next;
     samplers.next += n;
-    for (uint32_t k = 0; k < n; k++) dev.dev->CreateSampler(&d[k], {samp_cpu.ptr + (SIZE_T)(first + k) * samp_step});
+    for (uint32_t k = 0; k < n; k++) view_sampler(&d[k], {samp_cpu.ptr + (SIZE_T)(first + k) * samp_step});
     *samplers.entry(h) = {h, samplers.resets + 1, first};   // (found again: the heap may have gone round since the look above)
     return first;
 }
@@ -1075,20 +1076,20 @@ void cached_view(const ViewKey& key, bool for_good, D3D12_CPU_DESCRIPTOR_HANDLE 
     } else {
         st_views_copied++;
     }
-    dev.dev->CopyDescriptorsSimple(1, at, slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    view_copy(1, at, slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
 /// A buffer's raw UAV at `at` (storage_view's), through the view cache
 void raw_uav(ID3D12Resource* r, const D3D12_UNORDERED_ACCESS_VIEW_DESC& u, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     const ViewKey k{1 | (uint64_t)u.Buffer.NumElements << 8, (uint64_t)(uintptr_t)r, u.Buffer.FirstElement};
-    cached_view(k, false, at, [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateUnorderedAccessView(r, nullptr, &u, to); });
+    cached_view(k, false, at, [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { view_uav(r, nullptr, &u, to); });
 }
 
 /// A uniform buffer's CBV at `at` (stage_tables'), through the view cache: a null one (va 0) for good
 void cbv_at(D3D12_GPU_VIRTUAL_ADDRESS va, uint32_t size, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     const D3D12_CONSTANT_BUFFER_VIEW_DESC c{va, va ? size : 0};
     cached_view({2, c.BufferLocation, c.SizeInBytes}, !va, at,
-                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateConstantBufferView(&c, to); });
+                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { view_cbv(&c, to); });
 }
 
 void null_srv_make(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORMAT f) {
@@ -1108,7 +1109,7 @@ void null_srv_make(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI
     case D3D12_SRV_DIMENSION_BUFFER: break;
     default: break;
     }
-    dev.dev->CreateShaderResourceView(nullptr, &d, at);
+    view_srv(nullptr, &d, at);
 }
 void null_srv(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_SRV_DIMENSION dim, DXGI_FORMAT f) {
     cached_view({3, (uint64_t)dim, (uint64_t)f}, true, at, [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { null_srv_make(to, dim, f); });
@@ -1122,7 +1123,7 @@ void null_uav(D3D12_CPU_DESCRIPTOR_HANDLE at, D3D12_UAV_DIMENSION dim, DXGI_FORM
     if (dim == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) d.Texture2DArray.ArraySize = 1;
     if (dim == D3D12_UAV_DIMENSION_TEXTURE3D) d.Texture3D.WSize = 1;
     cached_view({4 | (uint64_t)raw << 8, (uint64_t)dim, (uint64_t)d.Format}, true, at,
-                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { dev.dev->CreateUnorderedAccessView(nullptr, nullptr, &d, to); });
+                [&](D3D12_CPU_DESCRIPTOR_HANDLE to) { view_uav(nullptr, nullptr, &d, to); });
 }
 
 /// A texture's view for the handle the draw binds (false: none, a null view goes there): what d3d_texture.cpp holds for its
@@ -2727,7 +2728,7 @@ void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {
             u.Buffer.FirstElement = v.offset / 4;
             u.Buffer.NumElements = (UINT)(v.bytes / 4);
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            dev.dev->CreateUnorderedAccessView(m.buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)s * view_step});
+            view_uav(m.buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)s * view_step});
             v.mirror = (uint64_t)s, changed = true;
         } else if (!made && v.mirror) {
             mirror_views_dying.push_back({dev.signaled + 1, v.mirror});
@@ -3256,7 +3257,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     u.Buffer.FirstElement = got / 4;
     u.Buffer.NumElements = (UINT)(n / 4);
     u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    dev.dev->CreateUnorderedAccessView(storage_buf.get(), nullptr, &u, at);
+    view_uav(storage_buf.get(), nullptr, &u, at);
     if (dlog) {
         char b[120];
         snprintf(b, sizeof b, " ssbo c%u+%#x %#llx+%#llx%s;", d.cbuf_index, off, (unsigned long long)addr, (unsigned long long)size,
@@ -4859,6 +4860,7 @@ std::string rings_line() {
              "of their range, %lld differed; %lld copies not compared after a write the GPU's progress made over them",
              (long long)st_cbuf_given, (long long)st_cbuf_asked, (long long)st_cbuf_differ, (long long)st_cbuf_retired);
     st_cbuf_asked = st_cbuf_given = st_cbuf_differ = st_cbuf_saved = st_cbuf_retired = 0;
+    s += recorder_line();   // (RX_D3D12_RECORDER)
     return s;
 }
 
@@ -4907,7 +4909,7 @@ int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
     u.Buffer.FirstElement = offset / 4;
     u.Buffer.NumElements = (UINT)(bytes / 4);
     u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    dev.dev->CreateUnorderedAccessView(buf, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
+    view_uav(buf, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
     return (int64_t)slot;
 }
 
@@ -5806,14 +5808,14 @@ bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint
         u.Buffer.FirstElement = a.offset / 4;
         u.Buffer.NumElements = (UINT)((bytes - a.offset) / 4);
         u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-        dev.dev->CreateUnorderedAccessView(astc.in.get(), nullptr, &u, view_at(t.first));
+        view_uav(astc.in.get(), nullptr, &u, view_at(t.first));
         D3D12_UNORDERED_ACCESS_VIEW_DESC o{};   // (u1: the level of the run's layers, its texels as UNORM: an sRGB one's too)
         o.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         o.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         o.Texture2DArray.MipSlice = a.level;
         o.Texture2DArray.FirstArraySlice = layer0;
         o.Texture2DArray.ArraySize = layers;
-        dev.dev->CreateUnorderedAccessView(res, nullptr, &o, view_at(t.first + 1));
+        view_uav(res, nullptr, &o, view_at(t.first + 1));
         l = cmd();   // (the views' take may have sent the open list: the copy went with it)
         if (!l) {
             ok = false;
@@ -5933,10 +5935,10 @@ void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>& out,
         u.Buffer.FirstElement = r.at / 4;
         u.Buffer.NumElements = (UINT)(n / 4);
         u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-        dev.dev->CreateUnorderedAccessView(home_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
-        dev.dev->CreateUnorderedAccessView(shadow_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)(slot + 1) * view_step});
+        view_uav(home_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
+        view_uav(shadow_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)(slot + 1) * view_step});
         u.Buffer.FirstElement = r.pool_off / 4;
-        dev.dev->CreateUnorderedAccessView(pool, nullptr, &u, {view_cpu.ptr + (SIZE_T)(slot + 2) * view_step});
+        view_uav(pool, nullptr, &u, {view_cpu.ptr + (SIZE_T)(slot + 2) * view_step});
         buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         buffer_use(l, shadow_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         buffer_use(l, pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6276,7 +6278,7 @@ void whole_view(ID3D12Resource* r, uint64_t bytes, uint64_t slot) {
     u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     u.Buffer.NumElements = (UINT)(bytes / 4);
     u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    dev.dev->CreateUnorderedAccessView(r, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
+    view_uav(r, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});
 }
 
 /// The records buffer, and a payload buffer of `payload` bytes at least: made again larger when it is not, once the GPU is idle
@@ -7015,7 +7017,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
             u.Buffer.FirstElement = arg_off / 4;
             u.Buffer.NumElements = 2;
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            dev.dev->CreateUnorderedAccessView(args, nullptr, &u, view_at(input));
+            view_uav(args, nullptr, &u, view_at(input));
         }
         return true;
     });

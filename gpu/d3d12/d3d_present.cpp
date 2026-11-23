@@ -3,6 +3,7 @@
 // picture's size and format and DXGI stretches them to the window; the scaling pass (black bars, the aspect ratio, HDR) comes
 // with the first shaders (M2).
 #include "d3d_draw.h"
+#include "d3d_recorder.h"
 #include "d3d_ui.h"
 #include "d3d_xefg.h"
 #include "d3d_xell.h"
@@ -144,7 +145,7 @@ bool buffers_get() {
     for (UINT i = 0; i < kBuffers; i++) {
         if (!device_ok(swap->GetBuffer(i, IID_PPV_ARGS(buffers[i].put())), "IDXGISwapChain::GetBuffer")) return false;
         if (!buffer_views[i].ptr && !rtv_heap.alloc(&buffer_views[i])) return false;
-        dev.dev->CreateRenderTargetView(buffers[i].get(), nullptr, buffer_views[i]);
+        view_rtv(buffers[i].get(), nullptr, buffer_views[i]);
     }
     return true;
 }
@@ -522,6 +523,8 @@ void present(const nvn_tex* t, const int crop[4]) {
                 };
         }
         const uint64_t gpu = cmd_flush();
+        // (RX_D3D12_RECORDER: the frame's lists executed before what follows marks them sent and the present goes on the queue)
+        rec::settle();
         pipes_remade(number);   // (here, with no list open: what drew with the pipelines put out of use ends at or before gpu)
         ui_sent(gpu);   // (what the overlays let go before: released once the GPU passed it)
         xell_submitted();   // (XeLL: the frame's last list sent)

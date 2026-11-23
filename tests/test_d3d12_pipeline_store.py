@@ -1032,7 +1032,8 @@ def wiring(fails, bodies, draw, store, internal, present):
         fails.append("graphics_pipeline's job does not make the store's pipelines again (remake_later)")
     if "remake_later" in block(draw, "std::unique_ptr<Pipe> compute_pipe_make(", DRAW):
         fails.append("compute_pipe_make's job makes the store's compute pipelines again: they run as fast from the blob")
-    if not re.search(r"= cmd_flush\(\);\n\s*pipes_remade\(number\);", present):
+    # (RX_D3D12_RECORDER's settle may come between: it opens no list)
+    if not re.search(r"= cmd_flush\(\);\n(?:\s*//[^\n]*\n|\s*rec::settle\(\);\n)*\s*pipes_remade\(number\);", present):
         fails.append("d3d_present.cpp: pipes_remade is not called right after the present's cmd_flush (no list open): a list "
                      "still open could draw with a pipeline let go")
     # The root signatures in the stamp: each hashed as serialized, before it is made

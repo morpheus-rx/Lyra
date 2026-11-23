@@ -9,6 +9,7 @@
 // Font2, vk_game_font.h) and never written anywhere, else Libertinus (SIL OFL 1.1, third_party/fonts, compiled in by
 // nx2/ui_fonts.py); and the letters of the menu's language merged in from the game's or the system's fonts.
 #include "d3d_ui.h"
+#include "d3d_recorder.h"
 
 #include <algorithm>
 #include <chrono>
@@ -432,7 +433,7 @@ bool update_texture(ImTextureData* tex) {
         free_slots.pop_back();
         D3D12_CPU_DESCRIPTOR_HANDLE at = cpu_start(heap);
         at.ptr += (SIZE_T)made.slot * heap_step;
-        dev.dev->CreateShaderResourceView(made.res, nullptr, at);
+        view_srv(made.res, nullptr, at);
         Tex* t = IM_NEW(Tex)();
         *t = made;
         tex->BackendUserData = t;

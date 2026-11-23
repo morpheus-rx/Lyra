@@ -246,7 +246,7 @@ def wiring(fails):
         fails.append("draws_list_closing: every live copy back at the list's end")
     dev = DEVICE.read_text(encoding="utf-8")
     flush = block(dev, "uint64_t cmd_flush() {")
-    if not re.search(r"draws_list_closing\(s->list\.get\(\)\);[^\n]*\n\s*diag_list_closing", flush) or \
+    if not re.search(r"draws_list_closing\(s->now\);[^\n]*\n\s*diag_list_closing", flush) or \
             flush.index("draws_list_closing") > flush.index("->Close()"):
         fails.append("cmd_flush: draws_list_closing before the list closes")
     return src

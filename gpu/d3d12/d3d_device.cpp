@@ -1,6 +1,7 @@
 // (longshot) The Direct3D 12 back end's device: the adapter, the device, one direct queue and its timeline, the command lists.
 // docs/d3d12.md, sections 6 and 10. The debug layer, DRED, markers and the capture tools are d3d_diag.cpp's.
 #include "d3d_internal.h"
+#include "d3d_recorder.h"
 
 #include "../vk/perf_report.h"   // (a lost device's event: the performance summary's last)
 #include "../vk/vk_fps.h"   // (the FPS counter's Breakdown: its GPU waits and GPU time)
@@ -129,6 +130,8 @@ namespace {
 struct Slot {
     Ref<ID3D12CommandAllocator> alloc;
     Ref<ID3D12GraphicsCommandList> list;
+    ID3D12GraphicsCommandList* proxy = nullptr;   // (RX_D3D12_RECORDER: what packs its calls, made the first time it takes it)
+    ID3D12GraphicsCommandList* now = nullptr;     // (open: what its calls go through, the proxy or the list)
     uint64_t done_at = 0;
     UINT index = 0;        // (its place in slots: its two timestamps', the GPU time's)
     bool timed = false;    // (a timestamp at its start and end: the Breakdown showed when it opened)
@@ -194,7 +197,7 @@ int64_t submit_ns() { return submitted_ns.load(std::memory_order_relaxed); }
 
 ID3D12GraphicsCommandList* cmd() {
     if (mesh_batch_pending) mesh_batch_emit();   // (first: what comes after its draws in the stream comes after them here)
-    if (open_slot) return open_slot->list.get();
+    if (open_slot) return open_slot->now;
     if (dev.lost) return nullptr;
     const uint64_t done = dev.fence->GetCompletedValue();
     Slot* s = nullptr;
@@ -229,34 +232,72 @@ ID3D12GraphicsCommandList* cmd() {
         s = n.get();
         slots.push_back(std::move(n));
     }
-    if (!device_ok(s->alloc->Reset(), "ID3D12CommandAllocator::Reset") ||
-        !device_ok(s->list->Reset(s->alloc.get(), nullptr), "ID3D12GraphicsCommandList::Reset"))
-        return nullptr;
+    // (RX_D3D12_RECORDER: the recorder takes the list, its proxy packing the calls, the resets first; else they are made here)
+    bool rec = recorder_list_opens();
+    if (rec && !s->proxy && !(s->proxy = recorder_proxy(s->list.get()))) rec = recorder_list_opens();   // (it cannot: off)
+    if (rec) {
+        ID3D12CommandAllocator* a = s->alloc.get();
+        ID3D12GraphicsCommandList* l = s->list.get();
+        rec::Pack(0).call([a, l] {
+            if (device_ok(a->Reset(), "ID3D12CommandAllocator::Reset"))
+                device_ok(l->Reset(a, nullptr), "ID3D12GraphicsCommandList::Reset");
+        });
+        s->now = s->proxy;
+    } else {
+        if (!device_ok(s->alloc->Reset(), "ID3D12CommandAllocator::Reset") ||
+            !device_ok(s->list->Reset(s->alloc.get(), nullptr), "ID3D12GraphicsCommandList::Reset"))
+            return nullptr;
+        s->now = s->list.get();
+    }
     s->timed = mkwvk::fps_breakdown_on() && gpu_time_ready();   // (the FPS counter's GPU time: the list's start)
-    if (s->timed) s->list->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index);
+    if (s->timed) s->now->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index);
     open_slot = s;
-    diag_list_opened(s->list.get());   // (the open pass's event and timer go on in it)
-    return s->list.get();
+    diag_list_opened(s->now);   // (the open pass's event and timer go on in it)
+    return s->now;
+}
+
+ID3D12GraphicsCommandList* cmd_direct() {
+    ID3D12GraphicsCommandList* l = cmd();
+    if (!l || l == open_slot->list.get()) return l;
+    rec::settle();   // (all the proxy packed made on it first)
+    return open_slot->list.get();
 }
 
 ID3D12GraphicsCommandList* cmd_open() {
     if (mesh_batch_pending) mesh_batch_emit();   // (a batch waiting opens the list it is recorded on)
-    return open_slot ? open_slot->list.get() : nullptr;
+    return open_slot ? open_slot->now : nullptr;
 }
 
 uint64_t cmd_flush() {
     if (mesh_batch_pending) mesh_batch_emit();   // (on the list sent: its views and copies are that list's)
     if (Slot* s = open_slot) {
         const int64_t sent_at = work_clock();   // (the frame trace's lists and send_ms: the list closed, its copies back, sent)
-        draws_list_closing(s->list.get());                    // (the bounce's live copies back to their pools)
-        diag_list_closing(s->list.get(), dev.signaled + 1);   // (its events end, its timestamps resolve)
+        draws_list_closing(s->now);                    // (the bounce's live copies back to their pools)
+        diag_list_closing(s->now, dev.signaled + 1);   // (its events end, its timestamps resolve)
         if (s->timed) {   // (the FPS counter's GPU time: the list's end, both resolved for cmd to read)
-            s->list->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index + 1);
-            s->list->ResolveQueryData(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index, 2, gt_read.get(), 16ull * s->index);
+            s->now->EndQuery(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index + 1);
+            s->now->ResolveQueryData(gt_heap.get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * s->index, 2, gt_read.get(), 16ull * s->index);
             s->unread = true;
         }
         open_slot = nullptr;
-        if (device_ok(s->list->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
+        if (s->now != s->list.get()) {
+            // (the recorder's: closed, executed and signaled there, in turn, its value taken here; signaled whatever came of the
+            // rest, so that no wait on the value is left forever)
+            if (!dev.lost) {
+                ID3D12GraphicsCommandList* l = s->list.get();
+                const uint64_t v = ++dev.signaled;
+                rec::Pack(0).call([l, v] {
+                    if (device_ok(l->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
+                        ID3D12CommandList* lists[] = {l};
+                        const int64_t t0 = mkwvk::fps_clock();   // (the FPS counter's Dev line Submits)
+                        dev.queue->ExecuteCommandLists(1, lists);
+                        submitted_ns.fetch_add(mkwvk::fps_clock() - t0, std::memory_order_relaxed);
+                    }
+                    device_ok(dev.queue->Signal(dev.fence.get(), v), "ID3D12CommandQueue::Signal");
+                });
+                rec::publish();
+            }
+        } else if (device_ok(s->list->Close(), "ID3D12GraphicsCommandList::Close") && !dev.lost) {
             ID3D12CommandList* lists[] = {s->list.get()};
             const int64_t t0 = mkwvk::fps_clock();   // (the FPS counter's Dev line Submits)
             dev.queue->ExecuteCommandLists(1, lists);

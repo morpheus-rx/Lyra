@@ -318,8 +318,8 @@ def wiring(texture):
         "if (!pooled) {", "GetResourceAllocationInfo", "x->bytes =",
         "x->level_states.assign(x->levels, x->castable ? D3D12_RESOURCE_STATE_COMMON : initial);",
         "x->uav = (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;\n    }",
-        "CreateDepthStencilView(", "if (c) target_state(x.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);",
-        "c->ClearDepthStencilView(", "CreateRenderTargetView(",
+        "view_dsv(", "if (c) target_state(x.get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);",
+        "c->ClearDepthStencilView(", "view_rtv(",
         "if (c) target_state(x.get(), D3D12_RESOURCE_STATE_RENDER_TARGET);", "if (c) c->ClearRenderTargetView("],
         "target_for")
     # (every resource made there is made only when none was pooled: the casting one, the plain one, and the one without

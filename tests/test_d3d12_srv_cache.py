@@ -132,6 +132,13 @@ struct {
     Device* dev = &device_object;
     bool lost = false;
 } dev;
+// (gpu/d3d12/d3d_recorder.h's, with the recorder off: the view made at once)
+void view_srv(ID3D12Resource* r, const D3D12_SHADER_RESOURCE_VIEW_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) {
+    dev.dev->CreateShaderResourceView(r, d, h);
+}
+void view_copy(UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE t) {
+    dev.dev->CopyDescriptorsSimple(n, dst, src, t);
+}
 bool device_ok(HRESULT hr, const char*) { return hr >= 0; }
 void name_object(ID3D12DescriptorHeap*, const char*, ...) {}
 D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap* h) { return {h->start}; }

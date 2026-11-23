@@ -325,7 +325,7 @@ def wiring():
     resize = block(present, "bool swap_resize(UINT w, UINT h, DXGI_FORMAT f) {", where=PRESENT)
     find(resize, "swap_flags(xefg_proxy())", where=PRESENT)
     up = block(temporal, "bool temporal_upscale(", where=TEMPORAL)
-    problems += in_order(up, ["const bool drawn = xess_execute(l, f);",
+    problems += in_order(up, ["const bool drawn = xess_execute(cmd_direct(), f);",
                               "to(s.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, b);", "flush_barriers(l, b);",
                               "g.state = s.depth.state;", "if (s.motion.state == g.state) xefg_tag(g);"],
                          "temporal_upscale")

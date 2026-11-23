@@ -197,7 +197,7 @@ def dispatch_checks(text, fails):
     views = [("home_buf.get()", "slot", "binding = 0) buffer Home"), ("shadow_buf.get()", "(slot + 1)", "binding = 1) buffer Shadow"),
              ("pool", "(slot + 2)", "binding = 2) buffer Pool")]
     for res, at, binding in views:
-        if "dev.dev->CreateUnorderedAccessView(%s, nullptr, &u, {view_cpu.ptr + (SIZE_T)%s * view_step});" % (res, at) \
+        if "view_uav(%s, nullptr, &u, {view_cpu.ptr + (SIZE_T)%s * view_step});" % (res, at) \
                 not in diffs or binding not in text:
             fails.append("back_diffs: the view of %s at %s, the shader's %s" % (res, at, binding))
     if diffs.find("u.Buffer.FirstElement = r.at / 4;") > diffs.find("u.Buffer.FirstElement = r.pool_off / 4;"):

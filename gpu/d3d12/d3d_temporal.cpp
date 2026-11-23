@@ -24,6 +24,7 @@
 // frame once Intel's library is here (asked on a thread of its own the first time); left, its context and images go and
 // the stand-in draws (or, at the row's Off, a plain linear stretch: temporal_stretch)
 #include "d3d_temporal.h"
+#include "d3d_recorder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -193,7 +194,7 @@ void uav(const Image& im, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
     d.Format = im.format;
     d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    dev.dev->CreateUnorderedAccessView(im.res.get(), nullptr, &d, at);
+    view_uav(im.res.get(), nullptr, &d, at);
 }
 void srv(const Image& im, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d{};
@@ -201,7 +202,7 @@ void srv(const Image& im, D3D12_CPU_DESCRIPTOR_HANDLE at) {
     d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Texture2D.MipLevels = 1;
-    dev.dev->CreateShaderResourceView(im.res.get(), &d, at);
+    view_srv(im.res.get(), &d, at);
 }
 
 /// The prep's and the out pass's sampler: the nearest texel, clamped (the Vulkan back end's point sampler)
@@ -417,7 +418,7 @@ bool temporal_upscale(uint64_t program, const nvn_tex& in, const nvn_view* in_vi
     f.render_w = rw, f.render_h = rh;
     f.jitter[0] = jitter[0], f.jitter[1] = jitter[1];
     f.reset = reset;
-    const bool drawn = xess_execute(l, f);
+    const bool drawn = xess_execute(cmd_direct(), f);   // (the list itself: Intel records on it, RX_D3D12_RECORDER settled)
     // (Intel's passes set descriptor heaps, a root signature and pipelines of their own: the next draw or dispatch sets this
     // back end's again; and may copy, after which the next draw begins a list of its own, as after a copy of this back end's)
     list_state_lost();

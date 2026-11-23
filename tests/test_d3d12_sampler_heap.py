@@ -103,6 +103,8 @@ struct {
     uint64_t signaled = 0;
     std::atomic<bool> lost{false};
 } dev;
+// (gpu/d3d12/d3d_recorder.h's, with the recorder off: the view made at once)
+void view_sampler(const D3D12_SAMPLER_DESC* d, D3D12_CPU_DESCRIPTOR_HANDLE h) { dev.dev->CreateSampler(d, h); }
 D3D12_CPU_DESCRIPTOR_HANDLE samp_cpu{kBase};
 unsigned samp_step = kStep;
 uint32_t heap_in_use = 0;          // (the heap sampler_heap_use made the one in use)

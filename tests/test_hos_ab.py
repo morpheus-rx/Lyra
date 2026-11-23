@@ -388,6 +388,10 @@ WIRED = {
     # (the pointer tables' pools' marks: read once a command list (list_switches), so a list's reads go where one value says;
     # both sides mark the same pages in the same sets, and only where a read goes differs: tests/test_d3d12_mirrors.py)
     "RX_D3D12_POINTER_MARKS": "gpu/d3d12/d3d_draw.cpp",
+    # (read once a command list (recorder_list_opens): a list is recorded through the recorder or here, whole; a list that
+    # turns it off settles it first, so every call handed to it is made before the next one made here:
+    # tests/test_d3d12_recorder.py)
+    "RX_D3D12_RECORDER": "gpu/d3d12/d3d_recorder.cpp",
     # (read at each outermost ReplayPin (pin_on): the processors the replaying thread runs on while it replays, its own put
     # back at its end either way; nothing else is kept: tests/test_d3d12_replay_pin.py flips it between pins)
     "RX_D3D12_REPLAY_PIN": "gpu/d3d12/d3d_replay.cpp",
