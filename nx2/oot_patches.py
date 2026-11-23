@@ -408,6 +408,10 @@ def patch_zstd_frames(source):
 
 
 TEXT_HEAD = "void f_80b1e140(Ctx *__restrict A64_NOESC c) {"
+TEXT_SIZE_OLD = "L_80b1e178:;\nif (((c->x[8] >> 3) & 1)) { goto L_80b1e18c; }\n"
+TEXT_SIZE_NEW = ("L_80b1e178:;\n"
+                 "    hos_oot_text_pane(c, c->x[19]);   /* (nx2/oot_patches.py: text size; x19 the LetterAnimControl) */\n"
+                 + TEXT_SIZE_OLD.split("\n", 1)[1])
 # (the letters' block: past the early returns, the auto-advance timer and the hidden / no-text checks; reached once a call)
 TEXT_OLD = ("L_80b1e1b4:;\n"
             "    c->x[9]=recomp_load16(c,c->x[19] + 110);\n"
@@ -415,8 +419,7 @@ TEXT_OLD = ("L_80b1e1b4:;\n"
 # (the same block in a build with interrupt polls: nx2/poll.py puts the poll before each backward goto, as a block)
 TEXT_OLD_POLLED = TEXT_OLD.replace("{ goto L_80b1e18c; }", "{ { A64_POLL(c); goto L_80b1e18c; } }")
 TEXT_ADD = ("    if (hos_text_scale != 1.0f) { float _t; uint32_t _u; memcpy(&_t,c->vreg[0],4); _t *= hos_text_scale; "
-            "memcpy(&_u,&_t,4); a64_vset64(c->vreg[0],_u); }   /* (nx2/oot_patches.py: text speed) */\n"
-            "    hos_oot_text_pane(c, c->x[19]);   /* (nx2/oot_patches.py: text size; x19 the LetterAnimControl) */\n")
+            "memcpy(&_u,&_t,4); a64_vset64(c->vreg[0],_u); }   /* (nx2/oot_patches.py: text speed) */\n")
 TEXT_NEW = TEXT_OLD + TEXT_ADD
 
 
@@ -1378,8 +1381,8 @@ def patch_song_cue(s):
 
 
 def patch_text_speed(s):
-    """The scale at the head of the letters' block of f_80b1e140 (Text speed), and the call to hos_oot_text_pane after it
-    (Text size: host/oot_text_size.c); None when the file has no such function, s unchanged when the
+    """Scale the letter animation step and update pane size before the animation can return early.
+    Return None when the file has no such function, s unchanged when the
     function is there but its code differs (another game version)."""
     head = s.find(TEXT_HEAD)
     if head < 0:
@@ -1393,10 +1396,10 @@ def patch_text_speed(s):
             break
     else:
         return s
-    if body.count("goto L_80b1e1b4;") != 1:
+    if body.count("goto L_80b1e1b4;") != 1 or body.count(TEXT_SIZE_OLD) != 1:
         return s
-    at = head + body.index(old)
-    s = s[:at] + old + TEXT_ADD + s[at + len(old):]
+    patched = body.replace(old, old + TEXT_ADD, 1).replace(TEXT_SIZE_OLD, TEXT_SIZE_NEW, 1)
+    s = s[:head] + patched + s[head + len(body):]
     return s.replace('#include "a64.h"\n', '#include "a64.h"\n' + TEXT_DECL, 1)
 
 
