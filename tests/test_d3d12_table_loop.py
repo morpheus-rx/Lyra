@@ -16,7 +16,8 @@ translator_init (gpu/d3d12/d3d_shader.cpp) is cut out and run with stand-ins, wi
 - graphics_table_loads (a global load reads the guest page table alone: RX_D3D12_GP_TABLE, docs/d3d12.md section 3.8) is 3
   unset (each draw choosing, its pushed word's bit 0), whatever the GPU's vendor, and for =3 and an empty value; 1 for
   RX_D3D12_GP_TABLE=1 (the bound); 0 for =0 (the search, as before) and for 2 (the Vulkan back end's checking form, whose
-  miss log D3D12 does not bind).
+  miss log D3D12 does not bind); 3 for =4 (two programs: each emission sets its own, emit_spirv, and a mesh program's is
+  3), translator_init reading the mode through gp_table_mode, cut out with it.
 The program cache's stamp takes the setting (translator_stamp's word; tests/test_d3d12_program_cache.py checks that each
 setting translator_init makes is in it), so a program cached in one form is not used in the other. What the loop emits is
 tests/test_global_table_loop.py's, and how long the driver takes over it is the in-game run's.
@@ -68,6 +69,7 @@ void logf(const char* f, ...) {   // (the log: stderr)
 @@ENV_ON@@
 @@ENV_INT@@
 @@NUDGE@@
+@@MODE@@
 @@INIT@@
 }  // namespace d3d
 int main(int argc, char** argv) {
@@ -88,6 +90,7 @@ def harness():
     return (HARNESS.replace("@@ENV_ON@@", block(dev, "bool env_on(const char* name) {", str(DEVICE)))
             .replace("@@ENV_INT@@", block(dev, "int env_int(const char* name, int otherwise) {", str(DEVICE)))
             .replace("@@NUDGE@@", block(src, "uint32_t frag_z_nudge_for(uint32_t vendor) {", str(SHADER)))
+            .replace("@@MODE@@", block(src, "int gp_table_mode() {", str(SHADER)))
             .replace("@@INIT@@", block(src, "void translator_init() {", str(SHADER))))
 
 
@@ -112,7 +115,7 @@ def main():
             for vendor in (0x8086, 0x10DE):
                 cases.append(("%s=%s" % (SWITCH, value), vendor, {SWITCH: value}, expected(vendor, loop)))
         cases.append(("RX_VK_NAN_GUARD=0", 0x8086, {"RX_VK_NAN_GUARD": "0"}, expected(0x8086, 1, nan_guard=False)))
-        for value, table in (("1", 1), ("3", 3), ("0", 0), ("2", 0), ("", 3)):
+        for value, table in (("1", 1), ("3", 3), ("4", 3), ("0", 0), ("2", 0), ("", 3)):
             cases.append(("RX_D3D12_GP_TABLE=%s" % value, 0x8086, {"RX_D3D12_GP_TABLE": value},
                           expected(0x8086, 1, table=table)))
         fails = []

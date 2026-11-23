@@ -839,8 +839,9 @@ def wiring(fails):
           fails, "draw_one: its program, then its pipeline, each waited for unless the draw may be left out, and read once made")
     if "may_skip = may_leave_out(tg, *p) ? 1 : 0;" not in draw:
         fails.append("draw_one: whether it may be left out is may_leave_out's answer")
-    if len(re.findall(r"return left_pending\(", draw)) != 2:
-        fails.append("draw_one: left out for a program or pipeline being made in two places only")
+    if len(re.findall(r"return left_pending\(", draw)) != 3:
+        fails.append("draw_one: left out for a program or pipeline being made (its own, and with RX_D3D12_GP_TABLE=4 its "
+                     "search's) in three places only")
     # dispatch_one: waits for its program, then for its pipeline only as compute_pipe_ready says, and reads it once made
     disp = block(draw_src, "static bool dispatch_one(const State& s, uint64_t indirect = 0) {")
     order(disp, ["const Program* p = program_for(s, true, no_types);", "program_wait_ahead(*p)", "!p->failed",
@@ -849,8 +850,9 @@ def wiring(fails):
                  "if (pipe && !compute_pipe_ready(*pipe, fresh, compute_wait))",
                  'return left_pending("its pipeline is being made", kWorkLeftDispatch);', "pipe->pso.get()"],
           fails, "dispatch_one: its program waited for, its pipeline as compute_pipe_ready says, each read once made")
-    if disp.count("left_pending(") != 1 or "pipe_wait(" in disp:
-        fails.append("dispatch_one: left out for work in progress only while its pipeline is made, never waited for here")
+    if disp.count("left_pending(") != 2 or "pipe_wait(" in disp:
+        fails.append("dispatch_one: left out for work in progress only while its pipeline (or with RX_D3D12_GP_TABLE=4 its "
+                     "search's) is made, never waited for here")
     # mesh_one: a depth-only draw held with its list, the pipelines as mesh_pipes_ready says, the hold kept by the colour draw
     mesh = block(draw_src, "static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {")
     order(mesh, ["const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);",

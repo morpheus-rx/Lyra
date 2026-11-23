@@ -96,9 +96,6 @@ using u32 = uint32_t;
 using u64 = uint64_t;
 using f32 = float;
 @spirv@
-// (mma_layout.h's: RX_D3D12_GP_TABLE. Its batch rule, one member that searches makes them all search, is not modelled here:
-// the members' push blocks stay as they were made; tests/test_d3d12_gp_table_rule.py has the rule)
-inline int graphics_table_loads = 0;
 }  // namespace Shader::Backend::SPIRV
 
 // (spirv_to_dxil.h's runtime data)
@@ -336,6 +333,10 @@ UINT view_step = 32, samp_step = 32;
 D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{0x7000000000ull}, samp_gpu{0x7100000000ull};
 Ref<ID3D12RootSignature> root_graphics, root_compute;
 @view_gpu_at@
+
+// (d3d_shader.cpp's: RX_D3D12_GP_TABLE. 0, the search: the batch rule, one member that searches makes them all search, is
+// not modelled here; the members' push blocks stay as they were made, and tests/test_d3d12_gp_table_rule.py has the rule)
+int gp_table_mode() { return 0; }
 
 @gp@
 @split@

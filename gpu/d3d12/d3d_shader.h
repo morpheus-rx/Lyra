@@ -72,15 +72,26 @@ struct Program {
     // fallback's back half (mesh_native_making): read once job_done says so and the program is made (program_made)
     std::vector<Stage> mesh_native;
     JobRef mesh_native_making;
+    // (RX_D3D12_GP_TABLE=4, a graphics or compute program's) Its stages as the search translates their global loads (mode 0's
+    // code, S), beside stages as the table alone does (mode 1's, T): one for each of stages, with S's DXIL where its code
+    // differs from T's and T's where not, the registers T's (checked equal). Empty: no stage's code differs, T is S. A draw
+    // whose bindings the table does not give draws with these (d3d_draw.cpp push_block says which). search_failed: S does not
+    // translate, or binds other registers: such a draw is left out
+    std::vector<Stage> search;
+    bool search_failed = false;
     // The back half of its translation (each stage's SPIR-V, then Mesa's DXIL) while a worker makes it (docs/d3d12.md section
     // 3.6). Until program_made, only what the front end made is read: key, compute, workgroup, answers, and its stages'
     // nvn_stage, info and c1, and a mesh program's mesh fields and its mesh_cs stages' nvn_stage, info and c1; the rest (DXIL,
-    // registers, vertex_inputs, failed) is the worker's. Null: one read from the cache, or one whose front end failed
+    // registers, vertex_inputs, failed, search) is the worker's. Null: one read from the cache, or one whose front end failed
     JobRef making;
     // The preparation's (prepare_program): translated for no draw, with nothing bound. Kept when whole; a failure is neither
     // kept nor logged nor counted (a draw's state may translate it), nor is its time the game's
     bool prepared = false;
 };
+/// RX_D3D12_GP_TABLE: how a global load is translated (docs/d3d12.md section 3.8). 0 the search in every draw; 1 the table
+/// alone (a timing bound); 3 both ways in one program, the draw's pushed bit choosing; 4 two programs a graphics or compute
+/// program (T the table alone, S the search: Program::search), the draw's pipeline choosing, and a mesh program as 3
+int gp_table_mode();
 /// Whether p's translation is whole: its DXIL and the rest can be read (failed among them)
 bool program_made(const Program& p);
 /// Done when it returns (its back half made here if no worker has started it): the replay's wait counted in kWorkWaitProgram

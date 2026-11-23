@@ -3047,8 +3047,14 @@ struct GpRule {
     std::vector<std::pair<uint64_t, uint64_t>> clean;   // (live copies a stage with global memory binds clean: lo, hi)
     int64_t draws = 0, searched = 0, by[kGpWhys] = {};
 } gp_rule;
+int64_t st_gp_searching = 0;   // (RX_D3D12_GP_TABLE=4: draws and dispatches drawn with S's pipeline, for rings_line)
 
-bool gp_per_draw() { return Shader::Backend::SPIRV::graphics_table_loads == 3; }
+/// (RX_D3D12_GP_TABLE=3 or 4) Whether the rule is made: which draws' bindings the table does not give
+bool gp_decides() { return gp_table_mode() == 3 || gp_table_mode() == 4; }
+/// Whether p's draws choose by the pushed word's bit 0 (3; and a mesh program's in 4, translated as 3)
+bool gp_per_draw(const Program& p) { return gp_table_mode() == 3 || (gp_table_mode() == 4 && p.mesh); }
+/// (RX_D3D12_GP_TABLE=4) Whether p's draws choose by their pipeline: T's, or S's (Program::search) for one that must search
+bool gp_two(const Program& p) { return gp_table_mode() == 4 && !p.mesh; }
 
 void gp_note(GpWhy why) {
     if (!gp_rule.search) gp_rule.why = why;
@@ -3103,7 +3109,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     if (!storage_bound(s, st, d, k, &addr, &size, &bare)) return false;
     const uint64_t base = addr & ~15ull;
     uint64_t n = std::max<uint64_t>((size + (addr - base) + 3) & ~3ull, 16);   // (in place: inplace_words)
-    const bool gp_on = gp_per_draw() && st.info.uses_global_memory;   // (RX_D3D12_GP_TABLE=3's rule: gp_rule)
+    const bool gp_on = gp_decides() && st.info.uses_global_memory;   // (RX_D3D12_GP_TABLE=3's and 4's rule: gp_rule)
     {
         const bool timed = inplace_timed();
         const int64_t t0 = timed ? work_clock() : 0;
@@ -3560,7 +3566,9 @@ void set_topology(ID3D12GraphicsCommandList* l, D3D12_PRIMITIVE_TOPOLOGY t) {
     topology_at = flushes;
 }
 
-void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[kPushWords]) {
+/// The draw's push block in out. Returns whether its global loads must search (RX_D3D12_GP_TABLE=3 or 4: gp_rule), which with
+/// 4 picks a graphics or compute program's pipeline (gp_two: no bit pushed then)
+bool push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[kPushWords]) {
     std::memset(out, 0, kPushWords * 4);
     uint8_t* b = reinterpret_cast<uint8_t*>(out);
     const float one = 1.0f;
@@ -3572,21 +3580,23 @@ void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[
     }
     // (RX_D3D12_GP_TABLE=3: bit 0 sends the draw's global loads through the search first, spirv_emit_context.cpp table_per_draw;
     // clear, they read the table alone. As gp_rule says, with its clean live copies looked at again now that every stage took
-    // its views; RX_D3D12_GP_TABLE_DRAWS=1 every draw searching, =2 none. With no table: the search, whose own lookup finds none)
-    if (gp_per_draw()) {
+    // its views; RX_D3D12_GP_TABLE_DRAWS=1 every draw searching, =2 none. With no table: the search, whose own lookup finds none.
+    // RX_D3D12_GP_TABLE=4: the same rule, a graphics or compute program's draw choosing its pipeline by it, no bit pushed)
+    bool search = false;
+    if (gp_decides()) {
         if (!table) gp_note(kGpNoTable);
         for (const auto& [lo, hi] : gp_rule.clean) {
             if (gp_rule.search) break;
             if (const LiveRange* r = live.holding(lo, hi); r && r->dirty) gp_note(kGpCopyDirty);
         }
         const int draws = list_switches().gp_draws;
-        const bool search = !table || (draws == 1 || (draws == 0 && gp_rule.search));
+        search = !table || (draws == 1 || (draws == 0 && gp_rule.search));
         gp_rule.draws++;
         if (gp_rule.search) {
             gp_rule.searched++;
             if (gp_rule.why >= 0) gp_rule.by[gp_rule.why]++;
         }
-        if (search) table |= 1;
+        if (search && gp_per_draw(p)) table |= 1;
     }
     if (table) std::memcpy(b + Shader::Backend::SPIRV::GUEST_PAGES_PUSH_OFFSET, &table, 8);
     bool render_area = false;
@@ -3595,6 +3605,7 @@ void push_block(const Program& p, uint32_t width, uint32_t height, uint32_t out[
         const float ra[4] = {(float)width, (float)height, 0.0f, 0.0f};
         std::memcpy(b + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, ra, sizeof ra);
     }
+    return search;
 }
 
 // ---------------------------------------------------------------- pipelines
@@ -3765,10 +3776,12 @@ HRESULT make_pipeline(const Desc& d, Ref<ID3D12PipelineState>& out, bool* stored
 
 // doc: docs/d3d12.md#36-workers
 /// A graphics pipeline for a made program and the draw's state, by state key: made on a worker (job_push), its description
-/// copied for it (the draw's input elements are gone by then; the program's DXIL stays where it is for the run)
+/// copied for it (the draw's input elements are gone by then; the program's DXIL stays where it is for the run). search
+/// (RX_D3D12_GP_TABLE=4): with S's stages (Program::search), not T's
 Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
-                        DXGI_FORMAT dsv, int samples) {
-    uint64_t key = hash_of(&p, 0x9e3779b97f4a7c15ull);
+                        DXGI_FORMAT dsv, int samples, bool search = false) {
+    const std::vector<Stage>& sv = search && !p.search.empty() ? p.search : p.stages;
+    uint64_t key = hash_of(&sv, 0x9e3779b97f4a7c15ull);
     key = fixed_key(fx, key);
     for (UINT i = 0; i < il.n; i++) {
         const D3D12_INPUT_ELEMENT_DESC& e = il.e[i];
@@ -3786,8 +3799,8 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
     std::copy(il.e, il.e + il.n, pe->e);   // (their SemanticName: input_layout's literal)
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.pRootSignature = root_graphics.get();
-    d.VS = {p.stages[0].dxil.data(), p.stages[0].dxil.size()};
-    if (p.stages.size() > 1) d.PS = {p.stages[1].dxil.data(), p.stages[1].dxil.size()};
+    d.VS = {sv[0].dxil.data(), sv[0].dxil.size()};
+    if (sv.size() > 1) d.PS = {sv[1].dxil.data(), sv[1].dxil.size()};
     d.BlendState = fx.blend;
     d.SampleMask = fx.sample_mask;
     d.RasterizerState = fx.raster;
@@ -3910,6 +3923,7 @@ void pipelines_early(const Program& p) {
             (void)pe.release();   // (never: a program is translated once, so its stage is new here; and its job writes the Pipe)
     };
     if (p.compute && !p.stages.empty()) start(p.stages[0]);
+    if (p.compute && !p.search.empty()) start(p.search[0]);   // (RX_D3D12_GP_TABLE=4: its search's, for the dispatches that must)
     if (p.mesh)
         for (const Stage& st : p.mesh_cs) start(st);   // (the fallback's task and mesh stages: a mesh draw's, as a dispatch's)
 }
@@ -4644,7 +4658,8 @@ bool depth_read_only_on() {
 // doc: docs/d3d12.md#82-a-depth-target-a-draw-samples
 /// The pipeline of a draw that samples the depth target it tests against, which bind_targets binds read-only for it: its own, or
 /// the same one writing neither depth nor stencil when its own writes them (what it would have written there is dropped)
-Pipe* read_only_depth_pipe(const Program& p, const Fixed& fx, const InputLayout& il, const DrawTargets& tg, Pipe* own) {
+Pipe* read_only_depth_pipe(const Program& p, const Fixed& fx, const InputLayout& il, const DrawTargets& tg, Pipe* own,
+                           bool search = false) {
     const bool depth_writes = fx.depth.DepthEnable && fx.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
     const bool stencil_writes = fx.depth.StencilEnable && fx.depth.StencilWriteMask != 0;
     static std::unordered_set<uint64_t> told;   // (each program once, 16 at most)
@@ -4658,7 +4673,7 @@ Pipe* read_only_depth_pipe(const Program& p, const Fixed& fx, const InputLayout&
     Fixed ro = fx;
     ro.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     ro.depth.StencilWriteMask = 0;
-    return graphics_pipeline(p, ro, il, tg.rtv, tg.nrt, tg.dsv, tg.samples);
+    return graphics_pipeline(p, ro, il, tg.rtv, tg.nrt, tg.dsv, tg.samples, search);
 }
 
 }  // namespace
@@ -4796,6 +4811,11 @@ std::string rings_line() {
         snprintf(b, sizeof b, " outside the table %lld, a pointer table's pool %lld, no table %lld, a batch's clean copy %lld),",
                  (long long)by[kGpOutside], (long long)by[kGpPointerPool], (long long)by[kGpNoTable], (long long)by[kGpBatch]);
         s += b;
+        if (gp_table_mode() == 4) {   // (two programs: the draws and dispatches drawn with S's pipeline)
+            snprintf(b, sizeof b, " %lld with the search's program,", (long long)st_gp_searching);
+            s += b;
+            st_gp_searching = 0;
+        }
         gp_rule.draws = gp_rule.searched = 0;
         for (int64_t& v : gp_rule.by) v = 0;
     }
@@ -5267,6 +5287,23 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         pipe_wait(*ro);
         if (!(pso = ro->pso.get())) return left(st_no_pipeline, "no pipeline");
     }
+    // (its push block, whose answer picks the pipeline with RX_D3D12_GP_TABLE=4: S's for a draw that must search, made the first
+    // time one does and waited for unless the draw may be left out, as T's)
+    uint32_t push[kPushWords];
+    const bool search = push_block(*p, tg.width, tg.height, push);
+    if (search && gp_two(*p)) {
+        if (p->search_failed) return left(st_no_program, "its search does not translate");
+        if (!p->search.empty()) {
+            Pipe* sp = graphics_pipeline(*p, fx, il, tg.rtv, tg.nrt, tg.dsv, tg.samples, true);
+            if (depth_read) sp = read_only_depth_pipe(*p, fx, il, tg, sp, true);
+            if (!pipe_made(*sp)) {
+                if (skippable()) return left_pending("its search's pipeline is being made");
+                pipe_wait(*sp);
+            }
+            if (!(pso = sp->pso.get())) return left(st_no_pipeline, "no pipeline");
+            st_gp_searching++;
+        }
+    }
 
     // the commands
     ID3D12GraphicsCommandList* l = cmd();
@@ -5281,8 +5318,6 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     D3D12_VIEWPORT vp[16];
     DrawTargets own;
     bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);
-    uint32_t push[kPushWords];
-    push_block(*p, tg.width, tg.height, push);
     l->SetGraphicsRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_vertex_runtime_data rt{};
@@ -6157,6 +6192,21 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     });
     bounce_here = watch_writes_here = false;
     if (!taken) return left(st_other, "the rings (views)");
+    // (its push block, whose answer picks the pipeline with RX_D3D12_GP_TABLE=4: S's for a dispatch that must search, as
+    // compute_pipe_ready says, as T's)
+    uint32_t push[kPushWords];
+    const bool search = push_block(*p, 0, 0, push);
+    if (search && gp_two(*p)) {
+        if (p->search_failed) return left(st_no_program, "its search does not translate");
+        if (!p->search.empty()) {
+            bool fresh_s = false;
+            Pipe* sp = stage_pipeline(p->search[0], p->key, true, &fresh_s);
+            if (!compute_pipe_ready(*sp, fresh_s, compute_wait))
+                return left_pending("its search's pipeline is being made", kWorkLeftDispatch);
+            if (!(pso = sp->pso.get())) return left(st_no_pipeline, "no pipeline");
+            st_gp_searching++;
+        }
+    }
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return left(st_other, "no command list");
     set_heaps(l);
@@ -6165,8 +6215,6 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
         compute_root_at = flushes;
     }
     set_pso(l, pso);
-    uint32_t push[kPushWords];
-    push_block(*p, 0, 0, push);
     l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);
     {
         dxil_spirv_compute_runtime_data rt{};
@@ -6770,7 +6818,7 @@ void mesh_batch_emit() {
     const auto records = [](const MeshMember& x) { return batch_records[x.slot].get(); };
     bool counts = false, tasks = false;
     for (const MeshMember& x : ms) counts |= x.indirect, tasks |= x.p->mesh_task;
-    if (graphics_table_loads == 3) {   // (RX_D3D12_GP_TABLE=3: side by side, one member that searches makes them all search)
+    if (gp_decides()) {   // (RX_D3D12_GP_TABLE=3, and 4's mesh programs: side by side, one member that searches makes them all search)
         bool search = false;
         for (const MeshMember& x : ms) search |= gp_push_searches(x.push);
         if (search)
@@ -7034,7 +7082,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     push_block(*p, tg.width, tg.height, push);
     // (RX_D3D12_GP_TABLE=3: a batch's members run side by side, so a clean live copy one binds may be written by another's stage
     // before it reads: the search)
-    if (gp_per_draw() && batchable && !gp_rule.clean.empty() && list_switches().gp_draws == 0 && !gp_push_searches(push)) {
+    if (gp_per_draw(*p) && batchable && !gp_rule.clean.empty() && list_switches().gp_draws == 0 && !gp_push_searches(push)) {
         gp_push_search(push);
         gp_rule.searched++, gp_rule.by[kGpBatch]++;
     }

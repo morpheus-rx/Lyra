@@ -60,7 +60,7 @@ def wiring(fails):
     if any(stage != "DXIL_SPIRV_SHADER_VERTEX" and packed != "0" for _, stage, packed in given):
         fails.append("translate_into: only the vertex stage's back half decodes locations")
     back = block(shader, "void translate_back(Program& p, Back& b) {")
-    emitted = back.find("std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings);")
+    emitted = back.find("std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings")
     call = back.find("unpack_patch(spirv, o.packed, not_why)")
     finished = back.find("finish_stage(std::move(spirv), o.stage")
     if not (0 <= emitted < call < finished) or "if (o.packed) {" not in back:

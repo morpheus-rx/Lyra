@@ -32,7 +32,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x5033444C;   // ("LD3P")
 /// The layout of the file and its records (the stamp holds this file too: a file another layout made is started again either way)
-constexpr uint32_t kFormat = 1;
+constexpr uint32_t kFormat = 2;   // (2: RX_D3D12_GP_TABLE=4's search stages after the native ones)
 constexpr int64_t kFileHead = 16;     // (magic, format, the translator's stamp)
 constexpr int64_t kRecordHead = 16;   // (the program's key, its payload's bytes)
 constexpr uint64_t kPayloadMost = 64ull << 20;   // (a larger size is no record's: the file is read no further)
@@ -183,14 +183,15 @@ void get_stage(Reader& r, Stage& st) {   // (st as constructed)
 std::vector<uint8_t> record_of(const Program& p) {
     std::vector<uint8_t> o;
     o.reserve(64 << 10);
-    put(o, (uint32_t)((p.compute ? 1u : 0u) | (p.failed ? 2u : 0u) | (p.mesh ? 4u : 0u) | (p.mesh_task ? 8u : 0u)));
+    put(o, (uint32_t)((p.compute ? 1u : 0u) | (p.failed ? 2u : 0u) | (p.mesh ? 4u : 0u) | (p.mesh_task ? 8u : 0u) |
+                      (p.search_failed ? 16u : 0u)));
     put(o, p.workgroup);
     put(o, p.vertex_inputs);
     put(o, p.mesh_task_threads);
     put(o, p.mesh_payload_words);
     put(o, p.mesh_prim);
     put_list(o, p.answers);
-    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs, &p.mesh_native}) {
+    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs, &p.mesh_native, &p.search}) {
         put(o, (uint64_t)stages->size());
         for (const Stage& st : *stages) put_stage(o, st);
     }
@@ -204,6 +205,7 @@ std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
     p->key = key;
     const uint32_t flags = r.get<uint32_t>();
     p->compute = (flags & 1) != 0, p->failed = (flags & 2) != 0, p->mesh = (flags & 4) != 0, p->mesh_task = (flags & 8) != 0;
+    p->search_failed = (flags & 16) != 0;
     const auto workgroup = r.get<std::array<uint32_t, 3>>();
     std::memcpy(p->workgroup, workgroup.data(), sizeof p->workgroup);
     p->vertex_inputs = r.get<uint32_t>();
@@ -211,7 +213,7 @@ std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
     p->mesh_payload_words = r.get<uint32_t>();
     p->mesh_prim = r.get<int>();
     r.list(p->answers);
-    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs, &p->mesh_native}) {
+    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs, &p->mesh_native, &p->search}) {
         stages->resize((size_t)r.count(sizeof(Shader::Info)));   // (each stage at least its Shader::Info's bytes)
         for (Stage& st : *stages) get_stage(r, st);
     }

@@ -14,6 +14,8 @@ with stand-ins for the workers (jobs recorded, run when the check says) and the 
     leaves its job where it was and pushes nothing; it is the one its job made;
   - one whose job has not run when its dispatch comes: the dispatch takes it and pushes nothing, moves its job ahead of the jobs
     queued and waits for it as for one it started (fresh true); asked again, no wait;
+  - a compute program translated twice (RX_D3D12_GP_TABLE=4): its search's pipeline started early too, from the search's
+    DXIL, which a dispatch that must search takes with no wait, apart from the program's own;
   - a graphics program, a failed one, one the preparation translated, and any before the device's setup made the root
     signature: nothing started early, and the dispatch starts its own, ahead of the jobs queued and fresh, as before;
   - a mesh program translated: its task and mesh stages' pipelines (the fallback's, compute), which its mesh draw takes: one
@@ -144,6 +146,7 @@ struct Program {
     bool compute = true, failed = false, prepared = false, mesh = false;
     std::vector<Stage> stages = std::vector<Stage>(1);
     std::vector<Stage> mesh_cs;   // (a mesh program's task and mesh stages, as compute)
+    std::vector<Stage> search;    // (RX_D3D12_GP_TABLE=4: S, its stages translated to search first, beside T's)
 };
 
 ID3D12RootSignature compute_root;
@@ -222,6 +225,26 @@ void early_not_made() {   // (its dispatch comes while its job waits behind the 
     run_jobs();
 }
 
+void search_started_early() {   // (RX_D3D12_GP_TABLE=4: a compute program translated twice, T and S)
+    Program& p = program(11);
+    p.search.resize(1);
+    const size_t n0 = pushed.size();
+    pipelines_early(p);
+    expect(pushed.size() == n0 + 2 && !pushed[n0]->urgent && !pushed[n0 + 1]->urgent,
+           "a compute program with its search: its pipeline and its search's, both behind the jobs queued");
+    run_job(pushed[n0]);
+    run_job(pushed[n0 + 1]);
+    expect(last_code == p.search[0].dxil.data(), "the search's pipeline made from the search's DXIL");
+    bool fresh = true;
+    Pipe* s = stage_pipeline(p.search[0], p.key, true, &fresh);
+    expect(s && s->job == pushed[n0 + 1] && !fresh && pushed.size() == n0 + 2,
+           "a dispatch that must search takes its search's pipeline started early, with no wait, and pushes nothing");
+    fresh = true;
+    Pipe* t = stage_pipeline(p.stages[0], p.key, true, &fresh);
+    expect(t && t != s && t->job == pushed[n0] && !fresh && pushed.size() == n0 + 2,
+           "one on the table takes the program's own, apart from the search's");
+}
+
 void mesh_started_early() {
     Program& p = program(8);
     p.compute = false, p.mesh = true, p.stages.resize(2), p.mesh_cs.resize(2);
@@ -289,6 +312,7 @@ int main(int argc, char** argv) {
     setup();
     started_early();
     early_not_made();
+    search_started_early();
     mesh_started_early();
     others();
     std::fflush(stdout);

@@ -465,15 +465,20 @@ void translator_init() {
         // each load both ways, the draw's pushed word choosing (d3d_draw.cpp push_block, RX_D3D12_GP_TABLE_DRAWS), so only a
         // draw whose bindings the table does not give searches. =1: the table alone, a timing bound: a pointer into a range a
         // stage binds while its copy is live in VRAM (a home, §5.1) reads the pool, which is behind the copy; the search found
-        // the copy. =0, or another value: the search in every draw, as before)
-        const int gp_table = env_int("RX_D3D12_GP_TABLE", 3);
-        Shader::Backend::SPIRV::graphics_table_loads = gp_table == 1 || gp_table == 3 ? gp_table : 0;
+        // the copy. =4: two programs, the table alone (T) and the search (S), each draw's pipeline choosing; a mesh program
+        // as 3, its emission's mode set for it (emit_spirv). =0, or another value: the search in every draw, as before)
+        const int gp_table = gp_table_mode();
+        Shader::Backend::SPIRV::graphics_table_loads = gp_table == 4 ? 3 : gp_table;
         if (gp_table == 1)
             logf("d3d12: global loads read the guest page table alone (RX_D3D12_GP_TABLE=1, a timing bound: a pointer into "
                  "a range whose copy is live reads the pool behind it)");
         else if (gp_table == 3)
             logf("d3d12: global loads read the guest page table alone or search the storage buffers first, as each draw's "
                  "pushed word says (RX_D3D12_GP_TABLE=3)");
+        else if (gp_table == 4)
+            logf("d3d12: global loads read the guest page table alone or search the storage buffers first, each graphics and "
+                 "compute program translated both ways and each draw's pipeline choosing; mesh programs as each draw's pushed "
+                 "word says (RX_D3D12_GP_TABLE=4)");
         else
             logf("d3d12: global loads search the storage buffers first in every draw (RX_D3D12_GP_TABLE=%d)", gp_table);
         Shader::Backend::SPIRV::frag_z_nudge = frag_z_nudge_for(dev.vendor);
@@ -512,17 +517,34 @@ struct WorkTimer {
     ~WorkTimer() { work_add(kind, work_clock() - t0); }
 };
 
-/// A stage's SPIR-V, timed (kWorkEmit)
-std::vector<uint32_t> emit_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program, Shader::Backend::Bindings& b) {
+/// (RX_D3D12_GP_TABLE=4) Each emission's global-load mode: the emitter reads one global (mma_layout.h graphics_table_loads), and
+/// the workers emit side by side, so each sets it for its own under this lock. Emission is under 1 % of a translation
+std::mutex emit_mu;
+
+/// (RX_D3D12_GP_TABLE=4) emit's under emit_mu with graphics_table_loads `table` (-1: a mesh program's, 3), put back after
+template <class F>
+std::vector<uint32_t> emit_as(int table, F&& emit) {
+    if (gp_table_mode() != 4) return emit();
+    std::lock_guard<std::mutex> g(emit_mu);
+    struct Back {
+        ~Back() { Shader::Backend::SPIRV::graphics_table_loads = 3; }
+    } back;
+    Shader::Backend::SPIRV::graphics_table_loads = table < 0 ? 3 : table;
+    return emit();
+}
+
+/// A stage's SPIR-V, timed (kWorkEmit). table: with RX_D3D12_GP_TABLE=4, its global loads' mode (1 T, 0 S; -1 a mesh program's)
+std::vector<uint32_t> emit_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program, Shader::Backend::Bindings& b,
+                                 int table = -1) {
     const WorkTimer timed{kWorkEmit};
-    return Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, program, b);
+    return emit_as(table, [&] { return Shader::Backend::SPIRV::EmitSPIRV(profile(), rt, program, b); });
 }
 
 /// A native task or mesh stage's SPIR-V (native_profile), timed as emit_spirv's
 std::vector<uint32_t> emit_native_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program) {
     const WorkTimer timed{kWorkEmit};
     Shader::Backend::Bindings b{};
-    return Shader::Backend::SPIRV::EmitSPIRV(native_profile(), rt, program, b);
+    return emit_as(-1, [&] { return Shader::Backend::SPIRV::EmitSPIRV(native_profile(), rt, program, b); });
 }
 
 /// (one_exit: NVN2's task and mesh programs, whose counts are set at their one exit, as Eden's pipeline cache does)
@@ -1038,6 +1060,24 @@ void asked_keep(Asked& a, const State& s, uint8_t kind, const uint8_t ct[8], std
     else std::memset(a.ct, 0, sizeof a.ct), a.variants = kind == 1 ? variants : nullptr;
 }
 std::atomic<int64_t> st_translated{0}, st_failed{0}, st_translate_ns{0};
+std::atomic<int64_t> st_search_failed{0};   // (RX_D3D12_GP_TABLE=4: programs whose S was given up)
+
+/// (RX_D3D12_GP_TABLE=4) Whether S binds as T: the same registers by class, each descriptor's the same (its draws take T's
+/// tables)
+bool same_registers(const Stage& t, const Stage& s) {
+    return std::memcmp(t.count, s.count, sizeof t.count) == 0 && t.cbuf_reg == s.cbuf_reg && t.ssbo_reg == s.ssbo_reg &&
+           t.texbuf_reg == s.texbuf_reg && t.imgbuf_reg == s.imgbuf_reg && t.tex_reg == s.tex_reg && t.img_reg == s.img_reg;
+}
+
+/// (RX_D3D12_GP_TABLE=4) A stage for S's code: what the front end gave T's (its NVN stage, info and own constants); the rest is
+/// finish_stage's. (Not written into T's: the replay reads those while the worker runs, d3d_shader.h Program::making)
+Stage search_stage(const Stage& t) {
+    Stage s;
+    s.nvn_stage = t.nvn_stage;
+    s.info = t.info;
+    s.c1 = t.c1;
+    return s;
+}
 
 const std::vector<Code>& codes_of(const State& s) {
     auto& v = codes[s.prog.serial];
@@ -1749,6 +1789,9 @@ struct Back {
         dxil_spirv_shader_stage stage = DXIL_SPIRV_SHADER_COMPUTE;
         uint32_t packed = 0;   // (a vertex stage: the RGB10A2SN locations unpack_patch decodes; the input layout reads them as unsigned)
         const char* name = "";   // (what a failure names: "", "vertex: ", "fragment: ")
+        // (RX_D3D12_GP_TABLE=4, a stage with global memory) its IR again, from a second front end over the same code and state,
+        // for S: the emitter writes into the IR it emits (a flag's pseudo-instructions spent), so one IR emits once
+        std::unique_ptr<Translation> s;
     };
     std::vector<One> stages;
     int64_t front_ns = 0;   // (the front end's time: the program's translation time is both halves')
@@ -1763,15 +1806,27 @@ void translate_back(Program& p, Back& b) {
     dump_key = p.key;   // (thread_local: this thread's)
     std::string why;
     try {
+        // (RX_D3D12_GP_TABLE=4: T emitted with the table alone, S with the search where a stage has its IR again; S kept where
+        // its code differs, made into DXIL as T's is, and given up for the program when it fails or binds other registers)
+        const bool two = gp_table_mode() == 4;
+        std::vector<Stage> found;
+        bool differs = false;
+        std::string search_why;
         for (size_t k = 0; k < b.stages.size(); k++) {
             Back::One& o = b.stages[k];
             Shader::Backend::Bindings bindings{};
-            std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings);
+            std::vector<uint32_t> spirv = emit_spirv(o.rt, o.t->program, bindings, two ? 1 : -1);
             if (const char* verdict = Shader::Backend::SPIRV::GroupF32Verdict()) {   // (a compute stage's float adds)
                 static std::atomic<int> told{0};
                 if (told++ < 40) logf("d3d12: program %016llx's float adds: %s", (unsigned long long)p.key, verdict);
             }
             o.t.reset();   // (the IR's pools: done with)
+            std::vector<uint32_t> spirv_s;
+            if (o.s) {
+                Shader::Backend::Bindings bindings_s{};
+                spirv_s = emit_spirv(o.rt, o.s->program, bindings_s, 0);
+                o.s.reset();
+            }
             if (o.packed) {
                 std::string not_why;
                 if (!unpack_patch(spirv, o.packed, not_why)) {
@@ -1780,11 +1835,40 @@ void translate_back(Program& p, Back& b) {
                         logf("d3d12: shaders: program %016llx's vertex stage reads its signed normalized 10:10:10:2 "
                              "attributes as zeros: %s", (unsigned long long)p.key, not_why.c_str());
                 }
+                if (!spirv_s.empty()) unpack_patch(spirv_s, o.packed, not_why);
             }
+            const bool own_s = !spirv_s.empty() && spirv_s != spirv;
             Stage& st = p.stages[k];
             if (!finish_stage(std::move(spirv), o.stage, st.info, st, why)) throw std::runtime_error(o.name + why);
+            if (own_s && search_why.empty()) {
+                Stage ss = search_stage(st);
+                std::string why_s;
+                if (!finish_stage(std::move(spirv_s), o.stage, st.info, ss, why_s)) search_why = o.name + why_s;
+                else if (!same_registers(st, ss)) search_why = std::string(o.name) + "its registers differ from the table's";
+                else {
+                    found.resize(b.stages.size());
+                    found[k] = std::move(ss);
+                    differs = true;
+                }
+            }
         }
         if (!p.compute && !p.stages.empty()) p.vertex_inputs = dxil_vertex_inputs(p.stages[0].dxil);
+        if (differs && search_why.empty()) {
+            for (size_t k = 0; k < found.size(); k++)
+                if (found[k].dxil.empty()) found[k] = p.stages[k];   // (T's: its code is S's)
+            if (!p.compute && dxil_vertex_inputs(found[0].dxil) != p.vertex_inputs)
+                search_why = "its vertex inputs differ from the table's";
+            else
+                p.search = std::move(found);
+        }
+        if (!search_why.empty()) {
+            p.search_failed = true;
+            st_search_failed++;
+            static std::atomic<int> told{0};
+            if (told++ < 40)
+                logf("d3d12: program %016llx's search (RX_D3D12_GP_TABLE=4) not made, its draws that must search left out: %s",
+                     (unsigned long long)p.key, search_why.c_str());
+        }
         if (!p.compute && p.stages.size() > 1 && env_on("RX_D3D12_LOG_SIGS")) {
             static std::atomic<int> told{0};
             if (told++ < 200)
@@ -1842,6 +1926,11 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
             auto t = translate(env, false);
             questions += env.questions;
             if (t->program.info.uses_cooperative_matrix) throw std::runtime_error("a network on cooperative matrices (left out)");
+            std::unique_ptr<Translation> ts;   // (RX_D3D12_GP_TABLE=4: S's IR, the same front end over the same code and state)
+            if (gp_table_mode() == 4 && t->program.info.uses_global_memory) {
+                Env env_s{s, *csc, Shader::Stage::Compute};
+                ts = translate(env_s, false);
+            }
             dump_ir(p.key, "compute", t->program);
             Stage st;
             st.nvn_stage = 5;
@@ -1851,7 +1940,7 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
             p.workgroup[1] = t->program.workgroup_size[1];
             p.workgroup[2] = t->program.workgroup_size[2];
             p.stages.push_back(std::move(st));
-            back->stages.push_back({std::move(t), Shader::RuntimeInfo{}, DXIL_SPIRV_SHADER_COMPUTE, 0, ""});
+            back->stages.push_back({std::move(t), Shader::RuntimeInfo{}, DXIL_SPIRV_SHADER_COMPUTE, 0, "", std::move(ts)});
         } else {
             Env vs_env{s, *vsc, Shader::Stage::VertexB};
             auto vs = translate(vs_env, true);
@@ -1861,6 +1950,18 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                 Env fs_env{s, *fsc, Shader::Stage::Fragment};
                 fs = translate(fs_env, true);
                 questions += fs_env.questions;
+            }
+            // (RX_D3D12_GP_TABLE=4: S's IR of a stage with global memory, the same front end over the same code and state, then
+            // what is done to T's below)
+            std::unique_ptr<Translation> vs_s, fs_s;
+            if (gp_table_mode() == 4 && vs->program.info.uses_global_memory) {
+                Env env_s{s, *vsc, Shader::Stage::VertexB};
+                vs_s = translate(env_s, true);
+                trim_outputs(vs_s->program, fs ? &fs->program : nullptr);
+            }
+            if (gp_table_mode() == 4 && fs && fs->program.info.uses_global_memory) {
+                Env env_s{s, *fsc, Shader::Stage::Fragment};
+                fs_s = translate(env_s, true);
             }
             trim_outputs(vs->program, fs ? &fs->program : nullptr);
             dump_ir(p.key, "vertex", vs->program);
@@ -1884,6 +1985,7 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                     for (int i = 0; i < 8; i++)
                         if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
                     Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
+                    if (fs_s) Shader::Optimization::GuardFragmentOutputs(fs_s->program, float_targets);
                 }
             }
             Stage v;
@@ -1891,14 +1993,15 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
             v.info = vs->program.info;
             v.c1 = vsc->c1;
             p.stages.push_back(std::move(v));
-            back->stages.push_back({std::move(vs), vrt, DXIL_SPIRV_SHADER_VERTEX, snorm_packed_locations(s.vattr), "vertex: "});
+            back->stages.push_back({std::move(vs), vrt, DXIL_SPIRV_SHADER_VERTEX, snorm_packed_locations(s.vattr), "vertex: ",
+                                    std::move(vs_s)});
             if (fs) {
                 Stage f;
                 f.nvn_stage = 1;
                 f.info = fs->program.info;
                 f.c1 = fsc->c1;
                 p.stages.push_back(std::move(f));
-                back->stages.push_back({std::move(fs), frt, DXIL_SPIRV_SHADER_FRAGMENT, 0, "fragment: "});
+                back->stages.push_back({std::move(fs), frt, DXIL_SPIRV_SHADER_FRAGMENT, 0, "fragment: ", std::move(fs_s)});
             }
         }
         if (questions) record_answers(p, s);
@@ -2318,6 +2421,14 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
 
 }  // namespace
 
+int gp_table_mode() {
+    static const int mode = [] {
+        const int m = env_int("RX_D3D12_GP_TABLE", 3);
+        return m == 1 || m == 3 || m == 4 ? m : 0;
+    }();
+    return mode;
+}
+
 Shader::TextureType texture_type_of(int target) {
     switch (target) {
     case NVN_TEXTURE_TARGET_1D: return Shader::TextureType::Color1D;
@@ -2433,7 +2544,7 @@ uint64_t translator_stamp() {
         (uint64_t)(host->depth_minus_w() != 0),
         (uint64_t)frag_nan_guard | (uint64_t)position_invariant << 1 | (uint64_t)fetch_bounds << 2 |
             (uint64_t)fetch_bounds_buffers << 3 | (uint64_t)nan_bits << 4 | (uint64_t)global_table_loop << 5 |
-            (uint64_t)graphics_table_loads << 6,
+            (uint64_t)gp_table_mode() << 6,   // (RX_D3D12_GP_TABLE, which sets graphics_table_loads: =4 for each emission)
         (uint64_t)frag_z_nudge,
         // (and the profile's own switches: RX_D3D12_NO_WAVE_FADD, RX_D3D12_NO_GROUP_FADD)
         (uint64_t)wave_fadd() | (uint64_t)group_fadd() << 1,
