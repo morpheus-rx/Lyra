@@ -1,7 +1,8 @@
 """An environment switch over a menu row lasts for its run: longshot_options.ini keeps the player's value.
 
 RX_VK_FRAMEGEN_MULT, RX_VK_PACE, RX_VK_UPSCALE, HOS_REALTIME_STEP, HOS_DYNRES and HOS_OUTPUT_RES are applied to the
-rows in menu_init. They used to be copied into the rows as if chosen, so the next save (any row changed in the menu)
+rows in menu_init, and so is RX_VK_QUEUE_PRIORITY to the Debug tab's Game queue priority row (a level Low, an off word Off,
+read by device_policy.h's parse_queue_priority as the device reads it). They used to be copied into the rows as if chosen, so the next save (any row changed in the menu)
 wrote them into the player's options for good. Compile the menu's real save() and the overrides' part of menu_init with
 small stand-ins and check what the file gets. No game or GPU is needed.
 """
@@ -136,6 +137,11 @@ bool toggle_on(int b) { return ((opts.hold_toggle >> b) & 1) != 0; }   // (the C
 void logf(const char*, ...) {}   // (save()'s line when the file cannot be written)
 /* INI_KEY */
 /* SAVE */
+// (device_policy.h's read of a global priority switch, its own text, over VkQueueGlobalPriorityKHR's levels)
+namespace mkwvk::policy_rule {
+constexpr uint32_t kPriorityLow = 128, kPriorityMedium = 256, kPriorityHigh = 512, kPriorityRealtime = 1024;
+/* QUEUE_PRIORITY */
+}
 void env_part() {
 /* ENV */
 }
@@ -171,7 +177,10 @@ int main(int argc, char** argv) {
     setenv("RX_VK_ASTC_RGBA8", "1", 1);
     opts.fsr4_model = 0;
     setenv("RX_VK_FSR4_MODEL", "lite", 1);
+    opts.game_queue_priority = 1;   // (the player's Low, the switch's off over it)
+    setenv("RX_VK_QUEUE_PRIORITY", "off", 1);
     env_part();
+    CHECK(opts.game_queue_priority == 0);
     CHECK(live_model == FSR4_MODEL_LITE);
     CHECK(opts.astc_rgba8 == 1);
     // This run follows the environment
@@ -189,6 +198,7 @@ int main(int argc, char** argv) {
     CHECK(has("upscaling=0\n"));
     CHECK(has("frame_generation=3\n"));
     CHECK(has("output_res=3000x1688\n"));
+    CHECK(has("game_queue_priority=1\n"));
     CHECK(opts.pace == 1 && opts.framegen == 4);   // (and the run still has the environment's)
     // The player changes an overridden row: theirs from then on, also when it comes back to the environment's value
     opts.pace = 0;
@@ -247,6 +257,12 @@ def fixture(source):
                  "RX_VK_ASTC_RGBA8"):
         if '"%s"' % name not in env:
             raise SystemExit("menu_init no longer reads %s with the other overrides" % name)
+    if '"RX_VK_QUEUE_PRIORITY"' not in env or "game_queue_priority" not in options.group(0):
+        raise SystemExit("menu_init does not hold the Debug tab's Game queue priority row (opts.game_queue_priority) with "
+                         "RX_VK_QUEUE_PRIORITY for the run, as the device reads it")
+    policy = (source / "gpu" / "vk" / "device_policy.h").read_text(encoding="utf-8")
+    queue_priority = (definition(policy, "inline const char* queue_priority_name") + "\n" +
+                      definition(policy, "inline bool parse_queue_priority"))
     if re.search(r"opts\.\w+\s*=", env):
         raise SystemExit("an environment override is copied into a row as if chosen: use env_override")
     replacements = {
@@ -257,6 +273,7 @@ def fixture(source):
         "/* INI_KEY */": definition(menu, "const char* ini_key"),
         "/* SAVE */": unbroken(menu[helpers_from:menu.index("std::string ini_path() {")]) + save,
         "/* ENV */": env,
+        "/* QUEUE_PRIORITY */": queue_priority,
     }
     result = FIXTURE
     for marker, value in replacements.items():

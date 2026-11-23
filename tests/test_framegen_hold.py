@@ -1,6 +1,6 @@
 """Frame generation turned on or off in the menu waits for a restart where its row takes one (vk_main.cpp create_device:
-with NVIDIA's driver on Windows the replay's queue's global priority follows frame generation at the start, and the device
-keeps it, device_policy.h replay_queue_priority).
+with the Debug tab's Game queue priority row at Low and NVIDIA's driver on Windows the replay's queue's global priority
+follows frame generation at the start, and the device keeps it, device_policy.h replay_queue_priority).
 
 The row said Restart needed when it went from a fixed multiplier (2x and up) to Off or Auto, or back, but the frames
 changed at once: turned Off from 2x, the game ran without frame generation at the priority made for it until the restart,
@@ -16,7 +16,8 @@ interpolation runs (framegen_on):
 - Off at the start: a fixed multiplier keeps it off; Auto runs at once, and so does Off again;
 - Auto at the start: Off at once, a fixed multiplier keeps Auto;
 - DLSS FG's runtime still caps the multiplier that runs (8x saved, 6x made);
-- the row taking no restart (another driver, or the switch's RX_VK_QUEUE_PRIORITY=0), or no slot left for it in the menu
+- the row taking no restart (the Game queue priority row at Off, as by default, another driver, or the switch's
+  RX_VK_QUEUE_PRIORITY=0), or no slot left for it in the menu
   (menu_restart.h kMax): each change at once, as before.
 
     python -I -B tests/test_framegen_hold.py [--cxx clang++]

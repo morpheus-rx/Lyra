@@ -440,22 +440,31 @@ ENV = [
     (NVIDIA, {"RX_VK_MESH_OPT": "1", "RX_VK_NATIVE_FADD": "0", "RX_VK_VRAM_MB": "1"}, {}, [], []),
 ]
 
-# Frame generation at the start (DeviceFacts::framegen: the menu's multiplier, 0 off, 1 Auto, 2 to 8 fixed). The replay's
-# queue asks low with NVIDIA's driver on Windows at a fixed 2x or more, measured on an RTX 4090 (the game frame's present
-# waited for the replay's work); nothing elsewhere, and nothing with Auto, which was not measured. Every PC at these levels:
+# Frame generation at the start (DeviceFacts::framegen: the menu's multiplier, 0 off, 1 Auto, 2 to 8 fixed) and the Debug
+# tab's Game queue priority row (DeviceFacts::game_queue_low: Off by default, Low). With the row at Off, none is asked on
+# any PC, as on main. At Low the replay's queue asks low with NVIDIA's driver on Windows at a fixed 2x or more, measured on
+# an RTX 4090 (the game frame's present waited for the replay's work); nothing elsewhere, and nothing with Auto, which was
+# not measured. Every PC at these levels, the row at Off and at Low:
 FG_LEVELS = (0, 1, 2, 8)
-# and with the switch over it: (a PC, frame generation at the start, the switches, the priority, whether its switch set it)
+# and with the switch over it: (a PC, frame generation at the start, the row at Low, the switches, the priority, whether
+# its switch set it)
 RTX4090 = "RTX 4090 (24 GB), NVIDIA's Windows driver"
 FGENV = [
-    (RTX4090, 2, {}, 128, False),
-    (RTX4090, 1, {}, 0, False),
-    (SMALL, 3, {}, 128, False),
-    (RTX4090, 2, {"RX_VK_QUEUE_PRIORITY": "0"}, 0, True),           # (the witness: none asked with frame generation on)
-    (RTX4090, 0, {"RX_VK_QUEUE_PRIORITY": "low"}, 128, True),       # (low without it)
-    (RTX4090, 4, {"RX_VK_QUEUE_PRIORITY": "medium"}, 256, True),
-    (RTX4090, 2, {"RX_VK_QUEUE_PRIORITY": "lowest"}, 128, False),   # (ignored: the default stays)
-    (NVIDIA, 2, {}, 0, False),                                       # (NVIDIA's Linux driver: not measured)
-    (AMD_WIN, 2, {}, 0, False),
+    (RTX4090, 2, True, {}, 128, False),
+    (RTX4090, 1, True, {}, 0, False),
+    (SMALL, 3, True, {}, 128, False),
+    (RTX4090, 2, True, {"RX_VK_QUEUE_PRIORITY": "0"}, 0, True),           # (the witness: none asked with frame generation on)
+    (RTX4090, 0, True, {"RX_VK_QUEUE_PRIORITY": "low"}, 128, True),       # (low without it)
+    (RTX4090, 4, True, {"RX_VK_QUEUE_PRIORITY": "medium"}, 256, True),
+    (RTX4090, 2, True, {"RX_VK_QUEUE_PRIORITY": "lowest"}, 128, False),   # (ignored: the row's Low stays)
+    (NVIDIA, 2, True, {}, 0, False),                                       # (NVIDIA's Linux driver: not measured)
+    (AMD_WIN, 2, True, {}, 0, False),
+    # (the row at Off, by default: none asked, the switch over it either way)
+    (RTX4090, 2, False, {}, 0, False),
+    (SMALL, 8, False, {}, 0, False),
+    (RTX4090, 2, False, {"RX_VK_QUEUE_PRIORITY": "low"}, 128, True),
+    (RTX4090, 2, False, {"RX_VK_QUEUE_PRIORITY": "off"}, 0, True),
+    (RTX4090, 2, False, {"RX_VK_QUEUE_PRIORITY": "lowest"}, 0, False),    # (ignored: the row's Off stays)
 ]
 
 # The rules at their edges: the fixture's expression, and its value (sizes in whole MB; -1: no limit)
@@ -551,16 +560,34 @@ RULES = [
     ('(long long)policy_rule::framegen_at_start(3, nullptr, true)', 0),
     ('(long long)policy_rule::framegen_at_start(1, nullptr, true)', 0),
     ('(long long)policy_rule::framegen_at_start(3, "1", true)', 0),
-    # (whether the replay's queue's level follows frame generation: NVIDIA's Windows driver, its switch unset, frame generation
-    # not kept off by RX_VK_FRAMEGEN nor by a run with no window)
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 1),
-    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", false)', 1),
-    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0", false)', 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr, false)", 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr, false)", 0),
-    ("(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, true)", 0),
-    ('(long long)policy_rule::replay_priority_follows_framegen(true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", true)', 0),
+    # (whether the replay's queue's level follows frame generation: the Game queue priority row at Low, NVIDIA's Windows
+    # driver, its switch unset, frame generation not kept off by RX_VK_FRAMEGEN nor by a run with no window. follows():
+    # the row, then replay_priority_follows_framegen's own arguments)
+    ("follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 1),
+    ('follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", false)', 1),
+    ('follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0", false)', 0),
+    ("follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr, false)", 0),
+    ("follows(true, false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 0),
+    ("follows(true, true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr, false)", 0),
+    ("follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, true)", 0),
+    ('follows(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", true)', 0),
+    ("follows(false, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 0),   # (the row at Off: never)
+    ('follows(false, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", false)', 0),
+    # (why the row's Low asks nothing, low_unused(): 0 it may (low asked, or looked for with frame generation off or at Auto
+    # at the start), 1 its switch chooses, 2 not NVIDIA's driver on Windows, 3 frame generation kept off for the run; 0 with
+    # the row at Off, nothing to say. Arguments as follows())
+    ("low_unused(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 0),
+    ('low_unused(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "1", false)', 0),
+    ("low_unused(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr, false)", 1),
+    ('low_unused(true, false, VK_DRIVER_ID_AMD_PROPRIETARY, true, "0", true)', 1),      # (the switch first)
+    ("low_unused(true, false, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, false)", 2),
+    ("low_unused(true, true, VK_DRIVER_ID_AMD_PROPRIETARY, false, nullptr, false)", 2),
+    ("low_unused(true, true, VK_DRIVER_ID_MESA_NVK, false, nullptr, false)", 2),
+    ('low_unused(true, false, VK_DRIVER_ID_AMD_PROPRIETARY, false, "0", false)', 2),    # (then the driver)
+    ('low_unused(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, "0", false)', 3),
+    ("low_unused(true, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, false, nullptr, true)", 3),
+    ("low_unused(false, true, VK_DRIVER_ID_NVIDIA_PROPRIETARY, true, nullptr, false)", 0),
+    ('low_unused(false, false, VK_DRIVER_ID_AMD_PROPRIETARY, false, "0", true)', 0),
     # (one queue's global priority as create_device handles it, queue_step: the level looked for x 8, + 4 looked for only,
     # + 2 asked (chained onto the queue's create info), + 1 frame generation's row takes a restart. Arguments: the level
     # asked, whether it follows frame generation, frame generation's level, whether the family lists the level)
@@ -625,6 +652,40 @@ static long long queue_step(uint32_t asked, bool follows, uint32_t framegen_leve
     return (long long)l.level * 8 + (l.unasked ? 4 : 0) + (policy_rule::queue_priority_chained(l, listed) ? 2 : 0) +
            (policy_rule::queue_priority_restart(l, follows, listed) ? 1 : 0);
 }
+// Whether the replay's queue's level follows frame generation, the Game queue priority row at Low (row) or Off, where the
+// rule takes the row (before it, low followed frame generation on NVIDIA's Windows driver whatever a row said)
+template <class R = bool>
+static long long follows(R row, bool windows, VkDriverId driver, bool switch_set, const char* env, bool windowless) {
+    if constexpr (requires { policy_rule::replay_priority_follows_framegen(row, windows, driver, switch_set, env, windowless); }) {
+        return policy_rule::replay_priority_follows_framegen(row, windows, driver, switch_set, env, windowless);
+    } else {
+        return policy_rule::replay_priority_follows_framegen((R)windows, driver, switch_set, env, windowless);
+    }
+}
+// Why the row's Low asks nothing (policy_rule::game_queue_low_unused, its reason by what it names): 0 none, 1 its switch
+// chooses, 2 not NVIDIA's driver on Windows, 3 frame generation kept off for the run, 9 another; -1 with no such rule
+static long long low_unused(bool row, bool windows, VkDriverId driver, bool switch_set, const char* env, bool windowless) {
+#ifdef NO_LOW_UNUSED
+    (void)row, (void)windows, (void)driver, (void)switch_set, (void)env, (void)windowless;
+    return -1;
+#else
+    const char* why = policy_rule::game_queue_low_unused(row, windows, driver, switch_set, env, windowless);
+    return !why                                        ? 0
+           : std::strstr(why, "RX_VK_QUEUE_PRIORITY") ? 1
+           : std::strstr(why, "NVIDIA")               ? 2
+           : std::strstr(why, "kept off")             ? 3
+                                                       : 9;
+#endif
+}
+// The Game queue priority row at Low, where the facts have it (none before: the PC then asked low as the row's Low does)
+template <class F = DeviceFacts>
+static void set_row(F& f, bool low) {
+    if constexpr (requires(F& g) { g.game_queue_low = low; }) {
+        f.game_queue_low = low;
+    } else {
+        (void)f, (void)low;
+    }
+}
 static void log_block(int k, const DevicePolicy& p, const DeviceFacts& f) {
     device_policy_log(p, f, [&](const char* line) { std::printf("LOG %d %zu %s\n", k, std::strlen(line), line); });
 }
@@ -653,9 +714,10 @@ static void set_framegen(F& f, int fg) {
     }
 }
 // A PC with frame generation at the start and the case's environment over it: the priority, the switches' bits, the block
-static void fg_case(int i, const D& d, int fg) {
+static void fg_case(int i, const D& d, int fg, bool row) {
     DeviceFacts f = facts_of(d);
     set_framegen(f, fg);
+    set_row(f, row);
     DevicePolicy p = device_policy(f);
     device_policy_env(p, f, get);
     std::printf("FGENV %d %lld %u\n", i, queue_priority_of(p), (unsigned)p.set_by_switch);
@@ -718,14 +780,17 @@ int main() {
         log_block(-2, p, f);
     }
 @@ENV@@
-    {   // (frame generation at the start: every PC's replay queue's priority by it, no switch set)
+    {   // (frame generation at the start and the Game queue priority row: every PC's replay queue's priority by them, no
+        // switch set)
         int k = 0;
         for (const D& d : devices) {
-            for (int fg : {@@FG_LEVELS@@}) {
-                DeviceFacts f = facts_of(d);
-                set_framegen(f, fg);
-                std::printf("FG %d %d %lld\n", k, fg, queue_priority_of(device_policy(f)));
-            }
+            for (int fg : {@@FG_LEVELS@@})
+                for (int row : {0, 1}) {
+                    DeviceFacts f = facts_of(d);
+                    set_framegen(f, fg);
+                    set_row(f, row != 0);
+                    std::printf("FG %d %d %d %lld\n", k, fg, row, queue_priority_of(device_policy(f)));
+                }
             k++;
         }
     }
@@ -801,6 +866,11 @@ def check_source():
                             'env_on("HOS_HEADLESS"));') < create.index("dev.policy = device_policy(pf);"):
         raise SystemExit("FAIL: create_device: frame generation at the start (framegen_at_start: the menu's, RX_VK_FRAMEGEN and a "
                          "run with no window over it) is not in the facts before the policy is made")
+    # (and so is the Debug tab's Game queue priority row, loaded by menu_init, RX_VK_QUEUE_PRIORITY over it: Low asks low
+    # where the rules let it, Off nothing)
+    if not 0 <= create.find("pf.game_queue_low = opts.game_queue_priority != 0;") < create.index("dev.policy = device_policy(pf);"):
+        raise SystemExit("FAIL: create_device: the Game queue priority row (opts.game_queue_priority) is not in the facts "
+                         "(game_queue_low) before the policy is made")
     if not create.index("vkCreateDevice(dev.physical, &ci") \
             < create.find("if (fg_restart && menu_row_takes_restart(&opts.framegen)) framegen_hold();"):
         raise SystemExit("FAIL: create_device: the menu's frame generation row is not made to take a restart, where the "
@@ -821,7 +891,7 @@ def check_source():
     # (each queue's level as the rules above have it: looked for, asked, the row's restart; queue_step's cases. Only the
     # replay's queue, k 0, follows frame generation: the presents' own queue asks its switch's level or none)
     steps = ("policy_rule::replay_priority_follows_framegen(",
-             'dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"),',
+             'pf.game_queue_low, pf.windows, pf.driver_id, dev.policy.set(Sw::replay_queue_priority), getenv("RX_VK_FRAMEGEN"),',
              "const bool follows = k == 0 && follows_fg;",
              "policy_rule::queue_priority_look(asked[k], follows, fg_level);",
              "policy_rule::queue_priority_restart(look, follows, in_list);",
@@ -984,12 +1054,15 @@ def main():
         sets = "".join(' env["%s"] = "%s";' % kv for kv in environment.items())
         cases.append("    env.clear();%s env_case(%d, devices[%d]);" % (sets, i, names.index(pc)))
     fg_cases = []
-    for i, (pc, fg, environment, _, _) in enumerate(FGENV):
+    for i, (pc, fg, row, environment, _, _) in enumerate(FGENV):
         sets = "".join(' env["%s"] = "%s";' % kv for kv in environment.items())
-        fg_cases.append("    env.clear();%s fg_case(%d, devices[%d], %d);" % (sets, i, names.index(pc), fg))
+        fg_cases.append("    env.clear();%s fg_case(%d, devices[%d], %d, %s);" % (sets, i, names.index(pc), fg,
+                                                                                 "true" if row else "false"))
     source = FIXTURE.replace("@@DEVICES@@", "\n".join(c_row(pc) for pc in PCS)).replace("@@PRINTS@@", prints) \
                     .replace("@@RULES@@", rules).replace("@@ENV@@", "\n".join(cases)) \
                     .replace("@@FG_LEVELS@@", ", ".join(str(fg) for fg in FG_LEVELS)).replace("@@FGENV@@", "\n".join(fg_cases))
+    if "game_queue_low_unused(" not in (VK / "device_policy.h").read_text(encoding="utf-8"):
+        source = "#define NO_LOW_UNUSED 1   /* (no rule says why the row's Low asks nothing: low_unused fails) */\n" + source
     with tempfile.TemporaryDirectory(prefix="device-policy-") as tmp:
         tmp = Path(tmp)
         cpp, exe = tmp / "fixture.cpp", tmp / "fixture"
@@ -1017,8 +1090,8 @@ def main():
             i, _, fields = head.partition(" ")
             envs[int(i)] = (dict(f.split("=") for f in fields.split()), notes)
         elif word == "FG":
-            k, fg, level = rest.split()
-            fgs[(int(k), int(fg))] = int(level)
+            k, fg, row, level = rest.split()
+            fgs[(int(k), int(fg), int(row))] = int(level)
         elif word == "FGENV":
             i, level, mask = rest.split()
             fgenvs[int(i)] = (int(level), int(mask))
@@ -1097,17 +1170,21 @@ def main():
             failures.append("%s: its log block is not six lines" % what)
         if marked and "*" not in "".join(text for _, text in logs.get(1000 + i, [])[:5]):
             failures.append("%s: the log block marks no value as set by its switch" % what)
-    # (frame generation at the start: low with NVIDIA's driver on Windows at a fixed 2x or more, none elsewhere)
+    # (frame generation at the start: with the Game queue priority row at Low, low with NVIDIA's driver on Windows at a
+    # fixed 2x or more, none elsewhere; with the row at Off, by default, none on every PC)
     for k, pc in enumerate(PCS):
         nvidia_windows = pc["facts"][2] == "NVIDIA_PROPRIETARY" and pc["facts"][7] == 1
         for fg in FG_LEVELS:
-            want = 128 if nvidia_windows and fg >= 2 else 0
-            if fgs.get((k, fg)) != want:
-                failures.append("%s with frame generation %d at the start: the replay's queue's priority is %s, expected %d"
-                                % (pc["name"], fg, fgs.get((k, fg)), want))
+            for row in (0, 1):
+                want = 128 if row and nvidia_windows and fg >= 2 else 0
+                if fgs.get((k, fg, row)) != want:
+                    failures.append("%s with frame generation %d at the start, the Game queue priority row %s: the replay's "
+                                    "queue's priority is %s, expected %d"
+                                    % (pc["name"], fg, ("Off", "Low")[row], fgs.get((k, fg, row)), want))
     bit = 1 << SW.index("replay_queue_priority")
-    for i, (pc_name, fg, environment, want, marked) in enumerate(FGENV):
-        what = "%s with frame generation %d at the start and %s" % (pc_name, fg, environment or "nothing set")
+    for i, (pc_name, fg, row, environment, want, marked) in enumerate(FGENV):
+        what = "%s with frame generation %d at the start, the Game queue priority row %s and %s" % (
+            pc_name, fg, "Low" if row else "Off", environment or "nothing set")
         got = fgenvs.get(i)
         if got is None or got[0] != want or bool(got[1] & bit) != marked:
             failures.append("%s: the replay's queue's priority, set by its switch: %s, expected (%d, %s)"
@@ -1115,6 +1192,9 @@ def main():
         text = "".join(t for _, t in logs.get(2000 + i, []))
         if "frame generation %d at the start" % fg not in text:
             failures.append("%s: the facts' line does not say frame generation was %d at the start" % (what, fg))
+        if "the Game queue priority row at %s" % ("Low" if row else "Off") not in text:
+            failures.append("%s: the facts' line does not say the Game queue priority row was at %s"
+                            % (what, "Low" if row else "Off"))
         name = {0: "none", 128: "low", 256: "medium"}[want]
         if "replay_queue_priority=%s%s" % (name, "*" if marked else "") not in text:
             failures.append("%s: the log block does not say replay_queue_priority=%s%s" % (what, name, "*" if marked else ""))

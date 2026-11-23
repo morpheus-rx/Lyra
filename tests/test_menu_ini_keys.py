@@ -76,6 +76,7 @@ FROZEN = {   # (a key: the value its row saves, as players' files hold them)
     "fullscreen": "&opts.fullscreen",
     "fullscreen_monitor": "&monitor_pick",
     "game_language": "&opts.game_lang",
+    "game_queue_priority": "&opts.game_queue_priority",
     "game_speed": "&opts.realtime",
     "grass_distance": "&opts.grass_distance",
     "sim_turf_density": "&values[1]",

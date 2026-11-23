@@ -30,15 +30,21 @@ facts and switches by device_policy.h's device_policy and device_policy_env, as 
 - made_no_own_queue: the presents with no queue of their own (RX_VK_PRESENT_QUEUE off): the device's line says the
   presents are on the replay's queue, not that their own queue has a level; made_own_queue: with their own queue, its
   level is said.
-- default_fg: NVIDIA's driver on Windows, frame generation at 2x at the start, the switch unset: low asked for the
-  replay's queue by this PC's default, the menu's Frame generation row then taking a restart; default_fg_refused: the
-  same refused, the device made again without it, the policy's level none and no restart; default_fg_failed: the same
-  failing otherwise (out of host memory), the same; default_fg_off: frame generation off at the start: low looked for,
-  not asked, the row taking a restart; default_fg_off_unlisted: the same with no list given (VK_EXT_global_priority
-  alone); default_fg_auto: Auto at the start, as off; default_unlisted: a family that does not list low: not asked, no
-  restart; default_switch_off, default_framegen_off (RX_VK_FRAMEGEN=0),
-  default_windowless (HOS_HEADLESS, frame generation then off at the start) and default_amd (AMD's Windows driver):
-  nothing asked, nothing said, no restart.
+- default_*: NVIDIA's driver on Windows, frame generation at 2x at the start, the switch unset, and the Debug tab's Game
+  queue priority row at Off, as it is by default (DeviceFacts::game_queue_low false): nothing asked, nothing said, no
+  restart for the Frame generation row, as on main, whatever frame generation is at the start (default_fg, default_fg_off,
+  default_fg_auto), the family's list (default_unlisted), RX_VK_FRAMEGEN=0 (default_framegen_off), no window
+  (default_windowless) or the driver (default_amd); default_switch_off the same; default_switch_low: RX_VK_QUEUE_PRIORITY=low
+  over the row at Off asks low by its switch, the row taking no restart.
+- low_*: the same PC with the row at Low. low_fg: low asked for the replay's queue by the row, the menu's Frame generation
+  row then taking a restart; low_fg_refused: the same refused, the device made again without it, the policy's level none
+  and no restart; low_fg_failed: the same failing otherwise (out of host memory), the same; low_fg_off: frame generation
+  off at the start: low looked for, not asked, the row taking a restart; low_fg_off_unlisted: the same with no list given
+  (VK_EXT_global_priority alone); low_fg_auto: Auto at the start, as off; low_unlisted: a family that does not list low:
+  not asked, no restart. Where the row's Low asks nothing the log says why, and nothing takes a restart: low_switch_off
+  (RX_VK_QUEUE_PRIORITY=off over it; low_switch_low, the switch's low, is asked by the switch with no restart),
+  low_framegen_off (RX_VK_FRAMEGEN=0), low_windowless (HOS_HEADLESS, frame generation then off at the start), low_amd
+  (AMD's Windows driver).
 
 And the source: device_policy_env reads RX_VK_QUEUE_PRIORITY through parse_queue_priority into the policy's
 replay_queue_priority, and create_device asks the replay's queue that and the presents' own queue RX_VK_PRESENT_QUEUE_PRIORITY
@@ -143,6 +149,15 @@ struct Dev {
     DeviceFacts facts;     // (the case's: create_device's own, frame generation at the start among them)
     DevicePolicy policy;   // (made from them by the rules, as create_device makes it)
 } dev;
+// (the Game queue priority row at Low, where the facts have it; none before: low followed frame generation on this PC alone)
+template <class F = DeviceFacts>
+void set_row(F& f, bool low) {
+    if constexpr (requires(F& g) { g.game_queue_low = low; }) {
+        f.game_queue_low = low;
+    } else {
+        (void)f, (void)low;
+    }
+}
 bool has_extension(const std::vector<VkExtensionProperties>& all, const char* name) {
     for (const auto& e : all)
         if (!std::strcmp(e.extensionName, name)) return true;
@@ -228,30 +243,38 @@ int main(int argc, char** argv) {
     else if (c == "unlisted_ext") make({EXT}, 1);
     else if (c == "made_no_own_queue") make({KHR}, UINT32_MAX);
     else if (c == "made_own_queue") put("RX_VK_PRESENT_QUEUE_PRIORITY", "medium"), make({KHR}, 1);
-    else {   // (this PC's default: NVIDIA's driver on Windows, the switch unset, frame generation at the start by the case)
+    else {   // (NVIDIA's driver on Windows, the switch unset, frame generation at the start by the case; the Game queue
+             // priority row at Off, default_*, or at Low, low_*)
         put("RX_VK_QUEUE_PRIORITY", nullptr);
         put("RX_VK_FRAMEGEN", nullptr);
         put("HOS_HEADLESS", nullptr);
         dev.facts.windows = true, dev.facts.driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY, dev.facts.framegen = 2;
-        if (c == "default_fg") make({KHR}, UINT32_MAX);
-        else if (c == "default_fg_refused") results = {VK_ERROR_NOT_PERMITTED_KHR}, make({KHR}, UINT32_MAX);
-        else if (c == "default_fg_failed") results = {VK_ERROR_OUT_OF_HOST_MEMORY}, make({KHR}, UINT32_MAX);
-        else if (c == "default_fg_off") dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
-        else if (c == "default_fg_off_unlisted") dev.facts.framegen = 0, make({EXT}, UINT32_MAX);
-        else if (c == "default_fg_auto") dev.facts.framegen = 1, make({KHR}, UINT32_MAX);
-        else if (c == "default_unlisted") lists_low = false, make({KHR}, UINT32_MAX);
-        else if (c == "default_switch_off") put("RX_VK_QUEUE_PRIORITY", "off"), make({KHR}, UINT32_MAX);
-        else if (c == "default_framegen_off") put("RX_VK_FRAMEGEN", "0"), dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
-        else if (c == "default_windowless") put("HOS_HEADLESS", "1"), dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
-        else if (c == "default_amd") dev.facts.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY, make({KHR}, UINT32_MAX);
+        set_row(dev.facts, c.rfind("low_", 0) == 0);
+        const std::string d = c.substr(c.find('_') + 1);
+        if (d == "fg") make({KHR}, UINT32_MAX);
+        else if (d == "fg_refused") results = {VK_ERROR_NOT_PERMITTED_KHR}, make({KHR}, UINT32_MAX);
+        else if (d == "fg_failed") results = {VK_ERROR_OUT_OF_HOST_MEMORY}, make({KHR}, UINT32_MAX);
+        else if (d == "fg_off") dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
+        else if (d == "fg_off_unlisted") dev.facts.framegen = 0, make({EXT}, UINT32_MAX);
+        else if (d == "fg_auto") dev.facts.framegen = 1, make({KHR}, UINT32_MAX);
+        else if (d == "unlisted") lists_low = false, make({KHR}, UINT32_MAX);
+        else if (d == "switch_off") put("RX_VK_QUEUE_PRIORITY", "off"), make({KHR}, UINT32_MAX);
+        else if (d == "switch_low") put("RX_VK_QUEUE_PRIORITY", "low"), make({KHR}, UINT32_MAX);
+        else if (d == "framegen_off") put("RX_VK_FRAMEGEN", "0"), dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
+        else if (d == "windowless") put("HOS_HEADLESS", "1"), dev.facts.framegen = 0, make({KHR}, UINT32_MAX);
+        else if (d == "amd") dev.facts.driver_id = VK_DRIVER_ID_AMD_PROPRIETARY, make({KHR}, UINT32_MAX);
+        else std::printf("NO CASE %s\n", c.c_str());
     }
     return 0;
 }
 """
+DEFAULT_CASES = ("default_fg", "default_fg_off", "default_fg_auto", "default_unlisted", "default_switch_off",
+                 "default_framegen_off", "default_windowless", "default_amd")
 CREATE_CASES = ("refused_not_permitted", "refused_initialization", "failed_other", "unread_no_call", "unread_family",
-                "unlisted_ext", "made_no_own_queue", "made_own_queue", "default_fg", "default_fg_refused", "default_fg_failed",
-                "default_fg_off", "default_fg_off_unlisted", "default_fg_auto", "default_unlisted", "default_switch_off",
-                "default_framegen_off", "default_windowless", "default_amd")
+                "unlisted_ext", "made_no_own_queue", "made_own_queue") + DEFAULT_CASES + (
+                "default_switch_low", "low_fg", "low_fg_refused", "low_fg_failed", "low_fg_off", "low_fg_off_unlisted",
+                "low_fg_auto", "low_unlisted", "low_switch_off", "low_switch_low", "low_framegen_off", "low_windowless",
+                "low_amd")
 
 
 def check_create(cxx, headers, tmp):
@@ -324,9 +347,16 @@ def check_create(cxx, headers, tmp):
             failures.append("%s: the policy's level and the row's restart after the device: %s, expected %r"
                             % (case, state[case], want))
 
-    # (this PC's default: NVIDIA's driver on Windows, the switch unset)
-    default = ("vk: global priority low for the replay's queue (family 0, by this PC's default with frame generation at 2x "
-               "or more): ")
+    # (NVIDIA's driver on Windows, the switch unset; the Game queue priority row at Off, by default, or at Low)
+    default = ("vk: global priority low for the replay's queue (family 0, by the Game queue priority row at Low with frame "
+               "generation at 2x or more): ")
+    switch = "vk: global priority low for the replay's queue (family 0, by its switch): the family lists low/medium"
+    why = "vk: the Game queue priority row is at Low, but "
+    why_switch = why + "RX_VK_QUEUE_PRIORITY is set: it chooses the replay's queue's global priority for this run"
+    why_driver = (why + "the driver is not NVIDIA's on Windows, where it was measured: no global priority asked for the "
+                  "replay's queue")
+    why_framegen = (why + "frame generation is kept off for this run (RX_VK_FRAMEGEN=0, or no window): no global priority "
+                    "asked for the replay's queue")
     restart = "; turning frame generation on or off in the menu takes a restart"
     made_low = ("vk: the device was made with the queues' global priority asked (VK_KHR_global_priority; the replay's low, "
                 "the presents on the replay's queue (none of their own))")
@@ -336,25 +366,32 @@ def check_create(cxx, headers, tmp):
     refused = "vk: vkCreateDevice refused the queues' global priority (VkResult -1000174001): made again without it"
     unlisted = ("the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
                 "VK_EXT_global_priority_query); unlisted, ")
-    for case, lines, creates_want, level, row in (
-            ("default_fg", [default + "the family lists low/medium" + restart, made_low], ["CREATE chained 1 ext 1"], 128, 1),
-            ("default_fg_refused", [default + "the family lists low/medium" + restart, refused],
+    # (the row at Off, by default: nothing asked, nothing said, no restart, as on main; the switch over it)
+    cases = [(case, [], ["CREATE chained 0 ext 0"], 0, 0) for case in DEFAULT_CASES]
+    cases.append(("default_switch_low", [switch, made_low], ["CREATE chained 1 ext 1"], 128, 0))
+    # (the row at Low: low asked where frame generation is at 2x or more at the start, else looked for, the Frame
+    # generation row taking a restart where the family lists it; where it asks nothing, the log says why)
+    cases += [
+            ("low_fg", [default + "the family lists low/medium" + restart, made_low], ["CREATE chained 1 ext 1"], 128, 1),
+            ("low_fg_refused", [default + "the family lists low/medium" + restart, refused],
              ["CREATE chained 1 ext 1", "CREATE chained 0 ext 0"], 0, 0),
-            ("default_fg_failed", [default + "the family lists low/medium" + restart, failed],
+            ("low_fg_failed", [default + "the family lists low/medium" + restart, failed],
              ["CREATE chained 1 ext 1", "CREATE chained 0 ext 0"], 0, 0),
-            ("default_fg_off",
+            ("low_fg_off",
              [default + "the family lists low/medium; " + unasked + restart],
              ["CREATE chained 0 ext 0"], 0, 1),
-            ("default_fg_off_unlisted", [default + unlisted + unasked + restart], ["CREATE chained 0 ext 0"], 0, 1),
-            ("default_fg_auto", [default + "the family lists low/medium; " + unasked + restart], ["CREATE chained 0 ext 0"],
+            ("low_fg_off_unlisted", [default + unlisted + unasked + restart], ["CREATE chained 0 ext 0"], 0, 1),
+            ("low_fg_auto", [default + "the family lists low/medium; " + unasked + restart], ["CREATE chained 0 ext 0"],
              0, 1),
-            ("default_unlisted", [default + "the family lists medium; not asked"], ["CREATE chained 0 ext 0"], 0, 0),
-            ("default_switch_off", [], ["CREATE chained 0 ext 0"], 0, 0),
-            ("default_framegen_off", [], ["CREATE chained 0 ext 0"], 0, 0),
-            ("default_windowless", [], ["CREATE chained 0 ext 0"], 0, 0),
-            ("default_amd", [], ["CREATE chained 0 ext 0"], 0, 0)):
+            ("low_unlisted", [default + "the family lists medium; not asked"], ["CREATE chained 0 ext 0"], 0, 0),
+            ("low_switch_off", [why_switch], ["CREATE chained 0 ext 0"], 0, 0),
+            ("low_switch_low", [why_switch, switch, made_low], ["CREATE chained 1 ext 1"], 128, 0),
+            ("low_framegen_off", [why_framegen], ["CREATE chained 0 ext 0"], 0, 0),
+            ("low_windowless", [why_framegen], ["CREATE chained 0 ext 0"], 0, 0),
+            ("low_amd", [why_driver], ["CREATE chained 0 ext 0"], 0, 0)]
+    for case, lines, creates_want, level, row in cases:
         logs, creates, made_ = runs[case]
-        said = [l for l in logs if "global priority" in l]
+        said = [l for l in logs if "global priority" in l or "Game queue priority" in l]
         want = "level %d restart %d" % (level, row)
         if said != lines or creates != creates_want or made_ != ["MADE 0"] or state[case] != [want]:
             failures.append("%s: the log %s, %s, %s, the policy's level and the row's restart %s; expected %s, %s, %r"

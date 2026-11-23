@@ -7,7 +7,9 @@ rows in their order with their ini keys, its sections). So:
 - each module's rows are where they belong (the HDR section after Screen, its rows in order), show when they should, and
   give the text the rows had in vk_menu.cpp;
 - Frame generation's row compares a restart by on at 2x and up (where the replay's queue's priority follows it: Off and Auto
-  alike, 2x to 8x alike), and takes none by its own setting.
+  alike, 2x to 8x alike), and takes none by its own setting;
+- the Debug tab's Game queue priority row is right after Present queue, Off by default or Low, takes a restart, is left
+  alone by the presets, and is held by RX_VK_QUEUE_PRIORITY when that is set, its line naming the switch.
 
     python -I -B tests/test_menu_modules.py [--cxx g++]
 """
@@ -98,6 +100,35 @@ int main() {
         if (fg && fg->restart_value)
             CHECK(fg->restart_value(0) == 0 && fg->restart_value(1) == 0 && fg->restart_value(2) == 1 && fg->restart_value(3) == 1 &&
                   fg->restart_value(8) == 1);
+    }
+    {   // (the Debug tab's Game queue priority row, right after Present queue: Off, the default, or Low; it applies after a
+        // restart, the presets leave it alone, and RX_VK_QUEUE_PRIORITY set holds it, its line saying so)
+        const menu::Setting* q = menu::find("game_queue_priority");
+        CHECK(q != nullptr);
+        if (q) {
+            CHECK(q->value && *q->value == 0);
+            CHECK(q->lo == 0 && q->hi == 1 && q->restart && q->preset_exempt && !q->restart_value);
+            CHECK(!strcmp(q->label, "Game queue priority"));
+            CHECK(order("debug", false).find("present_queue game_queue_priority") != std::string::npos);
+            CHECK(value_of("debug", "game_queue_priority") == "Off");
+            if (q->value) *q->value = 1;
+            CHECK(value_of("debug", "game_queue_priority") == "Low");
+            if (q->value) *q->value = 0;
+            CHECK(q->hint && q->hint(0, -1) && q->hint(1, -1) && strcmp(q->hint(0, -1), q->hint(1, -1)));
+            CHECK(!q->locked || !q->locked());
+#ifdef _WIN32
+            _putenv_s("RX_VK_QUEUE_PRIORITY", "low");
+#else
+            setenv("RX_VK_QUEUE_PRIORITY", "low", 1);
+#endif
+            CHECK(q->locked && q->locked() && strstr(q->locked(), "RX_VK_QUEUE_PRIORITY"));
+            CHECK(q->hint && q->hint(0, -1) && strstr(q->hint(0, -1), "RX_VK_QUEUE_PRIORITY"));
+#ifdef _WIN32
+            _putenv_s("RX_VK_QUEUE_PRIORITY", "");
+#else
+            unsetenv("RX_VK_QUEUE_PRIORITY");
+#endif
+        }
     }
     if (failures) {
         fprintf(stderr, "the Graphics tab as built: %s\n", g.c_str());
