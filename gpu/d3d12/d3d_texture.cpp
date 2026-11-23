@@ -1466,6 +1466,7 @@ bool upload_astc(Tex* x) {
         push[6] = (1u << g.tile_h) - 1;
         push[7] = 1;
         push[8] = g.tw, push[9] = g.th;
+        push[10] = x->d.format >= 0x87 && x->d.format <= 0x94;   // (the NVN ASTC formats' sRGB half: vk_texture.cpp astc_nvn_srgb)
     }
     const uint32_t per_run = (uint32_t)std::clamp<uint64_t>((kAstcRunBytes - chain) / stride + 1, 1, x->layers);
     std::vector<uint8_t> scratch;
