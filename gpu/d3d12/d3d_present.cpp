@@ -486,8 +486,8 @@ void present(const nvn_tex* t, const int crop[4]) {
     // on, which paces the frames: Intel asks for no other pacing beside it)
     if (const UINT n = waitable && !xell_paces() ? frame_latency() : 0) {
         if (n != latency_set && SUCCEEDED(swap->SetMaximumFrameLatency(n))) latency_set = n;
-        // (the FPS counter's Breakdown: the frames before on the GPU, as the Vulkan back end's frame fence; Present(0, 0): no
-        // vsync to wait for here)
+        // (the FPS counter's Breakdown: the frames before on the GPU, as the Vulkan back end's frame fence; the present itself
+        // waits for no vsync unless the V-Sync row says On, options_vsync_now)
         mkwvk::FpsWait fw(mkwvk::fps_stats::kGpuWait);
         WaitForSingleObjectEx(waitable, 1000, TRUE);
     }
@@ -572,13 +572,13 @@ void present(const nvn_tex* t, const int crop[4]) {
             // takes no half-float picture)
             xefg_present(xell_frame(), picture && sw_format != DXGI_FORMAT_R16G16B16A16_FLOAT);
             xell_present_starts();
+            // (the V-Sync row, read at each present: Auto as before, On a refresh's wait, Off tearing where it can)
+            unsigned sync = 0;
+            bool tear = false;
+            options_vsync_now(dev.tearing && !xefg_proxy(), &sync, &tear);
             HRESULT hr;
             {
                 mkwvk::FpsWait fw(mkwvk::fps_stats::kPace);   // (the FPS counter's Breakdown: the present itself)
-                // (the V-Sync row, read at each present: Auto as before, On a refresh's wait, Off tearing where it can)
-                unsigned sync = 0;
-                bool tear = false;
-                options_vsync_now(dev.tearing && !xefg_proxy(), &sync, &tear);
                 hr = swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0);
             }
             xell_present_ends();
