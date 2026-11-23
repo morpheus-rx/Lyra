@@ -1,5 +1,5 @@
 """Compare the CPU texture upload path to the reference decoder: complete tiles through texture_tiles.h, the rest through
-gpu/vk/asm/texture.S's lsasm_unswizzle (assembled here). Run with --cxx clang++ or g++."""
+suyu's Tegra::Texture::UnswizzleTexture (its calls counted). Run with --cxx clang++ or g++."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -21,14 +21,17 @@ HARNESS = r"""
 #include <vector>
 namespace texture_tiles = mkwvk::texture_tiles;
 using texture_tiles::unswizzle;
+namespace Tegra::Texture {
 unsigned fallback_calls;
-void counted_unswizzle(uint8_t* dst, const uint8_t* src, const LsasmTexShape* shape) {
+template<class... Args>
+void counted_unswizzle(Args... args) {
     ++fallback_calls;
-    lsasm_unswizzle(dst, src, shape);
+    UnswizzleTexture(args...);
 }
-#define lsasm_unswizzle counted_unswizzle
+}
+#define UnswizzleTexture counted_unswizzle
 @UPLOAD@
-#undef lsasm_unswizzle
+#undef UnswizzleTexture
 int main() {
     std::mt19937 random(817);
     for (unsigned bpb : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u})
@@ -50,11 +53,11 @@ int main() {
                         auto output = std::span(result).subspan(7, pitch*height*depth);
                         Tegra::Texture::UnswizzleTexture(std::span(ref).subspan(7,output.size()), src,
                                                         bpb,width,height,depth,tile,tile_d,0);
-                        const unsigned before = fallback_calls;
+                        const unsigned before = Tegra::Texture::fallback_calls;
                         unswizzle_upload(output,src,bpb,width,height,depth,tile,tile_d);
                         assert(ref == result);
                         const bool complete = pitch % 64 == 0 && height % 8 == 0;
-                        assert(fallback_calls == before + (depth != 1 || !complete));
+                        assert(Tegra::Texture::fallback_calls == before + (depth != 1 || !complete));
                         if (depth != 1) continue;
                         assert(unswizzle(output,src,pitch,height,tile) == complete);
                         if (complete) {
