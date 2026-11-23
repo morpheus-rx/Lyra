@@ -25,6 +25,11 @@ which writes the probe's file and prints it; the file's rows are then read here:
   counting the one not written.
 - after: a present after the close is made, not probed, and the log does not say the presents are not probed.
 - and the window's close (vk_main.cpp mkwvk_close_asked) closes the probe (present_probe_close) before its first return.
+- refused_lost_before, refused_lost_after: a probe's submit around a present comes back VK_ERROR_DEVICE_LOST: the loss is
+  reported through device_lost at once (the present not made when the first probe's is lost).
+- refused_memory_before, refused_memory_after: a probe's submit is refused otherwise (out of host memory): the present is
+  still made once, its own result returned; one log line says the probe's submit was refused and the probe is off: no row
+  for that present, and no probe's submit, stamp nor row for the next.
 - late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own):
   the reader waits for it to be written, and writes its value, never 0.
 
@@ -82,8 +87,9 @@ void logf(const char* fmt, ...) {
     va_end(ap);
 }
 int64_t gtl_now() { return (int64_t)std::chrono::steady_clock::now().time_since_epoch().count(); }
+std::atomic<int> vk_calls{0}, presents{0}, submits{0};
 [[noreturn]] void device_lost(const char* = nullptr) {
-    std::printf("LOST\n");
+    std::printf("LOST\nCALLS %d PRESENTS %d SUBMITS %d\n", vk_calls.load(), presents.load(), submits.load());
     std::fflush(stdout);
     std::_Exit(3);
 }
@@ -110,7 +116,8 @@ uint64_t tick = 5000000, next_copy = 0;
 int late_ms = 0;             // (a copy's timestamp written this long after it is recorded)
 bool probes_unread = false;  // (the probe's own two queries' results not given)
 int unsignalled = -1;        // (the submit, counted from 1, whose fence is never signalled)
-std::atomic<int> vk_calls{0}, presents{0}, submits{0};
+int refused = -1;            // (the submit, counted from 1, the driver refuses with refusal: nothing run, nothing signalled)
+VkResult refusal = VK_SUCCESS, present_result = VK_SUCCESS;
 const VkCommandBuffer COPY_CMD = handle<VkCommandBuffer>(0x7000);
 void run_op(int kind, uint32_t q, uint64_t value) {
     if (kind == 0) queries[q].avail = false;
@@ -175,12 +182,13 @@ VkResult vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCal
 VkResult vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* si, VkFence f) {
     ++vk_calls;
     const int n = ++submits;
+    if (n == refused) return refusal;
     std::lock_guard lk(gpu_mu);
     for (const auto& [kind, q] : recorded[si->pCommandBufferInfos[0].commandBuffer]) run_op(kind, q, ++tick);
     if (n != unsignalled) signalled[f] = true;
     return VK_SUCCESS;
 }
-VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) { ++vk_calls, ++presents; return VK_SUCCESS; }
+VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) { ++vk_calls, ++presents; return present_result; }
 VkResult vkWaitForFences(VkDevice, uint32_t, const VkFence* f, VkBool32, uint64_t timeout) {
     ++vk_calls;
     if (!timeout) return VK_SUCCESS;   // (the copy's fence, read at the present's call and return: done)
@@ -363,6 +371,19 @@ int main(int argc, char** argv) {
         copy(0, true, 100);
         if (present(0, 100) != VK_SUCCESS) std::printf("PRESENT failed\n");
         finish(path, true);
+    } else if (c.rfind("refused_", 0) == 0) {   // (refused_<lost|memory>_<before|after>: one of a present's two probes refused)
+        warm_up();
+        refused = submits + (c.find("_before") != std::string::npos ? 1 : 2);
+        refusal = c.find("_lost_") != std::string::npos ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_HOST_MEMORY;
+        present_result = VK_SUBOPTIMAL_KHR;   // (the present's own result, returned as it came)
+        copy(0, true, 100);
+        std::printf("RESULT %d\n", (int)present(0, 100));
+        present_result = VK_SUCCESS;
+        const int submitted = submits;
+        copy(1, true, 101);   // (the probe off: no stamp, no probe's submit)
+        std::printf("RESULT %d\n", (int)present(1, 101));
+        std::printf("SUBMITS AFTER %d\n", submits - submitted);
+        finish(path, true);
     } else if (c == "late") {
         warm_up();
         late_ms = 50;
@@ -543,6 +564,33 @@ def main():
                             "probed (4 submits, the first set's), no row and no line saying the presents are not probed" % (sorted(sets), calls, logs[-2:]))
 
         failures += check_close_wiring(args.source)
+
+        for which in ("before", "after"):
+            code, out, rows, logs, table = run(exe, tmp, "refused_lost_" + which)
+            calls = [line for line in out if line.startswith("CALLS ")]
+            want = 2 if which == "before" else 3   # (the warm-up's two presents, and the present itself once its first probe went)
+            if code != 3 or "LOST" not in out or "PRESENTS %d " % want not in (calls or [""])[0] + " ":
+                failures.append("refused_lost_%s: the probe's submit %s the present came back VK_ERROR_DEVICE_LOST: exit %d, %s, "
+                                "%s; expected the device's loss reported (device_lost: exit 3, LOST) at once, %d presents made"
+                                % (which, which, code, "LOST" if "LOST" in out else "no loss reported", calls, want))
+            code, out, rows, logs, table = run(exe, tmp, "refused_memory_" + which)
+            sets = by_set(table)
+            said = [line for line in logs if "not submitted" in line]
+            results = [line for line in out if line.startswith("RESULT ")]
+            after = [line for line in out if line.startswith("SUBMITS AFTER ")]
+            calls = [line for line in out if line.startswith("CALLS ")]
+            if code or results != ["RESULT %d" % 1000001003, "RESULT 0"] or not calls or " PRESENTS 4 " not in calls[0] + " ":
+                failures.append("refused_memory_%s: the probe's submit %s the present refused (out of host memory): exit %d, "
+                                "%s, %s; expected both presents made once, each its own result (VK_SUBOPTIMAL_KHR, then "
+                                "VK_SUCCESS)" % (which, which, code, results, calls))
+            if len(said) != 1 or "(VkResult -1): off" not in said[0]:
+                failures.append("refused_memory_%s: the log says %s; expected one line that the probe's submit was refused "
+                                "(VkResult -1), the probe off" % (which, said or "nothing"))
+            if after != ["SUBMITS AFTER 0"] or sorted(sets) != [1, 2] \
+                    or [line for line in logs if "not probed" in line]:
+                failures.append("refused_memory_%s: after the refusal %s, rows %s; expected the probe off: no probe's submit, "
+                                "no row for the refused present nor the next, and no line saying the presents are not probed"
+                                % (which, after, sorted(sets)))
 
         code, out, rows, logs, table = run(exe, tmp, "late")
         sets = by_set(table)
