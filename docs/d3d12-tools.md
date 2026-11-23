@@ -171,8 +171,9 @@ buffer its own compare-exchange loop ([d3d12.md](d3d12.md) §3.4); the program c
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
 switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM`, `RX_D3D12_MIRRORS`, the marks'
-`RX_D3D12_POINTER_MARKS`, `RX_D3D12_STORE_MARKS` and `RX_D3D12_BACK_MARKS`, `RX_D3D12_KEEP_LIVE` and `RX_D3D12_SEND_IDLE`
-take part: each is
+`RX_D3D12_POINTER_MARKS`, `RX_D3D12_STORE_MARKS` and `RX_D3D12_BACK_MARKS`, `RX_D3D12_KEEP_LIVE`, `RX_D3D12_SEND_IDLE` and
+`RX_D3D12_NO_FADD_DISPATCH` (a diagnosis that draws wrong: the dispatches with float adds to storage buffers left out, what
+they cost the frame) take part: each is
 read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value.
 `RX_D3D12_MIRROR_PAGES` too, read once a command list (`mirror_pages_on`).
 `RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and

@@ -378,6 +378,10 @@ WIRED = {
     # table; the twin is kept on both sides, and its entries hold the same bytes as the page table's until GPU work writes a page,
     # whose entries go back to the pool before that work is recorded (mirror_mark))
     "RX_D3D12_MIRROR_PAGES": "gpu/d3d12/d3d_draw.cpp",
+    # (a diagnosis that draws wrong: the dispatches whose program adds floats to a storage buffer left out, read once a
+    # command list (list_switches): each dispatch is recorded whole or left out whole, and nothing is kept between two:
+    # tests/test_d3d12_ab_switches.py)
+    "RX_D3D12_NO_FADD_DISPATCH": "gpu/d3d12/d3d_draw.cpp",
     # (read at each stop of a queue at a wait (send_at_stop): whether the open list goes to the GPU then or later, nothing kept
     # between two stops; either way the queue's work goes in order: tests/test_d3d12_resume_collects.py runs both)
     "RX_D3D12_NO_SEND_AT_STOP": "gpu/d3d12/d3d_replay.cpp",

@@ -1,8 +1,8 @@
 """The Direct3D 12 back end's switches HOS_AB may flip within a run (gpu/d3d12/d3d_draw.cpp list_switches):
 RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIRRORS, asked of the host's A/B
 (MkwVkHost.ab_value, interface 36, host/hos_ab.c) once a command list (and after them the marks' switches,
-RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE, RX_D3D12_GP_TABLE_DRAWS and RX_D3D12_MEMOS, their normal values only: what they do is
-tests/test_d3d12_mirrors.py's, test_d3d12_keep_live.py's, test_d3d12_gp_table_rule.py's and test_d3d12_memos.py's); send_if_long, which sends the open list by the count the list was given; and the upload
+RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE, RX_D3D12_GP_TABLE_DRAWS, RX_D3D12_MEMOS and RX_D3D12_NO_FADD_DISPATCH, their normal values only: what they do is
+tests/test_d3d12_mirrors.py's, test_d3d12_keep_live.py's, test_d3d12_gp_table_rule.py's and test_d3d12_memos.py's; the last, a diagnosis, leaves dispatches with float adds out); send_if_long, which sends the open list by the count the list was given; and the upload
 rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, ring_upload, rings_flushed and the Ring).
 
 Those are cut out of the source, with the real env_on and env_int (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     CHECK(sw(env_whole, env_every, env_vram, env_mirrors), "side 0: %%s, not the environment's %%d, %%d, %%d and %%d", now(),
           env_whole, env_every, env_vram, env_mirrors);
     if (live)
-        CHECK(asked.size() == 11 && asked[0].name == "RX_D3D12_WHOLE_CBUFS" && asked[0].normal == env_whole &&
+        CHECK(asked.size() == 12 && asked[0].name == "RX_D3D12_WHOLE_CBUFS" && asked[0].normal == env_whole &&
                   asked[1].name == "RX_D3D12_SEND_EVERY" && asked[1].normal == env_every &&
                   asked[2].name == "RX_D3D12_UPLOAD_VRAM" && asked[2].normal == env_vram &&
                   asked[3].name == "RX_D3D12_MIRRORS" && asked[3].normal == env_mirrors &&
@@ -251,19 +251,20 @@ int main(int argc, char** argv) {
                   asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == 0 &&
                   asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == 0 &&
                   asked[9].name == "RX_D3D12_GP_TABLE_DRAWS" && asked[9].normal == 0 &&
-                  asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 7,
+                  asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 7 &&
+                  asked[11].name == "RX_D3D12_NO_FADD_DISPATCH" && asked[11].normal == 0,
               "the host asked %%zu times, not for each switch with the environment's value as the normal one", asked.size());
     else
         CHECK(asked.empty(), "a host of version %%u, ab_value %%s, asked %%zu times", host_table.version,
               host_table.ab_value ? "set" : "none", asked.size());
     for (int i = 0; i < 10; i++) list_switches();
-    CHECK(asked.size() == (live ? 11u : 0u), "the host asked again within the list: %%zu times", asked.size());
+    CHECK(asked.size() == (live ? 12u : 0u), "the host asked again within the list: %%zu times", asked.size());
     // (side 1 within the list: nothing changes until the next)
     side = 1;
     CHECK(sw(env_whole, env_every, env_vram, env_mirrors), "the side flipped within a list changed its values: %%s", now());
     flushes++;
     CHECK(live ? sw(true, 0, true, true) : sw(env_whole, env_every, env_vram, env_mirrors), "side 1, the next list: %%s", now());
-    CHECK(asked.size() == (live ? 22u : 0u) && (!live || (asked[11].list == 1 && asked[21].list == 1)),
+    CHECK(asked.size() == (live ? 24u : 0u) && (!live || (asked[12].list == 1 && asked[23].list == 1)),
           "the next list: the host asked %%zu times in all", asked.size());
     ab_every = -7, flushes++;
     CHECK(list_switches().send_every == (live ? 0 : env_every), "a count of -7 from the host: %%d", list_switches().send_every);

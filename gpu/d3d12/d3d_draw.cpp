@@ -268,8 +268,8 @@ int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the l
 
 /// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
 /// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM, RX_D3D12_MIRRORS,
-/// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS, RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE and
-/// RX_D3D12_GP_TABLE_DRAWS. A list's draws all see one value, so
+/// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS, RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE,
+/// RX_D3D12_GP_TABLE_DRAWS, RX_D3D12_MEMOS and RX_D3D12_NO_FADD_DISPATCH. A list's draws all see one value, so
 /// what it keeps for
 /// its later draws (BankCache, CbufCopy: nothing
 /// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host older
@@ -288,6 +288,7 @@ struct ListSwitches {
     int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
                                  // draw reads the table alone, push_block)
     int memos = 7;               // (RX_D3D12_MEMOS: memos_now)
+    bool no_fadd = false;        // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: dispatch_one leaves out a dispatch with float adds)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
@@ -298,6 +299,7 @@ const ListSwitches& list_switches() {
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
     static const int memos = env_int("RX_D3D12_MEMOS", 7) & 7;
+    static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host->version >= 36 && host->ab_value;
@@ -314,6 +316,7 @@ const ListSwitches& list_switches() {
         w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
         w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 7;
         memos_now.store(w.memos, std::memory_order_relaxed);
+        w.no_fadd = ab ? host->ab_value("RX_D3D12_NO_FADD_DISPATCH", no_fadd) != 0 : no_fadd;
     }
     return w;
 }
@@ -6122,6 +6125,12 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     if (pipe && !compute_pipe_ready(*pipe, fresh, compute_wait))
         return left_pending("its pipeline is being made", kWorkLeftDispatch);
     ID3D12PipelineState* pso = pipe ? pipe->pso.get() : nullptr;
+    // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: a timing bound that draws wrong) a dispatch whose program adds floats to a
+    // storage buffer (Eden's uses_atomic_f32_add: a compare-exchange loop each, docs/d3d12.md section 3.4) is left out: what
+    // such dispatches cost the frame (list_switches: HOS_AB may flip it)
+    if (pso && list_switches().no_fadd &&
+        std::any_of(p->stages.begin(), p->stages.end(), [](const Stage& st) { return st.info.uses_atomic_f32_add; }))
+        return left(st_other, "its float adds (RX_D3D12_NO_FADD_DISPATCH=1)");
     if (!pso) {
         log_dispatch(s, translated ? "no pipeline" : "not translated");
         if (upscale_stub(s)) return st_drawn++, st_stubbed++, left_why = "the upscale stand-in", true;
