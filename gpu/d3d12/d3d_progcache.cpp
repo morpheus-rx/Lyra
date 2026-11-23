@@ -32,7 +32,7 @@ namespace {
 
 constexpr uint32_t kMagic = 0x5033444C;   // ("LD3P")
 /// The layout of the file and its records (the stamp holds this file too: a file another layout made is started again either way)
-constexpr uint32_t kFormat = 2;   // (2: RX_D3D12_GP_TABLE=4's search stages after the native ones)
+constexpr uint32_t kFormat = 3;   // (2: RX_D3D12_GP_TABLE=4's search stages after the native ones; 3: a mesh program's too)
 constexpr int64_t kFileHead = 16;     // (magic, format, the translator's stamp)
 constexpr int64_t kRecordHead = 16;   // (the program's key, its payload's bytes)
 constexpr uint64_t kPayloadMost = 64ull << 20;   // (a larger size is no record's: the file is read no further)
@@ -191,7 +191,7 @@ std::vector<uint8_t> record_of(const Program& p) {
     put(o, p.mesh_payload_words);
     put(o, p.mesh_prim);
     put_list(o, p.answers);
-    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs, &p.mesh_native, &p.search}) {
+    for (const std::vector<Stage>* stages : {&p.stages, &p.mesh_cs, &p.mesh_native, &p.search, &p.mesh_cs_search}) {
         put(o, (uint64_t)stages->size());
         for (const Stage& st : *stages) put_stage(o, st);
     }
@@ -213,7 +213,7 @@ std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
     p->mesh_payload_words = r.get<uint32_t>();
     p->mesh_prim = r.get<int>();
     r.list(p->answers);
-    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs, &p->mesh_native, &p->search}) {
+    for (std::vector<Stage>* stages : {&p->stages, &p->mesh_cs, &p->mesh_native, &p->search, &p->mesh_cs_search}) {
         stages->resize((size_t)r.count(sizeof(Shader::Info)));   // (each stage at least its Shader::Info's bytes)
         for (Stage& st : *stages) get_stage(r, st);
     }

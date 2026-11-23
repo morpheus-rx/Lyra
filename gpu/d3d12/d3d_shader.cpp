@@ -465,8 +465,9 @@ void translator_init() {
         // each load both ways, the draw's pushed word choosing (d3d_draw.cpp push_block, RX_D3D12_GP_TABLE_DRAWS), so only a
         // draw whose bindings the table does not give searches. =1: the table alone, a timing bound: a pointer into a range a
         // stage binds while its copy is live in VRAM (a home, §5.1) reads the pool, which is behind the copy; the search found
-        // the copy. =4: two programs, the table alone (T) and the search (S), each draw's pipeline choosing; a mesh program
-        // as 3, its emission's mode set for it (emit_spirv). =0, or another value: the search in every draw, as before)
+        // the copy. =4: two programs, the table alone (T) and the search (S), each draw's pipeline choosing, a mesh
+        // program's fallback too; a native half's stages as 3, each emission's mode set for it (emit_spirv). =0, or another
+        // value: the search in every draw, as before)
         const int gp_table = gp_table_mode();
         Shader::Backend::SPIRV::graphics_table_loads = gp_table == 4 ? 3 : gp_table;
         if (gp_table == 1)
@@ -476,9 +477,8 @@ void translator_init() {
             logf("d3d12: global loads read the guest page table alone or search the storage buffers first, as each draw's "
                  "pushed word says (RX_D3D12_GP_TABLE=3)");
         else if (gp_table == 4)
-            logf("d3d12: global loads read the guest page table alone or search the storage buffers first, each graphics and "
-                 "compute program translated both ways and each draw's pipeline choosing; mesh programs as each draw's pushed "
-                 "word says (RX_D3D12_GP_TABLE=4)");
+            logf("d3d12: global loads read the guest page table alone or search the storage buffers first, each program "
+                 "translated both ways and each draw's pipeline choosing (RX_D3D12_GP_TABLE=4)");
         else
             logf("d3d12: global loads search the storage buffers first in every draw (RX_D3D12_GP_TABLE=%d)", gp_table);
         Shader::Backend::SPIRV::frag_z_nudge = frag_z_nudge_for(dev.vendor);
@@ -521,7 +521,7 @@ struct WorkTimer {
 /// the workers emit side by side, so each sets it for its own under this lock. Emission is under 1 % of a translation
 std::mutex emit_mu;
 
-/// (RX_D3D12_GP_TABLE=4) emit's under emit_mu with graphics_table_loads `table` (-1: a mesh program's, 3), put back after
+/// (RX_D3D12_GP_TABLE=4) emit's under emit_mu with graphics_table_loads `table` (-1: a native half's, 3), put back after
 template <class F>
 std::vector<uint32_t> emit_as(int table, F&& emit) {
     if (gp_table_mode() != 4) return emit();
@@ -533,7 +533,7 @@ std::vector<uint32_t> emit_as(int table, F&& emit) {
     return emit();
 }
 
-/// A stage's SPIR-V, timed (kWorkEmit). table: with RX_D3D12_GP_TABLE=4, its global loads' mode (1 T, 0 S; -1 a mesh program's)
+/// A stage's SPIR-V, timed (kWorkEmit). table: with RX_D3D12_GP_TABLE=4, its global loads' mode (1 T, 0 S; -1 as 3)
 std::vector<uint32_t> emit_spirv(const Shader::RuntimeInfo& rt, Shader::IR::Program& program, Shader::Backend::Bindings& b,
                                  int table = -1) {
     const WorkTimer timed{kWorkEmit};
@@ -2158,6 +2158,7 @@ constexpr u32 kMeshLayout = static_cast<u32>(Shader::Backend::SPIRV::MeshFallbac
 /// is. Nothing in it reads the bound state or guest memory: what the front end took of them is in it
 struct MeshBack {
     std::unique_ptr<Translation> task, mesh, fs;
+    std::unique_ptr<Translation> task_s, mesh_s, fs_s;   // (RX_D3D12_GP_TABLE=4: S's IR of a stage with global memory)
     Shader::RuntimeInfo task_rt{}, mesh_rt{}, vertex_rt{}, fs_rt{};
     Shader::VaryingState stores;   // (the made vertex stage's outputs)
     std::shared_ptr<std::atomic<int>> halves;   // (mesh_half_done's count: this half's, and the native one's if it has one)
@@ -2174,21 +2175,55 @@ void translate_mesh_back(Program& p, MeshBack& b) {
     dump_key = p.key;   // (thread_local: this thread's)
     std::string why;
     try {
+        // (RX_D3D12_GP_TABLE=4: T emitted with the table alone, S with the search where the front end made a stage's IR again;
+        // S kept where its code differs, made into DXIL as T's is, and given up for the program when it fails or binds other
+        // registers, as translate_back's)
+        const int table = gp_table_mode() == 4 ? 1 : -1;
+        std::vector<Stage> found_cs, found;
+        std::string search_why;
+        const auto emit_s = [&](const Shader::RuntimeInfo& rt, std::unique_ptr<Translation>& s, const std::vector<uint32_t>& t) {
+            std::vector<uint32_t> spirv_s;
+            if (!s) return spirv_s;
+            Shader::Backend::Bindings bindings_s{};
+            spirv_s = emit_spirv(rt, s->program, bindings_s, 0);
+            s.reset();
+            if (spirv_s == t) spirv_s.clear();   // (its code T's)
+            return spirv_s;
+        };
+        const auto finish_s = [&](std::vector<uint32_t>& spirv_s, dxil_spirv_shader_stage stage, const Stage& st, const char* name,
+                                  std::vector<Stage>& into, size_t at, size_t n) {
+            if (spirv_s.empty() || !search_why.empty()) return;
+            Stage ss = search_stage(st);
+            std::string why_s;
+            if (!finish_stage(std::move(spirv_s), stage, st.info, ss, why_s)) {
+                search_why = name + why_s;
+            } else if (!same_registers(st, ss)) {
+                search_why = std::string(name) + "its registers differ from the table's";
+            } else {
+                into.resize(n);
+                into[at] = std::move(ss);
+            }
+        };
         size_t k = 0;
         if (b.task) {
             Shader::Backend::Bindings bindings{};
-            std::vector<uint32_t> spirv = emit_spirv(b.task_rt, b.task->program, bindings);
+            std::vector<uint32_t> spirv = emit_spirv(b.task_rt, b.task->program, bindings, table);
             b.task.reset();   // (the IR's pools: done with)
-            Stage& st = p.mesh_cs[k++];
+            std::vector<uint32_t> spirv_s = emit_s(b.task_rt, b.task_s, spirv);
+            Stage& st = p.mesh_cs[k];
             if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why))
                 throw std::runtime_error("task: " + why);
+            finish_s(spirv_s, DXIL_SPIRV_SHADER_COMPUTE, st, "task: ", found_cs, k, p.mesh_cs.size());
+            k++;
         }
         {
             Shader::Backend::Bindings bindings{};
-            std::vector<uint32_t> spirv = emit_spirv(b.mesh_rt, b.mesh->program, bindings);
+            std::vector<uint32_t> spirv = emit_spirv(b.mesh_rt, b.mesh->program, bindings, table);
+            std::vector<uint32_t> spirv_s = emit_s(b.mesh_rt, b.mesh_s, spirv);
             Stage& st = p.mesh_cs[k];
             if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_COMPUTE, st.info, st, why))
                 throw std::runtime_error("mesh: " + why);
+            finish_s(spirv_s, DXIL_SPIRV_SHADER_COMPUTE, st, "mesh: ", found_cs, k, p.mesh_cs.size());
         }
         {
             // (it has no descriptors: the records are its inputs. The mesh program as it is, its info only those outputs, its
@@ -2198,7 +2233,7 @@ void translate_mesh_back(Program& p, MeshBack& b) {
             mp.info.stores = b.stores;
             mp.stage = Shader::Stage::VertexB;
             Shader::Backend::Bindings bindings{};
-            std::vector<uint32_t> spirv = emit_spirv(b.vertex_rt, mp, bindings);
+            std::vector<uint32_t> spirv = emit_spirv(b.vertex_rt, mp, bindings, table);   // (no global memory: S's is T's)
             b.mesh.reset();
             Stage& v = p.stages[0];
             if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_VERTEX, v.info, v, why))
@@ -2206,17 +2241,34 @@ void translate_mesh_back(Program& p, MeshBack& b) {
         }
         if (b.fs) {
             Shader::Backend::Bindings bindings{};
-            std::vector<uint32_t> spirv = emit_spirv(b.fs_rt, b.fs->program, bindings);
+            std::vector<uint32_t> spirv = emit_spirv(b.fs_rt, b.fs->program, bindings, table);
             b.fs.reset();
+            std::vector<uint32_t> spirv_s = emit_s(b.fs_rt, b.fs_s, spirv);
             Stage& f = p.stages[1];
             if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why))
                 throw std::runtime_error("fragment: " + why);
+            finish_s(spirv_s, DXIL_SPIRV_SHADER_FRAGMENT, f, "fragment: ", found, 1, p.stages.size());
             if (env_on("RX_D3D12_LOG_SIGS")) {
                 static std::atomic<int> told{0};
                 if (told++ < 200)
                     logf("d3d12: mesh program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
                          dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
             }
+        }
+        if (search_why.empty()) {   // (T's stage where S's code is T's: the made vertex stage's always)
+            for (size_t i = 0; i < found_cs.size(); i++)
+                if (found_cs[i].dxil.empty()) found_cs[i] = p.mesh_cs[i];
+            for (size_t i = 0; i < found.size(); i++)
+                if (found[i].dxil.empty()) found[i] = p.stages[i];
+            p.mesh_cs_search = std::move(found_cs);
+            p.search = std::move(found);
+        } else {
+            p.search_failed = true;
+            st_search_failed++;
+            static std::atomic<int> told{0};
+            if (told++ < 40)
+                logf("d3d12: mesh program %016llx's search (RX_D3D12_GP_TABLE=4) not made, its draws that must search left out: "
+                     "%s", (unsigned long long)p.key, search_why.c_str());
         }
         if (!p.prepared) st_translated++;
     } catch (const std::exception& e) {
@@ -2265,6 +2317,11 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             env.set_mesh(regs, nullptr);
             back->task = translate(env, true, true);
             questions += env.questions;
+            if (gp_table_mode() == 4 && back->task->program.info.uses_global_memory) {   // (S's IR: the same front end again)
+                Env env_s{s, *task, Shader::Stage::Task};
+                env_s.set_mesh(regs, nullptr);
+                back->task_s = translate(env_s, true, true);
+            }
             dump_ir(p.key, "task", back->task->program);
             Shader::RuntimeInfo& rt = back->task_rt;
             rt.previous_stage_stores.mask.set();
@@ -2281,6 +2338,11 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
         menv.set_mesh(regs, prim ? prim->sph : nullptr);
         back->mesh = translate(menv, true, true);
         questions += menv.questions;
+        if (gp_table_mode() == 4 && back->mesh->program.info.uses_global_memory) {
+            Env menv_s{s, mesh, Shader::Stage::Mesh};
+            menv_s.set_mesh(regs, prim ? prim->sph : nullptr);
+            back->mesh_s = translate(menv_s, true, true);
+        }
         const Shader::IR::Program& mesh_ir = back->mesh->program;
         dump_ir(p.key, "mesh", mesh_ir);
         Shader::RuntimeInfo& mrt = back->mesh_rt;
@@ -2306,9 +2368,14 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             Env fenv{s, *fsc, Shader::Stage::Fragment};
             back->fs = translate(fenv, true);
             questions += fenv.questions;
+            if (gp_table_mode() == 4 && back->fs->program.info.uses_global_memory) {
+                Env fenv_s{s, *fsc, Shader::Stage::Fragment};
+                back->fs_s = translate(fenv_s, true);
+            }
             dump_ir(p.key, "fragment", back->fs->program);
         }
         Shader::IR::Program* fs_ir = back->fs ? &back->fs->program : nullptr;
+        Shader::IR::Program* fs_ir_s = back->fs_s ? &back->fs_s->program : nullptr;   // (what is done to T's below, done to it)
         // (the made vertex stage's outputs: the mesh program's stores, of its generics those the fragment stage reads)
         Shader::VaryingState& stores = back->stores;
         stores = mesh_stores;
@@ -2338,8 +2405,9 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             frt.previous_stage_stores = stores;
             for (const u32 line : mi.primitive_lines) {   // (per primitive: Flat, the same at each corner, as the vertex stage writes them)
                 const auto a = static_cast<Shader::IR::Attribute>(line);
-                if (Shader::IR::IsGeneric(a))
-                    fs_ir->info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
+                if (!Shader::IR::IsGeneric(a)) continue;
+                fs_ir->info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
+                if (fs_ir_s) fs_ir_s->info.interpolation[Shader::IR::GenericAttributeIndex(a)] = Shader::Interpolation::Flat;
             }
             // (points: a generic the fragment program reads and the mesh program never writes is the point sprite's coordinate)
             if (mi.topology == 0)
@@ -2351,6 +2419,7 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 for (int i = 0; i < 8; i++)
                     if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
                 Shader::Optimization::GuardFragmentOutputs(*fs_ir, float_targets);
+                if (fs_ir_s) Shader::Optimization::GuardFragmentOutputs(*fs_ir_s, float_targets);
             }
             Stage f;
             f.nvn_stage = 1;

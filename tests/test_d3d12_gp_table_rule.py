@@ -4,9 +4,9 @@ or 4.
 With RX_D3D12_GP_TABLE=3 the translator builds each global load both ways behind one branch on bit 0 of the page table word
 the push block carries (spirv_emit_context.cpp table_per_draw). The Direct3D 12 back end sets the bit for a draw whose
 bindings are not the table's memory (gpu/d3d12/d3d_draw.cpp gp_rule, docs/d3d12.md section 3.8): storage_view notes each
-binding of a stage that loads global memory (gp_live_copy, gp_in_place), and push_block makes the word. With =4 a graphics
-or compute program is translated twice, the table alone and the search, and the draw's pipeline chooses by the same rule:
-push_block says whether the draw must search, and pushes no bit for such a program; a mesh program's draws still push it.
+binding of a stage that loads global memory (gp_live_copy, gp_in_place), and push_block makes the word. With =4 every
+program is translated twice, the table alone and the search, and the draw's pipeline chooses by the same rule: push_block
+says whether the draw must search, and pushes no bit (a mesh program's batch chooses as one, mesh_batch_emit).
 
 The rule's functions and push_block are cut out of the source and run with stand-ins for the live copies, the list's switches,
 the mirror twin and the page table, against the page table's real windows (gpu/vk/page_table_census.h):
@@ -17,17 +17,16 @@ the mirror twin and the page table, against the page table's real windows (gpu/v
     made, or lies outside the table's windows; a bounce, a range outside the windows, and a pointer table's pool on the other
     side of the mirror twin from the list's table (mirrored on the main table, in place on the twin) search, the same pool on
     its own side does not; no table at all: the word is 1;
-  - =4: the same cases, push_block saying each draw's search as =3's bit does, the word's bit 0 clear for a graphics or
-    compute program (no table: the word 0) and set as with =3 for a mesh program;
-  - gp_decides, gp_per_draw and gp_two: for each mode and kind of program, whether the rule is made, the word's bit chooses,
-    or the pipeline does;
+  - =4: the same cases, push_block saying each draw's search as =3's bit does, the word's bit 0 clear for every program,
+    a mesh program's too (no table: the word 0);
+  - gp_decides, gp_per_draw and gp_two: for each mode and kind of program, whether the rule is made, the word's bit chooses
+    (=3), or the pipeline does (=4);
   - RX_D3D12_GP_TABLE_DRAWS=1 makes every draw search and =2 none, while the counts still say what the rule said, with =3 and
     =4; the first reason is the one counted; a take begins clean (gp_reset);
   - gp_push_search sets bit 0 of the word alone, and gp_push_searches reads it.
 Then the same with the source broken in the ways that matter (the clean copies not looked at again, the switch ignored, a
 dirty copy taken as clean, the twin ignored, a clean copy outside the windows taken, no table read as a table, another bit
-set, =4 pushing the bit for a graphics program, =4's rule not made, the search not said, =4's mesh programs choosing by
-pipeline): each must fail.
+set, =4 pushing the bit, =4's rule not made, the search not said, =4's draws not choosing by pipeline): each must fail.
 
     python -I -B tests/test_d3d12_gp_table_rule.py [--cxx clang++]
 """
@@ -163,7 +162,7 @@ void expect(const char* what, void (*notes)(), bool search, int why) {
     clear_counts();
     const uint64_t w = draw(notes);
     const uint64_t table = (twin ? kMirrorPagesView : kPagesView) << 32;
-    const bool bit = mode == 3 || mesh_now;   // (=4: a graphics or compute program's pipeline chooses, no bit pushed)
+    const bool bit = mode == 3;   // (=4: the draw's pipeline chooses, no bit pushed)
     CHECK((w & ~1ull) == table, "%%s, %%s: the word %%#llx is not the table's view %%#llx", side(), what, (unsigned long long)w,
           (unsigned long long)table);
     CHECK(((w & 1) != 0) == (bit && search), "%%s, %%s: the word's bit 0 %%s", side(), what, (w & 1) ? "set" : "clear");
@@ -228,7 +227,7 @@ int main() {
     }
     twin = false;
 
-    // =3; =4 for a graphics or compute program, and for a mesh program
+    // =3; =4 for a graphics or compute program, and for a mesh program (the same)
     mode = 3;
     rule_cases();
     mode = 4;
@@ -237,7 +236,7 @@ int main() {
     rule_cases();
     mesh_now = false;
 
-    // no table: the word is 1 (=4, a graphics or compute program: 0, and push_block says it searches)
+    // no table: the word is 1 (=4: 0, and push_block says it searches)
     pages_cpu = nullptr;
     mode = 3;
     clear_counts();
@@ -246,7 +245,8 @@ int main() {
     mode = 4;
     CHECK(draw(nullptr) == 0 && searched_last, "=4, no table: the word is not 0, or push_block says the draw reads the table");
     mesh_now = true;
-    CHECK(draw(nullptr) == 1 && searched_last, "=4 (mesh), no table: the word is not 1");
+    CHECK(draw(nullptr) == 0 && searched_last, "=4 (mesh), no table: the word is not 0, or push_block says the draw reads the "
+          "table");
     mesh_now = false;
     pages_cpu = &dummy;
 
@@ -272,16 +272,15 @@ int main() {
     pages_cpu = &dummy;
     switches.gp_draws = 0;
 
-    // which way a program's draws choose: the word's bit (=3, and =4's mesh programs) or the pipeline (=4's others)
+    // which way a program's draws choose: the word's bit (=3) or the pipeline (=4), a mesh program's as the others'
     for (int m : {0, 1, 3, 4}) {
         mode = m;
         CHECK(gp_decides() == (m == 3 || m == 4), "mode %%d: gp_decides says %%d", m, (int)gp_decides());
         for (bool mesh : {false, true}) {
             Program p;
             p.mesh = mesh;
-            CHECK(gp_per_draw(p) == (m == 3 || (m == 4 && mesh)), "mode %%d%%s: gp_per_draw says %%d", m, mesh ? " (mesh)" : "",
-                  (int)gp_per_draw(p));
-            CHECK(gp_two(p) == (m == 4 && !mesh), "mode %%d%%s: gp_two says %%d", m, mesh ? " (mesh)" : "", (int)gp_two(p));
+            CHECK(gp_per_draw(p) == (m == 3), "mode %%d%%s: gp_per_draw says %%d", m, mesh ? " (mesh)" : "", (int)gp_per_draw(p));
+            CHECK(gp_two(p) == (m == 4), "mode %%d%%s: gp_two says %%d", m, mesh ? " (mesh)" : "", (int)gp_two(p));
         }
     }
     mode = 3;
@@ -317,10 +316,10 @@ BROKEN = [
     ("a clean copy outside the windows taken", "live_copy", "else if (mkwvk::page_table_outside(lo, hi)) gp_note(kGpOutside);", ""),
     ("no table read as a table", "push_block", "search = !table ||", "search ="),
     ("another bit set", "push_search", "b[0] |= 1;", "b[0] |= 2;"),
-    ("=4 pushing the bit for a graphics program", "per_draw", "(gp_table_mode() == 4 && p.mesh)", "gp_table_mode() == 4"),
+    ("=4 pushing the bit", "per_draw", "gp_table_mode() == 3;", "gp_table_mode() >= 3;"),
     ("=4's rule not made", "decides", " || gp_table_mode() == 4", ""),
     ("the search not said", "push_block", "return search;", "return false;"),
-    ("=4's mesh programs choosing by pipeline", "two", " && !p.mesh", ""),
+    ("=4's draws not choosing by pipeline", "two", "gp_table_mode() == 4;", "false;"),
 ]
 
 
@@ -352,8 +351,8 @@ def main():
         "why": block(src, "enum GpWhy {"),
         "rule": block(src, "struct GpRule {"),
         "decides": block(src, "bool gp_decides() {"),
-        "per_draw": block(src, "bool gp_per_draw(const Program& p) {"),
-        "two": block(src, "bool gp_two(const Program& p) {"),
+        "per_draw": block(src, "bool gp_per_draw(const Program&) {"),
+        "two": block(src, "bool gp_two(const Program&) {"),
         "note": block(src, "void gp_note(GpWhy why) {"),
         "reset": block(src, "void gp_reset() {"),
         "live_copy": block(src, "void gp_live_copy(bool written, bool stores, bool dirty, uint64_t lo, uint64_t hi) {"),

@@ -20,7 +20,8 @@ with stand-ins for the workers (jobs recorded, run when the check says) and the 
     signature: nothing started early, and the dispatch starts its own, ahead of the jobs queued and fresh, as before;
   - a mesh program translated: its task and mesh stages' pipelines (the fallback's, compute), which its mesh draw takes: one
     made, with no wait; one not made yet, waited for as one it started, its job left behind the jobs queued (the mesh draw's
-    own were); none for a failed one;
+    own were); none for a failed one; translated twice (RX_D3D12_GP_TABLE=4), its search's task and mesh stages' too, from
+    their DXIL, which a batch that searches takes apart from the program's own;
   - RX_D3D12_COMPUTE_EARLY=0: nothing started early.
 And from the sources: translate_back and translate_mesh_back start them once the stages are made and before the program is
 kept, and the device's setup gives the workers the compute root signature once it is made.
@@ -147,6 +148,7 @@ struct Program {
     std::vector<Stage> stages = std::vector<Stage>(1);
     std::vector<Stage> mesh_cs;   // (a mesh program's task and mesh stages, as compute)
     std::vector<Stage> search;    // (RX_D3D12_GP_TABLE=4: S, its stages translated to search first, beside T's)
+    std::vector<Stage> mesh_cs_search;   // (and a mesh program's task and mesh stages')
 };
 
 ID3D12RootSignature compute_root;
@@ -269,6 +271,29 @@ void mesh_started_early() {
     expect(pushed.size() == n0 + 2, "a failed mesh program: nothing started early");
 }
 
+void mesh_search_started_early() {   // (RX_D3D12_GP_TABLE=4: a mesh program's fallback translated twice, T and S)
+    Program& p = program(12);
+    p.compute = false, p.mesh = true, p.stages.resize(2), p.mesh_cs.resize(2), p.mesh_cs_search.resize(2);
+    const size_t n0 = pushed.size();
+    pipelines_early(p);
+    expect(pushed.size() == n0 + 4, "a mesh program with its search: its task and mesh stages' pipelines and its search's");
+    for (size_t i = 0; i < 4 && n0 + i < pushed.size(); i++) {
+        expect(!pushed[n0 + i]->urgent, "a mesh program's pipelines started early: behind the jobs queued");
+        run_job(pushed[n0 + i]);
+        if (i == 3) expect(last_code == p.mesh_cs_search[1].dxil.data(), "the search's mesh stage made from its DXIL");
+    }
+    for (size_t k = 0; k < 2; k++) {
+        bool fresh = true;
+        Pipe* s = stage_pipeline(p.mesh_cs_search[k], p.key, false, &fresh);
+        expect(s && n0 + 2 + k < pushed.size() && s->job == pushed[n0 + 2 + k] && !fresh && pushed.size() == n0 + 4,
+               "a batch that searches takes its search's stages' pipelines started early, with no wait, and pushes nothing");
+        fresh = true;
+        Pipe* tp = stage_pipeline(p.mesh_cs[k], p.key, false, &fresh);
+        expect(tp && tp != s && tp->job == pushed[n0 + k] && !fresh && pushed.size() == n0 + 4,
+               "one on the table takes the program's own, apart from the search's");
+    }
+}
+
 void not_started(Program& p, const char* what) {
     const size_t n0 = pushed.size();
     pipelines_early(p);
@@ -314,6 +339,7 @@ int main(int argc, char** argv) {
     early_not_made();
     search_started_early();
     mesh_started_early();
+    mesh_search_started_early();
     others();
     std::fflush(stdout);
     return fails ? 1 : 0;

@@ -1,13 +1,14 @@
-"""RX_D3D12_GP_TABLE=4: a graphics or compute program translated twice, its global loads reading the guest page table alone (T)
-and searching the storage buffers first (S), each draw's pipeline choosing by the rule (docs/d3d12.md section 3.8).
+"""RX_D3D12_GP_TABLE=4: each program translated twice (a mesh program's fallback too), its global loads reading the guest page
+table alone (T) and searching the storage buffers first (S), each draw's pipeline choosing by the rule (docs/d3d12.md
+section 3.8).
 
 Eden's SPIR-V back end reads one global for the mode (mma_layout.h graphics_table_loads), and the workers emit side by side
 (gpu/d3d12/d3d_shader.cpp emit_as, emit_mu): emit_as and same_registers are cut out of the source and run with stand-ins.
   - In modes 0, 1 and 3 an emission leaves the global as translator_init set it; in mode 4 each sees its own (T 1, S 0, a
-    mesh program's 3, -1 asked) and the global is 3 again after, also when the emission throws; the words come back.
+    native half's 3, -1 asked) and the global is 3 again after, also when the emission throws; the words come back.
   - Two workers: the second's emission waits for the first's to end (each reads its own mode throughout).
   - same_registers: equal stages bind as one; any register list or a class's count differing does not.
-Then the same with the source broken (no lock, the global not put back, a mesh program's emitted as T's, the global set in
+Then the same with the source broken (no lock, the global not put back, a native half's emitted as T's, the global set in
 every mode, a register list or the counts not compared): each must fail.
 
 And how the parts are wired, from the sources:
@@ -16,11 +17,21 @@ And how the parts are wired, from the sources:
   - translate_back: T emitted with 1 in mode 4, S with 0 and patched as T, S kept only where its code differs, made as T's
     into a stage of its own (search_stage), with T's registers (same_registers) and vertex inputs, T's stage where its code
     is the same; any failure gives S up for the program (search_failed), logged;
-  - translate_mesh_back: a mesh program's stages emitted with no mode of their own (3);
+  - translate_mesh_into: S's front end only in mode 4 and for a task, mesh or fragment stage with global memory, the
+    fragment stage's per-primitive generics Flat and its outputs guarded as T's, each handed to the back half;
+  - translate_mesh_back: T emitted with 1 in mode 4 (else no mode of its own), S with 0, kept where its code differs,
+    made as T's into a stage of its own with T's registers, T's stage where its code is the same (the made vertex
+    stage's always); any failure gives S up for the program (search_failed), logged; a native half's stages as 3;
   - draw_one and dispatch_one: push_block's answer before the commands; with gp_two, a program whose S was given up is left
     out, S's pipeline made, waited for or left out as T's is, and set; the push block set after the pipeline;
-  - graphics_pipeline keyed and made from S's stages when asked; pipelines_early starts S's compute pipeline;
-  - the program cache keeps search and search_failed.
+  - mesh_one: the batch rule's search with modes 3 and 4 (its bit with 3 alone); with gp_two a program whose S was given
+    up joins no batch and is left out where it must search, S's pipelines are asked for where it must search or may
+    join a batch, made or left out as T's are (mesh_pipes_ready), kept by a member, set where it is drawn on its own;
+  - mesh_batch_emit: one member that searches makes them all search, each on S's pipelines where it has them, waited
+    for, before anything is recorded; mesh_native_one: with gp_two a draw that must search is the fallback's;
+  - graphics_pipeline keyed and made from S's stages when asked; pipelines_early starts S's compute pipeline and a mesh
+    program's S task and mesh stages';
+  - the program cache keeps search, mesh_cs_search and search_failed.
 
     python -I -B tests/test_d3d12_gp_two_programs.py [--cxx clang++]
 """
@@ -190,7 +201,7 @@ int main() {
 BROKEN = [
     ("no lock", "emit_as", "std::lock_guard<std::mutex> g(emit_mu);", ""),
     ("the global not put back", "emit_as", "~Back() { Shader::Backend::SPIRV::graphics_table_loads = 3; }", "~Back() {}"),
-    ("a mesh program's emitted as T's", "emit_as", "table < 0 ? 3 : table", "table < 0 ? 1 : table"),
+    ("a native half's emitted as T's", "emit_as", "table < 0 ? 3 : table", "table < 0 ? 1 : table"),
     ("the global set in every mode", "emit_as", "if (gp_table_mode() != 4) return emit();", ""),
     ("a register list not compared", "same", " && t.img_reg == s.img_reg", ""),
     ("the counts not compared", "same", "std::memcmp(t.count, s.count, sizeof t.count) == 0 && ", ""),
@@ -277,13 +288,42 @@ def wiring(fails):
     for kept in ("s.nvn_stage = t.nvn_stage;", "s.info = t.info;", "s.c1 = t.c1;"):
         if kept not in stage:
             fails.append("search_stage: S's stage takes T's %s" % kept.split(" = ")[0])
-    # a mesh program's stages: no mode of their own (3)
+    # a mesh program's fallback: S's front end in mode 4 for a stage with global memory, made as T's
+    mesh_into = block(shader, "void translate_mesh_into(Program& p, const State& s, const Code* task, const Code& mesh,")
+    order(mesh_into, ["back->task = translate(env, true, true);",
+                      "if (gp_table_mode() == 4 && back->task->program.info.uses_global_memory) {",
+                      "back->task_s = translate(env_s, true, true);", "back->mesh = translate(menv, true, true);",
+                      "if (gp_table_mode() == 4 && back->mesh->program.info.uses_global_memory) {",
+                      "back->mesh_s = translate(menv_s, true, true);", "back->fs = translate(fenv, true);",
+                      "if (gp_table_mode() == 4 && back->fs->program.info.uses_global_memory) {",
+                      "back->fs_s = translate(fenv_s, true);",
+                      "if (fs_ir_s) fs_ir_s->info.interpolation[Shader::IR::GenericAttributeIndex(a)] = "
+                      "Shader::Interpolation::Flat;",
+                      "if (fs_ir_s) Shader::Optimization::GuardFragmentOutputs(*fs_ir_s, float_targets);"],
+          fails, "translate_mesh_into: a task, mesh and fragment stage's S from their own front ends, made as T's")
+    # its back half: T with 1 in mode 4, S with 0, S kept where it differs and binds as T, T's stage where it is the same
     mesh_back = block(shader, "void translate_mesh_back(Program& p, MeshBack& b) {")
+    order(mesh_back, ["const int table = gp_table_mode() == 4 ? 1 : -1;",
+                      "spirv_s = emit_spirv(rt, s->program, bindings_s, 0);", "if (spirv_s == t) spirv_s.clear();",
+                      "Stage ss = search_stage(st);", "if (!finish_stage(std::move(spirv_s), stage, st.info, ss, why_s)) {",
+                      "} else if (!same_registers(st, ss)) {", "into[at] = std::move(ss);",
+                      "emit_spirv(b.task_rt, b.task->program, bindings, table);", "emit_s(b.task_rt, b.task_s, spirv);",
+                      'finish_s(spirv_s, DXIL_SPIRV_SHADER_COMPUTE, st, "task: ", found_cs, k, p.mesh_cs.size());',
+                      "emit_spirv(b.mesh_rt, b.mesh->program, bindings, table);", "emit_s(b.mesh_rt, b.mesh_s, spirv);",
+                      'finish_s(spirv_s, DXIL_SPIRV_SHADER_COMPUTE, st, "mesh: ", found_cs, k, p.mesh_cs.size());',
+                      "emit_spirv(b.vertex_rt, mp, bindings, table);",
+                      "emit_spirv(b.fs_rt, b.fs->program, bindings, table);", "emit_s(b.fs_rt, b.fs_s, spirv);",
+                      'finish_s(spirv_s, DXIL_SPIRV_SHADER_FRAGMENT, f, "fragment: ", found, 1, p.stages.size());',
+                      "if (search_why.empty()) {", "if (found_cs[i].dxil.empty()) found_cs[i] = p.mesh_cs[i];",
+                      "if (found[i].dxil.empty()) found[i] = p.stages[i];", "p.mesh_cs_search = std::move(found_cs);",
+                      "p.search = std::move(found);", "p.search_failed = true;", "logf(", "pipelines_early(p);"],
+          fails, "translate_mesh_back: T and S emitted with their modes, S made where its code differs and kept where it "
+                 "binds as T")
     calls = [top_level_args(mesh_back[m.end() - 1:]) for m in re.finditer(r"\bemit_spirv\(", mesh_back)]
-    if len(calls) < 4 or any(len(a) != 3 for a in calls):
-        fails.append("translate_mesh_back: its stages emitted with the default mode (3), %d calls: %s" % (len(calls), calls))
+    if len(calls) != 5 or any(len(a) != 4 or a[3] not in ("table", "0") for a in calls):
+        fails.append("translate_mesh_back: each stage emitted with its mode (T's table, S's 0), %d calls: %s" % (len(calls), calls))
     if "return emit_as(-1, [&]" not in block(shader, "std::vector<uint32_t> emit_native_spirv("):
-        fails.append("emit_native_spirv: a native stage emitted as a mesh program's (-1)")
+        fails.append("emit_native_spirv: a native stage emitted as =3's (-1)")
     # the draws
     draw = block(draw_src, "static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {")
     order(draw, ["Pipe* pipe = graphics_pipeline(", "const bool search = push_block(*p, tg.width, tg.height, push);",
@@ -304,7 +344,41 @@ def wiring(fails):
                  "set_pso(l, pso);", "l->SetComputeRoot32BitConstants(0, kPushWords, push, 0);"],
           fails, "dispatch_one: its push block, then S's pipeline where it must search, as compute_pipe_ready says, before "
                  "the commands")
-    for what, text in (("draw_one", draw), ("dispatch_one", disp)):
+    mesh = block(draw_src, "static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {")
+    if "const bool batchable = batch_most && !writes && !(gp_two(*p) && p->search_failed);" not in mesh:
+        fails.append("mesh_one: with gp_two a program whose S was given up joins no batch")
+    order(mesh, ["bool search = push_block(*p, tg.width, tg.height, push);",
+                 "if (gp_decides() && batchable && !search && !gp_rule.clean.empty() && list_switches().gp_draws == 0) {",
+                 "search = true;", "if (gp_per_draw(*p)) gp_push_search(push);", "if (gp_two(*p) && (search || batchable)) {",
+                 'if (search && p->search_failed) return left(st_no_program, "its search does not translate");',
+                 "sc[k] = scpipe[k] = stage_pipeline(p->mesh_cs_search[k], p->key, false, &sfresh[k]);",
+                 "spipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples, true);",
+                 "if (depth_read) spipe = read_only_depth_pipe(*p, fx, no_inputs, tg, spipe, true);",
+                 "if (!mesh_pipes_ready(tg, *p, spipe ? *spipe : *pipe, sc, sfresh)) {",
+                 'return left_pending("its search\'s pipelines are being made", kWorkLeftMesh);',
+                 'return left(st_no_pipeline, "no pipeline for its search");', "if (batchable) {",
+                 "x.search = search, x.spipe = spipe, x.scpipe[0] = scpipe[0], x.scpipe[1] = scpipe[1];",
+                 "if (mesh_batch_join(x, batch_most, batch_payload_need)) {",
+                 "if (search && (spipe || scpipe[0] || scpipe[1])) {", "if (spipe) pso = spipe->pso.get();",
+                 "if (scpipe[k]) cs[k] = scpipe[k]->pso.get();", "st_gp_searching++;", "ID3D12GraphicsCommandList* l = cmd();",
+                 "set_pso(l, cs[0]);", "set_pso(l, pso);"],
+          fails, "mesh_one: its push block and the batch rule, then S's pipelines where it must search or may join a batch, "
+                 "made as T's, kept by a member, set where it is drawn on its own")
+    emit = block(draw_src, "void mesh_batch_emit() {")
+    order(emit, ["if (gp_decides()) {", "for (const MeshMember& x : ms) search |= x.search;", "if (search)",
+                 "if (gp_per_draw(*x.p)) gp_push_search(x.push);",
+                 "if (!gp_two(*x.p) || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;",
+                 "if (x.spipe) pipe_wait(*x.spipe);", "if (x.spipe && x.spipe->pso) x.pso = x.spipe->pso.get();",
+                 "if (x.scpipe[k]) pipe_wait(*x.scpipe[k]);",
+                 "if (x.scpipe[k] && x.scpipe[k]->pso) x.cs[k] = x.scpipe[k]->pso.get();", "st_gp_searching++;",
+                 "// 1. each header"],
+          fails, "mesh_batch_emit: one member that searches makes them all search, each on S's pipelines, before anything "
+                 "is recorded")
+    native = block(draw_src, "int mesh_native_one(")
+    order(native, ["if (!taken) return left(", "if (push_block(p, tg.width, tg.height, push) && gp_two(p)) return 0;",
+                   "l = cmd();", "set_pso(l, pso);"],
+          fails, "mesh_native_one: with gp_two a draw that must search left to the fallback before anything is recorded")
+    for what, text in (("draw_one", draw), ("dispatch_one", disp), ("mesh_one", mesh), ("mesh_native_one", native)):
         if text.count("push_block(") != 1:
             fails.append("%s: one push block a draw" % what)
     pipe = block(draw_src, "Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,")
@@ -313,15 +387,18 @@ def wiring(fails):
                  "if (sv.size() > 1) d.PS = {sv[1].dxil.data(), sv[1].dxil.size()};"):
         if made not in pipe:
             fails.append("graphics_pipeline: S's stages when asked, its own key: %s" % made)
-    if "if (p.compute && !p.search.empty()) start(p.search[0]);" not in block(draw_src, "void pipelines_early(const Program& p) {"):
+    early = block(draw_src, "void pipelines_early(const Program& p) {")
+    if "if (p.compute && !p.search.empty()) start(p.search[0]);" not in early:
         fails.append("pipelines_early: S's compute pipeline started as T's is")
+    if "for (const Stage& st : p.mesh_cs_search) start(st);" not in early:
+        fails.append("pipelines_early: a mesh program's S task and mesh stages' pipelines started as T's are")
     # the cache
     put = block(cache, "std::vector<uint8_t> record_of(const Program& p) {")
     get = block(cache, "std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {")
-    if "&p.mesh_native, &p.search}" not in put or "(p.search_failed ? 16u : 0u)" not in put:
-        fails.append("record_of: S's stages and search_failed kept")
-    if "&p->mesh_native, &p->search}" not in get or "p->search_failed = (flags & 16) != 0;" not in get:
-        fails.append("program_of: S's stages and search_failed read back")
+    if "&p.mesh_native, &p.search, &p.mesh_cs_search}" not in put or "(p.search_failed ? 16u : 0u)" not in put:
+        fails.append("record_of: S's stages, a mesh program's too, and search_failed kept")
+    if "&p->mesh_native, &p->search, &p->mesh_cs_search}" not in get or "p->search_failed = (flags & 16) != 0;" not in get:
+        fails.append("program_of: S's stages, a mesh program's too, and search_failed read back")
 
 
 def main():

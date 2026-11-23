@@ -257,7 +257,7 @@ std::atomic<int64_t> st_drawn{0}, st_no_program{0}, st_no_pipeline{0}, st_other{
 std::atomic<int64_t> st_mesh_native{0}, st_mesh_fallback{0};   // (mesh draws drawn by each route: rings_line's)
 // (rings_line's window) why a mesh draw went past its native half with RX_D3D12_MESH_NATIVE on (mesh_one): its native half being
 // translated, none (no DXC, or refused), an indirect draw with a task stage, more workgroups than DispatchMesh takes, its
-// pipeline being made or refused
+// pipeline being made or refused, or (RX_D3D12_GP_TABLE=4) a draw that must search, the fallback's with S's pipelines
 enum NativeMiss { kMissMaking, kMissNoHalf, kMissIndirectTask, kMissGroups, kMissPipeline, kNativeMisses };
 int64_t st_native_miss[kNativeMisses]{};
 // (rings_line's window) mesh batches recorded, their members, why each ended (mesh_batch_emit); the mesh draws the fallback drew
@@ -3051,10 +3051,11 @@ int64_t st_gp_searching = 0;   // (RX_D3D12_GP_TABLE=4: draws and dispatches dra
 
 /// (RX_D3D12_GP_TABLE=3 or 4) Whether the rule is made: which draws' bindings the table does not give
 bool gp_decides() { return gp_table_mode() == 3 || gp_table_mode() == 4; }
-/// Whether p's draws choose by the pushed word's bit 0 (3; and a mesh program's in 4, translated as 3)
-bool gp_per_draw(const Program& p) { return gp_table_mode() == 3 || (gp_table_mode() == 4 && p.mesh); }
-/// (RX_D3D12_GP_TABLE=4) Whether p's draws choose by their pipeline: T's, or S's (Program::search) for one that must search
-bool gp_two(const Program& p) { return gp_table_mode() == 4 && !p.mesh; }
+/// Whether p's draws choose by the pushed word's bit 0 (3)
+bool gp_per_draw(const Program&) { return gp_table_mode() == 3; }
+/// (RX_D3D12_GP_TABLE=4) Whether p's draws choose by their pipeline: T's, or S's (Program::search, mesh_cs_search) for one that
+/// must search
+bool gp_two(const Program&) { return gp_table_mode() == 4; }
 
 void gp_note(GpWhy why) {
     if (!gp_rule.search) gp_rule.why = why;
@@ -3926,6 +3927,8 @@ void pipelines_early(const Program& p) {
     if (p.compute && !p.search.empty()) start(p.search[0]);   // (RX_D3D12_GP_TABLE=4: its search's, for the dispatches that must)
     if (p.mesh)
         for (const Stage& st : p.mesh_cs) start(st);   // (the fallback's task and mesh stages: a mesh draw's, as a dispatch's)
+    if (p.mesh)
+        for (const Stage& st : p.mesh_cs_search) start(st);   // (RX_D3D12_GP_TABLE=4: their search's, for a batch that searches)
 }
 
 namespace {
@@ -4836,7 +4839,7 @@ std::string rings_line() {
     if (missed) {
         snprintf(b, sizeof b,
                  " (past the native half: %lld its half being translated, %lld no half, %lld indirect with a task stage, %lld too "
-                 "many workgroups, %lld its pipeline being made or refused)",
+                 "many workgroups, %lld its pipeline being made or refused, or the search's)",
                  (long long)st_native_miss[kMissMaking], (long long)st_native_miss[kMissNoHalf],
                  (long long)st_native_miss[kMissIndirectTask], (long long)st_native_miss[kMissGroups],
                  (long long)st_native_miss[kMissPipeline]);
@@ -6405,6 +6408,9 @@ struct MeshMember {
     D3D_PRIMITIVE_TOPOLOGY topology{};
     Tables ct[2], gt[2];
     uint32_t push[kPushWords]{};
+    bool search = false;               // (its draw's own rule: its loads search; one that does makes the batch's members all search)
+    Pipe* spipe = nullptr;             // (RX_D3D12_GP_TABLE=4: S's pipeline for its draw, null where S's code is T's)
+    Pipe* scpipe[2]{};                 // (and for its task and mesh stages)
     bool indirect = false;
     uint32_t groups = 0, task_groups = 0;   // (a direct draw's workgroups, and its task stage's)
     ID3D12Resource* args = nullptr;         // (an indirect draw's {count, first}: where the GPU reads them)
@@ -6694,8 +6700,8 @@ bool mesh_native_on() {
 // doc: docs/d3d12.md#71-native-mesh-shaders
 /// A mesh draw by its program's native half: its amplification stage (if any) and mesh stage as D3D12's, the fallback's fragment
 /// stage after them. 1: drawn. 0: not, the fallback draws it (its pipeline is being made or was refused, more workgroups than
-/// DispatchMesh takes, an indirect draw with a task stage). -1: left out (left counts why). args, arg_off: an indirect draw's
-/// {count, first}, opened in place
+/// DispatchMesh takes, an indirect draw with a task stage, RX_D3D12_GP_TABLE=4 and a draw that must search; nothing recorded).
+/// -1: left out (left counts why). args, arg_off: an indirect draw's {count, first}, opened in place
 int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, const Program& p, const DrawTargets& tg,
                     const Fixed& fx, ID3D12Resource* args, uint64_t arg_off) {
     using namespace Shader::Backend::SPIRV;
@@ -6729,6 +6735,10 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     });
     const uint8_t unbound = colour_taken(p.key, tg);
     if (!taken) return left(st_other, "the rings (views)"), -1;
+    // (RX_D3D12_GP_TABLE=4: a draw that must search is the fallback's, with S's pipelines. The native half's stages choose by the
+    // pushed bit, as =3's, which T's fragment stage beside them must not be pushed)
+    uint32_t push[kPushWords];
+    if (push_block(p, tg.width, tg.height, push) && gp_two(p)) return 0;
     ID3D12PipelineState* pso = pipe->pso.get();
     if (depth_read && fx.depth.DepthEnable &&
         (fx.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || (fx.depth.StencilEnable && fx.depth.StencilWriteMask))) {
@@ -6743,8 +6753,6 @@ int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, 
     if (!l || !(l6 = list6(l))) return left(st_other, "no command list"), -1;
     const bool aside = diag_aside("the native mesh shaders");   // (RX_D3D12_GPU_TIMES: a row of their own, on the open list)
     set_heaps(l);
-    uint32_t push[kPushWords];
-    push_block(p, tg.width, tg.height, push);
     const uint32_t first = indirect ? 0u : (uint32_t)std::max(m.x, 0);
     std::memcpy(reinterpret_cast<uint8_t*>(push) + MESH_FIRST_PUSH_OFFSET, &first, 4);
     uint64_t slot = 0;
@@ -6818,11 +6826,23 @@ void mesh_batch_emit() {
     const auto records = [](const MeshMember& x) { return batch_records[x.slot].get(); };
     bool counts = false, tasks = false;
     for (const MeshMember& x : ms) counts |= x.indirect, tasks |= x.p->mesh_task;
-    if (gp_decides()) {   // (RX_D3D12_GP_TABLE=3, and 4's mesh programs: side by side, one member that searches makes them all search)
+    if (gp_decides()) {   // (RX_D3D12_GP_TABLE=3 and 4: side by side, one member that searches makes them all search)
         bool search = false;
-        for (const MeshMember& x : ms) search |= gp_push_searches(x.push);
+        for (const MeshMember& x : ms) search |= x.search;
         if (search)
-            for (MeshMember& x : ms) gp_push_search(x.push);
+            for (MeshMember& x : ms) {
+                if (gp_per_draw(*x.p)) gp_push_search(x.push);   // (3: the pushed bit)
+                if (!gp_two(*x.p) || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;
+                // (4: S's pipelines, asked for as it joined: waited for here where not made yet, as a batch leaves no member out;
+                // T's where the device refused one, as there is no other)
+                if (x.spipe) pipe_wait(*x.spipe);
+                if (x.spipe && x.spipe->pso) x.pso = x.spipe->pso.get();
+                for (size_t k = 0; k < 2; k++) {
+                    if (x.scpipe[k]) pipe_wait(*x.scpipe[k]);
+                    if (x.scpipe[k] && x.scpipe[k]->pso) x.cs[k] = x.scpipe[k]->pso.get();
+                }
+                st_gp_searching++;
+            }
     }
     Barriers br;
     // 1. each header from its template (the transitions order it after the last batch's draw of that slot), and an indirect
@@ -7008,7 +7028,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
             const int native = mesh_native_one(s, depth, m, *p, tg, fx, args, arg_off);
             if (native > 0 && role == MeshRole::Colour) mesh_list_hold(m.indirect, false);
             if (native) return native > 0;
-            // (mesh_native_one's 0s: an indirect draw with a task stage, too many workgroups, else its pipeline or the device)
+            // (mesh_native_one's 0s: an indirect draw with a task stage, too many workgroups, else its pipeline, the device or
+            // RX_D3D12_GP_TABLE=4's search)
             const NativeMiss why = m.kind != 0 && p->mesh_task ? kMissIndirectTask
                                    : m.kind == 0 && m.y > 65535 ? kMissGroups
                                                                 : kMissPipeline;
@@ -7034,9 +7055,11 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (!fallback_ready(payload)) return left(st_other, "no records or payload buffer");
     // (RX_D3D12_MESH_BATCH: recorded with the mesh draws in a row around it, mesh_batch_join; its part of the batch's payloads
     // made room for before its take, which that may send the list before)
+    // (RX_D3D12_GP_TABLE=4: not one whose search did not translate, as another member's search would make it search)
     const uint32_t batch_most = mesh_batch_most();
-    const bool batchable = batch_most && mesh_batchable(*p);
-    if (batch_most && !batchable) st_alone_writes++;
+    const bool writes = batch_most && !mesh_batchable(*p);
+    if (writes) st_alone_writes++;
+    const bool batchable = batch_most && !writes && !(gp_two(*p) && p->search_failed);
     const uint32_t task_groups =
         indirect ? 0u : std::min<uint32_t>(groups, std::max<uint32_t>(1, (uint32_t)(capacity / std::max<uint64_t>(threads, 1))));
     const uint64_t batch_payload_need = batchable ? member_payload(*p, indirect, task_groups) : 0;
@@ -7075,16 +7098,43 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         Pipe* ro = read_only_depth_pipe(*p, fx, no_inputs, tg, pipe);
         if (!mesh_pipes_ready(tg, *p, *ro, cpipe, fresh)) return left_pending("its pipeline is being made", kWorkLeftMesh);
         if (!(pso = ro->pso.get())) return left(st_no_pipeline, "no pipeline");
+        pipe = ro;
     }
     // the push block, and the fallback's pointers in it: the draw's first workgroup for the task stage (an indirect draw's: the task
     // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
     uint32_t push[kPushWords];
-    push_block(*p, tg.width, tg.height, push);
-    // (RX_D3D12_GP_TABLE=3: a batch's members run side by side, so a clean live copy one binds may be written by another's stage
-    // before it reads: the search)
-    if (gp_per_draw(*p) && batchable && !gp_rule.clean.empty() && list_switches().gp_draws == 0 && !gp_push_searches(push)) {
-        gp_push_search(push);
+    bool search = push_block(*p, tg.width, tg.height, push);
+    // (RX_D3D12_GP_TABLE=3 and 4: a batch's members run side by side, so a clean live copy one binds may be written by another's
+    // stage before it reads: the search, by the pushed bit with 3)
+    if (gp_decides() && batchable && !search && !gp_rule.clean.empty() && list_switches().gp_draws == 0) {
+        search = true;
         gp_rule.searched++, gp_rule.by[kGpBatch]++;
+        if (gp_per_draw(*p)) gp_push_search(push);
+    }
+    // (RX_D3D12_GP_TABLE=4: S's pipelines, where S's code is not T's. A draw that must search draws with them, made as T's are,
+    // mesh_pipes_ready; a member of a batch asks for them too, which another member's search makes search: mesh_batch_emit)
+    Pipe* spipe = nullptr;
+    Pipe* scpipe[2]{};
+    if (gp_two(*p) && (search || batchable)) {
+        if (search && p->search_failed) return left(st_no_program, "its search does not translate");
+        Pipe* sc[2]{};
+        bool sfresh[2]{};
+        for (size_t k = 0; k < p->mesh_cs.size(); k++) {
+            sc[k] = cpipe[k];
+            if (k < p->mesh_cs_search.size()) sc[k] = scpipe[k] = stage_pipeline(p->mesh_cs_search[k], p->key, false, &sfresh[k]);
+        }
+        if (!p->search.empty()) {
+            spipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples, true);
+            if (depth_read) spipe = read_only_depth_pipe(*p, fx, no_inputs, tg, spipe, true);
+        }
+        if (search && (spipe || scpipe[0] || scpipe[1])) {
+            if (!mesh_pipes_ready(tg, *p, spipe ? *spipe : *pipe, sc, sfresh)) {
+                if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);
+                return left_pending("its search's pipelines are being made", kWorkLeftMesh);
+            }
+            if ((spipe && !spipe->pso) || (scpipe[0] && !scpipe[0]->pso) || (scpipe[1] && !scpipe[1]->pso))
+                return left(st_no_pipeline, "no pipeline for its search");
+        }
     }
     {
         static_assert(MESH_FALLBACK_PUSH_END <= kPushWords * 4, "the fallback's pointers in the push block");
@@ -7105,6 +7155,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
             x.p = p, x.pso = pso, x.cs[0] = cs[0], x.cs[1] = cs[1], x.topology = topology;
             std::copy(ct, ct + 2, x.ct), std::copy(gt, gt + 2, x.gt);
             std::memcpy(x.push, push, sizeof push);
+            x.search = search, x.spipe = spipe, x.scpipe[0] = scpipe[0], x.scpipe[1] = scpipe[1];   // (T's until the batch says)
             x.indirect = indirect, x.groups = groups, x.task_groups = task_groups;
             x.args = args, x.arg_off = arg_off;
             if (indirect) live_source(m.indirect, 8, &x.args, &x.arg_off);
@@ -7118,6 +7169,12 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         } else {
             st_alone_states++;
         }
+    }
+    if (search && (spipe || scpipe[0] || scpipe[1])) {   // (RX_D3D12_GP_TABLE=4: drawn on its own with S's pipelines, made above)
+        if (spipe) pso = spipe->pso.get();
+        for (size_t k = 0; k < 2; k++)
+            if (scpipe[k]) cs[k] = scpipe[k]->pso.get();
+        st_gp_searching++;
     }
     ID3D12GraphicsCommandList* l = cmd();
     if (!l) return left(st_other, "no command list");

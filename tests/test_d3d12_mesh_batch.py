@@ -38,11 +38,16 @@ so that a draw's vertex count is the one its own mesh stage counted from what it
     before it asks for the list;
   - the counts: batches, members, why each ended, the draws drawn on their own for a stage that writes memory or targets in
     other states; with RX_D3D12_SERIAL=1 none batched, with no records past slot 2 the draw drawn on its own, from a host
-    older than interface 36 the environment's count.
+    older than interface 36 the environment's count;
+  - with RX_D3D12_GP_TABLE=4 (the gp4 run: members search at random, programs with S's pipelines for their draw, their
+    task and mesh stages, both or neither): in a batch with a member that searches, every member's draw and stages run
+    with S's pipelines where it has them, the members that do not search themselves too, T's where it has none; in a
+    batch with none, T's; each member switched counted (st_gp_searching).
 Then broken variants must fail: the draws recorded before the mesh stages, the UAV barrier after the task stages dropped,
 the payloads' offset not moved on, every member's records in slot 0, copy_split_due blind to a batch waiting, the hook
 dropped from cmd(), cmd_open(), cmd_flush() or target_free(), the flag cleared after the list is asked for, the payloads'
-UAV barrier before the task stages dropped, and a header not set from its template.
+UAV barrier before the task stages dropped, a header not set from its template, and with RX_D3D12_GP_TABLE=4 a member
+that does not search itself left on T's in a batch that searches, S's draw pipeline not set, S's stages' not set.
 
     python -I -B tests/test_d3d12_mesh_batch.py [--cxx clang++] [-v]
 """
@@ -320,10 +325,15 @@ struct StageInfo {
 struct Stage { StageInfo info; };
 struct Program {
     std::vector<Stage> stages, mesh_cs;
+    std::vector<Stage> search, mesh_cs_search;   // (RX_D3D12_GP_TABLE=4's S)
+    bool search_failed = false;
     bool mesh = false, mesh_task = false;
     uint32_t mesh_task_threads = 1, mesh_payload_words = 0;
     uint64_t key = 0;
 };
+// (d3d_draw.cpp's: a pipeline, made; the model's are made when asked for)
+struct Pipe { Ref<ID3D12PipelineState> pso; };
+void pipe_wait(const Pipe&) {}
 @tables@
 
 struct SamplerTables { uint64_t resets = 0; } samplers;   // (the sampler heaps gone round: take_all takes again)
@@ -334,9 +344,11 @@ D3D12_GPU_DESCRIPTOR_HANDLE view_gpu{0x7000000000ull}, samp_gpu{0x7100000000ull}
 Ref<ID3D12RootSignature> root_graphics, root_compute;
 @view_gpu_at@
 
-// (d3d_shader.cpp's: RX_D3D12_GP_TABLE. 0, the search: the batch rule, one member that searches makes them all search, is
-// not modelled here; the members' push blocks stay as they were made, and tests/test_d3d12_gp_table_rule.py has the rule)
-int gp_table_mode() { return 0; }
+// (d3d_shader.cpp's: RX_D3D12_GP_TABLE. 0, the search, but in the gp4 run: 4, a batch's members drawn with S's pipelines
+// when one searches. =3's bit is not modelled (the members' push blocks stay as they were made): its rule is the same, and
+// tests/test_d3d12_gp_table_rule.py has the rule)
+int gp_mode = 0;
+int gp_table_mode() { return gp_mode; }
 
 @gp@
 @split@
@@ -492,6 +504,11 @@ struct Prog {
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     ID3D12PipelineState draw[2], stage[2];
     ID3D12PipelineState* cs[2]{};
+    // (RX_D3D12_GP_TABLE=4: S's pipelines for its draw, plain and read-only, and for its task and mesh stages, where it has
+    // them: where S's code is T's it has none)
+    bool s_draw = false, s_stages = false;
+    ID3D12PipelineState draw_s[2], stage_s[2];
+    Pipe draw_pipe_s[2], stage_pipe_s[2];
 };
 Prog progs[12];
 
@@ -507,6 +524,9 @@ struct Member {
     ID3D12Resource* storage = nullptr;        // (a pool its take made a storage view of)
     ID3D12PipelineState* pso = nullptr;
     ID3D12PipelineState* cs[2]{};
+    bool search = false;                      // (RX_D3D12_GP_TABLE=4: its own rule says it searches)
+    ID3D12PipelineState* pso_s = nullptr;     // (and S's pipelines mesh_one asked for: none where it has no S)
+    ID3D12PipelineState* cs_s[2]{};
     D3D_PRIMITIVE_TOPOLOGY topology{};
     Tables ct[2], gt[2];
     UINT64 samp_base = 0;
@@ -538,6 +558,7 @@ Member* cur = nullptr;   // (the mesh draw mesh_one_part plays)
 struct Counts {
     int64_t batches = 0, batched = 0, ends[kBatchEnds]{}, alone_writes = 0, alone_states = 0, refused = 0, alone = 0, mesh = 0;
     int64_t largest = 0, task_members = 0, indirect_task_members = 0, split_after = 0, nosplit_after = 0;
+    int64_t search_batches = 0, searching = 0, searching_others = 0;   // (RX_D3D12_GP_TABLE=4: batches that search, members on S)
 } model;
 
 Target targets[9];   // (0 to 5 colour, 6 to 8 depth)
@@ -1061,6 +1082,19 @@ void mesh_batch_emit() {
     const int64_t b0 = st_batches, n0 = st_batched, e0 = st_batch_ends[why];
     bool tasks = false;
     for (int t : batch) tasks |= members[t].task;
+    bool search = false;   // (RX_D3D12_GP_TABLE=4: one member that searches makes them all search, each on S's where it has them)
+    for (int t : batch) search |= members[t].search;
+    if (search) {
+        model.search_batches++;
+        for (int t : batch) {
+            Member& m = members[t];
+            if (!m.pso_s && !m.cs_s[0] && !m.cs_s[1]) continue;
+            if (m.pso_s) m.pso = m.pso_s;
+            for (int k = 0; k < 2; k++)
+                if (m.cs_s[k]) m.cs[k] = m.cs_s[k];
+            model.searching++, model.searching_others += !m.search;
+        }
+    }
     in_emit = true, emit_barriers = 0;
     mesh_batch_emit_cut();
     in_emit = false;
@@ -1342,6 +1376,14 @@ bool mesh_one_part(Member& mm, Extras& ex, const State& s, const DrawTargets& tg
     push_of(mm, indirect, push);
     model_bound(mm, tg, unbound, depth_read, ct, gt, pso);
     mm.ready = model_ready(mm);
+    // (RX_D3D12_GP_TABLE=4: whether its own rule says it searches, and S's pipelines, as mesh_one asks for them)
+    const bool search = gp_mode == 4 && rnd(100) < 20;
+    Pipe* spipe = gp_mode == 4 && mm.prog->s_draw ? &mm.prog->draw_pipe_s[depth_read ? 1 : 0] : nullptr;
+    Pipe* scpipe[2]{};
+    for (size_t k = 0; k < p->mesh_cs.size(); k++)
+        if (gp_mode == 4 && mm.prog->s_stages) scpipe[k] = &mm.prog->stage_pipe_s[k];
+    mm.search = search, mm.pso_s = spipe ? spipe->pso.get() : nullptr;
+    for (int k = 0; k < 2; k++) mm.cs_s[k] = scpipe[k] ? scpipe[k]->pso.get() : nullptr;
     @mesh_one_batch@
     alone(mm, s, tg, unbound, depth, depth_read);
     return true;
@@ -1629,6 +1671,11 @@ void prog_make(int i, bool task, uint32_t threads, uint32_t words, int writes, i
     pr.draw[0].kind = pr.draw[1].kind = kMeshDraw;
     pr.stage[0].kind = task ? kTaskStage : kMeshStage, pr.stage[1].kind = kMeshStage;
     pr.cs[0] = &pr.stage[0], pr.cs[1] = task ? &pr.stage[1] : nullptr;
+    // (RX_D3D12_GP_TABLE=4: S's for its draw and its stages, for its draw alone, for its stages alone, or none)
+    pr.s_draw = i % 4 == 0 || i % 4 == 1, pr.s_stages = i % 4 == 0 || i % 4 == 2;
+    pr.draw_s[0].kind = pr.draw_s[1].kind = kMeshDraw;
+    pr.stage_s[0].kind = pr.stage[0].kind, pr.stage_s[1].kind = kMeshStage;
+    for (int k = 0; k < 2; k++) pr.draw_pipe_s[k].pso.p = &pr.draw_s[k], pr.stage_pipe_s[k].pso.p = &pr.stage_s[k];
 }
 
 void init() {
@@ -1663,7 +1710,9 @@ void init() {
 int main(int argc, char** argv) {
     mode_name = argc > 1 ? argv[1] : "model";
     const std::string mode = mode_name;
-    if (mode != "model" && mode != "nosplit" && mode != "slots" && mode != "env" && mode != "serial") fail("no run %s", mode_name);
+    if (mode != "model" && mode != "nosplit" && mode != "slots" && mode != "env" && mode != "serial" && mode != "gp4")
+        fail("no run %s", mode_name);
+    gp_mode = mode == "gp4" ? 4 : 0;
     uint64_t seed = 0x6d657368;
     for (const char c : mode) seed = seed * 131 + (unsigned char)c;
     rng.seed(seed);
@@ -1692,6 +1741,8 @@ int main(int argc, char** argv) {
     for (int r = 0; r < kBatchEnds; r++)
         if (st_batch_ends[r] != model.ends[r])
             fail("%lld batches counted as ended for %s; the model: %lld", (long long)st_batch_ends[r], end_names[r], (long long)model.ends[r]);
+    if (st_gp_searching != model.searching)
+        fail("%lld members counted as drawn with S's pipelines; the model: %lld", (long long)st_gp_searching, (long long)model.searching);
     if (st_alone_writes != model.alone_writes || st_alone_states != model.alone_states)
         fail("drawn on their own: %lld for a stage writing memory, %lld for targets in other states; the model: %lld, %lld",
              (long long)st_alone_writes, (long long)st_alone_states, (long long)model.alone_writes, (long long)model.alone_states);
@@ -1711,6 +1762,11 @@ int main(int argc, char** argv) {
     if (mode == "slots") need(model.refused >= 10 && model.largest == 3, "draws with no records slot");
     if (mode == "env") need(model.largest == 6 && model.batches >= 100, "batches of the environment's 6");
     if (mode == "serial") need(!model.batches && model.alone == model.mesh, "no batch");
+    if (mode == "gp4")
+        need(model.search_batches >= 100 && model.searching_others >= 100, "batches that search, with members that do not search "
+             "themselves");
+    else
+        need(!model.search_batches, "no batch searching but with RX_D3D12_GP_TABLE=4");
     std::printf("%s: %lld mesh draws, %lld in %lld batches of %lld at most; the batches ended by other work %lld, other targets "
                 "%lld, full %lld, the payloads' room %lld; %lld drawn on their own (a stage writing memory %lld, targets in other "
                 "states %lld, no records slot %lld); the payload buffer made %d times; transitions from a state a take's view gave "
@@ -1731,6 +1787,7 @@ RUNS = [
     ("slots", {}),
     ("env", {"RX_D3D12_MESH_BATCH": "6"}),
     ("serial", {"RX_D3D12_SERIAL": "1"}),
+    ("gp4", {}),
 ]
 
 HOOK = "if (mesh_batch_pending) mesh_batch_emit();"
@@ -1771,6 +1828,12 @@ BROKEN = [
      "    if (tasks && buffer_state(payloads) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) br.uav(payloads);\n", ""),
     ("a header not set from its template", "emit",
      "        l->CopyBufferRegion(records(x), 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);\n", ""),
+    ("=4: a member that does not search itself left on T's in a batch that searches", "emit",
+     "if (!gp_two(*x.p) || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;",
+     "if (!gp_two(*x.p) || !x.search || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;"),
+    ("=4: S's draw pipeline not set", "emit", "if (x.spipe && x.spipe->pso) x.pso = x.spipe->pso.get();", ""),
+    ("=4: S's task and mesh stages' pipelines not set", "emit",
+     "if (x.scpipe[k] && x.scpipe[k]->pso) x.cs[k] = x.scpipe[k]->pso.get();", ""),
 ]
 
 

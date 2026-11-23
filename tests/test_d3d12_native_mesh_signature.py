@@ -12,14 +12,17 @@ DispatchMesh, or through a signature of DispatchMesh's counts alone, runs in a f
   stage reads the first workgroup from the push block, and only a root argument in the signature could set it from the
   arguments on the GPU;
 - a direct draw dispatches its workgroups with its first workgroup in the push block (set by the CPU), and one of more
-  workgroups than DispatchMesh takes is the fallback's.
+  workgroups than DispatchMesh takes is the fallback's;
+- with RX_D3D12_GP_TABLE=4 a draw that must search is the fallback's (returns 0, records nothing: S's pipelines draw it
+  there), as the native half's stages choose by the pushed bit, which T's fragment stage beside them must not be pushed;
+  one that reads the table alone is drawn natively, and so is one that searches with =3 (its bit pushed).
 
 mesh_native_ready, mesh_native_one and the indirect ring are cut out of the source and compiled with stand-ins: a device
 that keeps each command signature as made (and refuses one with a root argument and no root signature, as D3D12 does), and
 a command list that runs what is recorded on the words of its buffers: copies, root constants, and ExecuteIndirect reading
 each argument of its signature in order. Then broken variants must fail: the root constant back in the signature, an
 indirect draw with a task stage drawn natively, the first workgroup copied where the count goes, a direct draw's first
-workgroup not pushed.
+workgroup not pushed, a draw that must search drawn natively with RX_D3D12_GP_TABLE=4.
 
     python -I -B tests/test_d3d12_native_mesh_signature.py [--cxx clang++] [-v]
 """
@@ -325,9 +328,13 @@ void* draw_depth = nullptr;
 uint32_t draw_depth_level = 0;
 bool draw_depth_sampled = false;
 void set_heaps(ID3D12GraphicsCommandList*) {}
-void push_block(const Program&, uint32_t, uint32_t, uint32_t out[kPushWords]) {
+bool push_search = false;   // (what push_block says of the draw: its global loads must search)
+bool push_block(const Program&, uint32_t, uint32_t, uint32_t out[kPushWords]) {
     for (uint32_t i = 0; i < kPushWords; i++) out[i] = 0x5000 + i;
+    return push_search;
 }
+int gp_mode = 0;   // (RX_D3D12_GP_TABLE)
+bool gp_two(const Program&) { return gp_mode == 4; }
 void buffer_use(ID3D12GraphicsCommandList*, ID3D12Resource*, D3D12_RESOURCE_STATES) {}
 void list_copied() {}
 const DrawTargets& bound_as(const DrawTargets& g, uint8_t, DrawTargets*) { return g; }
@@ -434,6 +441,20 @@ int main() {
         if (draw_one(task, false, 0, 65536, &d) != 0 || !d.empty()) fail("a direct draw of 65536 workgroups drawn natively");
         fallback++;
     }
+    // RX_D3D12_GP_TABLE=4: a draw that must search is the fallback's, nothing recorded; one that reads the table alone native,
+    // and with =3 one that searches (its bit pushed)
+    for (const int mode : {3, 4})
+        for (const bool search : {false, true}) {
+            gp_mode = mode, push_search = search;
+            const int r = draw_one(false, false, 3, 5, &d);
+            const bool native = !(mode == 4 && search);
+            if (native ? r != 1 || d.size() != 1 : r != 0 || !d.empty())
+                fail("RX_D3D12_GP_TABLE=%d, a direct draw that %s: returned %d, %zu dispatches (%s)", mode,
+                     search ? "must search" : "reads the table alone", r, d.size(),
+                     native ? "not drawn natively" : "drawn natively, its fragment stage T's");
+            if (!native) fallback++;
+        }
+    gp_mode = 0, push_search = false;
     std::printf("model: %d indirect draws of a mesh stage alone dispatched {count, 1, 1}, %d direct draws with their first workgroup "
                 "pushed, %d left to the fallback\n", drawn_indirect, drawn_direct, fallback);
     return 0;
@@ -473,6 +494,8 @@ BROKEN = [
      "l->CopyBufferRegion(indirect_args.get(), slot, args, arg_off + 4, 4);"),
     ("a direct draw's first workgroup not pushed", "one",
      "std::memcpy(reinterpret_cast<uint8_t*>(push) + MESH_FIRST_PUSH_OFFSET, &first, 4);", ""),
+    ("a draw that must search drawn natively with RX_D3D12_GP_TABLE=4", "one",
+     "if (push_block(p, tg.width, tg.height, push) && gp_two(p)) return 0;", "push_block(p, tg.width, tg.height, push);"),
 ]
 
 
