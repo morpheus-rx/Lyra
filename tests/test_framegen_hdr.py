@@ -6,10 +6,13 @@ renderer actually allocates. SDR still uses RGBA8, including after an HDR frame
 of the same size. A device without HDR storage images presents the original HDR
 frame instead of running frame generation with an 8-bit copy.
 
-python -I -B tests/test_framegen_hdr.py [--cxx clang++]
+python -I -B tests/test_framegen_hdr.py [--cxx clang++] [--glslang glslangValidator] [--write]
 """
 import argparse
+import hashlib
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,8 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from srccut import between, block  # noqa: E402
 
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}"]
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--glslang", "{glslang}"]
 ROOT = Path(__file__).resolve().parents[1]
+SHADERS = ROOT / "gpu/vk/shaders"
 
 TYPES = r'''
 #include <atomic>
@@ -121,10 +125,7 @@ int main() {
 '''
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cxx", default="clang++")
-    args = parser.parse_args()
+def check_allocations(cxx):
     framegen = (ROOT / "gpu/vk/vk_framegen.cpp").read_text(encoding="utf-8")
     types = "\n".join(block(framegen, f"struct {name} {{") + ";" for name in ("Img", "OutSet", "Job", "Pipe"))
     state = block(framegen, "struct State {") + " fg;"
@@ -133,8 +134,68 @@ def main():
     with tempfile.TemporaryDirectory(prefix="framegen-hdr-") as temp:
         cpp, exe = Path(temp) / "fixture.cpp", Path(temp) / "fixture.exe"
         cpp.write_text("\n".join((TYPES, types, state, SHIM, allocation, setup, FIXTURE)), encoding="utf-8")
-        subprocess.run([args.cxx, "-std=c++20", "-O1", str(cpp), "-o", str(exe)], check=True)
+        subprocess.run([cxx, "-std=c++20", "-O1", str(cpp), "-o", str(exe)], check=True)
         return subprocess.run([str(exe)]).returncode
+
+
+def storage_formats(shader):
+    words = [int(value, 16) for value in re.findall(rb"0x([0-9a-fA-F]{8})\b", shader)]
+    if not words or words[0] != 0x07230203:
+        raise SystemExit("Missing SPIR-V header")
+    offset = 5
+    formats = set()
+    while offset < len(words):
+        opcode, count = words[offset] & 0xffff, words[offset] >> 16
+        if not count or offset + count > len(words):
+            raise SystemExit("Malformed SPIR-V instruction")
+        if opcode == 25 and words[offset + 7] == 2:  # OpTypeImage, Sampled = 2 (storage)
+            formats.add(words[offset + 8])
+        offset += count
+    return formats
+
+
+def check_shaders(glslang, write):
+    with tempfile.TemporaryDirectory(prefix="framegen-spv-") as temp:
+        out = Path(temp) / "shader.h"
+        for name, target in (("fg_copy", "vulkan1.3"), ("fg_synth", "vulkan1.2")):
+            source = SHADERS / f"{name}.comp"
+            digest = hashlib.sha256(source.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+            for hdr, image_format in ((False, 4), (True, 11)):  # SPIR-V Rgba8 and Rgb10A2
+                stem = name + ("_pq" if hdr else "") + "_comp_spv"
+                header = SHADERS / f"{stem}.h"
+                defines = ["-DFG_NATIVE_PQ"] if hdr else []
+                options = ["-V", "--target-env", target, *defines, "--vn", stem.upper()]
+                notice = (f"// {source.name} sha256 {digest} "
+                          f"(tests/test_framegen_hdr.py --write: glslangValidator {' '.join(options)})\n").encode()
+                if glslang:
+                    subprocess.run([glslang, *options, "-o", str(out), str(source)], check=True, capture_output=True)
+                    compiled = out.read_bytes().replace(b"\r\n", b"\n")
+                    if write:
+                        header.write_bytes(notice + compiled)
+                first, _, body = header.read_bytes().replace(b"\r\n", b"\n").partition(b"\n")
+                if first + b"\n" != notice or storage_formats(body) != {image_format}:
+                    raise SystemExit(f"{header.name}: wrong source hash or storage format")
+                if glslang and body.partition(b"\n")[2] != compiled.partition(b"\n")[2]:
+                    raise SystemExit(f"{header.name}: embedded shader differs from glslang output")
+        hud = (SHADERS / "fg_hud_pq_comp_spv.h").read_bytes()
+        if storage_formats(hud) != {11}:
+            raise SystemExit("fg_hud_pq_comp_spv.h: HDR HUD storage must use Rgb10A2")
+    print("PASS: SDR and Native HDR shaders use their matching storage formats")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cxx", default="clang++")
+    parser.add_argument("--glslang", default="glslangValidator")
+    parser.add_argument("--write", action="store_true", help="regenerate copy and synthesis SPIR-V headers")
+    args = parser.parse_args()
+    glslang = shutil.which(args.glslang)
+    if args.write and not glslang:
+        raise SystemExit("--write needs glslangValidator")
+    if not args.write and check_allocations(args.cxx):
+        return 1
+    check_shaders(glslang, args.write)
+    return 0
 
 
 if __name__ == "__main__":
