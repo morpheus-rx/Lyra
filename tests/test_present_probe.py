@@ -12,6 +12,11 @@ which writes the probe's file and prints it; the file's rows are then read here:
   line's until the reader has read it, never reset or written again before.
 - full: 32 lines wait (the reader held) while 50 more images are copied: no copy's query is taken from a line; the copies
   with no query free go without, and the log says so once. Such a copy's present, once probed, has -1, not a value.
+- first: the first set presented ahead, both its copies made before its first present: each row has its copy's timestamp
+  (the probe is made at the first copy presented ahead, not at the first present).
+- unset, behind: with the switch unset, or with copies not presented ahead (handed to the presenter thread), the probe
+  makes no Vulkan call, no file and no log line.
+- unread: the probe's own timestamps not given by the driver are -1, not 0.
 - reuse: 200 presents, each line read before the next copy: every copy has its timestamp (a query read is free again).
 - late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own):
   the reader waits for it to be written, and writes its value, never 0.
@@ -96,6 +101,7 @@ std::map<VkCommandBuffer, std::vector<std::pair<int, uint32_t>>> recorded;   // 
 std::map<VkFence, bool> signalled;
 uint64_t tick = 5000000, next_copy = 0;
 int late_ms = 0;             // (a copy's timestamp written this long after it is recorded)
+bool probes_unread = false;  // (the probe's own two queries' results not given)
 std::atomic<int> vk_calls{0}, presents{0}, submits{0};
 const VkCommandBuffer COPY_CMD = handle<VkCommandBuffer>(0x7000);
 void run_op(int kind, uint32_t q, uint64_t value) {
@@ -183,6 +189,7 @@ VkResult vkGetQueryPoolResults(VkDevice, VkQueryPool, uint32_t first, uint32_t c
                                VkQueryResultFlags flags) {
     ++vk_calls;
     std::lock_guard lk(gpu_mu);
+    if (probes_unread && first < 64) return VK_NOT_READY;
     bool all = true;
     for (uint32_t i = 0; i < count; i++) {
         const Query& q = queries[first + i];
@@ -227,7 +234,8 @@ void hold(bool held) {
 }
 // (the lines queued so far written: none left, every slot back)
 bool idle() {
-    for (int i = 0; i < 5000; i++) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < until) {
         {
             std::lock_guard lk(probe.mu);
             if (probe.lines.empty() && probe.free.size() == (size_t)kProbeSlots) return true;
@@ -263,11 +271,13 @@ int main(int argc, char** argv) {
     if (argc < 3) return 2;
     const std::string c = argv[1];
     const char* path = argv[2];
+    if (c != "unset") {
 #ifdef _WIN32
-    _putenv_s("RX_VK_PRESENT_PROBE", path);
+        _putenv_s("RX_VK_PRESENT_PROBE", path);
 #else
-    setenv("RX_VK_PRESENT_PROBE", path, 1);
+        setenv("RX_VK_PRESENT_PROBE", path, 1);
 #endif
+    }
     dev.props.limits.timestampPeriod = 1.0f;
     if (c == "own") {
         warm_up();
@@ -291,6 +301,22 @@ int main(int argc, char** argv) {
         hold(false);
         idle();
         present(59, 459);   // (its copy had no query free)
+        idle();
+    } else if (c == "first") {   // (the first set presented ahead: both copies made before its first present)
+        copy(0, true, 1);
+        copy(1, true, 2);
+        present(0, 1, 0);
+        present(1, 2, 1);
+        idle();
+    } else if (c == "unset" || c == "behind") {   // (no switch; or copies not presented ahead, handed to the presenter thread)
+        copy(0, c == "unset", 1);
+        copy(1, c == "unset", 2);
+        if (c == "unset") present(0, 1), present(1, 2);
+    } else if (c == "unread") {
+        warm_up();
+        probes_unread = true;
+        copy(0, true, 100);
+        present(0, 100);
         idle();
     } else if (c == "reuse") {
         warm_up();
@@ -330,7 +356,7 @@ def finish_code(probe):
     by hand, so the rows the reader wrote are all in the file"""
     if re.search(r"^void probe_close\(\) \{", probe, re.M):
         return "    probe_close();"
-    return "    if (idle() && probe.file) std::fflush(probe.file);"
+    return "    if (probe.file && idle()) std::fflush(probe.file);"
 
 
 def build(args, tmp):
@@ -397,6 +423,30 @@ def main():
         if sets.get(459, {}).get("gpu_copy_ns") != "-1":
             failures.append("full: the present of a copy that had no query free has gpu_copy_ns %s, expected -1 (none)"
                             % sets.get(459, {}).get("gpu_copy_ns", "(no row)"))
+
+        code, out, rows, logs, table = run(exe, tmp, "first")
+        sets = by_set(table)
+        wrong = ["set %d: %s" % (s, sets.get(s, {}).get("gpu_copy_ns", "(no row)")) for s in (1, 2)
+                 if sets.get(s, {}).get("gpu_copy_ns") != str(COPY + s)]
+        if code or wrong:
+            failures.append("first: the first set presented ahead, its copies made before its first present: %s, expected "
+                            "each its own copy's timestamp (the probe made at the first copy presented ahead); exit %d"
+                            % (", ".join(wrong), code))
+
+        for case in ("unset", "behind"):
+            code, out, rows, logs, table = run(exe, tmp, case)
+            calls = [line for line in out if line.startswith("CALLS ")]
+            want = "CALLS 2 PRESENTS 2 SUBMITS 0" if case == "unset" else "CALLS 0 PRESENTS 0 SUBMITS 0"
+            if code or "NOFILE" not in out or calls != [want] or logs:
+                failures.append("%s: %s: expected no file, no log line and %s (the present's own calls alone); got "
+                                "%s, %s, %s" % (case, "the switch unset" if case == "unset" else "copies not presented ahead",
+                                                want, "a file" if "NOFILE" not in out else "no file", calls, logs[:2]))
+
+        code, out, rows, logs, table = run(exe, tmp, "unread")
+        row = by_set(table).get(100, {})
+        if code or (row.get("gpu_before_ns"), row.get("gpu_after_ns")) != ("-1", "-1"):
+            failures.append("unread: the probe's own timestamps not given by the driver are written as %s and %s, expected "
+                            "-1 (none), not a value" % (row.get("gpu_before_ns", "(no row)"), row.get("gpu_after_ns", "(no row)")))
 
         code, out, rows, logs, table = run(exe, tmp, "reuse")
         sets = by_set(table)
