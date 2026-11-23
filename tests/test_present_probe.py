@@ -23,13 +23,18 @@ which writes the probe's file and prints it; the file's rows are then read here:
   log's closing line counts them.
 - stuck: a line whose fence never signals, queued at the close: the close still ends, the others written, the log
   counting the one not written.
+- stuck_taken: a line whose fence never signals, already taken by the reader when the window closes: the close is not
+  held by it (under 1 s; the drain has 500 ms in all), and the log counts it not written.
+- close_first: the window closed before the first copy presented ahead: no probe is made after it (no file), and the
+  presents are made.
 - after: a present after the close is made, not probed, and the log does not say the presents are not probed.
 - and the window's close (vk_main.cpp mkwvk_close_asked) closes the probe (present_probe_close) before its first return.
 - refused_lost_before, refused_lost_after: a probe's submit around a present comes back VK_ERROR_DEVICE_LOST: the loss is
   reported through device_lost at once (the present not made when the first probe's is lost).
 - refused_memory_before, refused_memory_after: a probe's submit is refused otherwise (out of host memory): the present is
   still made once, its own result returned; one log line says the probe's submit was refused and the probe is off: no row
-  for that present, and no probe's submit, stamp nor row for the next.
+  for that present, and no probe's submit, stamp nor row for the next; the closing line counts the warm-up's 2 lines
+  written and none not.
 - late: a copy whose timestamp is not yet written when the probe's fences are seen (its present on a queue of its own),
   in a query an earlier copy used and the reader read: the reader waits for the copy to run, and writes its value, never
   0 nor the earlier copy's. The made-up GPU runs such a copy's reset when the copy runs, not when it is recorded: until
@@ -212,9 +217,13 @@ VkResult vkQueueSubmit2(VkQueue, uint32_t, const VkSubmitInfo2* si, VkFence f) {
 VkResult vkQueuePresentKHR(VkQueue, const VkPresentInfoKHR*) { ++vk_calls, ++presents; return present_result; }
 VkResult vkWaitForFences(VkDevice, uint32_t, const VkFence* f, VkBool32, uint64_t timeout) {
     ++vk_calls;
-    if (!timeout) return VK_SUCCESS;   // (the copy's fence, read at the present's call and return: done)
+    if (*f == handle<VkFence>(0x9000)) return VK_SUCCESS;   // (the copy's fence, read at the present's call and return: done)
     std::unique_lock lk(gpu_mu);
     gate_cv.wait(lk, [] { return gate_open; });
+    if (signalled[*f]) return VK_SUCCESS;
+    lk.unlock();   // (not signalled: the whole timeout waited, as a driver does)
+    std::this_thread::sleep_for(std::chrono::nanoseconds(timeout));
+    lk.lock();
     return signalled[*f] ? VK_SUCCESS : VK_TIMEOUT;
 }
 VkResult vkResetFences(VkDevice, uint32_t n, const VkFence* f) {
@@ -385,6 +394,21 @@ int main(int argc, char** argv) {
         present(0, 100);
         copy(1, true, 101);
         present(1, 101);
+        finish(path, true);
+    } else if (c == "stuck_taken") {   // (a line whose fence never signals, the reader already waiting on it at the close)
+        warm_up();
+        unsignalled = submits + 2;
+        copy(0, true, 100);
+        present(0, 100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto t0 = std::chrono::steady_clock::now();
+        finish_close_only();
+        std::printf("CLOSE_MS %d\n", (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+        finish(path, true);
+    } else if (c == "close_first") {   // (the window closed before the first copy presented ahead)
+        finish_close_only();
+        copy(0, true, 1);
+        present(0, 1);
         finish(path, true);
     } else if (c == "after") {   // (a present after the close: made, not probed)
         warm_up();
@@ -608,6 +632,21 @@ def main():
                             "copy's query set aside (1); exit %d"
                             % (sorted(sets), closed or "none", code))
 
+        code, out, rows, logs, table = run(exe, tmp, "stuck_taken")
+        took = [int(line.split()[1]) for line in out if line.startswith("CLOSE_MS ")]
+        closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+        if code or not took or took[0] >= 1000 or len(closed) != 1 or "2 lines written, 1 not" not in closed[0]:
+            failures.append("stuck_taken: a line whose fence never signals, the reader waiting on it at the window's close: "
+                            "the close took %s ms, log %s; expected under 1000 ms (the drain bounded) and the line counted "
+                            "not written (2 written, 1 not); exit %d" % (took[0] if took else "?", closed or "none", code))
+
+        code, out, rows, logs, table = run(exe, tmp, "close_first")
+        calls = [line for line in out if line.startswith("CALLS ")]
+        if code or "NOFILE" not in out or not calls or " PRESENTS 1 " not in calls[0] + " " or logs:
+            failures.append("close_first: the window closed before the first copy presented ahead: %s, %s, logs %s; "
+                            "expected no probe made after it (no file, no log line) and the present made"
+                            % ("no file" if "NOFILE" in out else "a file", calls, logs[:2]))
+
         code, out, rows, logs, table = run(exe, tmp, "after")
         sets = by_set(table)
         calls = [line for line in out if line.startswith("CALLS ")]
@@ -639,6 +678,10 @@ def main():
             if len(said) != 1 or "(VkResult -1): off" not in said[0]:
                 failures.append("refused_memory_%s: the log says %s; expected one line that the probe's submit was refused "
                                 "(VkResult -1), the probe off" % (which, said or "nothing"))
+            closed = [line for line in logs if line.startswith("vk: present probe: closed")]
+            if len(closed) != 1 or "closed: 2 lines written, 0 not" not in closed[0]:
+                failures.append("refused_memory_%s: the closing line is %s; expected the warm-up's 2 lines written and none "
+                                "not (the refused present's line never queued)" % (which, closed or "none"))
             if after != ["SUBMITS AFTER 0"] or sorted(sets) != [1, 2] \
                     or [line for line in logs if "not probed" in line]:
                 failures.append("refused_memory_%s: after the refusal %s, rows %s; expected the probe off: no probe's submit, "
