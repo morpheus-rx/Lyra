@@ -570,7 +570,8 @@ bool create_device() {
     // high or realtime (any case; an off word none); RX_VK_QUEUE_PRIORITY for the replay's queue, RX_VK_PRESENT_QUEUE_PRIORITY
     // for the presents' own (RX_VK_PRESENT_QUEUE=1). Unset: none asked, the driver's own. A level the queue's family does not
     // list is not asked (device_policy.h's parse_queue_priority and queue_priority_listed, tests/test_queue_priority.py), and
-    // a device refused with them is made again without them; the log says what was asked and what the device was made with.
+    // a device not made with them is made again without them (said refused only for the spec's refusals, its
+    // queue_priority_refused); the log says what was asked and what the device was made with.
     // For where the game frame's present waits on the GPU with frame generation (RX_VK_PRESENT_PROBE, vk_replay.cpp).
     VkDeviceQueueGlobalPriorityCreateInfoKHR queue_priority[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR},
                                                                   {VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR}};
@@ -601,7 +602,7 @@ bool create_device() {
                 logf("vk: %s=%s: the driver has no VK_KHR_global_priority nor VK_EXT_global_priority; no priority asked", names[k], e);
                 continue;
             }
-            std::string listed = "not listed (no VK_KHR_global_priority nor VK_EXT_global_priority_query)";
+            std::string listed;   // (the family's levels, where its list is read)
             std::vector<VkQueueFamilyGlobalPriorityPropertiesKHR> gp;   // (the families' lists, where the driver gives them)
             if (can_list) {
                 auto props2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)instance_proc()(dev.instance,
@@ -614,7 +615,6 @@ bool create_device() {
                     for (uint32_t i = 0; i < count; i++) fp[i].pNext = &gp[i];
                     props2(dev.physical, &count, fp.data());
                     const VkQueueFamilyGlobalPriorityPropertiesKHR& g = gp[family_of[k]];
-                    listed.clear();
                     for (uint32_t i = 0; i < g.priorityCount && i < VK_MAX_GLOBAL_PRIORITY_SIZE_KHR; i++) {
                         listed += (listed.empty() ? "" : "/");
                         listed += policy_rule::queue_priority_name((uint32_t)g.priorities[i]);
@@ -625,8 +625,14 @@ bool create_device() {
             // (no list read: the level asked unlisted, the device made again without it if refused)
             const VkQueueFamilyGlobalPriorityPropertiesKHR* const g = gp.empty() ? nullptr : &gp[family_of[k]];
             const bool in_list = policy_rule::queue_priority_listed(level, g ? g->priorities : nullptr, g ? g->priorityCount : 0);
-            logf("vk: %s=%s for %s (family %u): the family lists %s%s", names[k], e, whose[k], family_of[k], listed.c_str(),
-                 in_list ? "" : "; not asked");
+            if (g)
+                logf("vk: %s=%s for %s (family %u): the family lists %s%s", names[k], e, whose[k], family_of[k], listed.c_str(),
+                     in_list ? "" : "; not asked");
+            else   // (the driver gives no list, or one it says it gives could not be read: no call, or not that family)
+                logf("vk: %s=%s for %s (family %u): %s; asked unlisted", names[k], e, whose[k], family_of[k],
+                     can_list ? "no list of the family's levels could be read"
+                              : "the driver gives no list of the family's levels (no VK_KHR_global_priority nor "
+                                "VK_EXT_global_priority_query)");
             if (!in_list) continue;
             for (auto& x : qs)
                 if (x.queueFamilyIndex == family_of[k]) {
@@ -959,11 +965,17 @@ bool create_device() {
     VkResult made = vkCreateDevice(dev.physical, &ci, nullptr, &dev.device);
     if (priority_ext) {   // (the queues' global priority, RX_VK_QUEUE_PRIORITY / RX_VK_PRESENT_QUEUE_PRIORITY above)
         if (made == VK_SUCCESS) {
-            logf("vk: the device was made with the queues' global priority asked (%s; the replay's %s, the presents' own %s)",
-                 priority_ext, queue_priority[0].globalPriority ? getenv("RX_VK_QUEUE_PRIORITY") : "unasked",
-                 queue_priority[1].globalPriority ? getenv("RX_VK_PRESENT_QUEUE_PRIORITY") : "unasked");
+            const std::string presents = compute_family == UINT32_MAX ? std::string("the presents on the replay's queue (none of their own)")
+                                         : std::string("the presents' own ") +
+                                               (queue_priority[1].globalPriority ? getenv("RX_VK_PRESENT_QUEUE_PRIORITY") : "unasked");
+            logf("vk: the device was made with the queues' global priority asked (%s; the replay's %s, %s)", priority_ext,
+                 queue_priority[0].globalPriority ? getenv("RX_VK_QUEUE_PRIORITY") : "unasked", presents.c_str());
         } else {
-            logf("vk: vkCreateDevice refused the queues' global priority (VkResult %d): made again without it", (int)made);
+            if (policy_rule::queue_priority_refused(made))   // (the spec's: no privilege, or no resources, for the level)
+                logf("vk: vkCreateDevice refused the queues' global priority (VkResult %d): made again without it", (int)made);
+            else
+                logf("vk: vkCreateDevice failed (VkResult %d) with the global priority asked: made again without it, the cause "
+                     "may be another", (int)made);
             for (auto& x : qs) x.pNext = nullptr;
             want.erase(std::remove_if(want.begin(), want.end(), [&](const char* w) { return !strcmp(w, priority_ext); }), want.end());
             ci.enabledExtensionCount = (uint32_t)want.size();
