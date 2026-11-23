@@ -6189,7 +6189,7 @@ struct PresentProbe {
     std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none; the image's until
                                    // its present's line takes it)
     std::atomic<uint64_t> copies_unstamped{0};   // (copies that went without: no query free)
-    std::atomic<bool> off{false};   // (closed: no present probed nor copy stamped from then on)
+    std::atomic<bool> off{false};   // (closed, or a submit of its refused: no present probed nor copy stamped from then on)
     bool stopping = false;          // (mu: closed; the reader writes the lines queued and ends)
     std::thread* reader = nullptr;  // (mu: never deleted, so a reader still running as the process ends is never destroyed joinable)
     uint64_t written = 0, unwritten = 0;   // (the reader's: lines written, and given up, their fences not seen)
@@ -6391,7 +6391,13 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
         VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
         si.commandBufferInfoCount = 1;
         si.pCommandBufferInfos = &cb;
-        vkQueueSubmit2(queue, 1, &si, f);
+        const VkResult r = vkQueueSubmit2(queue, 1, &si, f);
+        if (r == VK_ERROR_DEVICE_LOST) device_lost();
+        return r;
+    };
+    const auto refused = [](const char* which, VkResult r) {   // (off from now on; the present made all the same)
+        probe.off = true;
+        logf("vk: present probe: its timestamp %s the present not submitted (VkResult %d): off", which, (int)r);
     };
     const VkFence copy = probe.copy_fence;
     const auto copy_done = [&] { return copy ? (::vkx::vkWaitForFences)(dev.device, 1, &copy, VK_TRUE, 0) == VK_SUCCESS : -1; };
@@ -6404,14 +6410,24 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
     l.set = probe.set;
     l.copy_query = index < probe.copy_query.size() ? probe.copy_query[index] : -1;
     l.before_submit = probe_clock();
-    submit(probe.before[slot], probe.fb[slot]);
+    if (const VkResult r = submit(probe.before[slot], probe.fb[slot]); r != VK_SUCCESS) {
+        refused("before", r);
+        {
+            std::lock_guard lk(probe.mu);
+            probe.free.push_back(slot);   // (nothing submitted: its fences unsignalled, free again)
+        }
+        return vkQueuePresentKHR(queue, &pi);
+    }
     l.copy_at_call = copy_done();
     l.call = probe_clock();
     const VkResult res = vkQueuePresentKHR(queue, &pi);
     l.ret = probe_clock();
     l.copy_at_return = copy_done();
     l.after_submit = probe_clock();
-    submit(probe.after[slot], probe.fa[slot]);
+    if (const VkResult r = submit(probe.after[slot], probe.fa[slot]); r != VK_SUCCESS) {
+        refused("after", r);   // (no line: its after fence never signals, so the slot is not used again)
+        return res;
+    }
     if (l.copy_query >= 0) probe.copy_query[index] = -1;   // (the line's now, until the reader has read it)
     {
         std::lock_guard lk(probe.mu);
