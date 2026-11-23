@@ -416,6 +416,9 @@ WIRED = {
     # it either way, and one placed stays placed, its range back once the GPU is past it: tests/test_d3d12_tex_heaps.py)
     "RX_D3D12_TEX_HEAPS": "gpu/d3d12/d3d_texture.cpp",
     "RX_D3D12_UPLOAD_VRAM": "gpu/d3d12/d3d_draw.cpp",
+    # (a diagnosis, read as each command list opens (shading_rate_open): the list's draws shaded coarse or at full rate, the
+    # passes the back end draws itself set back at full rate either way (shading_full); nothing else is kept between lists)
+    "RX_D3D12_VRS": "gpu/d3d12/d3d_device.cpp",
     "RX_D3D12_WHOLE_CBUFS": "gpu/d3d12/d3d_draw.cpp",
     # (the renderer's, through MkwVkHost.ab_value: read at each recording's start; each recording converts one way whole, the
     # ring's y and z words are 1 for every value (filled once, slots at 48 bytes): tests/test_mesh_conv.py flips it between

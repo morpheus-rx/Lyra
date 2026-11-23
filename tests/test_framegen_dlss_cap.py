@@ -57,7 +57,9 @@ int main() {
 
 # (the Frame generation row's hint, the real hn_framegen: at 2x it names AMD FSR 3.1 only where FSR 3.1 makes the frame.
 # FSR 3.1 is asked with DLSS FG chosen too (fsr3fi::frames_wanted), for the sets DLSS-G does not make: with DLSS-G making
-# them (dlss_fg_most above 0) the 2x hint said "by AMD FSR 3.1" on every RTX 40, whose DLSS FG stops at 2x)
+# them (dlss_fg_most above 0) the 2x hint said "by AMD FSR 3.1" on every RTX 40, whose DLSS FG stops at 2x: the multiplier
+# row's, hn_framegen_mult, run here as hn_framegen. A back end's note (framegen_note, the Direct3D 12 back end's XeSS-FG:
+# kFramegenNotes) comes first on the Mode row, the real hn_framegen run as hn_mode; Vulkan's gives none, -1)
 HINT = r"""
 #include <algorithm>
 #include <cstdint>
@@ -69,7 +71,10 @@ static uint32_t fsr_wanted = 0;
 static int most = 0;
 namespace fsr3fi { uint32_t frames_wanted() { return fsr_wanted; } }
 int dlss_fg_most() { return most; }
+static int note = -1;
+int framegen_note(int) { return note; }
 /* CAPPED */
+/* NOTES */
 /* HINT */
 static bool says_fsr(const char* t) { return t && std::strstr(t, "AMD FSR 3.1"); }
 int main() {
@@ -88,6 +93,17 @@ int main() {
     CHECK(hn_framegen(2, 2) == nullptr);
     fsr_wanted = 1, most = 1;
     CHECK(says_fsr(hn_framegen(2, 1)) && hn_framegen(2, 2) == nullptr && !says_fsr(hn_framegen(2, 0)));
+    /* a back end's note on the Mode row (hn_mode, the real hn_framegen): shown in place of the value's line, and the
+       variants past 1 are the notes (the translations) */
+    CHECK(hn_mode(2, -1) && !std::strstr(hn_mode(2, -1), "XeSS"));   /* (no note: Vulkan's) */
+    note = 0;
+    CHECK(hn_mode(2, -1) == kFramegenNotes[0] && hn_mode(2, 2) == kFramegenNotes[0]);
+    CHECK(hn_mode(2, 1 + kFramegenNoteCount) == kFramegenNotes[kFramegenNoteCount - 1]);
+    CHECK(hn_mode(2, 2 + kFramegenNoteCount) == nullptr);
+    note = kFramegenNoteCount;   /* past the table: the value's own line */
+    CHECK(hn_mode(2, -1) && hn_mode(2, -1) != kFramegenNotes[kFramegenNoteCount - 1]);
+    fsr_wanted = 0, most = 0;
+    CHECK(std::strstr(hn_framegen(2, -1), "One made frame between each two"));
     if (failures) return 1;
     std::puts("PASS: the 2x hint names AMD FSR 3.1 only where FSR 3.1 makes the frame");
     return 0;
@@ -150,9 +166,11 @@ def main():
     replay = (vk / "vk_replay.cpp").read_text(encoding="utf-8")
     capped = block(framegen, "int framegen_capped(", where="gpu/vk/vk_framegen.cpp")
     fixture = "#include <algorithm>\n" + capped + MAIN
-    hint = HINT.replace("/* CAPPED */", capped).replace(
-        "/* HINT */", block(menu, "const char* hn_framegen_mult(int v, int variant) {", where="gpu/vk/menu/framegen.cpp")
-        .replace("hn_framegen_mult", "hn_framegen"))
+    notes = between(menu, "const char* const kFramegenNotes[] = {", "#endif", where="gpu/vk/menu/framegen.cpp")
+    mode = block(menu, "const char* hn_framegen(int v, int variant) {", where="gpu/vk/menu/framegen.cpp")
+    mult = block(menu, "const char* hn_framegen_mult(int v, int variant) {", where="gpu/vk/menu/framegen.cpp")
+    hint = HINT.replace("/* CAPPED */", capped).replace("/* NOTES */", notes).replace(
+        "/* HINT */", mode.replace("hn_framegen(", "hn_mode(") + "\n" + mult.replace("hn_framegen_mult", "hn_framegen"))
     check_sources(framegen, main_cpp, dlss, menu, replay)
     with tempfile.TemporaryDirectory(prefix="framegen-dlss-cap-") as tmp:
         for name, text in (("fixture", fixture), ("hint", hint)):

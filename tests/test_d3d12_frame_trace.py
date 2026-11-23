@@ -434,7 +434,7 @@ def source_checks():
     problems = []
     present = block(src, "void present(const nvn_tex* t, const int crop[4]) {")
     marks = ["static FrameTrace trace = frame_trace_open();", "std::unique_lock<std::mutex> lk(replay_mu);",
-             "swap->Present(0, 0)", "trace.present(number, work_clock());", "retire_add(value, gpu, std::move(after));"]
+             "swap->Present(sync, tear ? DXGI_PRESENT_ALLOW_TEARING : 0)", "trace.present(number, work_clock());", "retire_add(value, gpu, std::move(after));"]
     at = [present.find(m) for m in marks]
     if -1 in at or at != sorted(at) or present.count("trace.present(") != 1:
         problems.append("present does not trace each present once, after the swapchain's Present and under replay_mu: %s"
