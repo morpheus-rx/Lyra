@@ -6153,7 +6153,12 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // generation (docs/dev/reference/architecture.md#frame-generations-presents). Only present_commit's presents are probed (a
 // fixed multiplier's sets presented ahead, present_ahead_wanted): present_image's go to the presenter thread (present_hand_off)
 // before present_out gets to its probe. The file's first line, after a `#`, says the columns are brackets and observations, not
-// waits
+// waits.
+// A copy's query is its image's from the copy until its present's line takes it (an image is copied again only after its
+// present: the image's query, never read then, is used again), then the line's until the reader has read it; never reset
+// nor written before. None free (kProbeCopies held): the copy goes without, its line's gpu_copy_ns -1, said once in the
+// log. The reader waits up to 2 s for a copy's timestamp to be written (on the presents' own queue the copy can end after
+// the probe's fences), and writes -1 if it is not
 constexpr int kProbeSlots = 32, kProbeCopies = 64;
 struct ProbeLine {
     int slot = 0, queue = 0, copy_query = -1, copy_at_call = -1, copy_at_return = -1;
@@ -6175,8 +6180,10 @@ struct PresentProbe {
     std::condition_variable cv;
     std::deque<ProbeLine> lines;   // (mu)
     std::vector<int> free;         // (mu)
-    std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none)
-    int copy_next = 0;             // (present_image_mu)
+    std::vector<int> copies_free;  // (mu: the copies' queries no image nor line holds)
+    std::vector<int> copy_query;   // (present_image_mu: each swapchain image's last copy's query, -1 none; the image's until
+                                   // its present's line takes it)
+    std::atomic<uint64_t> copies_unstamped{0};   // (copies that went without: no query free)
     VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
     int game = -1;      // (present_image_mu: present_commit's frame, while present_out runs: ProbeLine's)
     uint64_t set = 0;   // (present_image_mu: the same)
@@ -6214,21 +6221,31 @@ void probe_main() {
         const int64_t before_seen = seen(probe.fb[l.slot]);
         const int64_t after_seen = seen(probe.fa[l.slot]);
         if (before_seen < 0 || after_seen < 0) continue;   // (not signalled in 2 s, or the device lost: the slot is not used again)
-        uint64_t t[2] = {0, 0}, c = 0;
+        uint64_t t[2] = {0, 0};
         if ((::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * l.slot, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
             t[0] = t[1] = 0;
-        if (l.copy_query < 0 || (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c, &c, 8,
-                                                                 VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
-            c = 0;
+        long long copy_ns = -1;   // (none: no query free for the copy, or its timestamp not written in 2 s)
+        if (l.copy_query >= 0) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            for (;;) {   // (its value, and whether it is written yet)
+                uint64_t c[2] = {0, 0};
+                const VkResult r = (::vkx::vkGetQueryPoolResults)(dev.device, probe.pool, 2 * kProbeSlots + l.copy_query, 1, sizeof c,
+                                                                  c, sizeof c, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+                if (r >= 0 && c[1]) copy_ns = (long long)(c[0] * period);
+                if (r < 0 || c[1] || std::chrono::steady_clock::now() >= until) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         std::fprintf(probe.file, "%d,%u,%llu,%d,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%d,%llu\n", l.queue, l.index,
                      (unsigned long long)l.reflex_frame, l.copy_at_call, l.copy_at_return, (long long)l.before_submit, (long long)l.call,
                      (long long)l.ret, (long long)l.after_submit, (long long)before_seen, (long long)after_seen,
-                     (long long)(c * period), (long long)(t[0] * period), (long long)(t[1] * period), l.game, (unsigned long long)l.set);
+                     copy_ns, (long long)(t[0] * period), (long long)(t[1] * period), l.game, (unsigned long long)l.set);
         if (n % 64 == 0) std::fflush(probe.file);
         VkFence both[2] = {probe.fb[l.slot], probe.fa[l.slot]};
         (::vkx::vkResetFences)(dev.device, 2, both);
         std::lock_guard lk(probe.mu);
         probe.free.push_back(l.slot);
+        if (l.copy_query >= 0) probe.copies_free.push_back(l.copy_query);   // (read: free for another copy)
     }
 }
 /// Whether present_out's present on a queue of `family` is probed: the probe made at the first (present_image_mu held)
@@ -6279,6 +6296,7 @@ bool probe_ready(uint32_t family) {
             }
             probe.free.push_back(s);
         }
+        for (int q = kProbeCopies; q-- > 0;) probe.copies_free.push_back(q);
         const char* path = getenv("RX_VK_PRESENT_PROBE");
         FILE* f = std::fopen(path, "w");
         if (!f) {
@@ -6288,7 +6306,8 @@ bool probe_ready(uint32_t family) {
         std::fputs("# RX_VK_PRESENT_PROBE: one line a present of present_commit. The columns are brackets and observations, not "
                    "waits: before_submit, call, return and after_submit are the PC's clock around the CPU's calls; copy_done_at_* "
                    "whether the copy's fence was signalled then (1, 0; -1 none); before_seen and after_seen when the probe's own "
-                   "thread saw its fences; gpu_*_ns the GPU's own clock; game 1 for its set's game frame, 0 a made one; set its "
+                   "thread saw its fences; gpu_*_ns the GPU's own clock (gpu_copy_ns -1: none, no query free for the copy or its "
+                   "timestamp not written in 2 s); game 1 for its set's game frame, 0 a made one; set its "
                    "set, the display thread's count. A present's waits are RX_VK_FRAME_TRACE's slot_wait_ms, gpu_behind_ms and "
                    "shown_ms\n", f);
         std::fputs("queue,index,reflex_frame,copy_done_at_call,copy_done_at_return,before_submit,call,return,after_submit,"
@@ -6307,14 +6326,24 @@ bool probe_ready(uint32_t family) {
     }
     return probe.file && family == probe.family;
 }
-/// The copy's timestamp, at the end of the copy into swapchain image `index` (present_image_mu held)
+/// The copy's timestamp, at the end of the copy into swapchain image `index` (present_image_mu held): in the image's query, or
+/// one no image nor line holds; none free, the copy goes without (said once)
 void probe_copy_stamp(VkCommandBuffer cmd, uint32_t index) {
     if (!probe.file) return;
     if (probe.copy_query.size() <= index) probe.copy_query.resize(index + 1, -1);
-    const int q = probe.copy_next++ % kProbeCopies;
+    int& q = probe.copy_query[index];   // (the image's from its last copy, if its present's line did not take it: read by none)
+    if (q < 0) {
+        std::lock_guard lk(probe.mu);
+        if (!probe.copies_free.empty()) q = probe.copies_free.back(), probe.copies_free.pop_back();
+    }
+    if (q < 0) {
+        if (probe.copies_unstamped++ == 0)
+            logf("vk: present probe: no copy timestamp free (%d, each held from its copy until its line is read): a copy without "
+                 "one, its line's gpu_copy_ns -1", kProbeCopies);
+        return;
+    }
     vkCmdResetQueryPool(cmd, probe.pool, 2 * kProbeSlots + q, 1);
     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, probe.pool, 2 * kProbeSlots + q);
-    probe.copy_query[index] = q;
 }
 /// The present of present_out on `queue` between its two probes (its queue's lock held), or alone with no slot free
 VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index, uint64_t reflex_frame) {
@@ -6351,6 +6380,7 @@ VkResult probe_present(VkQueue queue, const VkPresentInfoKHR& pi, uint32_t index
     l.copy_at_return = copy_done();
     l.after_submit = probe_clock();
     submit(probe.after[slot], probe.fa[slot]);
+    if (l.copy_query >= 0) probe.copy_query[index] = -1;   // (the line's now, until the reader has read it)
     {
         std::lock_guard lk(probe.mu);
         probe.lines.push_back(l);
