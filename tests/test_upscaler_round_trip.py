@@ -76,6 +76,7 @@ void menu_debug_rows(int, int) { CHECK(false); }
 /* AUTO_PRESET */
 Options opts;
 std::mutex options_save_mu;
+bool fog_settings_authoritative() { return false; }
 bool debug_warning = false;
 int debug_warning_choice = 0;
 void sync_transition_autosave() {}

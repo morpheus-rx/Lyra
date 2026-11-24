@@ -97,6 +97,7 @@ static int setenv(const char* name, const char* value, int) { return _putenv_s(n
 /* OPTIONS */
 Options opts;
 std::mutex options_save_mu;
+bool fog_settings_authoritative() { return false; }
 /* TABS */
 /* ROW */
 /* OUTPUTS */

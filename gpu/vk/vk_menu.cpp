@@ -903,14 +903,15 @@ bool row_condition_shown(int i) {
     const int* v = rows[i].value;
     return ((rows[i].cheat < 0 && v != &opts.damage_taken) || cheats_on()) &&
            // (longshot) who makes the frames only with Frame generation on; the CRT raster only with a CRT filter
-           (v != &opts.framegen_by || opts.framegen != 0) &&
-           // (#1633) a module's row: its own shown()
-           (!rows[i].setting || !rows[i].setting->shown || rows[i].setting->shown());
+           (v != &opts.framegen_by || opts.framegen != 0);
 }
 /// A heading is visible only while its section has a visible row. Module settings can hide every row of a section
 /// together (the Fog page's named presets do this), and an orphan heading would otherwise remain on screen.
 bool row_shown(int i) {
-    if (!row_condition_shown(i)) return false;
+    // (#1633) a module's row: its own shown(). row_shown remains the complete visibility gate for every caller;
+    // row_condition_shown is only the core condition reused while deciding whether a section has a visible child.
+    const bool setting_shown = (!rows[i].setting || !rows[i].setting->shown || rows[i].setting->shown());
+    if (!row_condition_shown(i) || !setting_shown) return false;
     if (!rows[i].heading) return true;
     bool after_heading = false;
     for (int section_row : row_order(rows[i].tab)) {
@@ -920,7 +921,9 @@ bool row_shown(int i) {
         }
         if (!after_heading) continue;
         if (rows[section_row].heading) break;
-        if (row_condition_shown(section_row)) return true;
+        const auto* setting = rows[section_row].setting;
+        if (row_condition_shown(section_row) &&
+            (!setting || !setting->shown || setting->shown())) return true;
     }
     return false;
 }

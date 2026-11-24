@@ -85,7 +85,23 @@ bool save_failed = false;
 bool config_authoritative = false;
 int64_t dirty_at = 0;
 
+// The fixture changes a target after a field read to prove the immediate identity checks below reject it. The real
+// game can still change it after that final check; closing that interval needs synchronization with resource lifetime.
+#ifdef FOG_SETTINGS_TEST_HOOKS
+inline void (*write_revalidate_hook)(uint64_t) = nullptr;
+#endif
+inline void before_write_revalidate(uint64_t address) {
+#ifdef FOG_SETTINGS_TEST_HOOKS
+    if (write_revalidate_hook) write_revalidate_hook(address);
+#else
+    (void)address;
+#endif
+}
+
 template<class T> bool read(uint64_t address, T& out) {
+    // menu_tick runs on the presenting thread while the game's resource threads can free or reuse palette storage.
+    // The guest window itself lives for the process, so keep guest offsets rather than host pointers and let a failed
+    // or changed Target::matches() reject storage whose resource identity changed during a transition.
     if (!host || !host->guest_base || !host->guest_size) return false;
     const auto size = host->guest_size();
     if (size < sizeof(T) || address > size - sizeof(T)) return false;
@@ -255,6 +271,8 @@ struct Target {
 
     uint64_t address() const { return child ? child : root; }
     bool operator==(const Target&) const = default;
+    // A palette can disappear between menu ticks. Its full resource headers, root-to-child link and child address are
+    // the identity token; reuse at the same guest address must match all of them before any field is restored or edited.
     bool matches() const {
         Header header;
         if (!read(root, header) || header != root_header) return false;
@@ -288,6 +306,13 @@ void capture_root(uint64_t address) {
 }
 
 void finish_scan(int64_t now) {
+    // A scan is deliberately time-sliced and can miss a palette while the game is changing resource mappings. Keep a
+    // previously found target when its complete identity still matches; dropping it for one pass would make apply() restore
+    // the game's value, only to rediscover and override it again on the next pass. Relinked or reused storage still fails
+    // matches() and is discarded immediately.
+    for (const auto& target : targets)
+        if (target.matches() && std::ranges::find(discovered, target) == discovered.end()) discovered.push_back(target);
+
     std::unordered_set<uint64_t> ground_children, shared, seen;
     for (const auto& target : discovered)
         if (target.kind == TargetKind::ground) ground_children.insert(target.child);
@@ -572,6 +597,9 @@ void apply() {
             if (saved.presence != presence || edits.contains(address)) return false;
             uint32_t value = 0;
             if (!saved.target.matches() || !read_value(address, saved.width, value)) return true;
+            // Close the read/write window once more: the game may have freed or reused the resource after the read.
+            before_write_revalidate(address);
+            if (!saved.target.matches()) return true;
             if (presence) return !(value & 1) || write_value(address, 1, (value & ~1u) | (saved.original & 1));
             return value != saved.applied || write_value(address, saved.width, saved.original);
         });
@@ -591,6 +619,8 @@ void apply() {
             const uint32_t desired = presence ? value | 1 : edit.value;
             if (value == desired) continue;
             const uint32_t original = loaded(address, value);
+            before_write_revalidate(address);
+            if (!edit.target->matches()) continue;
             if (write_value(address, edit.width, desired))
                 written.insert_or_assign(address, SavedWrite{*edit.target, original, desired, edit.width, presence});
         }

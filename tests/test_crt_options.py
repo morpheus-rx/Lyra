@@ -148,6 +148,7 @@ std::vector<gpu_choice::Card> gpu_device_cards;
 std::string gpu_saved_card;
 bool gpu_card_missing = false;
 std::mutex options_save_mu;
+bool fog_settings_authoritative() { return false; }
 std::string output_id_key(const char* id) { return id; }
 std::string output_name_key(const char* name) { return name; }
 std::string dlss5_custom_text() { return {}; }   // (menu/dlss5.cpp: the DLSS 5 Custom set's options line, none here)

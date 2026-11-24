@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The global Ground/Sky environment-fog edits over a sparse guest-window stand-in, without Vulkan or the game.
 #define NOMINMAX
+#define FOG_SETTINGS_TEST_HOOKS
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -46,6 +47,10 @@ std::string options_path() { return test_options_file; }
 namespace {
 using namespace mkwvk;
 using namespace mkwvk::fog_settings;
+
+constexpr uint64_t root = resource_start + 0x10000;
+constexpr uint64_t ground_child = resource_start + 0x20000;
+constexpr uint64_t sky_child = resource_start + 0x30000;
 
 template<class T> void put(uint64_t at, T value) { std::memcpy(memory + at, &value, sizeof value); }
 template<class T> T get(uint64_t at) {
@@ -117,9 +122,6 @@ int main(int argc, char** argv) {
     assert(reserved != MAP_FAILED);
     memory = static_cast<uint8_t*>(reserved);
 #endif
-    constexpr uint64_t root = resource_start + 0x10000;
-    constexpr uint64_t ground_child = resource_start + 0x20000;
-    constexpr uint64_t sky_child = resource_start + 0x30000;
     commit(root, 0x40000);
     child_data(ground_child, 0.25f);
     child_data(sky_child, 1.0f);
@@ -302,15 +304,41 @@ int main(int argc, char** argv) {
     global_changed();
     assert(profiles[ground][near_density] == 250);
 
-    // A reallocated target is not restored through its stale header identity.
+    // A target whose identity changes after a value read is neither edited nor restored through that stale identity.
+    // The final identity-check-to-write interval remains a lifetime-synchronization question for the host.
+    written.clear();
+    put(root + 8, uint64_t{0});
+    palette_data(root, ground_child, sky_child);
+    targets.clear();
+    discovered.clear();
+    capture_root(root);
+    targets = discovered;
+    discovered.clear();
     profiles = {defaults, defaults};
     profiles[sky][enabled] = 0;
+    write_revalidate_hook = +[](uint64_t) {
+        write_revalidate_hook = nullptr;
+        put(root + 8, uint64_t{0x1234});
+    };
+    apply();
+    assert(get<uint8_t>(root + 0x24b) == 1 && written.empty());
+
+    put(root + 8, uint64_t{0});
+    targets.clear();
+    discovered.clear();
+    capture_root(root);
+    targets = discovered;
+    discovered.clear();
     apply();
     assert(get<uint8_t>(root + 0x24b) == 0);
-    put(root + 8, uint64_t{0x1234});
     profiles[sky] = defaults;
+    write_revalidate_hook = +[](uint64_t) {
+        write_revalidate_hook = nullptr;
+        put(root + 8, uint64_t{0x5678});
+    };
     apply();
     assert(get<uint8_t>(root + 0x24b) == 0);
+    assert(write_revalidate_hook == nullptr);
     assert(writes > 0);
 
     // The dedicated file keeps both the hidden global Custom profile and every area's Custom profile.
@@ -360,6 +388,21 @@ int main(int argc, char** argv) {
     profiles[ground][near_density] = 200;
     apply();
     assert(get<float>(late_child + fields[near_density].offset) == 1.0f);
+
+    // A completed time-sliced scan can transiently miss a live palette. Keep every still-matching target so its active
+    // override is not restored for one scan interval, but drop a child as soon as its palette link no longer identifies it.
+    const auto complete_targets = targets;
+    discovered.clear();
+    finish_scan(6'500'000'000);
+    assert(targets == complete_targets && scan_at == 6'750'000'000);
+    apply();
+    assert(get<float>(late_child + fields[near_density].offset) == 1.0f);
+    put(late_root + 0x40, uint64_t{0});
+    discovered.clear();
+    finish_scan(7'000'000'000);
+    assert(targets.size() == complete_targets.size() - 1);
+    assert(std::ranges::find_if(targets, [](const Target& target) { return target.child == late_child; }) == targets.end());
+    put(late_root + 0x40, late_child);
 
     // After legacy rows have been removed, deleting the dedicated file resets either saved preset.
     for (const int preset : {int(custom_preset), int(clear_sky_preset)}) {

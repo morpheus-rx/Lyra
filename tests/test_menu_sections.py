@@ -11,8 +11,11 @@ game); a module's row can be hidden when it has a shown() of its own.
     python -I -B tests/test_menu_sections.py [--cxx g++]
 """
 import argparse
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
@@ -47,6 +50,56 @@ def function(text, marker):
         if depth == 0:
             return text[start:at + 1]
     raise SystemExit("unterminated: " + marker)
+
+
+def check_heading_behavior(cxx, menu):
+    """Run row_shown over the Fog page's conditional-section shape, not only its source tokens."""
+    fixture = r'''
+#include <array>
+#include <cstdio>
+namespace menu { struct Setting { bool (*shown)(); }; }
+struct Options { int damage_taken = 0, framegen_by = 0, framegen = 0; } opts;
+struct Row { int tab; int* value; int cheat; bool heading; const menu::Setting* setting; };
+bool show_custom = false;
+bool custom_shown() { return show_custom; }
+bool never_shown() { return false; }
+const menu::Setting custom_setting{custom_shown}, hidden_heading{never_shown};
+int value = 0;
+enum { TAB_FOG };
+Row rows[] = {
+    {TAB_FOG, nullptr, -1, true, nullptr},
+    {TAB_FOG, &value, -1, false, &custom_setting},
+    {TAB_FOG, &value, -1, false, &custom_setting},
+    {TAB_FOG, nullptr, -1, true, nullptr},
+    {TAB_FOG, &value, -1, false, nullptr},
+    {TAB_FOG, nullptr, -1, true, &hidden_heading},
+    {TAB_FOG, &value, -1, false, nullptr},
+};
+bool cheats_on() { return false; }
+const std::array<int, 7>& row_order(int) {
+    static const std::array<int, 7> order{0, 1, 2, 3, 4, 5, 6};
+    return order;
+}
+// FUNCTIONS
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
+int main() {
+    // A named Fog preset hides every manual row: its heading must disappear, and must not borrow the next section's row.
+    CHECK(!row_shown(0));
+    CHECK(row_shown(3));
+    // A module may also condition the heading itself.
+    CHECK(!row_shown(5));
+    show_custom = true;
+    CHECK(row_shown(0) && row_shown(1));
+    return 0;
+}
+'''.replace("// FUNCTIONS", function(menu, "bool row_condition_shown(int i) {") + "\n" +
+            function(menu, "bool row_shown(int i) {"))
+    with tempfile.TemporaryDirectory(prefix="menu-sections-") as tmp:
+        source = Path(tmp) / "menu_sections.cpp"
+        exe = Path(tmp) / ("menu_sections.exe" if os.name == "nt" else "menu_sections")
+        source.write_text(fixture, encoding="utf-8")
+        subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
 
 
 def main():
@@ -89,6 +142,7 @@ def main():
     shown = function(menu, "bool row_shown(int i) {")
     if not all(token in shown for token in ("rows[i].heading", "row_order(rows[i].tab)", "row_condition_shown(section_row)")):
         raise SystemExit("FAIL: row_shown no longer suppresses a section heading when all of its rows are hidden")
+    check_heading_behavior(args.cxx, menu)
 
     graphics = tabs.get("TAB_GRAPHICS", [])
     if not graphics or graphics[0][0] != "Quality preset" or graphics[0][2]:
