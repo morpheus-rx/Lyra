@@ -5,6 +5,7 @@
 #include "game_host.h"   /* (what the host gives the game: host/game_host.h) */
 #include "flags.h"   /* (the game's flags: Link's age, the map, the songs) */
 #include "oot_cheat_items.h"
+#include "oot_fluid_simulation.h"
 #include "oot_teleport_check.h"   /* (the teleport's follow-up: a dropped request sent again) */
 #include <math.h>
 #include <stdio.h>
@@ -67,6 +68,7 @@ int hos_oot_protect_hearts;
 void game_init(void) {
     void hos_oot_heap_test_init(void);
     hos_oot_heap_test_init();
+    oot_fluid_simulation_init();
     const char *protect_hearts = getenv("HOS_OOT_PROTECT_HEARTS");
     hos_oot_protect_hearts = protect_hearts && !strcmp(protect_hearts, "1");
 }

@@ -70,6 +70,7 @@
 #include "menu/bindings.h"   // (the Controls page's module, still used here: the grid, the options file, menu_tick)
 #include "menu/sprint.h"   // (the Sprint module's, still used here: the Controls page's Reset lays Sprint out again)
 #include "menu/sim_turf.h"   // (the Simulated turf page's area observation, persistence and live resource edits)
+#include "menu/fluid_effects.h"   // (the Graphics tab's visual-only ground-mist switch)
 #include "menu/pipeline_list.h"   // (Save my pipeline list's, still used here: its worker finished, its line measured)
 #include "menu/dlss5.h"   // (the DLSS 5 module's: the renderer told what its rows hold, at the start)
 #include "menu/nfc.h"   // (the NFC module's, still used here: its tags listed when the menu opens, a scan followed)
@@ -4350,6 +4351,7 @@ void menu_init() {
     toggle_set(HOS_KEY_SPRINT, opts.sprint_toggle != 0);   // (the host's as loaded: the default with no line)
     first_start = !has_options;
     sim_turf_settings_init();
+    sync_ground_mist();
     menu_colour_vision_changed(opts.colour_vision);
     menu_antilag_changed(opts.antilag);
     menu_sync_hud_placement();

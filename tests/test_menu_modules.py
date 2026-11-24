@@ -56,6 +56,16 @@ int main() {
     CHECK(menu::diagnostics().empty());
     // (HDR: its section right after Screen's rows, before Detail, its rows in order)
     const std::string g = order("graphics", false);
+    const size_t simulated_turf = g.find("@Simulated turf");
+    const size_t fluid_simulation = g.find("fluid_simulation_off");
+    const size_t ground_mist = g.find("ground_mist_off");
+    const size_t shadow_resolution = g.find("shadow_resolution");
+    CHECK(simulated_turf < fluid_simulation && fluid_simulation < ground_mist && ground_mist < shadow_resolution);
+    for (const char* key : {"fluid_simulation_off", "ground_mist_off"}) {
+        const auto* row = menu::find(key);
+        CHECK(row && row->kind == menu::Kind::Toggle && row->preset_exempt && !row->restart);
+        CHECK(value_of("graphics", key) == "Off");
+    }
     const size_t hdr = g.find("#hdr hdr hdr_paper_white hdr_peak_brightness hdr_contrast hdr_tone_mapper #accessibility colour_vision #post_processing");
     CHECK(hdr != std::string::npos && g.find("#screen") < hdr);
     opts.hdr = 0;

@@ -40,5 +40,7 @@ enum { HOS_HUD_DEFAULT_PLACEMENT = 16 | (16 << 6) | (100 << 12) };
 /* (HOS_OPT_WIDE_MENUS, 102: Graphics' Ultrawide menus, game/hos_wide_ui.c reads it at each present by its number: 3 is Extended,
    the menus at their 16:9 size with their side panes at the screen's edges. The existing option callback: no new member.) */
 enum { HOS_OPT_WIDE_MENUS = 102, HOS_WIDE_MENUS_EXTENDED = 3 };
+/* Graphics' Turn off fluid simulation (game/oot_fluid_simulation.c). */
+enum { HOS_OPT_FLUID_SIMULATION_OFF = 103 };
 
 #endif

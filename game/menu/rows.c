@@ -69,6 +69,13 @@ static const GameMenuRow rows[] = {
      .tab = "graphics", .kind = GAME_MENU_CHOICE, .option = HOS_OPT_WIDE_MENUS,
      .lo = 0, .hi = 3, .step = 1, .default_value = 1, .choices = wide_menus, .hints = wide_menus_hints,
      .after = "fullscreen_monitor", .order = 50, .preset_exempt = 1},
+    {.key = "fluid_simulation_off",
+     .label = "Turn off fluid simulation",
+     .help = "Stops the game's fluid simulation, which can improve performance on lower-end systems. This "
+             "freezes ground mist and simulated turf. Applies at once; turning it back off resumes the current simulation.",
+     .tab = "graphics", .kind = GAME_MENU_TOGGLE, .option = HOS_OPT_FLUID_SIMULATION_OFF,
+     .lo = 0, .hi = 1, .step = 1, .default_value = 0,
+     .after = "@Simulated turf", .preset_exempt = 1},
 };
 
 const GameMenuRow *game_menu_rows(int *count) {
