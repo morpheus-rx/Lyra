@@ -18,6 +18,22 @@
       "check": {
         "nup_build_id": "e0f3ccfa"
       }
+    },
+    {
+      "id": "fsr4_library",
+      "label": "Linux only, with AMD FSR 4 ticked: a Vulkan FSR 4 library (.so), such as amd_fidelityfx_upscaler_vk.so. AMD publishes none for Linux; Windows downloads AMD's own.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "so"
+          ]
+        }
+      ],
+      "into": "builds/default",
+      "name": "amd_fidelityfx_upscaler_vk.so"
     }
   ],
   "start": {
@@ -86,6 +102,41 @@
           "name": "Intel Simplified Software License",
           "url": "https://github.com/intel/xess/blob/de0fb9c1c510661c571164e1418ceca8101dab69/LICENSE.txt"
         }
+      },
+      {
+        "id": "fsr4",
+        "label": "AMD FSR 4",
+        "note": "Builds FSR 4 in and downloads AMD's FSR runtime during the build so the in-game menu offers FSR 4, made for AMD Radeon RX 9000 cards. Never share the game folder.",
+        "gpu": "amd",
+        "os": [
+          "windows"
+        ],
+        "args": [
+          "--upscaler",
+          "fsr4",
+          "--accept-licenses",
+          "amd"
+        ],
+        "license": {
+          "name": "AMD FidelityFX SDK license",
+          "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/docs/license.md"
+        }
+      },
+      {
+        "id": "fsr4_linux",
+        "label": "AMD FSR 4",
+        "note": "Builds FSR 4 in. AMD publishes no Linux runtime: pick your Vulkan FSR 4 library (.so) under Add-ons, and the in-game menu offers FSR 4 once it is there.",
+        "gpu": "amd",
+        "os": [
+          "linux"
+        ],
+        "args": [
+          "--upscaler",
+          "fsr4",
+          "--accept-licenses",
+          "amd"
+        ],
+        "default": false
       }
     ]
   },

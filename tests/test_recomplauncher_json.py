@@ -223,6 +223,32 @@ class RecompLauncherJsonTests(unittest.TestCase):
         self.assertNotIn("version", prepare)
         self.assertNotIn("timeout", prepare)
 
+    def test_fsr4_on_windows_and_linux(self):
+        # (AMD FSR 4: the tick adds longshot-builder's --upscaler fsr4. On Windows it also fetches AMD's runtime under
+        # --accept-licenses amd, once AMD's license is accepted, its license the one scripts/fetch.py's pin names. On Linux
+        # AMD publishes no runtime, so no license is asked, and the player picks a Vulkan FSR 4 library that the launcher
+        # puts in the game folder under the name gpu/vk/vk_fsr4.cpp loads there)
+        manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
+        options = {o["id"]: o for o in manifest["prepare"]["options"]}
+        windows, linux = options["fsr4"], options["fsr4_linux"]
+        self.assertEqual(windows["os"], ["windows"])
+        self.assertEqual(windows["args"], ["--upscaler", "fsr4", "--accept-licenses", "amd"])
+        fetch = (ROOT / "scripts" / "fetch.py").read_text(encoding="utf-8")
+        commit = re.search(r'^FSR_COMMIT = "([0-9a-f]{40})"', fetch, re.M).group(1)
+        self.assertEqual(windows["license"]["url"], "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/%s/"
+                                                    "Kits/FidelityFX/docs/license.md" % commit)
+        self.assertEqual(linux["os"], ["linux"])
+        self.assertEqual(linux["args"], ["--upscaler", "fsr4", "--accept-licenses", "amd"])
+        self.assertNotIn("license", linux)
+        library = next(i for i in manifest["inputs"] if i["id"] == "fsr4_library")
+        self.assertTrue(library["optional"])
+        self.assertEqual(library["formats"], [{"type": "file", "extensions": ["so"]}])
+        out = manifest["folders"]["game"][0]["path"]
+        self.assertEqual("{install}/" + library["into"], out)
+        self.assertIn('kLoader = "%s"' % library["name"], (ROOT / "gpu" / "vk" / "vk_fsr4.cpp").read_text(encoding="utf-8"))
+        # (nothing passes the library on the command line: the game finds it in its folder)
+        self.assertNotIn("{input:fsr4_library}", json.dumps(manifest))
+
     def test_no_repository_it_cannot_read(self):
         # (RecompLauncher's "repo" is a GitHub owner/name, and Longshot's releases are on git.magicbean.dev: none is named)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
