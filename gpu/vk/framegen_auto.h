@@ -45,6 +45,8 @@ struct AutoInput {
     int cap_made = 1;            // upper bound on made frames per game frame (target_cap - 1, 0..3)
     int64_t base_period_ns = 16666667LL;
     bool enabled = true;         // false when RX_VK_FG_AUTO_GUARD=0
+    int target_choice = 0;       // Visual FPS target menu choice (0..4); resets state when changed even if cap_made is unchanged
+    bool heavy_maker = true;     // true for heavy multi-pass makers (FSR 3.1 FI); false for lightweight Built-in FG
 };
 
 struct AutoDecision {
@@ -59,23 +61,34 @@ struct AutoDecision {
 /// play, only dropping 1 -> 0 under sustained severe saturation (< 22 FPS native), and stepping back up conservatively
 /// with cooldown and exponential backoff so it never seesaws.
 struct AutoGuard {
-    static constexpr int64_t kHitchMinNs = 50000000LL;        // 50 ms minimum spike for single-frame hitch suppression
-    static constexpr int64_t kGpuHeavyNs = 24000000LL;        // 24 ms GPU time threshold for multi-frame overload
-    static constexpr int64_t kGpuHeadroomNs = 18000000LL;     // 18 ms ceiling to step back up past 1 made frame
-    static constexpr int64_t kLowFpsMultiNs = 36000000LL;     // < 27.8 FPS native while making 2+ frames
-    static constexpr int64_t kSevereFpsNs = 45454545LL;       // < 22.0 FPS native at 1 made frame
-    static constexpr int64_t kRecoverZeroNs = 37000000LL;     // >= 27.0 FPS native to recover 0 -> 1
-    static constexpr int kStepDownThreshold = 16;             // ~8 consecutive overloaded frames
-    static constexpr int kSevereThreshold = 48;               // ~24 consecutive severely saturated frames
-    static constexpr int kSettleFrames = 10;                  // pipeline-lag settle window after stepping down
-    static constexpr int kBaseCooldownFrames = 120;           // minimum wait before stepping back up
-    static constexpr int kStepUpFrames = 90;                  // consecutive clear headroom frames required to step up
-    static constexpr int kQuickDropFrames = 120;              // overload within this many frames after step-up doubles backoff
-    static constexpr int kStableResetFrames = 240;            // sustained stability resets backoff to 1
-    static constexpr int kMaxConsecutiveHitches = 2;          // 3+ slow frames in a row is a regime change, not a hitch
+    static constexpr int64_t kHitchMinNs = 50000000LL;         // 50 ms minimum spike for single-frame hitch suppression
+    static constexpr int64_t kGpuHeavyNs = 24000000LL;         // 24 ms GPU time threshold for heavy-maker (FSR 3.1 FI) overload
+    static constexpr int64_t kLightGpuHeavyNs = 28000000LL;    // 28 ms GPU time threshold for lightweight Built-in FG overload
+    static constexpr int kHeavyOverPct = 72;                   // >= 72% GPU busy for heavy-maker overload
+    static constexpr int kLightOverPct = 84;                   // >= 84% GPU busy for lightweight Built-in FG overload
+    static constexpr int64_t kGpuHeadroomNs = 18000000LL;      // 18 ms fast-frame ceiling to step up past 1 made frame
+    static constexpr int64_t kHeavyStepUpSpareNs = 11000000LL; // >= 11 ms spare budget to step up heavy FSR 3.1 FI under capped play
+    static constexpr int64_t kLightStepUpSpareNs = 5000000LL;  // >= 5 ms spare budget to step up lightweight Built-in FG
+    static constexpr int kHeavyFastStepUpPct = 55;             // <= 55% GPU busy for fast-frame heavy-maker step-up
+    static constexpr int kHeavySpareStepUpPct = 65;            // <= 65% GPU busy with >= 11 ms spare for capped heavy-maker step-up
+    static constexpr int kLightFastStepUpPct = 70;             // <= 70% GPU busy for fast-frame Built-in FG step-up
+    static constexpr int kLightSpareStepUpPct = 76;            // <= 76% GPU busy with >= 5 ms spare for Built-in FG step-up
+    static constexpr int64_t kLowFpsMultiNs = 36000000LL;      // < 27.8 FPS native while making 2+ frames
+    static constexpr int64_t kSevereFpsNs = 45454545LL;        // < 22.0 FPS native at 1 made frame
+    static constexpr int64_t kRecoverZeroNs = 37000000LL;      // >= 27.0 FPS native to recover 0 -> 1
+    static constexpr int kStepDownThreshold = 16;              // ~8 consecutive overloaded frames
+    static constexpr int kSevereThreshold = 48;                // ~24 consecutive severely saturated frames
+    static constexpr int kSettleFrames = 10;                   // pipeline-lag settle window after stepping down
+    static constexpr int kBaseCooldownFrames = 120;            // minimum wait before stepping back up
+    static constexpr int kStepUpFrames = 90;                   // consecutive clear headroom frames required to step up
+    static constexpr int kQuickDropFrames = 120;               // overload within this many frames after step-up doubles backoff
+    static constexpr int kStableResetFrames = 240;             // sustained stability resets backoff to 1
+    static constexpr int kMaxConsecutiveHitches = 2;           // 3+ slow frames in a row is a regime change, not a hitch
 
     bool initialized = false;
     int last_cap = -1;
+    int last_target = -1;
+    bool last_heavy = true;
     int max_made = 1;
     int64_t smooth_game_ns = 0;
     int64_t smooth_gpu_ns = 0;
@@ -92,10 +105,12 @@ struct AutoGuard {
     uint32_t step_ups = 0;
     uint32_t hitches_capped = 0;
 
-    void reset(int cap_made) {
+    void reset(int cap_made, int target_choice = 0, bool heavy_maker = true) {
         const int cap = std::clamp(cap_made, 0, 3);
         initialized = true;
         last_cap = cap;
+        last_target = target_choice;
+        last_heavy = heavy_maker;
         max_made = cap;
         smooth_game_ns = 0;
         smooth_gpu_ns = 0;
@@ -114,20 +129,26 @@ struct AutoGuard {
         const int cap = std::clamp(in.cap_made, 0, 3);
         if (!in.enabled) return {cap, in.base_period_ns, false};
 
-        if (!initialized || cap != last_cap) {
+        if (!initialized || cap != last_cap || in.target_choice != last_target || in.heavy_maker != last_heavy) {
+            const bool maker_changed = initialized && in.heavy_maker != last_heavy;
             initialized = true;
-            if (cap != last_cap) {
-                max_made = cap;
-                overload_score = 0;
-                severe_score = 0;
-                good_streak = 0;
-                settle = 0;
-                cooldown = 0;
-                backoff = 1;
-                frames_since_step_up = 0;
-                consecutive_hitches = 0;
+            max_made = cap;
+            overload_score = 0;
+            severe_score = 0;
+            good_streak = 0;
+            settle = 0;
+            cooldown = 0;
+            backoff = 1;
+            frames_since_step_up = 0;
+            consecutive_hitches = 0;
+            if (maker_changed) {
+                smooth_gpu_ns = 0;
+                gpu_samples = 0;
+                settle = kSettleFrames;
             }
             last_cap = cap;
+            last_target = in.target_choice;
+            last_heavy = in.heavy_maker;
         }
         max_made = std::clamp(max_made, 0, cap);
 
@@ -164,10 +185,12 @@ struct AutoGuard {
         } else if (smooth_game_ns > 0) {
             bool stepped_down = false;
             if (max_made >= 2) {
+                const int64_t heavy_ns = in.heavy_maker ? kGpuHeavyNs : kLightGpuHeavyNs;
+                const int over_pct = in.heavy_maker ? kHeavyOverPct : kLightOverPct;
                 const bool gpu_over =
-                    gpu_ready && smooth_gpu_ns >= kGpuHeavyNs && smooth_gpu_ns * 100 >= smooth_game_ns * 72;
+                    gpu_ready && smooth_gpu_ns >= heavy_ns && smooth_gpu_ns * 100 >= smooth_game_ns * over_pct;
                 const bool fps_over =
-                    smooth_game_ns > kLowFpsMultiNs && (!gpu_ready || smooth_gpu_ns * 100 >= smooth_game_ns * 72);
+                    smooth_game_ns > kLowFpsMultiNs && (!gpu_ready || smooth_gpu_ns * 100 >= smooth_game_ns * over_pct);
                 const bool overloaded = in.pace_bad || gpu_over || fps_over;
                 if (overloaded) {
                     overload_score += 2;
@@ -216,11 +239,19 @@ struct AutoGuard {
                                (smooth_game_ns <= kRecoverZeroNs ||
                                 (gpu_ready && smooth_gpu_ns <= kGpuHeadroomNs &&
                                  smooth_gpu_ns * 100 <= smooth_game_ns * 55));
+                } else if (gpu_ready) {
+                    const int64_t spare_ns = smooth_game_ns - smooth_gpu_ns;
+                    const bool fast_ok =
+                        smooth_gpu_ns <= kGpuHeadroomNs &&
+                        smooth_gpu_ns * 100 <=
+                            smooth_game_ns * (in.heavy_maker ? kHeavyFastStepUpPct : kLightFastStepUpPct);
+                    const bool spare_ok =
+                        spare_ns >= (in.heavy_maker ? kHeavyStepUpSpareNs : kLightStepUpSpareNs) &&
+                        smooth_gpu_ns * 100 <=
+                            smooth_game_ns * (in.heavy_maker ? kHeavySpareStepUpPct : kLightSpareStepUpPct);
+                    headroom = !in.pace_bad && (fast_ok || spare_ok);
                 } else {
-                    headroom = !in.pace_bad &&
-                               (gpu_ready ? (smooth_gpu_ns <= kGpuHeadroomNs &&
-                                             smooth_gpu_ns * 100 <= smooth_game_ns * 55)
-                                          : (smooth_game_ns <= 22000000LL));
+                    headroom = !in.pace_bad && smooth_game_ns <= 22000000LL;
                 }
                 if (headroom) {
                     good_streak++;

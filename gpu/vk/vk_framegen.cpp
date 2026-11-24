@@ -1632,14 +1632,16 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         const int eff_cap = std::min({fg.mult, kMaxMult, framegen_auto::target_cap(mhz, target_choice)});
         const int cap_made = std::max(0, eff_cap - 1);
         const bool guard_on = auto_guard_enabled();
+        const bool heavy_maker = fsr3fi::frames_wanted() != 0;
         if (!fg_auto.was_auto) {
             fg_auto.was_auto = true;
-            fg_auto.auto_guard.reset(cap_made);
+            fg_auto.auto_guard.reset(cap_made, target_choice, heavy_maker);
             fg_auto.last_gpu_ns = 0;
             fg_auto.pace_bad.store(0, std::memory_order_relaxed);
         }
         const int64_t gpu_now = gpu_time_ns();
-        const int64_t gpu_delta = !gap && fg_auto.last_gpu_ns && gpu_now >= fg_auto.last_gpu_ns ? gpu_now - fg_auto.last_gpu_ns : 0;
+        const bool have_gpu_delta = !gap && fg_auto.last_gpu_ns > 0 && gpu_now >= fg_auto.last_gpu_ns;
+        const int64_t gpu_delta = have_gpu_delta ? gpu_now - fg_auto.last_gpu_ns : 0;
         fg_auto.last_gpu_ns = gpu_now;
         const bool pace_bad = fg_auto.pace_bad.exchange(0, std::memory_order_relaxed) != 0;
         float t[kMaxMult];
@@ -1647,8 +1649,8 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         int n;
         if (blend) {
             const uint32_t d0 = fg_auto.auto_guard.step_downs, u0 = fg_auto.auto_guard.step_ups, h0 = fg_auto.auto_guard.hitches_capped;
-            const auto dec = fg_auto.auto_guard.step({now - before, gpu_delta, gpu_now > 0, pace_bad, cap_made,
-                                                      base_period, guard_on});
+            const auto dec = fg_auto.auto_guard.step({now - before, gpu_delta, have_gpu_delta, pace_bad, cap_made,
+                                                      base_period, guard_on, target_choice, heavy_maker});
             if (fg_auto.auto_guard.step_downs > d0) fg_auto.log_downs.fetch_add(fg_auto.auto_guard.step_downs - d0, std::memory_order_relaxed);
             if (fg_auto.auto_guard.step_ups > u0) fg_auto.log_ups.fetch_add(fg_auto.auto_guard.step_ups - u0, std::memory_order_relaxed);
             if (fg_auto.auto_guard.hitches_capped > h0) fg_auto.log_hitches.fetch_add(fg_auto.auto_guard.hitches_capped - h0, std::memory_order_relaxed);
