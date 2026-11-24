@@ -7159,7 +7159,10 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (!taken) return left(st_other, "the rings (views)");
     if (depth_read) {   // (bound read-only: draw_one's; its pipeline as mesh_pipes_ready says, the others made)
         Pipe* ro = read_only_depth_pipe(*p, fx, no_inputs, tg, pipe);
-        if (!mesh_pipes_ready(tg, *p, *ro, cpipe, fresh)) return left_pending("its pipeline is being made", kWorkLeftMesh);
+        if (!mesh_pipes_ready(tg, *p, *ro, cpipe, fresh)) {   // (its list held again: let go above, its pipelines made)
+            if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);
+            return left_pending("its pipeline is being made", kWorkLeftMesh);
+        }
         if (!(pso = ro->pso.get())) return left(st_no_pipeline, "no pipeline");
         pipe = ro;
     }
