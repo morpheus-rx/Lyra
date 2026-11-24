@@ -9,7 +9,7 @@
 
 namespace d3d {
 
-/// (mkwvk_init, after the settings) XeSS asked for (d3d_options.cpp options_xess) and found here: the chain is on, and XeSS's
+/// (api_start, the swapchain made) XeSS asked for (d3d_options.cpp options_xess) and found here: the chain is on, and XeSS's
 /// pipelines are built in the background meanwhile. Logged either way. Not asked for: nothing (no library loaded at a start
 /// that does not use it); the Upscaler row can ask later (temporal_follow)
 void temporal_start();

@@ -675,6 +675,7 @@ int job_workers();                        // the workers started (-1: none yet, 
 
 // ---- d3d_present.cpp: the swapchain, the window, shots ----
 bool present_start(void* hwnd);
+void present_stop();   // a start that failed: the swapchain, its buffers, XeSS-FG's and XeLL's contexts let go, the window too
 void present_resize(int width, int height);
 void present(const nvn_tex* t, const int crop[4]);
 void frame_info(int64_t* presents, int64_t* draws, int* width, int* height);

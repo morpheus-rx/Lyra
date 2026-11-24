@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "d3d_internal.h"
@@ -191,6 +192,13 @@ void xell_start(XellMode mode) {
     x.ctx = c, x.mode = mode;
     logf("d3d12: Intel XeLL: %s", mode == XellMode::kReduce ? "latency reduction on: each frame begun as late as the GPU allows"
                                                              : "its markers alone (RX_D3D12_XELL=2): the frames as without it");
+}
+
+void xell_stop() {
+    Xell& x = xl();
+    std::lock_guard<std::mutex> lk(x.mu);
+    if (x.ctx && x.destroy) x.destroy(std::exchange(x.ctx, nullptr));
+    x.marked = false;
 }
 
 void* xell_context() {

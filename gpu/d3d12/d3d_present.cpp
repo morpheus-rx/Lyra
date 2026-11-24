@@ -496,6 +496,19 @@ bool present_start(void* hwnd) {
     return swap_make((UINT)std::max<LONG>(1, rc.right - rc.left), (UINT)std::max<LONG>(1, rc.bottom - rc.top));
 }
 
+// (a start that failed: host/rx_backend.c makes Vulkan's swapchain on the same window next, which a flip-model swapchain of
+// this back end's still holding it refuses. The buffers and our reference first, then XeSS-FG's context, whose swapchain is
+// let go with it (Intel: no reference to it left), then XeLL's. RTV slots stay with the device)
+void present_stop() {
+    std::lock_guard<std::mutex> lk(replay_mu);
+    for (auto& b : buffers) b.reset();
+    if (waitable) CloseHandle(waitable), waitable = nullptr;
+    swap.reset();
+    xefg_stop();
+    xell_stop();
+    window = nullptr;
+}
+
 void present_resize(int, int) {}   // (DXGI stretches the buffers to the window: M1)
 
 HWND present_window() { return window; }

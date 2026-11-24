@@ -29,6 +29,10 @@ int xefg_most();
 /// generation off from then on), the caller makes the plain one
 bool xefg_swap_make(HWND window, const DXGI_SWAP_CHAIN_DESC1& d, IDXGISwapChain3** out);
 
+/// (present_stop: a start that failed, our references to its swapchain let go) XeSS-FG's context destroyed, which lets its
+/// swapchain go (it may hold the window); no frame generation this run
+void xefg_stop();
+
 /// Whether the swapchain is XeSS-FG's proxy
 bool xefg_proxy();
 

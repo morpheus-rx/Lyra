@@ -6,10 +6,10 @@
 namespace d3d {
 
 /// Whether XeSS can run here: Intel's library loaded and an XeSS context made on this device, once (the first ask; the log
-/// says what was found, and why not). (mkwvk_init: the device made)
+/// says what was found, and why not). (api_start's temporal_start: the swapchain made)
 bool xess_probe();
 
-/// (mkwvk_init, after xess_probe) A context made for the first frame, its pipelines built by Intel's library in the background
+/// (api_start, after xess_probe) A context made for the first frame, its pipelines built by Intel's library in the background
 /// meanwhile (xessD3D12BuildPipelines, not blocking): the first frame's Init does not wait for their JIT
 void xess_prebuild();
 

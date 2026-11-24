@@ -12,12 +12,13 @@ Cut out of the sources and run on made-up data (no game data):
     state's (its serial 0, the case an override checked after the thread's copy would miss); the bound program's again once
     it is let go; and the words that begin an entry of its uniform and storage buffer tables (16 of each at the most) as the
     ones that hold buffers' addresses, no other.
-And read from the sources: mkwvk_init starts the preparation once the device is made; a blank state's storage buffer
-question is answered from that layout or counted, before any constant buffer is read; a program that asked is left to play
-before its back half is queued (a mesh program's before its native half too); the preparation's failures are not kept (a
-mesh program's by either half); prepare_program looks a key up before it parses, marks the program its own before
-translating it, makes the key as parse_code does, and a mesh program's as program_for does; its thread waits with
-job_wait_for (a program_wait is the replay's, in its counts), and lets a program go once its native half is made too.
+And read from the sources: api_start starts the preparation once the swapchain is made, mkwvk_init not; a blank
+state's storage buffer question is answered from that layout or counted, before any constant buffer is read; a program
+that asked is left to play before its back half is queued (a mesh program's before its native half too); the
+preparation's failures are not kept (a mesh program's by either half); prepare_program looks a key up before it parses,
+marks the program its own before translating it, makes the key as parse_code does, and a mesh program's as program_for
+does; its thread waits with job_wait_for (a program_wait is the replay's, in its counts), and lets a program go once its
+native half is made too.
 
     python -I -B tests/test_d3d12_prepare.py [--cxx clang++]
 """
@@ -270,9 +271,14 @@ def wiring():
     """The preparation's places in the sources that the program above cannot run"""
     problems = []
     api = API.read_text(encoding="utf-8")
-    init = block(api, "mkwvk_init(", where=API)
-    if init.find("d3d::prepare_start();") < 0 or init.find("d3d::prepare_start();") < init.find("device_create()"):
-        problems.append("mkwvk_init does not start the preparation once the device is made")
+    # (api_start, once the swapchain is made: a start that fails leaves no preparation running beside Vulkan,
+    # tests/test_d3d12_start_failed.py)
+    start = block(api, "int api_start(void* hwnd) {", where=API)
+    refused = block(start, "if (!present_start(hwnd)) {", where=API)
+    if start.find("prepare_start();") < start.find(refused) + len(refused):
+        problems.append("api_start does not start the preparation once the swapchain is made")
+    if "prepare_start()" in block(api, "mkwvk_init(", where=API):
+        problems.append("mkwvk_init starts the preparation before the start: a start that fails leaves it beside Vulkan")
     shader = SHADER.read_text(encoding="utf-8")
     ask = block(shader, "bool IsCbufStorageBufferPointer(u32 index, u32 offset) override {", where=SHADER)
     blank_at = ask.find("if (blank_state) {")
@@ -370,7 +376,7 @@ def main():
         subprocess.run(cmd, check=True)
         r = subprocess.run([str(exe), tmp])
     if not problems and not r.returncode:
-        print("ok: the preparation's wiring: started at mkwvk_init, a blank state's questions, its failures not kept")
+        print("ok: the preparation's wiring: started at api_start, a blank state's questions, its failures not kept")
     return 1 if problems or r.returncode else 0
 
 

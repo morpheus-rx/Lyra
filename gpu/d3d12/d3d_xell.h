@@ -21,6 +21,9 @@ enum class XellMode { kOff, kReduce, kMarkers };
 /// no library or context (logged): nothing of XeLL's is called from then on. Once: a later call keeps the first's outcome
 void xell_start(XellMode mode);
 
+/// (present_stop: a start that failed, after xefg_stop) XeLL's context destroyed: nothing of XeLL's is called from then on
+void xell_stop();
+
 /// XeLL's context (xell_context_handle_t, for XeSS Frame Generation's xefgSwapChainSetLatencyReduction): null without one
 void* xell_context();
 

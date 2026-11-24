@@ -310,6 +310,13 @@ bool xefg_swap_make(HWND window, const DXGI_SWAP_CHAIN_DESC1& d, IDXGISwapChain3
     return true;
 }
 
+void xefg_stop() {
+    Fg& g = fg();
+    std::lock_guard<std::mutex> lk(g.mu);
+    if (g.h && g.destroy) g.destroy(std::exchange(g.h, nullptr));
+    g.ok = false, g.proxy = false, g.enabled = false;
+}
+
 bool xefg_proxy() {
     Fg& g = fg();
     std::lock_guard<std::mutex> lk(g.mu);
@@ -419,6 +426,7 @@ bool xefg_start() {
 int xefg_state() { return 0; }
 int xefg_most() { return 3; }
 bool xefg_swap_make(HWND, const DXGI_SWAP_CHAIN_DESC1&, IDXGISwapChain3**) { return false; }
+void xefg_stop() {}
 bool xefg_proxy() { return false; }
 void xefg_tag(const XefgFrame&) {}
 void xefg_present(uint32_t, bool) {}

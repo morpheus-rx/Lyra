@@ -32,11 +32,16 @@ int api_start(void* hwnd) {
         logf("d3d12: %s", strncmp(line, "vk: ", 4) ? line : line + 4);
     });
     if (!present_start(hwnd)) {
+        // (host/rx_backend.c starts Vulkan on the same window next: nothing of this back end's holds the window or runs
+        // beside it. The device stays, unused, with the DLL)
+        present_stop();
         logf("d3d12: the window's swapchain was not made: this back end does not start");
         return 0;
     }
     replay_start();
     menu_window_known();   // (Auto (this PC)'s hardware, the window's screen among it: as the Vulkan back end, at its start)
+    temporal_start();   // (Intel XeSS, when asked for: its library, a context and its pipelines built meanwhile)
+    prepare_start();    // (RX_D3D12_PREPARE=1: the shader list translated into the program cache, the game going on)
     started = true;
     logf("d3d12: started on %s (M2: draws with the programs translated to DXIL, sampled textures)", dev.name.c_str());
     return 1;
@@ -179,9 +184,7 @@ const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     d3d::host = host;
     if (!d3d::device_create()) return nullptr;
     d3d::description = d3d::dev.name + " (Direct3D 12)";
-    d3d::settings_load();
-    d3d::temporal_start();   // (Intel XeSS, when asked for: its library, a context and its pipelines built meanwhile)
-    d3d::prepare_start();    // (RX_D3D12_PREPARE=1: the shader list translated into the program cache, the game going on)
+    d3d::settings_load();   // (Intel XeSS and the preparation start with the back end: api_start, the swapchain made)
     return &d3d::table;
 }
 

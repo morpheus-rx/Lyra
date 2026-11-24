@@ -27,7 +27,7 @@ struct SeedList {
 /// false: not one, or cut short (why says which)
 bool seed_list_read(FILE* f, SeedList* out);
 
-/// (mkwvk_init, the device made) RX_D3D12_PREPARE=1: the preparation started on a thread of its own, the game going on
+/// (api_start, the swapchain made) RX_D3D12_PREPARE=1: the preparation started on a thread of its own, the game going on
 void prepare_start();
 
 }  // namespace d3d
