@@ -2175,6 +2175,21 @@ struct Held {
     UINT sub(const Side& s, uint32_t k) const {   // (the k-th image's subresource)
         return s.vol ? s.level : s.level + (s.layer + k) * rd.MipLevels;
     }
+    /// The side's first n images alone from `from` to `to` (a copy within one resource: the rest stay in `from`, the state the
+    /// back end keeps for the whole; they go back to it once copied)
+    void images_state(const Side& s, uint32_t n, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) const {
+        ID3D12GraphicsCommandList* c = cmd();
+        if (!c || !n) return;
+        std::vector<D3D12_RESOURCE_BARRIER> bs(n);
+        for (uint32_t k = 0; k < n; k++) {
+            bs[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bs[k].Transition.pResource = res;
+            bs[k].Transition.Subresource = sub(s, k);
+            bs[k].Transition.StateBefore = from, bs[k].Transition.StateAfter = to;
+        }
+        count_barriers(kBarrierTexture, n);
+        c->ResourceBarrier(n, bs.data());
+    }
 };
 
 bool held_for(const nvn_tex* t, bool all, Held& h) {
@@ -2282,7 +2297,10 @@ void copy_t2t(const nvn_p_copy_tt& p) {
         return x.vol ? 1u : (uint32_t)h.rd.DepthOrArraySize - std::min<uint32_t>(x.layer, h.rd.DepthOrArraySize);
     };
     const uint32_t n = std::min<uint32_t>({s.images(), d.images(), room(s, hs), room(d, hd)});
-    if (hs.res == hd.res && s.level == d.level && s.layer == d.layer) return skipped(7, "a texture copy within one subresource", p.dst);
+    // (within one resource: its source images in COPY_SOURCE and its destination's in COPY_DEST at once, so none may be both)
+    const bool one = hs.res == hd.res;
+    if (one && s.level == d.level && (s.vol || (s.layer < d.layer + n && d.layer < s.layer + n)))
+        return skipped(7, "a texture copy within one subresource, or between overlapping layers of one level", p.dst);
     ID3D12GraphicsCommandList* c = cmd();
     if (!c || !n) return;
     const bool same_size = s.w == d.w && s.h == d.h && s.d == d.d;
@@ -2294,8 +2312,10 @@ void copy_t2t(const nvn_p_copy_tt& p) {
         hd.state(D3D12_RESOURCE_STATE_RESOLVE_DEST);
         for (uint32_t k = 0; k < n; k++) c->ResolveSubresource(hd.res, hd.sub(d, k), hs.res, hs.sub(s, k), hd.f.view), list_copied();
     } else if (same_size && ss == ds && hs.rd.Format == hd.rd.Format && (ss == 1 || (!s.x && !s.y && s.w == s.lw && s.h == s.lh))) {
+        // (within one resource, all of it COPY_SOURCE but the destination's images, COPY_DEST while they are copied into)
         hs.state(D3D12_RESOURCE_STATE_COPY_SOURCE);
-        hd.state(D3D12_RESOURCE_STATE_COPY_DEST);
+        if (one) hd.images_state(d, n, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        else hd.state(D3D12_RESOURCE_STATE_COPY_DEST);
         for (uint32_t k = 0; k < n; k++) {
             D3D12_TEXTURE_COPY_LOCATION to{}, from{};
             to.pResource = hd.res, to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, to.SubresourceIndex = hd.sub(d, k);
@@ -2304,6 +2324,7 @@ void copy_t2t(const nvn_p_copy_tt& p) {
             const D3D12_BOX box{s.x, s.y, sz, s.x + s.w, s.y + s.h, sz + s.d};
             c->CopyTextureRegion(&to, d.x, d.y, d.vol ? d.z : 0, &from, ss > 1 ? nullptr : &box), list_copied();
         }
+        if (one) hd.images_state(d, n, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
     } else {   // (scaled, converting, or between formats of other families: a blit, M3)
         return skipped(7, "a scaled or converting texture-to-texture copy (not made yet)", p.dst);
     }
