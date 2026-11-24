@@ -9,7 +9,8 @@
 //    The hold counts from the line through the game's last presents while this present is near it, not from the present;
 //  - the toggle (RX_VK_DLSSG_TOGGLE): NVIDIA's driver meters DLSS-G's presents by one of two laws, one of which shows
 //    them unevenly, and a screen left a little over 20 ms without a new image changes the law. When Longshot's layer under
-//    Streamline reads the uneven law (dlssg_law.h), one present is held that long.
+//    Streamline reads the uneven law (dlssg_law.h), one present is held that long: by default a little longer than the
+//    longest frame the screen's VRR holds, read from its EDID (toggle_for_floor), else 22 ms.
 //
 // The three defaults were found at 2x with the game at 60 fps. The hold and the grid's reach shrink with the game's frame
 // time below that, since a hold of most of a frame at 60 fps is more than a whole frame at 120; the toggle holds only
@@ -28,10 +29,23 @@ namespace mkwvk::dlssg_pace {
 // The switches' defaults, in microseconds (tests/test_dlssg_pace.py reads them here)
 constexpr int64_t kHoldUs = 13000;     // RX_VK_DLSSG_HOLD
 constexpr int64_t kGridUs = 1500;      // RX_VK_DLSSG_HOLD_GRID
-constexpr int64_t kToggleUs = 22000;   // RX_VK_DLSSG_TOGGLE
+constexpr int64_t kToggleUs = 22000;   // RX_VK_DLSSG_TOGGLE, where the screen's VRR floor is not read
 
 /// The game's frame time the defaults were found at: 60 fps, in nanoseconds
 constexpr int64_t kFrame60 = 16666667;
+
+/// The toggle's hold from the screen's VRR floor (RX_VK_DLSSG_TOGGLE unset; the floor from the screen's EDID, edid_vrr.h).
+/// The driver changes its law when the screen is left a little longer than the longest frame its VRR holds, 1 / floor:
+/// measured 0.3 ms under 1/48 Hz on a 48-240 Hz screen, where 22 ms changed the law every time and left at least 20.98 ms
+/// on the screen. The hold is that longest frame and the margin 22 ms had over it, so 48 Hz gives kToggleUs. Only 48 Hz
+/// was measured: the rule is kept to floors near it, a hold of 20.4 ms (52 Hz) to 26.2 ms (40 Hz), and gives 0 elsewhere
+/// (the caller keeps kToggleUs)
+constexpr int kFloorMeasuredHz = 48;
+constexpr int64_t kToggleOverFloorUs = kToggleUs - 1000000 / kFloorMeasuredHz;   // (1167 microseconds)
+constexpr int kFloorLowHz = 40, kFloorHighHz = 52;
+constexpr int64_t toggle_for_floor(int floor_hz) {
+    return floor_hz >= kFloorLowHz && floor_hz <= kFloorHighHz ? 1000000 / floor_hz + kToggleOverFloorUs : 0;
+}
 
 /// The line through the game's last presents: where this present would be if the game's thread presented with no jitter.
 /// Least squares on the presents' frame numbers (the time between two presents over the game's frame time, rounded, so a

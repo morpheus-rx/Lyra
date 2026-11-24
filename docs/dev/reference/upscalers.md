@@ -335,7 +335,7 @@ the screen a few milliseconds longer than the game's frame makes the driver choo
 |---|---|---|
 | The hold | `kHoldUs`, `RX_VK_DLSSG_HOLD` | A game frame's present goes to Streamline that long after the game's own present of it (`present_game_at`), not when the renderer finished: the render time's variation no longer reaches the screen. Scaled with the game's frame above 60 fps. Not held while the game does not reach its cap, or when the present is late already |
 | The grid | `kGridUs`, `RX_VK_DLSSG_HOLD_GRID` | While the game's own presents stay near a line fitted through its last 60, the hold counts from the line instead of the present: the game's own jitter is taken out too |
-| The toggle | `kToggleUs`, `RX_VK_DLSSG_TOGGLE` | When the reader below reads L2, one present is held that long, which leaves the screen gap that makes the driver choose again. Only at 2x with the game near 60 fps (`toggle_fits`), a second apart at least |
+| The toggle | `toggle_for_floor`, `kToggleUs`, `RX_VK_DLSSG_TOGGLE` | When the reader below reads L2, one present is held that long, which leaves the screen gap that makes the driver choose again. Only at 2x with the game near 60 fps (`toggle_fits`), a second apart at least. How long: [from the screen's VRR floor](#the-toggles-hold-from-the-screen) |
 
 The reader ([`dlssg_law.h`](../../../gpu/vk/dlssg_law.h)) tells the laws apart from when the presents reach the screen:
 per half second, from each batch, the time between the first present's call of one batch and `first_pixel_out` of the
@@ -344,6 +344,28 @@ L2 half seconds in a row, abstains unless it read at least 10 of its last 20 hal
 and bounds its asks: after three holds that changed nothing it keeps quiet, each time twice as long, until it reads
 three L1 half seconds with no L2 between them, and never asks more than six times a minute. With VRR off the driver has
 no such laws and the reader stays quiet.
+
+#### The toggle's hold from the screen
+
+The driver chooses again when the screen goes without a new frame about as long as the longest frame the screen's VRR
+holds, 1 / its floor: from 20.46 to 20.55 ms on a 48-240 Hz screen, just under 1 / 48 Hz (20.83 ms). A hold of 22 ms there changed
+the law each time (15 of 15); 24 ms left gaps up to 27.5 ms on the screen, and holds that changed nothing left 28 to
+29 ms. So the hold follows the floor: 1 / floor + 1167 µs, the margin 22 ms had at 48 Hz (`toggle_for_floor`).
+
+At each swapchain made (`dlssg_swapchain_made`, from `create_swapchain`) the floor is read from the EDID of the
+window's screen: Windows' display path for the window's monitor, then the monitor's device node and its `EDID` value
+(`QueryDisplayConfig`, cfgmgr32; no rights asked). On HDMI only, and only from the HDMI Forum's block in the CTA-861
+extension ([`edid_vrr.h`](../../../gpu/vk/edid_vrr.h)): a screen with its VRR turned off in its own menu gives a floor
+of 0 there while its range limits still say 30 Hz. The log says it once per change (`the toggle's hold 22.0 ms, from
+<screen>'s VRR floor (HDMI, 48-240 Hz in its EDID)`, or why it took the default).
+
+Pitfalls:
+
+- Only a 48 Hz floor was measured. The rule is used for floors of 40 to 52 Hz (20.4 to 26.2 ms) and 22 ms elsewhere,
+  on DisplayPort (its ranges are not read), and where the EDID is not read; `RX_VK_DLSSG_TOGGLE=<us>` sets the hold
+  by hand.
+- The laws were seen at the driver's default settings; with other settings the driver may keep L1, and the toggle
+  then never fires.
 
 Which frame `first_pixel_out` follows is the driver's state, not the game's: the batch before's made frame (that time
 near 6.6 ms under L1) or its game frame, shown 8.3 ms later (near 14 to 15 ms). One PC showed both with the same build
@@ -422,7 +444,7 @@ All switches are in [`switches.def`](../../../gpu/vk/switches.def) and [switches
 | `RX_VK_FRAMEGEN=0`, `RX_VK_FRAMEGEN_MULT` | Frame generation off, or a multiplier for one run |
 | `RX_VK_DLSS_FG`, `RX_VK_FSR_FG` | Force or forbid DLSS-G or FSR 3.1 interpolation |
 | `RX_VK_DLSSG=0` | Never start Streamline: NGX's DLSS-G makes DLSS FG's frames ([Streamline](#dlss-fg-through-streamline)) |
-| `RX_VK_DLSSG_HOLD=<us>`, `RX_VK_DLSSG_HOLD_GRID=<us>`, `RX_VK_DLSSG_TOGGLE=<us>` | A/B the pacing of Streamline's presents, `0` each part off ([the laws](#the-drivers-two-metering-laws)). With the hold off, turn the toggle off too: the reader then reads the uneven law most of the time and asks a few times a minute, each a 28 to 31 ms screen gap |
+| `RX_VK_DLSSG_HOLD=<us>`, `RX_VK_DLSSG_HOLD_GRID=<us>`, `RX_VK_DLSSG_TOGGLE=<us>` | A/B the pacing of Streamline's presents, `0` each part off ([the laws](#the-drivers-two-metering-laws)); the toggle's hold set, in place of the one from the screen's floor. With the hold off, turn the toggle off too: the reader then reads the uneven law most of the time and asks a few times a minute, each a 28 to 31 ms screen gap |
 | `RX_VK_DLSSG_LAYER=0`, `RX_VK_DLSSG_LAYER_CSV=<file>`, `RX_VK_DLSSG_RECT=0` | Without Longshot's layer under Streamline (so no toggle); what the layer sees, in a file; DLSS-G given the whole swapchain image, bars included (as even on the RTX 4090, 0.8 ms more latency) |
 | `RX_VK_FSR_FG_HUDLESS=0`, `RX_VK_FSR_FG_HUD_LAYER=0`, `RX_VK_FSR_FG_HUD=0` | A/B the HUD handling |
 

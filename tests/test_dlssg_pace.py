@@ -5,7 +5,9 @@
  - when a game frame's present goes to Streamline: the hold after the game's own present, the line through the game's
    presents, where the toggle fits (gpu/vk/dlssg_pace.h, tests/dlssg_pace_test.cpp);
  - the reader of the law NVIDIA's driver meters DLSS-G's presents by, and the bounds of its asks (gpu/vk/dlssg_law.h,
-   tests/dlssg_law_test.cpp).
+   tests/dlssg_law_test.cpp);
+ - the VRR range an HDMI screen gives in its EDID, which the toggle's hold is taken from (gpu/vk/edid_vrr.h,
+   tests/edid_vrr_test.cpp).
 
 Each is compiled and run on made-up presents. And the source: the three switches' defaults are dlssg_pace.h's constants,
 as gpu/vk/switches.def's rows say them; vk_dlssg.cpp holds a present through these rules alone; the layer feeds the
@@ -55,7 +57,8 @@ def check_source():
                                  ("kToggleUs", "RX_VK_DLSSG_TOGGLE", "toggle")):
         value = re.search(r"constexpr int64_t %s = (\d+);" % const, pace)
         need(value, "dlssg_pace.h: no %s, %s's default" % (const, switch))
-        need(switch in rows and rows[switch].startswith(value.group(1) + " microseconds"),
+        says = rows.get(switch, "")
+        need(says.startswith(value.group(1) + " microseconds") if const != "kToggleUs" else "else %s microseconds" % value.group(1) in says,
              "gpu/vk/switches.def: %s's row does not say its default, %s microseconds (dlssg_pace.h %s)" % (switch, value.group(1), const))
         need(re.search(r'n->%s = pace_switch\("%s", dlssg_pace::%s, \d+\) \* 1000;' % (re.escape(field), switch, const), pace_fn),
              "vk_dlssg.cpp pace(): %s is not read with dlssg_pace.h's %s as its default" % (switch, const))
@@ -64,6 +67,23 @@ def check_source():
     # a value that is no number, or out of its range, is the default and not a hold of any length
     sw = block(dlssg, "int64_t pace_switch(const char* name, int64_t def, int64_t most) {")
     need("v < 0 || v > most" in sw and sw.count("return def;") == 2, "pace_switch: a value out of range is not the default")
+
+    # the toggle's hold from the screen: unset only, at each swapchain made, from the HDMI Forum's block on HDMI alone, 22 ms
+    # where not read; the row says the rule's numbers
+    made = block(dlssg, "void dlssg_swapchain_made() {")
+    need("if (!p.from_screen) return;" in made and 'n->from_screen = !t || !*t;' in pace_fn,
+         "vk_dlssg.cpp: the toggle's hold is taken from the screen with RX_VK_DLSSG_TOGGLE set")
+    need("} else if (!hdmi) {" in made and "edid_vrr::hdmi_forum(edid.data(), edid.size())" in made and
+         "dlssg_pace::toggle_for_floor(v.min_hz)" in made and "if (!us) us = dlssg_pace::kToggleUs;" in made,
+         "dlssg_swapchain_made: not the HDMI Forum's floor on HDMI alone, through toggle_for_floor, 22 ms otherwise")
+    main_cpp = (VK / "vk_main.cpp").read_text(encoding="utf-8")
+    swap = block(main_cpp, "bool create_swapchain(uint32_t width, uint32_t height) {")
+    need(swap.index("dlssg_swapchain_made();") > swap.index("dev.swapchain = sc;"), "create_swapchain: the screen's floor is not read once the swapchain is made")
+    over = re.search(r"constexpr int64_t kToggleOverFloorUs = kToggleUs - 1000000 / kFloorMeasuredHz;", pace)
+    low_high = re.search(r"constexpr int kFloorLowHz = (\d+), kFloorHighHz = (\d+);", pace)
+    need(over and low_high and "floors of %s to %s Hz" % low_high.groups() in rows.get("RX_VK_DLSSG_TOGGLE", "") and
+         "+ %d microseconds" % (22000 - 1000000 // 48) in rows.get("RX_VK_DLSSG_TOGGLE", ""),
+         "gpu/vk/switches.def: RX_VK_DLSSG_TOGGLE's row does not say dlssg_pace.h's rule from the screen's floor")
 
     # the Upscaler row's values the start reads: the game's own and Off are the two that are not temporal
     up = (VK / "upscaler_rows.h").read_text(encoding="utf-8")
@@ -103,7 +123,7 @@ def main():
     args = parser.parse_args()
     check_source()
     with tempfile.TemporaryDirectory(prefix="dlssg-pace-") as tmp:
-        for name in ("dlssg_rules", "dlssg_pace", "dlssg_law"):
+        for name in ("dlssg_rules", "dlssg_pace", "dlssg_law", "edid_vrr"):
             exe = Path(tmp) / name
             subprocess.run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", str(ROOT / "tests" / (name + "_test.cpp")),
                             "-o", str(exe)], check=True)

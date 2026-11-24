@@ -55,6 +55,7 @@
 #include "dlss_math.h"
 #include "dlssg_pace.h"
 #include "dlssg_rules.h"
+#include "edid_vrr.h"
 #include "vk_dlss.h"
 #include "vk_dlssg_layer.h"
 #include "vk_menu.h"
@@ -63,6 +64,7 @@
 
 #include <windows.h>
 #include <dxgi.h>
+#include <cfgmgr32.h>
 #include "sl.h"
 #include "sl_consts.h"
 #include "sl_dlss_g.h"
@@ -75,6 +77,7 @@
 namespace mkwvk {
 
 int display_refresh_mhz();   // (vk_main.cpp: the window's display's refresh, 0 when not known)
+HWND app_window();   // (vk_main.cpp: the game's window)
 extern std::mutex present_image_mu;   // (vk_replay.cpp: one present at a time, held from its acquire to its present)
 
 namespace {
@@ -732,10 +735,12 @@ int64_t pace_switch(const char* name, int64_t def, int64_t most) {
 }
 
 /// The pace as the run has it: the hold and the grid (the render thread's state), and the toggle's hold in nanoseconds
+/// (written at a swapchain when it comes from the screen, read by the render thread)
 struct Pace {
     dlssg_pace::Hold hold;
-    int64_t toggle = 0;
-    int64_t toggled = 0;   // (when the last toggle's hold ended)
+    std::atomic<int64_t> toggle{0};
+    bool from_screen = false;   // (RX_VK_DLSSG_TOGGLE unset: the toggle's hold from the screen's VRR floor, at each swapchain)
+    int64_t toggled = 0;        // (when the last toggle's hold ended)
 };
 Pace& pace() {
     static Pace& p = *[] {
@@ -743,17 +748,117 @@ Pace& pace() {
         n->hold.hold = pace_switch("RX_VK_DLSSG_HOLD", dlssg_pace::kHoldUs, 16000) * 1000;
         n->hold.grid_max = pace_switch("RX_VK_DLSSG_HOLD_GRID", dlssg_pace::kGridUs, 8000) * 1000;
         n->toggle = pace_switch("RX_VK_DLSSG_TOGGLE", dlssg_pace::kToggleUs, 50000) * 1000;
+        const char* t = getenv("RX_VK_DLSSG_TOGGLE");
+        n->from_screen = !t || !*t;
         logf("vk: Streamline DLSS Frame Generation: a game frame's present held %.1f ms after the game's own (within %.1f ms "
-             "of the line through its presents: from the line), and once for %.1f ms when the driver shows the frames unevenly",
-             n->hold.hold / 1e6, n->hold.grid_max / 1e6, n->toggle / 1e6);
+             "of the line through its presents: from the line), and once for %.1f ms%s when the driver shows the frames unevenly",
+             n->hold.hold / 1e6, n->hold.grid_max / 1e6, n->toggle / 1e6, n->from_screen ? " (until the screen's VRR floor is read)" : "");
         return n;
     }();
     return p;
 }
 
+/// The game window's screen: whether it is on HDMI, its name and its EDID, from Windows' display paths and the monitor's
+/// device node (documented calls, no rights asked; cfgmgr32's loaded here, the DLL links user32 alone). False with why
+bool window_edid(bool& hdmi, std::string& name, std::vector<uint8_t>& edid, const char*& why) {
+    why = "the game's window has no screen yet";
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof mi;
+    const HWND wnd = app_window();
+    if (!wnd || !GetMonitorInfoW(MonitorFromWindow(wnd, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    why = "Windows did not give the screen's display path";
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+    LONG r = ERROR_INSUFFICIENT_BUFFER;
+    for (int tries = 0; r == ERROR_INSUFFICIENT_BUFFER && tries < 4; tries++) {   // (the displays can change in between)
+        UINT32 np = 0, nm = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) return false;
+        paths.resize(np), modes.resize(nm);
+        r = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr);
+        paths.resize(np), modes.resize(nm);
+    }
+    if (r != ERROR_SUCCESS) return false;
+    for (const DISPLAYCONFIG_PATH_INFO& p : paths) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
+        source.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof source, p.sourceInfo.adapterId, p.sourceInfo.id};
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS || wcscmp(source.viewGdiDeviceName, mi.szDevice)) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME target{};
+        target.header = {DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof target, p.targetInfo.adapterId, p.targetInfo.id};
+        if (DisplayConfigGetDeviceInfo(&target.header) != ERROR_SUCCESS) return false;
+        hdmi = target.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI;
+        char utf8[256] = "";
+        WideCharToMultiByte(CP_UTF8, 0, target.monitorFriendlyDeviceName[0] ? target.monitorFriendlyDeviceName : mi.szDevice, -1,
+                            utf8, sizeof utf8 - 1, nullptr, nullptr);
+        name = utf8;
+        // (the monitor's interface, its device instance, that node's hardware key, its EDID value)
+        why = "the screen's EDID was not read";
+        static const HMODULE cfg = LoadLibraryExW(L"cfgmgr32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static const HMODULE adv = LoadLibraryExW(L"advapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!cfg || !adv) return false;
+        const auto get_prop = (decltype(&CM_Get_Device_Interface_PropertyW))(void*)GetProcAddress(cfg, "CM_Get_Device_Interface_PropertyW");
+        const auto locate = (decltype(&CM_Locate_DevNodeW))(void*)GetProcAddress(cfg, "CM_Locate_DevNodeW");
+        const auto open_key = (decltype(&CM_Open_DevNode_Key))(void*)GetProcAddress(cfg, "CM_Open_DevNode_Key");
+        const auto query = (decltype(&RegQueryValueExW))(void*)GetProcAddress(adv, "RegQueryValueExW");
+        const auto close = (decltype(&RegCloseKey))(void*)GetProcAddress(adv, "RegCloseKey");
+        if (!get_prop || !locate || !open_key || !query || !close) return false;
+        const DEVPROPKEY instance_id = {{0x78c34fc8, 0x104a, 0x4aca, {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}}, 256};   // (DEVPKEY_Device_InstanceId)
+        wchar_t instance[512] = L"";
+        DEVPROPTYPE type = 0;
+        ULONG size = sizeof instance;
+        DEVINST node = 0;
+        HKEY key = nullptr;
+        if (get_prop(target.monitorDevicePath, &instance_id, &type, (PBYTE)instance, &size, 0) != CR_SUCCESS ||
+            locate(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+            open_key(node, KEY_READ, 0, RegDisposition_OpenExisting, &key, CM_REGISTRY_HARDWARE) != CR_SUCCESS)
+            return false;
+        edid.assign(4096, 0);
+        DWORD bytes = (DWORD)edid.size();
+        const LSTATUS read = query(key, L"EDID", nullptr, nullptr, edid.data(), &bytes);
+        close(key);
+        if (read != ERROR_SUCCESS || bytes < 128) return false;
+        edid.resize(bytes);
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
-bool dlssg_toggles() { return pace().toggle > 0; }
+bool dlssg_toggles() { return pace().toggle > 0; }   // (from the screen: never 0)
+
+void dlssg_swapchain_made() {
+    if (!dlssg_loaded()) return;
+    Pace& p = pace();
+    if (!p.from_screen) return;
+    bool hdmi = false;
+    std::string name;
+    std::vector<uint8_t> edid;
+    const char* why = "";
+    int64_t us = 0;
+    char said[160] = "";
+    if (!window_edid(hdmi, name, edid, why)) {
+        snprintf(said, sizeof said, "the default: %s", why);
+    } else if (!hdmi) {
+        snprintf(said, sizeof said, "the default: %s is not on HDMI (DisplayPort's VRR range is not read)", name.c_str());
+    } else if (const edid_vrr::Range v = edid_vrr::hdmi_forum(edid.data(), edid.size()); !v.min_hz) {
+        snprintf(said, sizeof said, "the default: %s on HDMI, its EDID gives no HDMI VRR range (VRR off in the screen's menu?)",
+                 name.c_str());
+    } else if (!(us = dlssg_pace::toggle_for_floor(v.min_hz))) {
+        snprintf(said, sizeof said, "the default: %s on HDMI, VRR %d-%d Hz, a floor outside %d to %d Hz, the rule's", name.c_str(),
+                 v.min_hz, v.max_hz, dlssg_pace::kFloorLowHz, dlssg_pace::kFloorHighHz);
+    } else {
+        snprintf(said, sizeof said, "from %s's VRR floor (HDMI, %d-%d Hz in its EDID)", name.c_str(), v.min_hz, v.max_hz);
+    }
+    if (!us) us = dlssg_pace::kToggleUs;
+    p.toggle = us * 1000;
+    static std::string told;   // (said again only when it changes: the screen, its range, its mode)
+    char line[256];
+    snprintf(line, sizeof line, "%.1f ms, %s", us / 1000.0, said);
+    if (told != line) {
+        told = line;
+        logf("vk: Streamline DLSS Frame Generation: the toggle's hold %s", line);
+    }
+}
 
 void dlssg_hold(int64_t game_at, int64_t game_wait) {
     State& s = st();
@@ -795,6 +900,7 @@ int dlssg_frames_most() { return 0; }
 int dlssg_making() { return 0; }
 int dlssg_restart_needed() { return 0; }
 bool dlssg_toggles() { return false; }
+void dlssg_swapchain_made() {}
 void dlssg_marker(DlssgMarker) {}
 void dlssg_sleep() {}
 void dlssg_inputs(VkCommandBuffer, const TemporalFrame&, const float*, const float*, const float*, bool) {}

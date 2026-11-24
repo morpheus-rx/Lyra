@@ -62,6 +62,10 @@ void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t f
 void dlssg_hold(int64_t game_at, int64_t game_wait);
 /// Whether the toggle is on (RX_VK_DLSSG_TOGGLE): the layer's reader asks for it then
 bool dlssg_toggles();
+/// A swapchain made for the game's window (vk_main.cpp create_swapchain): with RX_VK_DLSSG_TOGGLE unset, the toggle's hold
+/// from the VRR floor the window's screen gives in its EDID on HDMI (dlssg_pace.h toggle_for_floor, edid_vrr.h), else 22 ms;
+/// asked again at each swapchain, as the screen, or its EDID with its VRR turned off in its menu, can change
+void dlssg_swapchain_made();
 /// Right before a present (vk_replay.cpp present_image): frame generation on for a game frame that gave its inputs, off
 /// otherwise (the Insert menu open, the start-up screen, no inputs for a while, the rows no longer asking)
 void dlssg_before_present(bool game_frame);
