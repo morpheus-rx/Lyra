@@ -5170,6 +5170,9 @@ void frame_info(int64_t* replayed, int64_t* draws, int* width, int* height) {
 }
 
 uint64_t present_value = 0;   // (the present job's value, handed out as it came; 0: the next one)
+// (longshot) The present job's times for DLSS Frame Generation through Streamline (vk_dlssg.cpp dlssg_hold): when the
+// game's thread presented the frame (bh_now's clock; 0: not known), and how long that thread then waited for the renderer.
+// Set with present_value before each do_present, on its thread; present_image_with_trial takes them for that present
 int64_t present_game_at = 0;  // (the present job's game_at, frame generation's timeline; 0: not known)
 int64_t present_game_wait = 0;  // (its game_wait: how long the game's thread was held in that present)
 struct PendingShot {
@@ -6548,6 +6551,8 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const PresentAspect aspect{src && host && host->aspect_ratio ? host->aspect_ratio() : 0.0f};
     const PresentRect rect = present_rect(sw, sh, crop, dev.swap_extent.width, dev.swap_extent.height, aspect);
+    // (longshot: where the game's picture is in the image, for DLSS Frame Generation through Streamline, vk_dlssg.cpp)
+    if (src) dlssg_backbuffer(rect.x, rect.y, rect.w, rect.h, dev.swap_extent.width, dev.swap_extent.height);
     [[maybe_unused]] uint32_t trace_route = 0; // direct; 1 scaled, 2 clear, 3 HDR conversion
     const bool has_bars = rect.x || rect.y || rect.w != dev.swap_extent.width || rect.h != dev.swap_extent.height;
     if (has_bars) {
@@ -6709,7 +6714,17 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
         present_defer_into->swapchain_generation = dev.swapchain_generation;
         return;
     }
-    dlssg_before_present(src != VK_NULL_HANDLE);   // (longshot: DLSS Frame Generation through Streamline on for this present or not, vk_dlssg.cpp)
+    // (longshot) DLSS Frame Generation through Streamline (vk_dlssg.cpp): a game frame's present held to an even time after
+    // the game's own, its copy submitted first and the queue's lock let go meanwhile (present_image_mu stays held, which
+    // dlssg_shutdown takes before the queue's); then frame generation on for this present or not
+    if (dlssg_active() && src && present_game_at) {
+        const int64_t game_at = present_game_at;
+        present_game_at = 0;   // (this present's only)
+        qk.unlock();
+        dlssg_hold(game_at, present_game_wait);
+        qk.lock();
+    }
+    dlssg_before_present(src != VK_NULL_HANDLE);
     // (acquire ahead: the presenter thread asks for the next present's image right after it makes this one, a game frame's)
     present_acquire_ahead = src && acquire_ahead_wanted();
     present_copy_done = f.done;
@@ -7061,9 +7076,9 @@ bool present_thread_on() {
     // render thread from the present call wherever that call waits (NVIDIA's driver on Linux: ~4.5 ms for the copy) and costs
     // a thread's hand-off elsewhere. A second queue of its own would time-share the GPU with the replay: presents 2-4 ms
     // later; presenting on the presents' own queue after the copy's fence keeps that queue's lock for the call only)
-    // (longshot, local: not with Streamline's DLSS Frame Gen, whose present hook and PCL markers the PR this comes from had on
-    // the render thread, and whose shutdown holds only the present and queue locks)
-    static const bool on = !dlssg_active();
+    // (longshot: not while Streamline's loader is the renderer's, vk_dlssg.cpp: its present hook and its latency markers
+    // are the render thread's, and its shutdown holds only the present and queue locks)
+    static const bool on = !dlssg_loaded();
     static bool told = false;
     if (!told) {
         told = true;
@@ -7238,7 +7253,8 @@ struct Job {
     nvn_prog prog;
     std::chrono::steady_clock::time_point queued;
     uint64_t cap_seq = 0;       // (RX_VK_MEM_CHECK: the number of the capture made with it, for its take to match; 0: none)
-    int64_t game_at = 0;        // (a present: when the game's thread presented it, bh_now: frame generation's timeline)
+    int64_t game_at = 0;        // (a present: when the game's thread presented it, bh_now: frame generation's timeline,
+                                // vk_dlssg.cpp dlssg_hold)
     int64_t game_wait = 0;      // (and how long it was held there, until the job was in the queue: below its cap, long)
 };
 std::mutex q_mu;

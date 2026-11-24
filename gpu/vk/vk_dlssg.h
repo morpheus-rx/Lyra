@@ -1,7 +1,9 @@
-// NVIDIA DLSS Frame Generation through NVIDIA Streamline (vk_dlssg.cpp): the Insert menu's DLSS Frame Gen row (opts.dlssg:
-// 0 off, 1 2x, 2 3x, 3 4x), read from longshot_options.ini at the start, before Vulkan is loaded. Built in only with
-// Streamline's SDK (LONGSHOT_SL_SDK at the build, scripts/sl_sdk.py; Windows); without it, or when Streamline does not start,
-// these say it is not there and the renderer runs as before.
+// NVIDIA DLSS Frame Generation through NVIDIA Streamline (vk_dlssg.cpp). Where it runs, the Insert menu's DLSS FG (Frame
+// generation Fixed, Frame generation by DLSS FG, a temporal Upscaler) is Streamline's DLSS-G plugin with Streamline's
+// Reflex, in place of NGX's DLSS-G called by the renderer (vk_dlss.cpp), and the game's frames go to it at even times
+// (dlssg_pace.h). Built in only with Streamline's SDK (LONGSHOT_SL_SDK at the build, scripts/fetch.py streamline;
+// Windows); without it, with RX_VK_DLSSG=0, or when Streamline does not start, these say it is not there and the renderer
+// runs as without it.
 #pragma once
 
 #include "vk_internal.h"
@@ -10,18 +12,33 @@ namespace mkwvk {
 
 struct TemporalFrame;
 
-/// Before Vulkan is loaded (vk_main.cpp load_global): Streamline's vkGetInstanceProcAddr when DLSS Frame Gen is set and
-/// Streamline started (it then hooks the instance, the device, the swapchain and the present: manual hooking), null to load
-/// vulkan-1.dll as without it
+/// Before Vulkan is loaded (vk_main.cpp load_global): Streamline's vkGetInstanceProcAddr when the rows as saved ask DLSS
+/// FG for frames (dlssg_rules.h) and Streamline started (it then hooks the instance, the device, the swapchain and the
+/// present: manual hooking), null to load vulkan-1.dll as without it
 PFN_vkGetInstanceProcAddr dlssg_load();
-/// Streamline runs in this process (dlssg_load gave its loader): Reflex goes through it, and the renderer's own frame
-/// generation and Reflex are off
+/// Streamline's loader is the renderer's (dlssg_load gave it): every Vulkan call goes through it until the process ends,
+/// and the window's close shuts it down (dlssg_shutdown)
+bool dlssg_loaded();
+/// And it makes DLSS FG's frames: Reflex goes through it, and the renderer's own frame generation and Reflex are off for
+/// the run. False from the start, or once Streamline gave up on this GPU (dlssg_device): the renderer then runs as
+/// without it, over Streamline's loader
 bool dlssg_active();
-/// The Insert menu offers the row: a build with Streamline, on an NVIDIA GPU (or Streamline running already)
-bool dlssg_available();
-/// Why DLSS Frame Generation is not running (the row's help says it), DLSSG_OK when it runs
-enum DlssgWhy { DLSSG_OK, DLSSG_NOT_BUILT, DLSSG_LATER, DLSSG_NO_FILES, DLSSG_NOT_SIGNED, DLSSG_FAILED, DLSSG_WHY_COUNT };
-DlssgWhy dlssg_why();
+/// Before the instance is made: Longshot's layer under Streamline (vk_dlssg_layer.h) for the instance's layers, its name;
+/// null without Streamline, with RX_VK_DLSSG_LAYER=0, or when the loader does not list it
+const char* dlssg_instance_layer();
+/// Before the device is made, the GPU chosen: Streamline asked whether DLSS-G runs on it. No: it gives up
+void dlssg_device(VkPhysicalDevice physical);
+/// The device made (Streamline loads its plugins then): their functions, and the frames DLSS-G makes at most. None: it
+/// gives up
+void dlssg_device_made();
+/// The frames DLSS-G makes for each of the game's at most, while it is active: 1 on an RTX 40, more on an RTX 50
+int dlssg_frames_most();
+/// Who makes the frames now, for the menu's lines and the FPS counter (vk_framegen.h FgMaker): 0 nobody, 1 DLSS-G, 2
+/// DLSS-G with nothing to make them from (the game's own menus, movies and loading screens: the game's frames alone)
+int dlssg_making();
+/// Whether the two Frame generation rows as they are take a restart (dlssg_rules.h restart_needed): 1, else 0. 0 until
+/// the device is made, the value the rows start with
+int dlssg_restart_needed();
 
 /// Reflex through Streamline while it is active (vk_reflex.cpp's own Reflex is off then): the frame's latency markers and its
 /// sleep
@@ -36,8 +53,17 @@ void dlssg_sleep();
 /// the motion vectors hold the camera's motion from the frame before (false: a new history)
 void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float projection[16], const float view_projection[16],
                   const float clip_jitter[2], bool motion);
+/// Where the game's picture is in the swapchain image this present shows (x, y, w, h of full_w x full_h): DLSS-G is told
+/// with the next frame's inputs, so it makes the picture alone and leaves the bars beside it (RX_VK_DLSSG_RECT)
+void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t full_w, uint32_t full_h);
+/// A game frame's present, before its acquire, on the thread that presents (no lock held: it waits): held to an even
+/// time after the game's own present (dlssg_pace.h: the hold, the grid, the toggle). game_at: when the game's thread
+/// presented the frame, on bh_now's clock (0: not known); game_wait: how long that thread then waited for the renderer
+void dlssg_hold(int64_t game_at, int64_t game_wait);
+/// Whether the toggle is on (RX_VK_DLSSG_TOGGLE): the layer's reader asks for it then
+bool dlssg_toggles();
 /// Right before a present (vk_replay.cpp present_image): frame generation on for a game frame that gave its inputs, off
-/// otherwise (the Insert menu open, the start-up screen, no inputs for a while)
+/// otherwise (the Insert menu open, the start-up screen, no inputs for a while, the rows no longer asking)
 void dlssg_before_present(bool game_frame);
 
 /// The window is closing, before the host ends the process (vk_main.cpp mkwvk_close_asked: the window's close, Quit and the
@@ -46,7 +72,9 @@ void dlssg_before_present(bool game_frame);
 /// exit. In order: no dlssg_* call let in any more; a Reflex sleep under way waited for, with the present lock free (that
 /// thread presents next); the present lock and the queue's taken; the device idle; DLSS-G off; slShutdown. Each wait is 2 s
 /// at most: past that Streamline is left as it is and the exit goes on. Both locks stay held until the process ends, so
-/// nothing reaches Streamline's hooks after it shut down. Once; nothing without Streamline
-void dlssg_shutdown();
+/// nothing reaches Streamline's hooks after it shut down. Once. True when Streamline's loader is the renderer's: the close
+/// is this one's then (dev.closing set here), in place of vk_main.cpp's retire of the swapchain; false, and nothing done,
+/// without it
+bool dlssg_shutdown();
 
 } // namespace mkwvk

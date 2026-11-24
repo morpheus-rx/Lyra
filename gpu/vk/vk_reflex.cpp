@@ -27,7 +27,6 @@
 // vk_replay.cpp) is tagged with the frame of its first command buffer, read when the batch starts: one that spans two game
 // frames counts as the first's, and one begun before the frame's sleep returned goes untagged. An approximation that only
 // batching makes, and batching is on by default only with RADV, which has no Reflex.
-// With frame generation on, presents come from the display thread: Reflex is not used then.
 // With NVIDIA DLSS Frame Generation (vk_dlssg.cpp) NVIDIA Streamline's own Reflex runs instead: the hooks below hand it the
 // frame's markers and its sleep.
 //

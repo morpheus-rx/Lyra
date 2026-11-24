@@ -1,22 +1,24 @@
 // (longshot) NVIDIA DLSS Frame Generation through NVIDIA Streamline 2.14 (vk_dlssg.h), on Vulkan with manual hooking (the
-// SDK's docs: ProgrammingGuideManualHooking.md, ProgrammingGuideDLSS_G.md). The Insert menu's DLSS Frame Gen row
-// (opts.dlssg, dlss_frame_gen in longshot_options.ini; RX_VK_DLSSG=0..3 over it) is read here before Vulkan is loaded:
-// Streamline has to see the instance, the device and the swapchain made, so with the row set it gives the renderer
-// sl.interposer.dll's vkGetInstanceProcAddr in place of vulkan-1.dll's (vk_main.cpp load_global). That one returns
-// vulkan-1.dll's own functions except for the few Streamline intercepts (sl_hooks.h: the instance's and the device's
-// creation, the swapchain's, acquire and present), so turning the row on takes a restart.
+// SDK's docs: ProgrammingGuideManualHooking.md, ProgrammingGuideDLSS_G.md). Streamline has to see the instance, the device
+// and the swapchain made, so it is started before Vulkan is loaded, from the rows as saved (dlssg_rules.h): it then gives
+// the renderer sl.interposer.dll's vkGetInstanceProcAddr in place of vulkan-1.dll's (vk_main.cpp load_global). That one
+// returns vulkan-1.dll's own functions except for the few Streamline intercepts (sl_hooks.h: the instance's and the
+// device's creation, the swapchain's, acquire and present). A change of the rows that needs it, or no longer does, takes a
+// restart (dlssg_restart_needed).
 //
 // Each frame, in the order the renderer goes through it:
 //  - dlssg_sleep after a present: the next frame's token, Reflex's sleep (sl.reflex) and the PCL simulation-start marker;
-//  - dlssg_inputs from the temporal upscaler's frame chain (vk_temporal.cpp, after its engine drew: NVIDIA DLSS or AMD FSR 4):
-//    the chain's depth and motion tagged (copied by Streamline at once, eOnlyValidNow, into the chain's command buffer) and
-//    the frame's constants from the scene camera, its jitter taken off. Without that chain (the game's own upscale, FSR 3.1)
-//    there are no inputs and frame generation stays off;
-//  - dlssg_marker for the rest of the frame (vk_reflex.cpp's hooks), and dlssg_before_present: frame generation on for a game
-//    frame, off with the Insert menu open, for the window's own presents, and after a while without inputs.
-// The renderer's own frame generation (vk_framegen.cpp, vk_fsr3fi.cpp) and its own Reflex (vk_reflex.cpp) are off while
-// Streamline runs: DLSS Frame Generation works only with Streamline's Reflex. When the window closes (an exit or a Restart),
-// dlssg_shutdown shuts Streamline down before the host ends the process, and every dlssg_* call does nothing after that.
+//  - dlssg_inputs from the temporal upscaler's frame chain (vk_temporal.cpp, after its engine drew): the chain's depth and
+//    motion tagged (copied by Streamline at once, eOnlyValidNow, into the chain's command buffer) and the frame's constants
+//    from the scene camera, its jitter taken off. Without that chain (the game's own menus, movies, loading screens) there
+//    are no inputs and frame generation stays off;
+//  - dlssg_hold before a game frame's acquire: the present held to an even time (dlssg_pace.h);
+//  - dlssg_marker for the rest of the frame (vk_reflex.cpp's hooks), and dlssg_before_present: frame generation on for a
+//    game frame, off with the Insert menu open, for the window's own presents, and after a while without inputs.
+// The renderer's own frame generation (vk_framegen.cpp, vk_fsr3fi.cpp), NGX's DLSS-G (vk_dlss.cpp) and its own Reflex
+// (vk_reflex.cpp) are off while Streamline is active: DLSS-G works only with Streamline's Reflex. When the window closes (an
+// exit or a Restart), dlssg_shutdown shuts Streamline down before the host ends the process, and every dlssg_* call does
+// nothing after that.
 //
 // DLSS (vk_dlss.cpp) runs beside it: NGX starts once in a process, with the folders the first start named for its runtimes,
 // and with Streamline that start is sl.common's, when the device is made. So the folders vk_dlss.cpp names for DLSS's
@@ -27,15 +29,18 @@
 // Streamline's binaries are NVIDIA's, under NVIDIA's licenses (the SDK's license.txt, nvngx_dlss.license.txt and
 // reflex.license.txt), never part of Longshot: nx2/make_game.py copies them from LONGSHOT_SL_SDK's bin/x64 beside
 // longshot.exe (sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll,
-// NvLowLatencyVk.dll), and sl.interposer.dll is loaded only with NVIDIA's valid signature. Streamline's own log goes to sl.log
-// in the game folder, its warnings and errors to longshot_log.txt too.
+// NvLowLatencyVk.dll), and sl.interposer.dll is loaded only on a PC with an NVIDIA GPU and with NVIDIA's valid signature.
+// Streamline's own log goes to sl.log in the game folder, its warnings and errors to longshot_log.txt too.
 #ifdef LONGSHOT_SL   // (sl_security.h's signature check needs Windows 8's WinTrust declarations: before the first windows.h)
 #undef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
 #include "vk_dlssg.h"
 
+#ifdef LONGSHOT_SL
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -48,38 +53,29 @@
 #include <vector>
 
 #include "dlss_math.h"
+#include "dlssg_pace.h"
+#include "dlssg_rules.h"
+#include "vk_dlss.h"
+#include "vk_dlssg_layer.h"
 #include "vk_menu.h"
 #include "vk_paths.h"
 #include "vk_temporal.h"
-#include "vk_work.h"   // (longshot, local: vk_recorder.h's settle_parts, for the exit)
 
-#ifdef LONGSHOT_SL
 #include <windows.h>
+#include <dxgi.h>
 #include "sl.h"
 #include "sl_consts.h"
 #include "sl_dlss_g.h"
 #include "sl_pcl.h"
 #include "sl_reflex.h"
 #include "sl_security.h"
-#endif
+
+#include "vk_work.h"   // (vk_recorder.h's settle_parts, for the exit; the last include, as everywhere)
 
 namespace mkwvk {
 
 int display_refresh_mhz();   // (vk_main.cpp: the window's display's refresh, 0 when not known)
 extern std::mutex present_image_mu;   // (vk_replay.cpp: one present at a time, held from its acquire to its present)
-
-namespace {
-
-/// The row's value as saved, read before the menu reads its file (menu_init comes after the instance): 0 off, 1 to 3 (2x to
-/// 4x). RX_VK_DLSSG=<0..3> over it
-int saved_dlssg() {   // (longshot, local: RX_VK_DLSSG only, no row in the Insert menu and nothing read from the ini)
-    if (const char* e = getenv("RX_VK_DLSSG")) return std::clamp(atoi(e), 0, 3);
-    return 0;
-}
-
-}  // namespace
-
-#ifdef LONGSHOT_SL
 
 namespace {
 
@@ -102,10 +98,18 @@ bool inverse(const float* m, float* out) {
 
 struct State {
     std::mutex mu;
-    bool tried = false, active = false;
-    DlssgWhy why = DLSSG_LATER;
+    // (written by dlssg_load alone, before the renderer has a second thread, and read without the lock after it)
+    dlssg_rules::Start start;   // (the run's switches, and the rows as saved)
+    bool could = false;         // (Streamline's files are beside longshot.exe, and it did not fail to start in this run)
+    bool rect = true;           // (RX_VK_DLSSG_RECT)
+    // (loaded: Streamline's loader is the renderer's. active: and it makes DLSS FG's frames; false again once it gave up)
+    std::atomic<bool> loaded{false}, active{false};
+    std::atomic<int> frames_max{0};   // (the frames DLSS-G makes at most; 0 until the device is made)
+    std::atomic<int> making{0};       // (dlssg_making)
+    bool tried = false;
     HMODULE module = nullptr;
     PFun_slInit* init = nullptr;
+    PFun_slIsFeatureSupported* supported = nullptr;
     PFun_slSetTagForFrame* set_tag = nullptr;
     PFun_slSetConstants* set_constants = nullptr;
     PFun_slGetFeatureFunction* feature_function = nullptr;
@@ -116,7 +120,7 @@ struct State {
     PFun_slReflexSleep* reflex_sleep = nullptr;
     PFun_slPCLSetMarker* pcl_marker = nullptr;
     PFun_slShutdown* shutdown = nullptr;
-    bool functions_tried = false, functions_ok = false;
+    bool ready = false;   // (the features' functions are there: dlssg_device_made)
     // (the exit, dlssg_shutdown: from closing on no call goes to Streamline; sleeping counts the Reflex sleeps under way, which
     // let the lock go, and slept is told as each ends)
     bool closing = false;
@@ -127,14 +131,16 @@ struct State {
     int reflex_mode = -1;
     sl::DLSSGMode mode = sl::DLSSGMode::eOff;
     uint32_t frames = 0;                  // (numFramesToGenerate as last set)
-    uint32_t frames_max = 3;
     float last_vp[16]{};                  // (the frame before's view-projection, its jitter taken off)
     bool have_last = false;
     uint32_t limit_us = UINT32_MAX;       // (Reflex's frame limit as last set)
     int missing = 0;                      // (game frames in a row without inputs)
     // (the FPS counter: the frames DLSS-G presented, the game's own among them, and the made ones already counted)
     int64_t presented = 0, own = 0, noted = 0;
-    int64_t rate_at = 0, rate_presented = 0, rate_own = 0;
+    uint32_t status = 0;                  // (DLSS-G's status as last logged)
+    int status_told = 0;
+    // (the last present's picture in the swapchain image, x y w h, and the image's size: dlssg_backbuffer)
+    uint32_t bb[4]{}, bb_full[2]{};
     std::wstring dir, game_dir;
     std::vector<std::wstring> paths;      // (Preferences::pathsToPlugins: the plugins' folder, then DLSS's runtime's)
     std::vector<const wchar_t*> path_list;
@@ -145,6 +151,9 @@ State& st() {
     static State& s = *new State;
     return s;
 }
+
+/// Whether a call goes to Streamline's features now. With s.mu held
+bool runs(const State& s) { return s.active.load(std::memory_order_relaxed) && !s.closing && s.ready; }
 
 /// How long the exit waits for a Reflex sleep, and for a present, before it leaves Streamline as it is
 constexpr std::chrono::milliseconds kExitWait{2000};
@@ -158,6 +167,67 @@ bool lock_within(M& m) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return true;
+}
+
+int env_switch(const char* name) {   // (-1: unset)
+    const char* e = getenv(name);
+    return e && *e ? atoi(e) : -1;
+}
+
+/// The three rows that decide the start, as longshot_options.ini has them (the menu reads its file after the instance is
+/// made: vk_menu.cpp menu_init, which clamps and takes RX_VK_FRAMEGEN_MULT over the first the same way). No file, or no
+/// such line: the row's default
+void saved_rows(dlssg_rules::Start& s) {
+    if (FILE* f = fopen(options_path().c_str(), "r")) {   // (vk_paths.h)
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "frame_generation=", 17)) s.framegen = std::clamp(atoi(line + 17), 0, 8);
+            else if (!strncmp(line, "frame_generation_by=", 20)) s.framegen_by = std::clamp(atoi(line + 20), 0, 2);
+            else if (!strncmp(line, "dlss=", 5)) s.upscaler = std::clamp(atoi(line + 5), 0, 8);
+        }
+        fclose(f);
+    }
+    if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) s.framegen = std::clamp(atoi(e), 2, 8);
+}
+
+/// The run's switches (dlssg_rules.h Start), each read as the code it belongs to reads it
+void run_switches(dlssg_rules::Start& s) {
+    s.built = true;
+    s.killed = env_switch("RX_VK_DLSSG") == 0;
+    s.prepare_only = env_on("LONGSHOT_PREPARE_ONLY");
+    s.dlss_fg_off = env_switch("RX_VK_DLSS") == 0 || env_switch("RX_VK_DLSS_FG") == 0;
+    s.framegen_off = getenv("RX_VK_FRAMEGEN") && atoi(getenv("RX_VK_FRAMEGEN")) == 0;
+    s.dlss_fg_forced = env_switch("RX_VK_DLSS_FG") > 0;
+    s.upscaler_forced = env_switch("RX_VK_DLSS") > 0 || env_switch("RX_VK_FSR4") > 0 || env_switch("RX_VK_XESS") > 0 ||
+                        env_switch("RX_VK_FSR") > 0;
+}
+
+/// The rows as they are now, with the run's switches
+dlssg_rules::Start rows_now(const State& s) {
+    dlssg_rules::Start now = s.start;
+    now.framegen = opts.framegen, now.framegen_by = opts.framegen_by, now.upscaler = opts.dlss;
+    return now;
+}
+
+/// Whether the PC has an NVIDIA display adapter (DXGI's list: Vulkan is not loaded yet). Without one nothing of Streamline
+/// is loaded
+bool nvidia_adapter() {
+    const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgi) return false;
+    using Create = HRESULT WINAPI(REFIID, void**);
+    const auto create = (Create*)(void*)GetProcAddress(dxgi, "CreateDXGIFactory1");
+    IDXGIFactory1* factory = nullptr;
+    bool found = false;
+    if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), (void**)&factory)) && factory) {
+        IDXGIAdapter1* a = nullptr;
+        for (UINT i = 0; !found && factory->EnumAdapters1(i, &a) == S_OK; i++) {
+            DXGI_ADAPTER_DESC1 d{};
+            if (SUCCEEDED(a->GetDesc1(&d))) found = d.VendorId == 0x10DE;
+            a->Release();
+        }
+        factory->Release();
+    }
+    return found;   // (dxgi.dll stays loaded: the driver's presentation loads it anyway)
 }
 
 /// The game folder (vk_paths.h's rule, wide: Streamline takes wide paths): the exe's folder, or the one above it when that
@@ -189,9 +259,8 @@ void sl_log(sl::LogType type, const char* msg) {
     if (type == sl::LogType::eInfo) {   // (Streamline's own sl.log has those, but for one)
         // (the NVIDIA app's DLSS override: Streamline then loads NVIDIA's own plugins from its downloads, over the ones beside
         // longshot.exe, whatever Preferences asks. The plugins it kept are sl.log's "is an OTA override" lines)
-        static bool told;
-        if (!told && m.find("OTA override DRS key is set") != std::string::npos) {
-            told = true;
+        static std::atomic<bool> told{false};
+        if (m.find("OTA override DRS key is set") != std::string::npos && !told.exchange(true)) {
             logf("vk: Streamline: the NVIDIA app's DLSS override is on: Streamline uses NVIDIA's own plugins from "
                  "C:\\ProgramData\\NVIDIA\\NGX\\models where it has them, not the ones beside longshot.exe (sl.log lists them)");
         }
@@ -213,26 +282,14 @@ bool feature_function(sl::Feature feature, const char* name, F*& out) {
     return true;
 }
 
-/// The features' functions, once the device is made (Streamline loads its plugins then). With s.mu held
-bool functions() {
-    State& s = st();
-    if (s.functions_tried) return s.functions_ok;
-    s.functions_tried = true;
-    s.functions_ok = feature_function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", s.dlssg_set_options) &&
-                     feature_function(sl::kFeatureDLSS_G, "slDLSSGGetState", s.dlssg_get_state) &&
-                     feature_function(sl::kFeatureReflex, "slReflexSetOptions", s.reflex_set_options) &&
-                     feature_function(sl::kFeatureReflex, "slReflexSleep", s.reflex_sleep) &&
-                     feature_function(sl::kFeaturePCL, "slPCLSetMarker", s.pcl_marker);
-    if (!s.functions_ok) {
-        s.why = DLSSG_FAILED;
-        logf("vk: Streamline: DLSS Frame Generation is not available (sl.log in the game folder says why)");
-        return false;
-    }
-    sl::DLSSGState state{};
-    if (SL_SUCCEEDED(r, s.dlssg_get_state(sl::ViewportHandle(0), state, nullptr)))
-        s.frames_max = std::max(1u, state.numFramesToGenerateMax);
-    logf("vk: Streamline: DLSS Frame Generation ready (up to %ux)", s.frames_max + 1);
-    return true;
+/// Streamline no longer makes DLSS FG's frames in this run: the renderer runs as without it, over Streamline's loader
+/// (which passes every call on), and the exit still shuts Streamline down. With s.mu held
+void give_up(State& s, const char* why, int result) {
+    if (!s.active.exchange(false)) return;
+    s.making.store(0, std::memory_order_relaxed);
+    logf("vk: Streamline: %s (result %d; sl.log in the game folder says more): DLSS Frame Generation does not go through "
+         "it in this run",
+         why, result);
 }
 
 /// This frame's token (made at its first marker when no sleep came before it). With s.mu held
@@ -244,13 +301,11 @@ sl::FrameToken* token() {
 
 /// Reflex's frame limit while DLSS-G makes frames: the frames shown held below the display's refresh, as NVIDIA's driver caps
 /// them with G-SYNC (refresh - refresh^2 / 3600: 116 at 120 Hz, 138 at 144, 224 at 240), so the output stays inside the
-/// variable refresh range. Streamline's limit is on what is presented, the made frames with the game's (measured: 17241 us
-/// gave 58 shown, 29 of the game's at 2x), so it is the output's interval, not the game's. 0 (none) when DLSS-G is off or the
-/// refresh is not known; RX_VK_DLSSG_CAP=0: none
+/// variable refresh range. Streamline's limit is on what is presented, the made frames with the game's, so it is the
+/// output's interval, not the game's. 0 (none) when DLSS-G is off or the refresh is not known
 uint32_t frame_limit_us(bool on) {
-    static const bool off = getenv("RX_VK_DLSSG_CAP") && atoi(getenv("RX_VK_DLSSG_CAP")) == 0;
     const double hz = display_refresh_mhz() / 1000.0;
-    if (off || !on || hz < 30) return 0;
+    if (!on || hz < 30) return 0;
     const double out = hz - hz * hz / 3600.0;
     return (uint32_t)(1000000.0 / out + 0.5);
 }
@@ -267,11 +322,21 @@ void apply_reflex(bool on, uint32_t frames) {
     o.frameLimitUs = limit;
     if (SL_SUCCEEDED(r, s.reflex_set_options(o))) {
         if (limit)
-            logf("vk: Streamline Reflex: %s, the frames shown held to %.1f fps (%.1f of the game's with DLSS Frame Gen %ux)",
+            logf("vk: Streamline Reflex: %s, the frames shown held to %.1f fps (%.1f of the game's with DLSS Frame Generation %ux)",
                  want == 2 ? "on + boost" : "on", 1e6 / limit, 1e6 / limit / (frames + 1), frames + 1);
         else logf("vk: Streamline Reflex: %s, no frame limit", want == 2 ? "on + boost" : "on");
     }
     s.reflex_mode = want, s.limit_us = limit;
+}
+
+/// DLSS-G's options: its mode and the frames it makes a set, its resources kept while it is off (the Insert menu turns it
+/// off and on). With s.mu held
+sl::Result set_dlssg(State& s, sl::DLSSGMode mode, uint32_t frames) {
+    sl::DLSSGOptions o{};
+    o.mode = mode;
+    o.numFramesToGenerate = std::max(frames, 1u);
+    o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    return s.dlssg_set_options(sl::ViewportHandle(0), o);
 }
 
 }  // namespace
@@ -281,48 +346,41 @@ PFN_vkGetInstanceProcAddr dlssg_load() {
     std::lock_guard lk(s.mu);
     if (s.tried) return nullptr;
     s.tried = true;
-    const int want = saved_dlssg();
-    if (want <= 0) return nullptr;   // (s.why: DLSSG_LATER, the row turned on now starts it with the next launch)
-    // (longshot --prepare-shaders, a build's last step: no window, nothing to make frames for, and no close through
-    // mkwvk_close_asked to shut Streamline down before the process ends)
-    if (getenv("LONGSHOT_PREPARE_ONLY")) return nullptr;
+    run_switches(s.start), saved_rows(s.start);
+    if (const char* e = getenv("RX_VK_DLSSG_RECT")) s.rect = !env_value_off(e);
     std::wstring exe(32768, L'\0');
     const DWORD n = GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size());
-    if (!n || n >= exe.size()) {   // (no folder: never a relative path, which would load sl.interposer.dll from elsewhere)
-        s.why = DLSSG_NO_FILES;
-        logf("vk: DLSS Frame Gen is set but longshot.exe's folder was not found: off");
-        return nullptr;
-    }
+    if (!n || n >= exe.size()) return nullptr;   // (no folder: never a relative path, which would load sl.interposer.dll from elsewhere)
     exe.resize(n);
     s.dir = exe.substr(0, exe.find_last_of(L"\\/") + 1);   // (beside longshot.exe: bin\ in a game folder with the launcher)
     s.game_dir = game_folder(s.dir);
     const std::wstring path = s.dir + L"sl.interposer.dll";
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        s.why = DLSSG_NO_FILES;
-        logf("vk: DLSS Frame Gen is set but sl.interposer.dll is not beside longshot.exe: off");
-        return nullptr;
-    }
+    s.could = GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    // (the rows do not ask DLSS FG for frames, or Streamline's files are not there: as a build without Streamline, and
+    // nothing said)
+    if (!dlssg_rules::starts(s.start) || !s.could) return nullptr;
+    s.could = false;   // (from here on, until it started: a start that failed is not offered again in this run)
+    if (!nvidia_adapter()) return nullptr;   // (DLSS FG's rows on another GPU: the renderer's own frame generation, as before)
     if (!sl::security::verifyEmbeddedSignature(path.c_str())) {
-        s.why = DLSSG_NOT_SIGNED;
-        logf("vk: sl.interposer.dll has no valid NVIDIA signature: DLSS Frame Gen off");
+        logf("vk: Streamline: sl.interposer.dll has no valid NVIDIA signature: not loaded");
         return nullptr;
     }
-    s.why = DLSSG_FAILED;   // (from here on, until it started)
     s.module = LoadLibraryW(path.c_str());
     if (!s.module) {
-        logf("vk: sl.interposer.dll did not load (%lu): DLSS Frame Gen off", GetLastError());
+        logf("vk: Streamline: sl.interposer.dll did not load (%lu)", GetLastError());
         return nullptr;
     }
     const auto get = [&](const char* name) { return (void*)GetProcAddress(s.module, name); };
     s.init = (PFun_slInit*)get("slInit");
+    s.supported = (PFun_slIsFeatureSupported*)get("slIsFeatureSupported");
     s.set_tag = (PFun_slSetTagForFrame*)get("slSetTagForFrame");
     s.set_constants = (PFun_slSetConstants*)get("slSetConstants");
     s.feature_function = (PFun_slGetFeatureFunction*)get("slGetFeatureFunction");
     s.new_token = (PFun_slGetNewFrameToken*)get("slGetNewFrameToken");
     s.shutdown = (PFun_slShutdown*)get("slShutdown");
     const auto gipa = (PFN_vkGetInstanceProcAddr)get("vkGetInstanceProcAddr");
-    if (!s.init || !s.set_tag || !s.set_constants || !s.feature_function || !s.new_token || !s.shutdown || !gipa) {
-        logf("vk: sl.interposer.dll lacks Streamline's functions: DLSS Frame Gen off");
+    if (!s.init || !s.supported || !s.set_tag || !s.set_constants || !s.feature_function || !s.new_token || !s.shutdown || !gipa) {
+        logf("vk: Streamline: sl.interposer.dll lacks Streamline's functions: not used");
         FreeLibrary(s.module), s.module = nullptr;
         return nullptr;
     }
@@ -350,28 +408,73 @@ PFN_vkGetInstanceProcAddr dlssg_load() {
     pref.projectId = "7b2f5d0c-6a1e-4c39-9f84-3d5e2a1b0c96";   // (vk_dlss.cpp's NGX project id)
     pref.renderAPI = sl::RenderAPI::eVulkan;
     if (SL_FAILED(r, s.init(pref, sl::kSDKVersion))) {
-        logf("vk: Streamline did not start (result %d): DLSS Frame Gen off", (int)r);
+        logf("vk: Streamline did not start (result %d): DLSS Frame Generation as without it", (int)r);
         return nullptr;   // (the module stays loaded: Streamline may have hooked something already)
     }
-    s.active = true, s.why = DLSSG_OK;
-    logf("vk: Streamline started for DLSS Frame Gen %dx (its loader in place of vulkan-1.dll)", want + 1);
+    // (whether DLSS-G runs on this PC at all, its OS and its driver: Streamline's answer for any adapter. The GPU the
+    // renderer chooses is asked about once it is known, dlssg_device)
+    if (SL_FAILED(r, s.supported(sl::kFeatureDLSS_G, sl::AdapterInfo{}))) {
+        logf("vk: Streamline: DLSS Frame Generation is not supported on this PC (result %d; sl.log in the game folder says "
+             "more): as without Streamline",
+             (int)r);
+        s.shutdown();
+        return nullptr;
+    }
+    s.loaded.store(true), s.active.store(true), s.could = true;
+    logf("vk: Streamline started for DLSS Frame Generation (its loader in place of vulkan-1.dll)");
     return gipa;
 }
 
-bool dlssg_active() { return st().active; }
+bool dlssg_loaded() { return st().loaded.load(std::memory_order_relaxed); }
+bool dlssg_active() { return st().active.load(std::memory_order_relaxed); }
 
-bool dlssg_available() { return st().active || dev.props.vendorID == 0x10DE; }   // (NVIDIA's)
+const char* dlssg_instance_layer() {
+    if (!dlssg_active() || env_switch("RX_VK_DLSSG_LAYER") == 0) return nullptr;
+    return dlssg_layer_prepare();
+}
 
-DlssgWhy dlssg_why() {
+void dlssg_device(VkPhysicalDevice physical) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    return s.why;
+    if (!s.active.load() || s.closing) return;
+    sl::AdapterInfo adapter{};
+    adapter.vkPhysicalDevice = physical;
+    if (SL_FAILED(r, s.supported(sl::kFeatureDLSS_G, adapter))) give_up(s, "DLSS Frame Generation is not supported on the GPU chosen", (int)r);
+}
+
+void dlssg_device_made() {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (!s.active.load() || s.closing || s.ready) return;
+    if (!feature_function(sl::kFeatureDLSS_G, "slDLSSGSetOptions", s.dlssg_set_options) ||
+        !feature_function(sl::kFeatureDLSS_G, "slDLSSGGetState", s.dlssg_get_state) ||
+        !feature_function(sl::kFeatureReflex, "slReflexSetOptions", s.reflex_set_options) ||
+        !feature_function(sl::kFeatureReflex, "slReflexSleep", s.reflex_sleep) ||
+        !feature_function(sl::kFeaturePCL, "slPCLSetMarker", s.pcl_marker))
+        return give_up(s, "its plugins did not load on this device", 0);
+    sl::DLSSGState state{};
+    uint32_t most = 1;
+    if (SL_SUCCEEDED(r, s.dlssg_get_state(sl::ViewportHandle(0), state, nullptr))) most = std::max(1u, state.numFramesToGenerateMax);
+    s.frames_max.store((int)most), s.ready = true;
+    logf("vk: Streamline: DLSS Frame Generation ready (up to %ux)", most + 1);
+}
+
+int dlssg_frames_most() { return dlssg_active() ? st().frames_max.load(std::memory_order_relaxed) : 0; }
+int dlssg_making() { return dlssg_active() ? st().making.load(std::memory_order_relaxed) : 0; }
+
+int dlssg_restart_needed() {
+    if (!dev.device) return 0;
+    const State& s = st();
+    const dlssg_rules::Run run = s.active.load() ? dlssg_rules::RUNNING : s.loaded.load() ? dlssg_rules::GAVE_UP : dlssg_rules::NOT_STARTED;
+    // (not started: offered only where it would start, and DLSS FG runs here as far as NGX knows)
+    const bool could = s.could && dev.props.vendorID == 0x10DE && dlss_fg_unavailable() == FG_SKIP_NONE;
+    return dlssg_rules::restart_needed(run, could, rows_now(s)) ? 1 : 0;
 }
 
 void dlssg_marker(DlssgMarker m) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    if (!s.active || s.closing || !functions()) return;
+    if (!runs(s)) return;
     sl::FrameToken* t = token();
     if (!t) return;
     static const sl::PCLMarker map[] = {sl::PCLMarker::eSimulationStart, sl::PCLMarker::eSimulationEnd,
@@ -385,7 +488,7 @@ void dlssg_sleep() {
     sl::FrameToken* t = nullptr;
     {
         std::lock_guard lk(s.mu);
-        if (!s.active || s.closing || !functions()) return;
+        if (!runs(s)) return;
         apply_reflex(s.mode == sl::DLSSGMode::eOn, s.frames);
         if (s.new_token(s.token, nullptr) != sl::Result::eOk) return;
         t = s.token;
@@ -398,58 +501,57 @@ void dlssg_sleep() {
     s.slept.notify_all();
 }
 
-void dlssg_shutdown() {
+bool dlssg_shutdown() {
     State& s = st();
+    if (!s.loaded.load()) return false;   // (nothing without Streamline: the close is vk_main.cpp's)
+    dev.closing.store(true, std::memory_order_release);   // (as that close: no swapchain is made from here on)
     {
         std::unique_lock lk(s.mu);
-        if (!s.active || s.closing) return;   // (once; nothing without Streamline)
-        s.closing = true;                     // (no dlssg_* call goes to Streamline from here on)
+        if (s.closing) return true;   // (once)
+        s.closing = true;             // (no dlssg_* call goes to Streamline from here on)
         // (a Reflex sleep under way let the lock go: Streamline is not shut down under it. The present lock is not taken
         // before it ends: the sleeping thread presents next)
         if (!s.slept.wait_for(lk, kExitWait, [&] { return s.sleeping == 0; })) {
             logf("vk: Streamline: its Reflex sleep did not end within 2 s: left running for the exit");
-            return;
+            return true;
         }
     }
     // (then no present: the one under way ends first, and none starts again. A present stuck for 2 s, in the driver or in
     // Streamline's hooks, leaves Streamline as it is rather than shut it down under that thread or hang the exit)
     if (!lock_within(present_image_mu)) {
         logf("vk: Streamline: a present did not end within 2 s: left running for the exit");
-        return;
+        return true;
     }
-    // (longshot, local: RX_VK_RECORDER_PARTS: the parts handed to the recorder submitted first, as vk_dlss.cpp dlss_fg_close
-    // does: QueueMutex::try_lock does not wait for them)
+    // (the parts handed to the recorder submitted first, as vk_dlss.cpp dlss_fg_close does: QueueMutex::try_lock does not
+    // wait for them)
     ::mkwvk::rec::settle_parts(::mkwvk::rec::B_QUEUE_LOCK, 2000000000ull);
     if (!lock_within(dev.present_mu)) {   // (the queue's lock: submits, and device_wait_idle_locked's)
         present_image_mu.unlock();
         logf("vk: Streamline: the queue stayed busy for 2 s: left running for the exit");
-        return;
+        return true;
     }
     // (the frame's work done on every queue, Streamline's own copies of the tagged depth and motion among it, before DLSS-G
     // goes off and Streamline lets its resources go. No device: closed before it was made)
     if (dev.device) device_wait_idle_locked();
     std::lock_guard lk(s.mu);
     if (s.dlssg_set_options && s.mode != sl::DLSSGMode::eOff) {
-        sl::DLSSGOptions o{};
-        o.mode = sl::DLSSGMode::eOff;
-        o.numFramesToGenerate = std::max(s.frames, 1u);
-        o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;   // (as the Insert menu turns it off: slShutdown lets them go)
-        if (SL_FAILED(r, s.dlssg_set_options(sl::ViewportHandle(0), o)))
-            logf("vk: Streamline: DLSS Frame Gen not turned off for the exit (%d)", (int)r);
+        if (SL_FAILED(r, set_dlssg(s, sl::DLSSGMode::eOff, s.frames)))
+            logf("vk: Streamline: DLSS Frame Generation not turned off for the exit (%d)", (int)r);
         s.mode = sl::DLSSGMode::eOff;
     }
     const sl::Result r = s.shutdown();
     logf("vk: Streamline shut down for the exit (result %d)", (int)r);
     // (present_image_mu and dev.present_mu stay held: the process ends next (host/hos_relaunch.c hos_window_closed_exit), and
     // a present or a submit after this would go through Streamline's hooks, or use what it let go)
+    return true;
 }
 
 void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float projection[16], const float view_projection[16],
                   const float clip_jitter[2], bool motion) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    if (!s.active || s.closing || !functions()) return;
-    if (opts.dlssg <= 0) return void(s.have_last = false);   // (turned off: the next inputs start a new history)
+    if (!runs(s)) return;
+    if (!dlssg_rules::asked(rows_now(s))) return void(s.have_last = false);   // (not asked: the next inputs start a new history)
     sl::FrameToken* t = token();
     if (!t || (uint32_t)*t == s.inputs_frame) return;   // (once a frame: constants twice in a frame confuse DLSS-G)
     const uint32_t rw = f.render_w, rh = f.render_h;
@@ -517,9 +619,15 @@ void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float proje
                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const sl::Extent extent{0, 0, rw, rh};
     const sl::ResourceLifecycle now = sl::ResourceLifecycle::eOnlyValidNow;
+    // (where the picture is in the swapchain image, the last present's: kBufferTypeBackbuffer with no resource, its extent
+    // alone (Streamline's DLSS-G guide, 5.2; sl::Extent is top, left, w, h). Without it DLSS-G takes the whole image: with
+    // bars beside a 16:9 picture, the inputs stretched over all of it. Told only when the picture is not the whole image)
+    const sl::Extent bb{s.bb[1], s.bb[0], s.bb[2], s.bb[3]};
+    const bool sub = s.rect && bb.width && bb.height && (bb.width != s.bb_full[0] || bb.height != s.bb_full[1]);
     const sl::ResourceTag tags[] = {sl::ResourceTag(&d, sl::kBufferTypeDepth, now, &extent),
-                                    sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, now, &extent)};
-    if (SL_FAILED(r, s.set_tag(*t, viewport, tags, 2, reinterpret_cast<sl::CommandBuffer*>(cmd)))) {
+                                    sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, now, &extent),
+                                    sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &bb)};
+    if (SL_FAILED(r, s.set_tag(*t, viewport, tags, sub ? 3 : 2, reinterpret_cast<sl::CommandBuffer*>(cmd)))) {
         static bool told;
         if (!told) told = true, logf("vk: Streamline: its inputs were refused (%d)", (int)r);
         return;
@@ -528,15 +636,21 @@ void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float proje
     static bool told;
     if (!told) {
         told = true;
-        logf("vk: DLSS Frame Gen: inputs %ux%u (near %.3f far %.1f fov %.1f deg)", rw, rh, c.cameraNear, c.cameraFar,
-             c.cameraFOV * 57.29578f);
+        logf("vk: Streamline DLSS Frame Generation: inputs %ux%u (near %.3f far %.1f fov %.1f deg)", rw, rh, c.cameraNear,
+             c.cameraFar, c.cameraFOV * 57.29578f);
     }
+}
+
+void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t full_w, uint32_t full_h) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    s.bb[0] = x, s.bb[1] = y, s.bb[2] = w, s.bb[3] = h, s.bb_full[0] = full_w, s.bb_full[1] = full_h;
 }
 
 void dlssg_before_present(bool game_frame) {
     State& s = st();
     std::lock_guard lk(s.mu);
-    if (!s.active || s.closing || !functions()) return;
+    if (!runs(s)) return;
     sl::FrameToken* t = token();
     const bool inputs = t && (uint32_t)*t == s.inputs_frame;
     // (a frame now and then without inputs (a loading hitch, the game's upscale left out once) keeps it on: each switch off and
@@ -544,12 +658,19 @@ void dlssg_before_present(bool game_frame) {
     // the window's own presents; after 60 game frames without inputs too)
     if (inputs) s.missing = 0;
     else if (game_frame) s.missing++;
-    const char* why_off = opts.dlssg <= 0 ? "the row is off" : menu_is_open() ? "the Insert menu is open"
+    const uint32_t want = (uint32_t)dlssg_rules::frames(rows_now(s), s.frames_max.load(std::memory_order_relaxed));
+    const bool menu = menu_is_open();
+    const char* why_off = !want ? "the Frame generation rows do not ask for it" : menu ? "the Insert menu is open"
                           : !game_frame ? "no game frame" : s.missing > 60 ? "no inputs for 60 frames" : nullptr;
-    const bool on = !why_off && (inputs || s.mode == sl::DLSSGMode::eOn);
-    const uint32_t frames = std::clamp((uint32_t)std::max(opts.dlssg, 1), 1u, s.frames_max);
+    const bool was_on = s.mode == sl::DLSSGMode::eOn;
+    const bool on = !why_off && (inputs || was_on);
     const sl::DLSSGMode mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-    if (s.mode == sl::DLSSGMode::eOn) {
+    // (the menu's lines: DLSS FG while it makes frames, and under the open menu when it made them before; paused when it has
+    // nothing to make them from; nobody when the rows do not ask)
+    if (!want) s.making.store(0, std::memory_order_relaxed);
+    else if (on) s.making.store(1, std::memory_order_relaxed);
+    else if (!menu) s.making.store(2, std::memory_order_relaxed);
+    if (was_on) {
         // (the FPS counter counts the renderer's own presents, one a game frame: the frames DLSS-G presented besides them are
         // added, from its own count of what it presented since the last ask)
         sl::DLSSGState state{};
@@ -557,46 +678,131 @@ void dlssg_before_present(bool game_frame) {
             s.presented += state.numFramesActuallyPresented, s.own++;
             const int64_t extra = s.presented - s.own - s.noted;
             if (extra > 0) menu_note_frame(false, (int)extra), s.noted += extra;
-            const int64_t now = (int64_t)GetTickCount64();
-            if (!s.rate_at) {
-                s.rate_at = now, s.rate_presented = s.presented, s.rate_own = s.own;
-            } else if (now - s.rate_at >= 10000) {   // (every 10 s in the log: what reached the display, and the game's own)
-                const double secs = (now - s.rate_at) / 1000.0;
-                logf("vk: DLSS Frame Gen: %.1f fps shown, %.1f of the game's (status %#x)",
-                     (s.presented - s.rate_presented) / secs, (s.own - s.rate_own) / secs, (unsigned)state.status);
-                s.rate_at = now, s.rate_presented = s.presented, s.rate_own = s.own;
+            if ((uint32_t)state.status != s.status && s.status_told < 16) {   // (DLSS-G's own word on why it makes none)
+                s.status = (uint32_t)state.status, s.status_told++;
+                logf("vk: Streamline DLSS Frame Generation: status %#x", s.status);
             }
         }
     }
-    if (mode == s.mode && (!on || frames == s.frames)) return;
-    sl::DLSSGOptions o{};
-    o.mode = mode;
-    o.numFramesToGenerate = frames;
-    o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-    if (SL_FAILED(r, s.dlssg_set_options(sl::ViewportHandle(0), o))) {
-        logf("vk: Streamline: DLSS Frame Gen options refused (%d)", (int)r);
+    if (mode == s.mode && (!on || want == s.frames)) return;
+    if (SL_FAILED(r, set_dlssg(s, mode, want))) {
+        static bool told;
+        if (!told) told = true, logf("vk: Streamline: DLSS Frame Generation's options were refused (%d)", (int)r);
         return;
     }
-    if (on) logf("vk: DLSS Frame Gen: on, %ux", frames + 1);
-    else logf("vk: DLSS Frame Gen: off (%s)", why_off ? why_off : "no inputs yet");
-    s.mode = mode, s.frames = frames;
+    if (on) logf("vk: Streamline DLSS Frame Generation: on, %ux", want + 1);
+    else logf("vk: Streamline DLSS Frame Generation: off (%s)", why_off ? why_off : "no inputs yet");
+    s.mode = mode, s.frames = std::max(want, 1u);
 }
 
-#else  // (no Streamline SDK in this build: DLSS Frame Gen is not there)
+namespace {
 
-PFN_vkGetInstanceProcAddr dlssg_load() {
-    if (saved_dlssg() > 0) logf("vk: DLSS Frame Gen is set, but this build has no Streamline: off");
-    return nullptr;
+int64_t hold_now() {   // (vk_replay.cpp bh_now's clock, the one game_at is on)
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+int64_t counter_now() {
+    LARGE_INTEGER q;
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+}
+/// Until `at`: a high-resolution timer to half a millisecond before it (vk_framegen.cpp wait_until_near's), then a spin
+void hold_until(int64_t at) {
+    static const HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    const int64_t sleep = at - hold_now() - 500000;
+    if (sleep > 0) {
+        LARGE_INTEGER d;
+        d.QuadPart = -std::max<int64_t>(1, sleep / 100);   // (relative, 100 ns units)
+        if (timer && SetWaitableTimerEx(timer, &d, 0, nullptr, nullptr, nullptr, 0)) WaitForSingleObject(timer, INFINITE);
+        else std::this_thread::sleep_for(std::chrono::nanoseconds(sleep));
+    }
+    while (hold_now() < at) YieldProcessor();
+}
+
+/// A pace switch (dlssg_pace.h): its microseconds, 0 off; its default unset, or when it is not a number from 0 to most
+int64_t pace_switch(const char* name, int64_t def, int64_t most) {
+    const char* e = getenv(name);
+    if (!e || !*e) return def;
+    char* end = nullptr;
+    const long long v = strtoll(e, &end, 10);
+    if (end == e || *end || v < 0 || v > most) {
+        logf("vk: %s=%s is not a number of microseconds from 0 to %lld: its default, %lld", name, e, (long long)most, (long long)def);
+        return def;
+    }
+    return v;
+}
+
+/// The pace as the run has it: the hold and the grid (the render thread's state), and the toggle's hold in nanoseconds
+struct Pace {
+    dlssg_pace::Hold hold;
+    int64_t toggle = 0;
+    int64_t toggled = 0;   // (when the last toggle's hold ended)
+};
+Pace& pace() {
+    static Pace& p = *[] {
+        auto* n = new Pace;
+        n->hold.hold = pace_switch("RX_VK_DLSSG_HOLD", dlssg_pace::kHoldUs, 16000) * 1000;
+        n->hold.grid_max = pace_switch("RX_VK_DLSSG_HOLD_GRID", dlssg_pace::kGridUs, 8000) * 1000;
+        n->toggle = pace_switch("RX_VK_DLSSG_TOGGLE", dlssg_pace::kToggleUs, 50000) * 1000;
+        logf("vk: Streamline DLSS Frame Generation: a game frame's present held %.1f ms after the game's own (within %.1f ms "
+             "of the line through its presents: from the line), and once for %.1f ms when the driver shows the frames unevenly",
+             n->hold.hold / 1e6, n->hold.grid_max / 1e6, n->toggle / 1e6);
+        return n;
+    }();
+    return p;
+}
+
+}  // namespace
+
+bool dlssg_toggles() { return pace().toggle > 0; }
+
+void dlssg_hold(int64_t game_at, int64_t game_wait) {
+    State& s = st();
+    uint32_t frames = 0;
+    {
+        std::lock_guard lk(s.mu);
+        if (!runs(s) || s.mode != sl::DLSSGMode::eOn) return;
+        frames = s.frames;
+    }
+    Pace& p = pace();   // (the render thread's: one present at a time, present_image_mu)
+    // (the toggle first: the layer read the uneven law. One hold of the kind a second at most, and only where it fits; an ask
+    // let go is told to the layer, so it does not count against its bounds)
+    if (p.toggle && dlssg_layer_toggle_wanted()) {
+        const int64_t now = hold_now(), call = counter_now();
+        if (p.hold.toggle_fits(frames) && (!p.toggled || now - p.toggled >= 1000000000)) {
+            hold_until(now + p.toggle);
+            p.toggled = hold_now();
+            dlssg_layer_held(call, counter_now(), true);
+        } else {
+            dlssg_layer_held(call, call, false);
+        }
+    }
+    if (const int64_t target = p.hold.target(game_at, game_wait, hold_now())) hold_until(target);
+}
+
+}  // namespace mkwvk
+
+#else  // (no Streamline SDK in this build: nothing of it is there, and nothing is said)
+
+namespace mkwvk {
+
+PFN_vkGetInstanceProcAddr dlssg_load() { return nullptr; }
+bool dlssg_loaded() { return false; }
 bool dlssg_active() { return false; }
-bool dlssg_available() { return false; }
-DlssgWhy dlssg_why() { return DLSSG_NOT_BUILT; }
+const char* dlssg_instance_layer() { return nullptr; }
+void dlssg_device(VkPhysicalDevice) {}
+void dlssg_device_made() {}
+int dlssg_frames_most() { return 0; }
+int dlssg_making() { return 0; }
+int dlssg_restart_needed() { return 0; }
+bool dlssg_toggles() { return false; }
 void dlssg_marker(DlssgMarker) {}
 void dlssg_sleep() {}
 void dlssg_inputs(VkCommandBuffer, const TemporalFrame&, const float*, const float*, const float*, bool) {}
+void dlssg_backbuffer(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+void dlssg_hold(int64_t, int64_t) {}
 void dlssg_before_present(bool) {}
-void dlssg_shutdown() {}
-
-#endif
+bool dlssg_shutdown() { return false; }
 
 }  // namespace mkwvk
+
+#endif
