@@ -37,6 +37,11 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 TEXTURE = ROOT / "gpu" / "d3d12" / "d3d_texture.cpp"
 INTERNAL = ROOT / "gpu" / "d3d12" / "d3d_internal.h"
+DRAW = ROOT / "gpu" / "d3d12" / "d3d_draw.cpp"   # (astc_decode: the views the decoder writes through)
+# The decoder's output image's format (astc_decoder.comp's BINDING_OUTPUT_IMAGE layout) and the UAV format D3D12 must view the
+# texture in for it: a typed UAV whose type differs from the shader's (a float view for a uimage, or the other way) writes
+# nothing the texture keeps
+OUTPUT_VIEW = {"rgba8": "DXGI_FORMAT_R8G8B8A8_UNORM", "rgba8ui": "DXGI_FORMAT_R8G8B8A8_UINT"}
 VK_TEXTURE = ROOT / "gpu" / "vk" / "vk_texture.cpp"   # (astc_nvn_srgb: which formats the Vulkan back end decodes as sRGB)
 SHADER = ROOT / "gpu" / "vk" / "host_shaders" / "astc_decoder.comp"   # (the decoder: ASTC_DECODER_COMP_SPV is built from it)
 
@@ -325,6 +330,21 @@ def run(command):
     return r.returncode
 
 
+def output_view_problem(shader):
+    """None when astc_decode views the level in the format the decoder's output image is declared in, else what differs"""
+    m = re.search(r"layout\(binding = BINDING_OUTPUT_IMAGE, (\w+)\)", shader)
+    if not m or m.group(1) not in OUTPUT_VIEW:
+        return "the decoder's output image's format is not one this check knows (%s): put its view in OUTPUT_VIEW" % (
+            m.group(1) if m else "none read")
+    decode = block(DRAW.read_text(encoding="utf-8"), "bool astc_decode(")
+    want = OUTPUT_VIEW[m.group(1)]
+    got = re.search(r"\bo\.Format = (\w+);", decode)
+    if not got or got.group(1) != want:
+        return "astc_decode views the level as %s, but the decoder writes %s: view it as %s" % (
+            got.group(1) if got else "nothing read", m.group(1), want)
+    return None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--cxx", default=os.environ.get("CXX", "c++"))
@@ -348,6 +368,10 @@ def main():
         names += [m.group(2)] * WORDS[m.group(1)]
     if not words:
         print("FAIL: no push constants read from %s" % SHADER.name)
+        return 1
+    problem = output_view_problem(SHADER.read_text(encoding="utf-8"))
+    if problem:
+        print("FAIL: " + problem)
         return 1
     code = HARNESS % {
         "push_words": ", ".join(words),
