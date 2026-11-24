@@ -1,5 +1,6 @@
 """The Direct3D 12 back end's texture-to-texture copies leave every subresource in the state the back end keeps for it, and
-copy only from a subresource in COPY_SOURCE into one in COPY_DEST (gpu/d3d12/d3d_texture.cpp copy_t2t, Held, held_for).
+copy only from a subresource in COPY_SOURCE into one in COPY_DEST (gpu/d3d12/d3d_texture.cpp copy_t2t, Held, held_for);
+and a copy left out leaves the texture it would have written to be uploaded from guest memory (copy_b2t, copy_t2t).
 
 A copy between two levels or two layers of one texture (a render target's chain of mips, an array's layers) took the
 whole resource to COPY_SOURCE for its source (Held::state), then the whole resource to COPY_DEST for its destination:
@@ -14,6 +15,15 @@ the copy reads is not defined, and a removed device is one outcome).
     the back end's states (a texture's one, a target's per level) those of every subresource;
   - a copy between overlapping layers of one texture: no copy reads or writes a subresource in another state;
   - a copy between two textures: made, as before.
+
+A copy that writes all of a texture of one level and one layer does not upload it first (held_for's all): held_for took
+the texture as uploaded before the copy was known to be made, and the copies left out after it (the upload ring full, a
+format it would convert, a level the texture has not, a depth texture) left a texture that was neither uploaded nor
+copied into, taken as current: its draws sampled what its new resource held (zeros, or a heap's earlier texels).
+  - copy_b2t is cut out too, on stand-ins for guest memory and the upload ring;
+  - a buffer copy into all of a new texture: made, and the next draw that samples it uploads nothing (tex_refresh);
+  - the same with the upload ring full, and a texture copy into all of a new texture from one of another format (a
+    converting copy, left out): the next draw that samples it uploads it from guest memory.
 
     python -I -B tests/test_d3d12_texture_copies.py [--cxx clang++]
 """
@@ -42,6 +52,7 @@ HARNESS = r"""
 #include <cstring>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -53,7 +64,8 @@ static std::string scenario;   // (what is run now: each failure names it)
 
 // ---- D3D12's and DXGI's: what the cuts take
 typedef unsigned UINT;
-enum DXGI_FORMAT { DXGI_FORMAT_UNKNOWN = 0, DXGI_FORMAT_R8G8B8A8_TYPELESS = 27, DXGI_FORMAT_R8G8B8A8_UNORM = 28 };
+enum DXGI_FORMAT { DXGI_FORMAT_UNKNOWN = 0, DXGI_FORMAT_R8G8B8A8_TYPELESS = 27, DXGI_FORMAT_R8G8B8A8_UNORM = 28,
+                   DXGI_FORMAT_R32_TYPELESS = 39, DXGI_FORMAT_R32_FLOAT = 41 };
 enum D3D12_RESOURCE_STATES {
     D3D12_RESOURCE_STATE_COMMON = 0, D3D12_RESOURCE_STATE_RENDER_TARGET = 0x4, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE = 0x80,
     D3D12_RESOURCE_STATE_COPY_DEST = 0x400, D3D12_RESOURCE_STATE_COPY_SOURCE = 0x800, D3D12_RESOURCE_STATE_RESOLVE_DEST = 0x1000,
@@ -93,6 +105,7 @@ struct D3D12_TEXTURE_COPY_LOCATION {   // (its union's members side by side)
     UINT SubresourceIndex;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT PlacedFootprint;
 };
+constexpr UINT D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT = 512;
 
 // (a resource: each subresource's state as the barriers recorded so far leave it, and the copies into it)
 struct ID3D12Resource {
@@ -149,12 +162,13 @@ struct ID3D12GraphicsCommandList {
 };
 static ID3D12GraphicsCommandList the_list;
 ID3D12GraphicsCommandList* cmd() { return &the_list; }
-static ID3D12Resource* resource(UINT levels, UINT layers, D3D12_RESOURCE_STATES s) {
+static ID3D12Resource* resource(UINT levels, UINT layers, D3D12_RESOURCE_STATES s,
+                                DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_TYPELESS) {
     auto* r = new ID3D12Resource;
     r->desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     r->desc.Width = 64, r->desc.Height = 64;
     r->desc.DepthOrArraySize = (uint16_t)layers, r->desc.MipLevels = (uint16_t)levels;
-    r->desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    r->desc.Format = format;
     r->desc.SampleDesc = {1, 0};
     r->states.assign(levels * layers, s);
     r->written.assign(levels * layers, 0);
@@ -182,7 +196,9 @@ struct { bool lost = false; } dev;
 uint32_t memory_generation() { return 7; }
 uint64_t storage_mapping(uint64_t, uint64_t) { return 0; }
 uint32_t vmap_generation() { return 0; }
-DXGI_FORMAT family(DXGI_FORMAT f) { return f == DXGI_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_TYPELESS : f; }
+DXGI_FORMAT family(DXGI_FORMAT f) {
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM ? DXGI_FORMAT_R8G8B8A8_TYPELESS : f == DXGI_FORMAT_R32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : f;
+}
 template <class T> struct Ref {
     T* p = nullptr;
     T* get() const { return p; }
@@ -206,6 +222,7 @@ void dump_note(const Target*) {}
 SampleFormat sample_format(int f) {
     SampleFormat s;
     if (f == NVN_FORMAT_RGBA8) s.view = DXGI_FORMAT_R8G8B8A8_UNORM, s.res = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    if (f == NVN_FORMAT_R32F) s.view = DXGI_FORMAT_R32_FLOAT, s.res = DXGI_FORMAT_R32_TYPELESS;
     return s;
 }
 // (a texture of its own: sampled's, made as tex_make makes it, in COPY_DEST; tex_refresh's upload counted)
@@ -221,10 +238,10 @@ struct Tex {
 };
 std::map<uint64_t, std::unique_ptr<Tex>> sampled;
 uint64_t key_of(const nvn_tex* t, DXGI_FORMAT) { return t->gpu; }
-Tex* tex_make(const nvn_tex* t, const SampleFormat&, std::unique_ptr<Tex>& slot) {
+Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slot) {
     slot = std::make_unique<Tex>();
     slot->gpu = t->gpu, slot->L = t->L;
-    slot->res.p = resource(std::max(1u, t->d.levels), std::max(1u, t->L.layers), D3D12_RESOURCE_STATE_COPY_DEST);
+    slot->res.p = resource(std::max(1u, t->d.levels), std::max(1u, t->L.layers), D3D12_RESOURCE_STATE_COPY_DEST, f.res);
     return slot.get();
 }
 void tex_used(Tex*) {}
@@ -238,6 +255,19 @@ Target* target_sampled(const nvn_tex* t, DXGI_FORMAT) {
     return it == targets_at.end() ? nullptr : it->second;
 }
 void target_refresh(Target*, const nvn_tex*, const SampleFormat&) {}
+// (guest memory and the upload ring: copy_b2t's)
+static std::vector<uint8_t> guest(1 << 20), ring(1 << 20);
+static bool ring_full;
+static ID3D12Resource upload_buffer;
+const uint8_t* guest_span(uint64_t, uint64_t, uint64_t, std::vector<uint8_t>&) { return guest.data(); }
+uint8_t* ring_upload(uint64_t n, uint64_t, ID3D12Resource** buffer, uint64_t* offset) {
+    if (ring_full || n > ring.size()) return nullptr;
+    *buffer = &upload_buffer, *offset = 0;
+    return ring.data();
+}
+namespace Tegra::Texture::ASTC {
+void DecompressSerial(std::span<const uint8_t>, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, std::span<uint8_t>) {}
+}
 
 // ---- the cuts
 @@RES_LAYERS@@
@@ -252,13 +282,14 @@ std::atomic<int64_t> st_copies{0}, st_copies_skipped{0};
 @@HELD@@;
 @@HELD_FOR@@
 @@COPY_T2T@@
+@@COPY_B2T@@
 
 // ---- the copies
-static nvn_tex texture(uint64_t gpu, uint32_t levels, uint32_t layers) {
+static nvn_tex texture(uint64_t gpu, uint32_t levels, uint32_t layers, int format = NVN_FORMAT_RGBA8) {
     nvn_tex t{};
     t.gpu = gpu;
     t.d.target = layers > 1 ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
-    t.d.format = NVN_FORMAT_RGBA8, t.d.width = 64, t.d.height = 64, t.d.depth = 1, t.d.levels = levels;
+    t.d.format = format, t.d.width = 64, t.d.height = 64, t.d.depth = 1, t.d.levels = levels;
     t.L.layers = layers, t.L.layer_size = 64 * 64 * 4 * 2, t.L.size = t.L.layer_size * layers;
     return t;
 }
@@ -303,6 +334,14 @@ static void fresh(const char* what) {
     scenario = what;
     sampled.clear(), targets_at.clear(), targets.clear();
     the_list = ID3D12GraphicsCommandList{};
+    ring_full = false;
+}
+// (all of a texture of one level and one layer, from guest memory at buf)
+static nvn_p_copy_bt buffer_copy(const nvn_tex* t, uint64_t buf) {
+    nvn_p_copy_bt p{};
+    p.buf = buf, p.tex = t;
+    p.r = {0, 0, 0, 64, 64, 1};
+    return p;
 }
 static int written(const ID3D12Resource* r, UINT sub) { return r->written[sub]; }
 
@@ -357,6 +396,37 @@ int main() {
         CHECK(the_list.copies == 1 && written(sampled.at(b.gpu)->res.get(), 0) == 1, "%d copies", the_list.copies);
         states_kept();
     }
+    {
+        fresh("a buffer copy into all of a new texture");
+        nvn_tex t = texture(0x80000, 1, 1);
+        copy_b2t(buffer_copy(&t, 0x900000), 64 * 4);
+        Tex* x = sampled.at(t.gpu).get();
+        CHECK(the_list.copies == 1 && written(x->res.get(), 0) == 1, "%d copies", the_list.copies);
+        tex_refresh(x);   // (the next draw that samples it: texture_srv's)
+        CHECK(x->uploads == 0, "uploaded %d times before its first draw, though the copy wrote all of it", x->uploads);
+        states_kept();
+    }
+    {
+        fresh("a buffer copy into all of a new texture, the upload ring full (left out)");
+        nvn_tex t = texture(0x90000, 1, 1);
+        ring_full = true;
+        copy_b2t(buffer_copy(&t, 0x900000), 64 * 4);
+        Tex* x = sampled.at(t.gpu).get();
+        CHECK(the_list.copies == 0, "%d copies", the_list.copies);
+        tex_refresh(x);
+        CHECK(x->uploads == 1, "uploaded %d times before its first draw: it samples what its new resource holds", x->uploads);
+        states_kept();
+    }
+    {
+        fresh("a texture copy into all of a new texture from one of another format (converting: left out)");
+        nvn_tex a = texture(0xa0000, 1, 1, NVN_FORMAT_R32F), b = texture(0xb0000, 1, 1);
+        copy_t2t(copy_of(&a, 0, 0, &b, 0, 0, 64));
+        Tex* x = sampled.at(b.gpu).get();
+        CHECK(the_list.copies == 0, "%d copies", the_list.copies);
+        tex_refresh(x);
+        CHECK(x->uploads == 1, "uploaded %d times before its first draw: it samples what its new resource holds", x->uploads);
+        states_kept();
+    }
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }
@@ -389,6 +459,7 @@ def main():
         "@@HELD@@": block(texture, "struct Held {", where=TEXTURE),
         "@@HELD_FOR@@": block(texture, "bool held_for(const nvn_tex* t, bool all, Held& h) {", where=TEXTURE),
         "@@COPY_T2T@@": block(texture, "void copy_t2t(const nvn_p_copy_tt& p) {", where=TEXTURE),
+        "@@COPY_B2T@@": block(texture, "void copy_b2t(const nvn_p_copy_bt& p, int64_t stride) {", where=TEXTURE),
     }
     code = HARNESS
     for k, v in cuts.items():
@@ -404,11 +475,11 @@ def main():
             print("FAIL: the copies do not build")
             return 1
         if run([str(exe)]):
-            print("FAIL: a texture copy leaves a subresource in another state than the back end keeps, or copies from or "
-                  "into one in the wrong state")
+            print("FAIL: a texture copy leaves a subresource in another state than the back end keeps, copies from or into "
+                  "one in the wrong state, or one left out leaves its texture taken as current")
             return 1
     print("PASS: texture copies within one resource and between two take each subresource's state, and keep the back "
-          "end's")
+          "end's; one left out leaves its texture to be uploaded")
     return 0
 
 
