@@ -4384,6 +4384,11 @@ float grass_reach() {
     const int v = menu_grass_distance();
     return v >= 0 && v < 4 ? times[v] : 1.0f;
 }
+// (kRefresh: one copy for each of its two callers, build_descriptors (false) and refresh_uniform_descriptors (true). The
+// compiler inlines a function called from one place, as it did main's, whose build was its only caller; one function
+// called from both places was called out of line once a uniform buffer, and the build without the sections was slower
+// than main's)
+template <bool kRefresh>
 VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_t index) {
     VkDescriptorBufferInfo bi{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minUniformBufferOffsetAlignment, 16);
@@ -4991,7 +4996,7 @@ void refresh_uniform_descriptors(const NvnState& s, const Program& p, DescWriter
             const size_t first = (size_t)(w.pBufferInfo - out.bufs.data());
             for (uint32_t k = 0; k < d.count; k++) {
                 const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                out.bufs[first + k] = uniform_range(s, st, d.index + k);
+                out.bufs[first + k] = uniform_range<true>(s, st, d.index + k);
                 if (slow_desc_timing()) slow_descriptor(t0, "uniform buffer", d.index + k, out.bufs[first + k].range);
             }
         }
@@ -5093,7 +5098,7 @@ void build_descriptors(const NvnState& s, const Program& p, bool keep_tex = fals
             const size_t first = out.bufs.size();
             for (uint32_t k = 0; k < d.count; k++) {
                 const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                out.bufs.push_back(uniform_range(s, st, d.index + k));
+                out.bufs.push_back(uniform_range<false>(s, st, d.index + k));
                 if (slow_desc_timing()) slow_descriptor(t0, "uniform buffer", d.index + k, out.bufs.back().range);
             }
             w.pBufferInfo = &out.bufs[first];
@@ -9685,6 +9690,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (told++ < 3) logf("vk: fallback: %016llx's descriptors built again after a dispatch", (unsigned long long)p.key);
     }
     if (same_desc && slotgen && cb.desc.reg != reg_gen) st_desc_slotgen_saves++;   // (the global check would have rebuilt)
+    static const bool sections = desc_sections_on();   // (RX_VK_DESC_SECTIONS, read once: the sectional rebuild below, and the bind)
     if (!same_desc) {
         PROF_HOT(PROF_DESC);
         FINE_N(FC_BUILDS, 1);
@@ -9694,7 +9700,6 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         // textures and its storage buffers stay while all they were made from stands, and only the uniform buffers are built.
         // The mesh fallback builds all (issue 640: its writes are pushed for its dispatches too), and so does a frame dump
         // (it logs every binding). RX_VK_DESC_SECTIONS unset or 0: never, and nothing of it is asked or counted
-        static const bool sections = desc_sections_on();
         bool keep_tex = false, keep_ssbo = false;
         if (sections) {
             desc_count(st_desc_builds);
@@ -9853,7 +9858,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (!bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p)) SKIP_HERE();
         cb.desc.valid = true, cb.desc.prog = &p, cb.desc.bind = s.bind_gen, cb.desc.reg = reg_gen;
         cb.desc.ub = ub_gen, cb.desc.dgen = dgen;
-        if (desc_sections_on()) cb.desc.build = desc_build_no;   // (the sectional rebuild: the build bound; off, never asked)
+        if (sections) cb.desc.build = desc_build_no;   // (the sectional rebuild: the build bound; off, never asked)
         cb.desc.fp_on = desc_fp_on;
         if (desc_fp_on)   // (Descriptor reuse: what its handles resolved; the next such draw may keep it through other slots' churn)
             cb.desc.fp = desc_fp(), cb.desc.fp_dummy = desc_fp_dummy, cb.desc.samp = desc_samp_seen,

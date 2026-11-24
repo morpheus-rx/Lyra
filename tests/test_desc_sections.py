@@ -120,6 +120,7 @@ struct VkWriteDescriptorSet {
 @SSBOKEPT@
 @WRITER@;
 std::vector<uint32_t> uniform_reads;
+template <bool kRefresh>
 VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_t index) {
     uniform_reads.push_back((uint32_t)st.nvn_stage * 100 + index);
     return {s.revision * 100 + (uint64_t)st.nvn_stage, index * 16ull, s.revision * 10 + index};
@@ -646,8 +647,9 @@ def main():
          "the texture section's check")
     need("keep_ssbo = (sect & kSectSsbo) && (sect >> 8 & 0xFF) && desc_ssbo_kept(s, sect >> 8 & 0xFF);" in cond,
          "the storage section's check")
-    need(draw.rfind("if (!same_desc) {", 0, at) > draw.rfind("const bool same_desc =", 0, at),
-         "the sections are asked about where no descriptor is built")
+    asked = draw.index("if (sections) {", at)
+    need(at < draw.rfind("if (!same_desc) {", 0, asked) and draw.rfind("const bool same_desc =", 0, asked) <
+         draw.rfind("if (!same_desc) {", 0, asked), "the sections are asked about where no descriptor is built")
     bound = draw.index("if (!bind_descriptors(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p)) SKIP_HERE();", call)
     need("cb.desc.build = desc_build_no" in draw[bound:bound + 400], "the build that was bound is not noted once it is bound")
     need(src.count("desc.build = ") == 1, "the bound build is noted somewhere else too")
@@ -702,7 +704,11 @@ def main():
          "the writer does not note its storage buffer writes (the refresh would leave them as they were)")
     ubo = build[build.index("for (const auto& d : info.constant_buffer_descriptors) {"):
                 build.index("for (const auto& d : info.storage_buffers_descriptors) {")]
-    need("keep_" not in ubo and "uniform_range(s, st, d.index + k)" in ubo, "the uniform buffers are not built at every build")
+    need("keep_" not in ubo and "uniform_range<false>(s, st, d.index + k)" in ubo, "the uniform buffers are not built at every build")
+    need("uniform_range<true>(s, st, d.index + k)" in block(src, "void refresh_uniform_descriptors(") and
+         src.count("uniform_range<false>(") == 1 and src.count("uniform_range<true>(") == 1,
+         "uniform_range is not one copy for the build and one for the refresh (one function called from both is not "
+         "inlined into the build, as main's is)")
     loops = (
         ("for (const auto& d : info.storage_buffers_descriptors) {", "auto texel_views = ", "if (keep_ssbo) {", "prev->bufs.begin() + first",
          ("stage_cbuf_word(", "gpu_buffer_bind(", "memory_stamp_gpu(", "gp_table_cover(")),
