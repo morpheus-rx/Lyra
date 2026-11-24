@@ -190,6 +190,7 @@ static unsigned stick_shows(int i, const int *move) {
 }
 
 static int keyboard_built;   /* (the build made the keyboard face: prompts/keyboard/; choose_face) */
+static int keyboard_textures;   /* (older builds only made the keyboard's font and layouts) */
 
 /* Auto's face: the first controller's (by SDL's name and type: sdl, the SDL it came from); with none, and none through XInput
    either, the keyboard's */
@@ -203,6 +204,8 @@ static int choose_face(const char *dir) {
     int choice = 0;
     snprintf(path, sizeof path, "%sprompts/keyboard", dir);
     keyboard_built = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
+    snprintf(path, sizeof path, "%sprompts/keyboard/textures.bin", dir);
+    keyboard_textures = GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
     FILE *f = fopen(hos_options_file(), "r");   /* (host/options_path.c) */
     if (f) {
         while (fgets(line, sizeof line, f))
@@ -695,7 +698,7 @@ static int write_patched(const char *game, const char *out, const char *keypath,
     return ok;
 }
 
-/* the runs of a face's textures.bin (t, tn bytes) that the controls (bind: each Switch button's pad input) choose, in the
+/* the runs of a face's textures.bin (t, tn bytes) that the controls (bind: each Switch button's pad input or key) choose, in the
    file's order; *nruns of them */
 static Run *texture_runs(const uint8_t *t, long tn, const int *bind, size_t *nruns) {
     const uint32_t count = rd32le(t + 4);
@@ -703,9 +706,9 @@ static Run *texture_runs(const uint8_t *t, long tn, const int *bind, size_t *nru
     Run *runs = (Run *)malloc(cap_runs * sizeof *runs);
     *nruns = 0;
     for (uint32_t e = 0; e < count && at + 8 <= (size_t)tn; e++) {
-        const int sw = t[at], pad = t[at + 1];
+        const int sw = t[at], input = t[at + 1];
         const uint32_t nr = rd32le(t + at + 4);
-        const int on = sw == 0xff || (sw < HOS_SW_N && bind[sw] == pad);
+        const int on = sw == 0xff || (sw < HOS_SW_N && bind[sw] == input);
         at += 8;
         for (uint32_t r = 0; r < nr && at + 8 <= (size_t)tn; r++) {
             const uint32_t off = rd32le(t + at), len = rd32le(t + at + 4);
@@ -717,11 +720,11 @@ static Run *texture_runs(const uint8_t *t, long tn, const int *bind, size_t *nru
     return runs;
 }
 
-/* the face whose textures a face shows (the keyboard's: the Switch's), and the controls they follow (the keyboard face: the
-   Switch's own, its default controls: the game's pictures as they are); own: room for those */
-static int texture_face(int face) { return face == HOS_PROMPT_KEYBOARD ? HOS_PROMPT_SWITCH : face; }
+/* Older builds use the game's original textures on the keyboard face, through the Switch's default controls. */
+static int texture_face(int face) { return face == HOS_PROMPT_KEYBOARD && !keyboard_textures ? HOS_PROMPT_SWITCH : face; }
 static const int *texture_bind(int face, const int *bind, int *own) {
     if (face != HOS_PROMPT_KEYBOARD) return bind;
+    if (keyboard_textures) return bind + HOS_SW_N;
     for (int b = 0; b < HOS_SW_N; b++) own[b] = switch_pad[b];
     return own;
 }

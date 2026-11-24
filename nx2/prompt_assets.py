@@ -259,8 +259,8 @@ def faces_font(otf, faces, label_otf=None):
 
 # ---- the textures with button icons (UI/Layout2Archive/Common.*.bntx: 878 textures, ASTC 4x4 and BC4, the Switch 2's block-linear
 # layout). prompts/Common.bntx is the game's file, decompressed; prompts/<face>/textures.bin the blocks to write over it, for each
-# Switch button and each pad input it can be bound to (host/prompts.c writes those of the controls in use):
-#     "HPTX", u32 count, then count times: u8 Switch button (HOS_SW_*), u8 pad input (HOS_PAD_*), u16 0, u32 runs,
+# Switch button and each input it can be bound to (host/prompts.c writes those of the controls in use):
+#     "HPTX", u32 count, then count times: u8 Switch button (HOS_SW_*), u8 pad input or virtual key, u16 0, u32 runs,
 #     runs times: u32 offset in the file, u32 length, the bytes
 # Each face's images are made first, as layers (face_layers), then encoded: --dump writes the layers as PNG, and a PNG of the same
 # name in nx2/prompt_faces/<face>/ takes a layer's place (prompt_faces.override). A layer's name: the texture's, then for a Switch
@@ -392,7 +392,13 @@ class Icons:
 
     def __init__(self, face, otf):
         from fontTools.ttLib import TTFont
-        if face == "switch":
+        if face == "keyboard":
+            with TTFont(io.BytesIO(otf)) as font:
+                cmap = font.getBestCmap()
+            self.path = io.BytesIO(otf)
+            self.code = {code - prompt_keys.KEY_BASE: code for code in cmap
+                         if prompt_keys.KEY_BASE < code < prompt_keys.KEY_BASE + 256}
+        elif face == "switch":
             self.path, self.code = io.BytesIO(otf), {p: SWITCH_ICON[p] for p in PADS}
         else:
             f = FACES[face]
@@ -446,10 +452,11 @@ def face_layers(b, tex, face, otf):
     def keep(sw, pad):   # (the Switch face's default controls: the game's own textures)
         return pad in icons.code and not (face == "switch" and DEFAULT[SW[sw]] == pad)
 
+    note_inputs = icons.code if face == "keyboard" else PADS
     for name, sw in NOTES.items():
         t = tex[name]
         w, h = t[2], t[3]
-        for pad in PADS:
+        for pad in note_inputs:
             if not keep(sw, pad):
                 continue
             icon, shape, holes = icons.masks(pad, int(min(w, h) * 0.9))
@@ -457,7 +464,10 @@ def face_layers(b, tex, face, otf):
             o = ((w - icon.width) // 2, (h - icon.height) // 2)
             im.paste(Image.new("RGBA", icon.size, (255, 255, 255, 255)), o, shape)
             im.paste(Image.new("RGBA", icon.size, (0, 0, 0, 255)), o, holes)
-            layers.append(Layer(f"{name}.{pad}.png", name, SW[sw], PADS.index(pad), im))
+            code = pad if face == "keyboard" else PADS.index(pad)
+            layers.append(Layer(f"{name}.{pad}.png", name, SW[sw], code, im))
+    if face == "keyboard":
+        return layers
     for name, sw in LETTERS.items():
         t = tex[name]
         w, h = t[2], t[3]
@@ -1371,7 +1381,9 @@ def generate(a):
         os.makedirs(d, exist_ok=True)
         if hint:
             write_hint(os.path.join(d, "hint.bin"), widths[face], hint)
-    drawn = [face for face in faces if textures and face != "keyboard"]   # (the keyboard's: the Switch's textures, host/prompts.c)
+    drawn = faces if textures else []
+    # The keyboard's note textures use the very same glyphs as its text prompts.
+    inputs = [(face, plain if face == "keyboard" else otf) for face in drawn]
     jobs = face_jobs(len(drawn)) if not a.dump else 1
     if jobs > 1:
         # each face's textures in a process of its own: ~25 s of one core each, five faces one after another were
@@ -1380,11 +1392,12 @@ def generate(a):
         import multiprocessing
         bntx = os.path.join(a.out, "Common.bntx")
         with concurrent.futures.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
-            for face in pool.map(draw_face, [(bntx, face, otf, os.path.join(a.out, face, "textures.bin")) for face in drawn]):
+            for face in pool.map(draw_face, [(bntx, face, icons, os.path.join(a.out, face, "textures.bin"))
+                                             for face, icons in inputs]):
                 print(f"prompts: {face}", file=sys.stderr)
     else:
-        for face in drawn:
-            layers = face_layers(textures, tex, face, otf)
+        for face, icons in inputs:
+            layers = face_layers(textures, tex, face, icons)
             write_textures(os.path.join(a.out, face, "textures.bin"), face_textures(textures, tex, layers))
             if a.dump:
                 dump(a.dump, face, textures, tex, layers)
