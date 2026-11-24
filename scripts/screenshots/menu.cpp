@@ -82,6 +82,13 @@ int temporal_mode() { return 0; }
 bool temporal_off() { return false; }
 FgMaker framegen_maker() { return static_cast<FgMaker>(0); }
 bool framegen_by_shown() { return true; }   // (the Vulkan back end's rows)
+// (the Vulkan back end's answers too, vk_framegen.cpp and vk_replay.cpp: the Frame generation row with no note of a back end's,
+// no Intel XeLL row, and the window's Sharpness and scaling filter rows)
+bool framegen_shown() { return true; }
+int framegen_note(int) { return -1; }
+bool xell_available() { return false; }
+const char* xell_locked() { return nullptr; }
+bool window_filters_shown() { return true; }
 namespace bug_report {
 State state() { return kIdle; }
 std::string shown() { return {}; }
