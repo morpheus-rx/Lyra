@@ -5896,8 +5896,10 @@ bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint
         u.Buffer.NumElements = (UINT)((bytes - a.offset) / 4);
         u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         view_uav(astc.in.get(), nullptr, &u, view_at(t.first));
-        D3D12_UNORDERED_ACCESS_VIEW_DESC o{};   // (u1: the level of the run's layers, its texels as UNORM: an sRGB one's too)
-        o.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        // (u1: the level of the run's layers, its texels as bytes: the decoder's rgba8ui image (#2314), an UINT view of the
+        // R8G8B8A8_TYPELESS texture, an sRGB one's too)
+        D3D12_UNORDERED_ACCESS_VIEW_DESC o{};
+        o.Format = DXGI_FORMAT_R8G8B8A8_UINT;
         o.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
         o.Texture2DArray.MipSlice = a.level;
         o.Texture2DArray.FirstArraySlice = layer0;
