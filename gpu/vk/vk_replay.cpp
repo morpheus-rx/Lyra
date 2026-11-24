@@ -30,6 +30,7 @@
 #include <unordered_set>
 
 #include "vk_temporal.h"
+#include "vk_dlssg.h"   // (NVIDIA DLSS Frame Generation through Streamline)
 #include "vk_fsr3_inputs.h"   // (the camera jitter while AMD FSR 3.1 upscales)
 #include "status_line.h"
 #include "vk_reflex.h"
@@ -6708,6 +6709,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
         present_defer_into->swapchain_generation = dev.swapchain_generation;
         return;
     }
+    dlssg_before_present(src != VK_NULL_HANDLE);   // (longshot: DLSS Frame Generation through Streamline on for this present or not, vk_dlssg.cpp)
     // (acquire ahead: the presenter thread asks for the next present's image right after it makes this one, a game frame's)
     present_acquire_ahead = src && acquire_ahead_wanted();
     present_copy_done = f.done;
@@ -6789,6 +6791,7 @@ bool present_commit(const PendingPresent& p) {
     const uint64_t was = reflex_present_frame, al_was = antilag_present_frame;
     reflex_present_frame = p.reflex_frame;   // (NVIDIA Reflex: the frame this present shows, as at its copy)
     antilag_present_frame = p.antilag_frame;   // (AMD Anti-Lag 2: the same)
+    dlssg_before_present(true);   // (longshot: a deferred present is the display thread's, which Streamline keeps off)
     const bool shown = present_out(p.index, qk);
     reflex_present_frame = was, antilag_present_frame = al_was;
     return shown;
@@ -7058,12 +7061,16 @@ bool present_thread_on() {
     // render thread from the present call wherever that call waits (NVIDIA's driver on Linux: ~4.5 ms for the copy) and costs
     // a thread's hand-off elsewhere. A second queue of its own would time-share the GPU with the replay: presents 2-4 ms
     // later; presenting on the presents' own queue after the copy's fence keeps that queue's lock for the call only)
+    // (longshot, local: not with Streamline's DLSS Frame Gen, whose present hook and PCL markers the PR this comes from had on
+    // the render thread, and whose shutdown holds only the present and queue locks)
+    static const bool on = !dlssg_active();
     static bool told = false;
     if (!told) {
         told = true;
-        logf("vk: presenter thread: each present made on a thread of its own once its copy is done");
+        logf(on ? "vk: presenter thread: each present made on a thread of its own once its copy is done"
+                : "vk: presenter thread: off, Streamline's DLSS Frame Gen runs: each present made on the render thread");
     }
-    return true;
+    return on;
 }
 /// Waits, with presenter.mu held in lk, until the presenter has made the present it was handed (limit_ms: at most that long; false
 /// then). For the FPS counter's Breakdown, the wait is the GPU's until the presenter's wait for the copy ended, and the pacing's after it
