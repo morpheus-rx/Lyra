@@ -7,6 +7,11 @@
 // environment, Mesa's DLL) and one layout (kFormat): a file made by another starts again, empty. RX_D3D12_NO_PROGRAM_CACHE=1:
 // off, as it is while a switch patches the translation or dumps it as it is made.
 //
+// A record is read only whole: its bytes and its key against its check (check_of, as the pipeline store's), so that one
+// damaged on the disk is translated again, not read (its DXIL would go to the driver as it lies: its hash the BYPASS value,
+// which nothing on the way checks); and its program's answers each one of its stages' descriptors (answers_fit), which
+// canonical_answer and still_valid (d3d_shader.cpp) index by them.
+//
 // In the translator's stamp (gpu/d3d12/build.py STAMPED), as d3d_shader.h's Program and Stage and Eden's Shader::Info are: a
 // build with another version of this file starts the file again. Shader::Info is written as it lies but for its containers
 // (INFO_CONTAINERS; tests/test_d3d12_program_cache.py checks that its other members are plain data).
@@ -31,10 +36,11 @@ namespace d3d {
 namespace {
 
 constexpr uint32_t kMagic = 0x5033444C;   // ("LD3P")
-/// The layout of the file and its records (the stamp holds this file too: a file another layout made is started again either way)
-constexpr uint32_t kFormat = 3;   // (2: RX_D3D12_GP_TABLE=4's search stages after the native ones; 3: a mesh program's too)
+/// The layout of the file and its records (the stamp holds this file too: a file another layout made is started again either
+/// way). 2: RX_D3D12_GP_TABLE=4's search stages after the native ones; 3: a mesh program's too; 4: each record's check
+constexpr uint32_t kFormat = 4;
 constexpr int64_t kFileHead = 16;     // (magic, format, the translator's stamp)
-constexpr int64_t kRecordHead = 16;   // (the program's key, its payload's bytes)
+constexpr int64_t kRecordHead = 24;   // (the program's key, its payload's bytes, their check)
 constexpr uint64_t kPayloadMost = 64ull << 20;   // (a larger size is no record's: the file is read no further)
 constexpr uint32_t kMaxDescriptorCount = 4096;   // (a descriptor array's count, at most: gpu/vk/vk_progcache.cpp's)
 static_assert(sizeof(Program::Answer) == 6 && offsetof(Program::Answer, stage) == 0 && offsetof(Program::Answer, desc) == 2 &&
@@ -50,6 +56,19 @@ static_assert(std::is_same_v<decltype(Stage::count), uint16_t[kClasses]> && kCla
                   std::is_same_v<decltype(Stage::c1), std::vector<uint8_t>> &&
                   std::is_same_v<decltype(Stage::cbuf_reg), std::vector<uint16_t>>,
               "get_stage reads a stage's words as these types");
+
+/// A record's check: its key and its payload's bytes hashed (FNV-1a, 8 bytes at a time, as d3d_pipestore.cpp's), against a
+/// record damaged on the disk. One word changed (8 bytes, or the key) always changes it: each step is one to one
+uint64_t check_of(uint64_t key, const uint8_t* p, size_t n) {
+    uint64_t h = (0xcbf29ce484222325ull ^ key) * 0x100000001b3ull;
+    for (; n >= 8; p += 8, n -= 8) {
+        uint64_t k;
+        std::memcpy(&k, p, 8);
+        h = (h ^ k) * 0x100000001b3ull;
+    }
+    for (; n; p++, n--) h = (h ^ *p) * 0x100000001b3ull;
+    return h;
+}
 
 /// A record's bytes, read within them (as gpu/vk/vk_progcache.h's): past their end `bad` is set, the gets give zeros, and the
 /// record is left out
@@ -198,7 +217,19 @@ std::vector<uint8_t> record_of(const Program& p) {
     return o;
 }
 
-/// A record's program, or null: its bytes do not read as one (cut short, counts past them, bytes left over)
+/// Each answer one of its program's stages' descriptors, as record_answers makes them: d3d_shader.cpp canonical_answer and
+/// still_valid index the stages (a mesh program's mesh_cs after them, stage_at) and their descriptors by it
+bool answers_fit(const Program& p) {
+    for (const Program::Answer& a : p.answers) {
+        if (a.stage >= p.stages.size() + p.mesh_cs.size()) return false;
+        const Stage& st = a.stage < p.stages.size() ? p.stages[a.stage] : p.mesh_cs[a.stage - p.stages.size()];
+        if (a.desc >= (a.image ? st.info.image_descriptors.size() : st.info.texture_descriptors.size())) return false;
+    }
+    return true;
+}
+
+/// A record's program, or null: its bytes do not read as one (cut short, counts past them, bytes left over, an answer that is
+/// none of its stages' descriptors)
 std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
     Reader r{d, d + n};
     auto p = std::make_unique<Program>();
@@ -217,18 +248,24 @@ std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {
         stages->resize((size_t)r.count(sizeof(Shader::Info)));   // (each stage at least its Shader::Info's bytes)
         for (Stage& st : *stages) get_stage(r, st);
     }
-    if (r.bad || r.p != r.end) return nullptr;
+    if (r.bad || r.p != r.end || !answers_fit(*p)) return nullptr;
     return p;
 }
 
 /// The file: its records listed by key at the start, each read once when its key is wanted, and the new ones added after the
 /// last whole one (no D3D12 here: tests/test_d3d12_program_cache.py runs it)
 struct ProgramFile {
+    struct Place {
+        int64_t at;       // (the payload's first byte)
+        uint64_t size;
+        uint64_t check;
+    };
     FILE* f = nullptr;
     int64_t end = 0;   // (where the next record goes)
-    std::unordered_map<uint64_t, std::vector<std::pair<int64_t, uint64_t>>> unread;   // (by key: each payload's place and bytes)
+    std::unordered_map<uint64_t, std::vector<Place>> unread;   // (by key: each payload's)
     size_t kept = 0;          // (the records listed at the start)
     uint64_t kept_bytes = 0;
+    size_t damaged = 0;       // (records read whose bytes or key were not their check's: left out)
     bool started = false;     // (made again: there was none, or another stamp's or layout's)
     bool cut = false;         // (cut back to its last whole record: a run ended while writing one)
 
@@ -252,11 +289,11 @@ struct ProgramFile {
             return true;
         }
         int64_t at = kFileHead;
-        for (uint64_t rh[2]{}; at + kRecordHead <= size; at += kRecordHead + (int64_t)rh[1]) {
-            if (_fseeki64(f, at, SEEK_SET) || fread(rh, 8, 2, f) != 2 || rh[1] > kPayloadMost ||
+        for (uint64_t rh[3]{}; at + kRecordHead <= size; at += kRecordHead + (int64_t)rh[1]) {
+            if (_fseeki64(f, at, SEEK_SET) || fread(rh, 8, 3, f) != 3 || rh[1] > kPayloadMost ||
                 rh[1] > (uint64_t)(size - at - kRecordHead))
                 break;
-            unread[rh[0]].push_back({at + kRecordHead, rh[1]});
+            unread[rh[0]].push_back({at + kRecordHead, rh[1], rh[2]});
             kept++, kept_bytes += rh[1];
         }
         if (at < size) {   // (what follows the last whole record is cut off, so that the records added follow it)
@@ -266,14 +303,20 @@ struct ProgramFile {
         end = at;
         return true;
     }
-    /// The payloads of key's records not read yet, read now (each once)
+    /// The payloads of key's records not read yet, read now (each once); one whose bytes or key are not its check's is left out
+    /// (damaged)
     std::vector<std::vector<uint8_t>> take(uint64_t key) {
         std::vector<std::vector<uint8_t>> out;
         const auto it = unread.find(key);
         if (it == unread.end()) return out;
-        for (const auto& [at, n] : it->second) {
-            std::vector<uint8_t> b((size_t)n);
-            if (f && !_fseeki64(f, at, SEEK_SET) && fread(b.data(), 1, b.size(), f) == b.size()) out.push_back(std::move(b));
+        for (const Place& p : it->second) {
+            std::vector<uint8_t> b((size_t)p.size);
+            if (!f || _fseeki64(f, p.at, SEEK_SET) || fread(b.data(), 1, b.size(), f) != b.size()) continue;
+            if (check_of(key, b.data(), b.size()) != p.check) {
+                damaged++;
+                continue;
+            }
+            out.push_back(std::move(b));
         }
         unread.erase(it);
         return out;
@@ -282,13 +325,13 @@ struct ProgramFile {
     /// cut at the next start)
     bool add(uint64_t key, const std::vector<uint8_t>& payload) {
         if (!f) return false;
-        const uint64_t h[2] = {key, (uint64_t)payload.size()};
-        if (_fseeki64(f, end, SEEK_SET) || fwrite(h, 8, 2, f) != 2 ||
+        const uint64_t h[3] = {key, (uint64_t)payload.size(), check_of(key, payload.data(), payload.size())};
+        if (_fseeki64(f, end, SEEK_SET) || fwrite(h, 8, 3, f) != 3 ||
             fwrite(payload.data(), 1, payload.size(), f) != payload.size() || fflush(f))
             return close(), false;
         // (listed as the start's records are: a key no draw has wanted yet, the prepare's (d3d_prepare.cpp), is read back by
         // its first draw in this run too, not translated again)
-        unread[key].push_back({end + kRecordHead, (uint64_t)payload.size()});
+        unread[key].push_back({end + kRecordHead, (uint64_t)payload.size(), h[2]});
         end += kRecordHead + (int64_t)payload.size();
         return true;
     }
@@ -326,7 +369,14 @@ void progcache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& variant
     file_open();
     if (file.unread.empty()) return;
     const int64_t t0 = work_clock();
+    const size_t damaged = file.damaged;
     const std::vector<std::vector<uint8_t>> payloads = file.take(key);
+    if (file.damaged != damaged) {
+        static int told;
+        if (told++ < 8)
+            logf("d3d12: the program cache: a record of program %016llx is damaged (not its check): translated again",
+                 (unsigned long long)key);
+    }
     if (payloads.empty()) return;
     int64_t bytes = 0;
     for (const std::vector<uint8_t>& b : payloads) {
