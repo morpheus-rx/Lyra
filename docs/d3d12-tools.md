@@ -20,7 +20,7 @@ shows yet, and whether it would matter.
 |---|---|
 | Is a call to D3D12 wrong? | The debug layer, `RX_D3D12_DEBUG=1` (§3). |
 | Does a shader reach a view it should not, or read a resource in the wrong state? | GPU-based validation (§3.1): the menu and the save's loading, not yet a frame of play. |
-| Why was the device removed, and by which draw? | DRED's lines in the log (on by default), `RX_D3D12_MARKERS=2` for the draw (§4). |
+| Why was the device removed, and by which draw? | DRED's lines in the log (page faults by default; the breadcrumbs at the start after a lost device, or `RX_D3D12_DRED=1`), `RX_D3D12_MARKERS=2` for the draw (§4). |
 | Where does the GPU's time go? | `RX_D3D12_GPU_TIMES`, by pass (§2.1); by D3D12 call, a PIX timing capture (§5.1). |
 | When does the GPU run, and what does it wait for? | A PIX timing capture, elevated (§5.1). |
 | Where does the CPU's time go? | The replay's line, every 5 s, and CPU samples (§2.1). |
@@ -261,10 +261,18 @@ to +5.0 %).
 
 ## 4. DRED
 
-- **On by default;** `RX_D3D12_DRED=0` turns it off. Auto-breadcrumbs, page faults and breadcrumb contexts are forced on;
-  with `RX_D3D12_MARKERS` the passes are breadcrumb contexts.
-- **A removed device** logs what DRED kept: each unfinished command list's operations around the one that failed, its
-  pass, and the allocations at a page fault's address.
+- **The page faults by default;** the breadcrumbs the start after a lost device. A run forces DRED's page faults on and
+  its auto-breadcrumbs and their contexts off. A removed device leaves a mark in `cache/` (`d3d12_device_lost.mark`); the
+  next start takes it away and forces all three on, once, so a removal that comes again names its operation.
+  `RX_D3D12_DRED=1` turns all three on in every run, `=0` turns DRED off. With `RX_D3D12_MARKERS` the passes are
+  breadcrumb contexts.
+- **What it costs** (2026-11-24, the B580, driver 32.0.101.9175, standing in the market, `RX_D3D12_GPU_TIMES=300`, two
+  runs each): the GPU's time a frame with all three on 10.71 and 10.63 ms; the breadcrumbs alone 10.68; the breadcrumbs
+  and the page faults 10.61 and 10.79; the page faults alone 9.79 and 9.87; DRED off 9.91 and 9.89. The breadcrumbs
+  are the cost (0.8 ms, the scene pass 3.1 against 2.7 ms); the page faults and the contexts cost nothing to be seen.
+  The frame there stayed at 10.8 to 11.1 ms either way: the replay bounds it.
+- **A removed device** logs what DRED kept: the allocations at a page fault's address and, in a run with the
+  breadcrumbs, each unfinished command list's operations around the one that failed and its pass.
 - **A hang** (2026-11-18, a native mesh shader, [d3d12.md](d3d12.md) §11): DRED said the device hung, with no page fault.
   With `RX_D3D12_MARKERS=2` (a marker before each draw and dispatch) its report named the draw: list 0, 670 of 933
   operations done, after mark 25 of 29, `native mesh: program <n>, key <key>, indirect`. Without the markers it names
@@ -273,7 +281,7 @@ to +5.0 %).
   one before it, and a removed device's breadcrumbs stop at the operation that faulted rather than at the oldest of
   those the GPU ran together. The log says when it is on. Off by default.
 - **Seen too:** a removal by an invalid call at the first present, where DRED had nothing (the GPU had not failed) and
-  the debug layer named the cause. The B580 gave no page-fault address for the hang. DRED's cost is not measured.
+  the debug layer named the cause. The B580 gave no page-fault address for the hang.
 
 ## 5. PIX
 

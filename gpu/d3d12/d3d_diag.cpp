@@ -1,8 +1,8 @@
 // (longshot) The Direct3D 12 back end's diagnostics. docs/d3d12-tools.md has the tools, how to set them up and how to use them.
 //  - the debug layer and GPU-based validation (RX_D3D12_DEBUG=1 / 2, 3 for the draw log's frame alone): its messages logged as
 //    they come
-//  - DRED (on unless RX_D3D12_DRED=0): a removed device logs each unfinished command list's operations around the one that failed,
-//    the pass it was in, and the allocations at a page fault's address
+//  - DRED (RX_D3D12_DRED): a removed device logs the allocations at a page fault's address; the start after it (or =1) also
+//    each unfinished command list's operations around the one that failed, and the pass it was in
 //  - names on the device's objects, which DRED, the debug layer and the capture tools show
 //  - the replay's passes as PIX events (RX_D3D12_MARKERS=1; 2 marks each draw and dispatch too; on at 1 when a capture tool is in
 //    the process): PIX, RenderDoc and DRED show them
@@ -12,6 +12,7 @@
 // No tool is a dependency: each is loaded when a switch asks for it, and one that is missing is logged and left out.
 #include "d3d_internal.h"
 #include "d3d_recorder.h"
+#include "../vk/vk_paths.h"   // (cache_path: the mark a lost device leaves)
 
 #include <algorithm>
 #include <atomic>
@@ -343,9 +344,28 @@ void __stdcall message_logged(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev
 
 // ---------------------------------------------------------------- DRED
 
-bool dred_on() {
-    static const bool on = !(getenv("RX_D3D12_DRED") && strcmp(getenv("RX_D3D12_DRED"), "0") == 0);
-    return on;
+// doc: docs/d3d12-tools.md#4-dred
+// The breadcrumbs (a write after each operation of each command list) cost the B580 0.8 ms of GPU a frame standing in the
+// market (10.7 against 9.9 ms); the page faults and the breadcrumbs' contexts nothing to be seen. So a run tracks the page
+// faults alone, and the run after a lost device everything, once: a lost device leaves a mark in cache/ (dred_mark_lost), the
+// next start takes it away and turns all on. RX_D3D12_DRED=1: all, always; =0: nothing
+const char* const kDredMark = "d3d12_device_lost.mark";
+
+/// 0: off (=0), 1: all (=1), 2: the page faults, all when the last run lost its device (unset, or another value)
+int dred_mode() {
+    static const int mode = [] {
+        const char* e = getenv("RX_D3D12_DRED");
+        return !e ? 2 : !strcmp(e, "0") ? 0 : !strcmp(e, "1") ? 1 : 2;
+    }();
+    return mode;
+}
+
+bool dred_on() { return dred_mode() != 0; }
+
+/// (a lost device) the mark that turns all of DRED on at the next start
+void dred_mark_lost() {
+    if (!dred_on()) return;
+    if (FILE* f = fopen(mkwvk::cache_path(kDredMark).c_str(), "wb")) fclose(f);
 }
 
 void dred_settings() {
@@ -355,18 +375,23 @@ void dred_settings() {
     }
     // (the breadcrumbs: each command list's operations and how far the GPU got through them; their contexts: the PIX events
     // around them, the passes when RX_D3D12_MARKERS is on; the page faults: the allocations at and near the address)
+    const bool marked = dred_mode() == 2 && remove(mkwvk::cache_path(kDredMark).c_str()) == 0;   // (this start only)
+    const bool all = dred_mode() == 1 || marked;
+    const D3D12_DRED_ENABLEMENT crumbs = all ? D3D12_DRED_ENABLEMENT_FORCED_ON : D3D12_DRED_ENABLEMENT_FORCED_OFF;
+    const char* const why = dred_mode() == 1 ? "RX_D3D12_DRED=1" : "the last run lost its device";
     Ref<ID3D12DeviceRemovedExtendedDataSettings1> s1;
     Ref<ID3D12DeviceRemovedExtendedDataSettings> s;
     const HRESULT h1 = D3D12GetDebugInterface(IID_PPV_ARGS(s1.put()));
     if (SUCCEEDED(h1)) {
-        s1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        s1->SetAutoBreadcrumbsEnablement(crumbs);
         s1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        s1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        logf("d3d12: DRED: breadcrumbs, their contexts and page faults forced on");
+        s1->SetBreadcrumbContextEnablement(crumbs);
+        if (all) logf("d3d12: DRED: breadcrumbs, their contexts and page faults forced on (%s)", why);
+        else logf("d3d12: DRED: page faults on; breadcrumbs off (on at the start after a lost device, or RX_D3D12_DRED=1)");
     } else if (const HRESULT h = D3D12GetDebugInterface(IID_PPV_ARGS(s.put())); SUCCEEDED(h)) {
-        s->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        s->SetAutoBreadcrumbsEnablement(crumbs);
         s->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-        logf("d3d12: DRED: breadcrumbs and page faults forced on; no contexts (settings 1: %#lx)", (unsigned long)h1);
+        logf("d3d12: DRED: page faults on, breadcrumbs %s; no contexts (settings 1: %#lx)", all ? "on" : "off", (unsigned long)h1);
     } else {
         logf("d3d12: DRED: no settings (%#lx, %#lx): a removed device says what the runtime keeps by itself", (unsigned long)h1,
              (unsigned long)h);
@@ -450,6 +475,7 @@ void spans_around(uint64_t va) {
 
 void dred_report() {
     if (!dev.dev || !dred_on()) return;
+    dred_mark_lost();   // (the next start with the breadcrumbs, to say which operation)
     Ref<ID3D12DeviceRemovedExtendedData2> d2;
     Ref<ID3D12DeviceRemovedExtendedData1> d1;
     if (SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(d2.put())))) {
