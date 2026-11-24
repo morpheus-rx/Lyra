@@ -5,10 +5,11 @@ program_for found a draw's program by reading its stages' codes, making its key 
 for each draw; texture_answer copied the texture id's registration out twice for each answer a variant is checked against.
 program_for, its memo (Asked, asked_slot, asked_same, asked_keep) and texture_answer are cut out of the source and run
 here on stand-ins: programs of each kind (graphics, compute, mesh, and one asked both as a graphics and a compute program),
-by serial, two of them in one slot of the memo; keys that read four of the sixteen vertex attributes and every colour
-target's type; variants translated anew as the textures' answers change, some failing, some made on a worker a while.
+by serial, two of them in one slot of the memo; keys that read the formats of four of the sixteen vertex attributes (not
+their offsets and streams, as graphics_key) and every colour target's type; variants translated anew as the textures'
+answers change, some failing, some made on a worker a while.
   - 30,000 asks, each asked with the memo on and off in turn (either first): the same program, or none, each time, and the
-    memo found most of them;
+    memo found most of them, among them asks whose attributes differ from the last ask's in their offsets and streams alone;
   - 200,000 texture answers as texture ids are registered anew (another target or format, or the same again), with ids
     4,096 apart sharing a slot and the handles' sampler bits changing: each the registration's answer; none kept while the
     lookups take their locks (RX_D3D12_LOCKED_LOOKUPS=1);
@@ -37,7 +38,8 @@ ANSWER_COUNTS = "std::atomic<int64_t> st_answers_memo{0}, st_answers_asked{0};"
 # (each memo's checks, taken out in turn: (what, the part it is in, the text, what it becomes); the run must fail)
 BROKEN = [
     ("the serial unchecked", "asked", "if (a.serial != s.prog.serial || !a.variants) return false;", "if (!a.variants) return false;"),
-    ("the vertex attributes unchecked", "asked", "!std::memcmp(a.vattr, s.vattr, sizeof a.vattr)", "true"),
+    ("the vertex attributes unchecked", "asked", "same_formats(a.vattr, s.vattr)", "true"),
+    ("the formats unchecked", "asked", "if (x.fmt != y.fmt) return false;", ""),
     ("the colour targets' types unchecked", "asked", "if (!ct || std::memcmp(a.ct, ct, sizeof a.ct)) return false;",
      "if (!ct) return false;"),
     ("the kind unchecked", "asked", "if (compute) return a.kind == 1;", "if (compute) return true;"),
@@ -74,6 +76,7 @@ std::atomic<int> memos_now{0};   // (d3d_draw.cpp's RX_D3D12_MEMOS)
 struct Prog {
     uint64_t serial = 0;
 };
+typedef struct { uint32_t fmt : 8, offset : 19, stream : 5; } nvn_va_st;   // (gpu/render/rx_nvn.h)
 struct State {
     Prog prog;
     bool has_prog = true;
@@ -98,10 +101,10 @@ const std::vector<Code>& codes_of(const State& s) {
     codes_asked++;
     return codes[s.prog.serial];
 }
-// (a key reads the first four vertex attributes and every colour target's type)
+// (a key reads the formats of the first four vertex attributes and every colour target's type)
 uint64_t graphics_key(const Code& vs, const Code* fs, const uint32_t vattr[16], const uint8_t color_types[8]) {
     uint64_t k = vs.key * 31 + (fs ? fs->key : 7);
-    for (int i = 0; i < 4; i++) k = k * 1000003 + vattr[i];
+    for (int i = 0; i < 4; i++) k = k * 1000003 + (vattr[i] & 0xFFu);
     for (int i = 0; i < 8; i++) k = k * 131 + color_types[i];
     return k;
 }
@@ -200,7 +203,12 @@ void program_memo() {
     for (uint64_t s = 1000; s < 2000000 && paired < 2; s++)
         if (asked_slot(s) == asked_slot(4 + (uint64_t)paired)) add(s, paired ? 1 : 0), paired++;
     CHECK(paired == 2, "no serial shares a slot of the memo with serial 4 or 5 (%d found)", paired);
-    const uint32_t vattrs[4][16] = {{1, 2, 3, 4}, {1, 2, 3, 5}, {9, 2, 3, 4}, {1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 6}};
+    // (the second: the first's formats at other offsets and streams; the fmt is a word's low 8 bits here, as with clang)
+    const uint32_t vattrs[5][16] = {{1, 2, 3, 4},
+                                    {1 | 40u << 8, 2 | 1u << 27, 3 | 7u << 8 | 2u << 27, 4},
+                                    {1, 2, 3, 5},
+                                    {9, 2, 3, 4},
+                                    {1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 6}};
     const uint8_t types[3][8] = {{0}, {1, 0, 2}, {0, 0, 0, 0, 0, 0, 0, 1}};
     long same = 0, none = 0;
     const int64_t memo0 = st_programs_memo.load();
@@ -208,7 +216,7 @@ void program_memo() {
         const size_t k = rng() % 8 ? rng() % 12 : rng() % serials.size();   // (mostly a hot few)
         State s;
         s.prog.serial = serials[k];
-        std::memcpy(s.vattr, vattrs[rng() % 10 ? 0 : rng() % 4], sizeof s.vattr);
+        std::memcpy(s.vattr, vattrs[rng() % 10 ? rng() % 2 : rng() % 5], sizeof s.vattr);
         const uint8_t* ct = types[rng() % 6 ? 0 : rng() % 3];
         const bool compute = kinds[k] == 1 || (kinds[k] == 3 && rng() % 2);
         if (rng() % 100 < 3) answer_now[s.prog.serial]++;   // (its textures answer otherwise now)
@@ -228,6 +236,21 @@ void program_memo() {
     }
     const int64_t found = st_programs_memo.load() - memo0;
     CHECK(found > 15000, "the memo found %lld of 30,000 asks", (long long)found);
+    // (serial 4, a graphics program, asked again with its attributes at other offsets and streams: the memo finds it)
+    {
+        memos_now = 7;
+        State s;
+        s.prog.serial = 4;
+        const uint8_t none[8]{};
+        std::memcpy(s.vattr, vattrs[0], sizeof s.vattr);
+        const Program* a = program_for(s, false, none);
+        const int64_t before = st_programs_memo.load();
+        std::memcpy(s.vattr, vattrs[1], sizeof s.vattr);
+        const Program* b = program_for(s, false, none);
+        CHECK(st_programs_memo.load() == before + 1 && a == b,
+              "serial 4 asked with its attributes at other offsets and streams: the memo found it %lld times, program %ld then %ld",
+              (long long)(st_programs_memo.load() - before), a ? a->id : -1L, b ? b->id : -1L);
+    }
     printf("30,000 asks: the same program each time %ld times (none %ld), the memo found %lld; %ld translated\n", same, none,
            (long long)found, translated);
 }

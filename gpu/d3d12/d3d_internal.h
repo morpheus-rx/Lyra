@@ -463,7 +463,8 @@ uint64_t registrations_generation();   // changes whenever a texture id may reso
 uint32_t texture_version(int id);      // a texture id's registrations so far: changes whenever it may resolve to another
 /// RX_D3D12_MEMOS, as the replay's list has it (d3d_draw.cpp list_switches sets it at each list; HOS_AB may flip it): 1
 /// program_for's memo of the programs asked for, 2 texture_answer's of each texture id's answer, 4 texture_srv's of what each
-/// texture id found; 7 (all) unless set
+/// texture id found, 8 graphics_pipeline's of the last draws' pipelines, 16 stage_samplers' of each stage's last sampler
+/// table; 31 (all) unless set
 extern std::atomic<int> memos_now;
 uint64_t sampler_generation();         // changes whenever a sampler id may resolve to other parameters
 /// The bound compute program's storage buffer table in c0 (its offset; count and where its c0 layout ends)

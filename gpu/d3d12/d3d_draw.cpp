@@ -51,7 +51,7 @@
 
 namespace d3d {
 
-std::atomic<int> memos_now{7};   // (RX_D3D12_MEMOS: list_switches)
+std::atomic<int> memos_now{31};   // (RX_D3D12_MEMOS: list_switches)
 
 namespace {
 
@@ -297,7 +297,7 @@ struct ListSwitches {
     int send_idle = 0;           // (RX_D3D12_SEND_IDLE=n: the list sent once it holds n draws while the GPU is idle; 0 never)
     int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
                                  // draw reads the table alone, push_block)
-    int memos = 7;               // (RX_D3D12_MEMOS: memos_now)
+    int memos = 31;              // (RX_D3D12_MEMOS: memos_now)
     bool no_fadd = false;        // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: dispatch_one leaves out a dispatch with float adds)
 };
 const ListSwitches& list_switches() {
@@ -311,7 +311,7 @@ const ListSwitches& list_switches() {
     static const bool keep = env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0) != 0;
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
-    static const int memos = env_int("RX_D3D12_MEMOS", 7) & 7;
+    static const int memos = env_int("RX_D3D12_MEMOS", 31) & 31;
     static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");
     static ListSwitches w;
     if (w.list != flushes) {
@@ -327,7 +327,7 @@ const ListSwitches& list_switches() {
         w.keep_live = ab ? host->ab_value("RX_D3D12_KEEP_LIVE", keep) != 0 : keep;
         w.send_idle = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_IDLE", idle)) : idle;
         w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
-        w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 7;
+        w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 31;
         memos_now.store(w.memos, std::memory_order_relaxed);
         w.no_fadd = ab ? host->ab_value("RX_D3D12_NO_FADD_DISPATCH", no_fadd) != 0 : no_fadd;
     }
@@ -3374,6 +3374,58 @@ void census_note(const Stage& st, bool has_srv, uint64_t srv_key, bool has_cbv, 
     last = {srv_key, cbv_key};
 }
 
+int64_t st_samps_memo = 0, st_samps_asked = 0;   // (replay_mu, RX_D3D12_MEMOS & 16: rings_line's window)
+/// (replay_mu, RX_D3D12_MEMOS & 16) A stage's last sampler table, a slot each by the stage, by what it was made of: what each
+/// sampler register took (its sampler id, or none, and whether its texture is a shadow's), the sampler registrations'
+/// generation, the heap's round and the border mode (another stage's in the slot with the same is the same table). Half the market's draws bind the same textures as their stage's last, and making
+/// the table (each sampler's parameters looked up and described, the table hashed) took 3 % of the replay thread's time on
+/// the CPU there
+struct SampAsked {
+    uint64_t gen = 0, round = 0;
+    int border = 0;
+    uint32_t first = 0;
+    std::vector<uint32_t> keys;
+};
+constexpr size_t kSampsAsked = 1024;
+SampAsked samps_asked[kSampsAsked];
+/// A sampler register's key: the sampler id its texture's handle names (bit 1 set), and bit 0 when its texture is a shadow's
+/// (0: a default sampler)
+uint32_t sampler_key(uint32_t h, bool depth) { return (h ? (h >> 20) << 2 | 2u : 0u) | (depth ? 1u : 0u); }
+/// The sampler descriptions of the keys (sampler_key's)
+void samplers_of(const std::vector<uint32_t>& keys, std::vector<D3D12_SAMPLER_DESC>& samps) {
+    samps.assign(keys.size(), default_sampler());
+    for (size_t r = 0; r < keys.size(); r++) {
+        const uint32_t k = keys[r];
+        const bool depth = k & 1;
+        nvn_samp_par sp;
+        // (a shadow texture's sampler compares: D3D12 takes the comparison from the sampler, the default's too)
+        if (k & 2 && sampler_of((int)(k >> 2), &sp)) {
+            sampler_desc(sp, depth, 0, &samps[r]);
+        } else if (depth) {
+            samps[r].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
+            samps[r].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        }
+    }
+}
+
+/// A stage's sampler table for its sampler registers' keys (sampler_key's; samps: the thread's to describe them in): the
+/// stage's last when nothing it was made under moved (RX_D3D12_MEMOS & 16), else sampler_table's
+uint32_t stage_samplers(const Stage& st, const std::vector<uint32_t>& keys, std::vector<D3D12_SAMPLER_DESC>& samps) {
+    const bool memo = memos_now.load(std::memory_order_relaxed) & 16;
+    SampAsked* a = memo ? &samps_asked[((uintptr_t)&st * 0x9E3779B97F4A7C15ull) >> 54] : nullptr;
+    static_assert(kSampsAsked == 1u << (64 - 54), "the hash's bits are the memo's slots");
+    const uint64_t gen = sampler_generation();
+    const int border = border_mode();
+    if (a) st_samps_asked++;
+    if (a && !a->keys.empty() && a->gen == gen && a->round == samplers.resets && a->border == border && a->keys == keys)
+        return st_samps_memo++, a->first;
+    samplers_of(keys, samps);
+    const uint32_t first = sampler_table(samps.data(), (uint32_t)samps.size());
+    // (the heap's round after the table: a full heap moved it, and the table is the next heap's)
+    if (a) a->gen = gen, a->round = samplers.resets, a->border = border, a->first = first, a->keys = keys;
+    return first;
+}
+
 /// One stage's descriptors written: false when a ring has no room. When the sampler heap in use was full (samplers.resets
 /// moved), the tables taken before are in the heap left: the caller takes them again
 bool stage_tables(const State& s, const Stage& st, Tables* t) {
@@ -3414,7 +3466,8 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
     }
     // textures and their samplers (a combined sampler's register is its texture's)
     thread_local std::vector<D3D12_SAMPLER_DESC> samps;
-    samps.assign(t->n[kSampler], default_sampler());
+    thread_local std::vector<uint32_t> skeys;
+    skeys.assign(t->n[kSampler], 0);
     for (size_t i = 0; i < info.texture_descriptors.size() && i < st.tex_reg.size(); i++) {
         const uint16_t reg = st.tex_reg[i];
         if (reg == Stage::kNoReg) continue;
@@ -3444,16 +3497,10 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
                 null_srv(at, srv_dimension(d.type, d.is_multisample),
                          d.is_integer ? DXGI_FORMAT_R32_UINT : d.is_depth ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
             mark(srv0 + reg + k);
-            // (a shadow texture's sampler compares: D3D12 takes the comparison from the sampler, the default's too)
-            nvn_samp_par sp;
-            if (reg + k >= samps.size()) continue;
-            if (h && sampler_of((int)(h >> 20), &sp)) {
-                sampler_desc(sp, d.is_depth, 0, &samps[reg + k]);
-            } else if (d.is_depth) {
-                samps[reg + k].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR;
-                samps[reg + k].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-            }
+            if (reg + k >= skeys.size()) continue;
+            skeys[reg + k] = sampler_key(h, d.is_depth);
             if (dlog) {   // (its sampler: address modes, border colour)
+                samplers_of(skeys, samps);
                 const D3D12_SAMPLER_DESC& sd = samps[reg + k];
                 char b[128];
                 snprintf(b, sizeof b, " s%u filter %#x address %d/%d/%d border (%g %g %g %g);", (unsigned)(reg + k), (unsigned)sd.Filter,
@@ -3515,7 +3562,7 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
             null_uav(view_at(slot), D3D12_UAV_DIMENSION_BUFFER, DXGI_FORMAT_R32_TYPELESS, true);
         }
     }
-    if (!samps.empty()) t->samplers = sampler_table(samps.data(), (uint32_t)samps.size());
+    if (!skeys.empty()) t->samplers = stage_samplers(st, skeys, samps);
     if (counted) census_note(st, t->n[kSrv] || t->n[kSampler], srv_key, t->n[kCbv] != 0, cbv_key);
     return true;
 }
@@ -3819,13 +3866,45 @@ HRESULT make_pipeline(const Desc& d, Ref<ID3D12PipelineState>& out, bool* stored
     return hr;
 }
 
-// doc: docs/d3d12.md#36-workers
-/// A graphics pipeline for a made program and the draw's state, by state key: made on a worker (job_push), its description
-/// copied for it (the draw's input elements are gone by then; the program's DXIL stays where it is for the run). search
-/// (RX_D3D12_GP_TABLE=4): with S's stages (Program::search), not T's
-Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
-                        DXGI_FORMAT dsv, int samples, bool search = false) {
-    const std::vector<Stage>& sv = search && !p.search.empty() ? p.search : p.stages;
+int64_t st_pipes_memo = 0, st_pipes_asked = 0;   // (replay_mu, RX_D3D12_MEMOS & 8: rings_line's window)
+/// (replay_mu, RX_D3D12_MEMOS & 8) What graphics_pipeline found for the last draws, by all it keys a pipeline by, compared
+/// whole: most draws follow one of the last few with the same program and state, and the key's hashes and the map took 3 %
+/// of the replay thread's time on the CPU standing in the market. The map keeps each Pipe for the run: a pointer stays good
+struct PipeAsked {
+    const std::vector<Stage>* sv = nullptr;
+    UINT nrt = 0, n = 0;
+    DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
+    int samples = 0;
+    DXGI_FORMAT rtv[8]{};
+    D3D12_INPUT_ELEMENT_DESC e[16]{};
+    Fixed fx;
+    Pipe* pipe = nullptr;
+};
+constexpr int kPipesAsked = 8;
+PipeAsked pipes_asked[kPipesAsked];
+int pipes_asked_next = 0;
+Pipe* pipe_asked(const std::vector<Stage>* sv, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
+                 DXGI_FORMAT dsv, int samples) {
+    for (PipeAsked& a : pipes_asked)
+        if (a.pipe && a.sv == sv && a.nrt == nrt && a.n == il.n && a.dsv == dsv && a.samples == samples &&
+            !std::memcmp(a.rtv, rtv, sizeof a.rtv) && !std::memcmp(a.e, il.e, sizeof il.e[0] * il.n) &&
+            !std::memcmp(&a.fx, &fx, sizeof fx))
+            return a.pipe;
+    return nullptr;
+}
+void pipe_keep(const std::vector<Stage>* sv, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
+               DXGI_FORMAT dsv, int samples, Pipe* pipe) {
+    PipeAsked& a = pipes_asked[pipes_asked_next];
+    pipes_asked_next = (pipes_asked_next + 1) % kPipesAsked;
+    a.sv = sv, a.nrt = nrt, a.n = il.n, a.dsv = dsv, a.samples = samples, a.pipe = pipe;
+    std::memcpy(a.rtv, rtv, sizeof a.rtv);
+    std::memcpy(a.e, il.e, sizeof il.e[0] * il.n);
+    std::memcpy(&a.fx, &fx, sizeof fx);
+}
+
+/// graphics_pipeline's: the pipeline by its state key, from the map or made
+Pipe* graphics_pipeline_keyed(const std::vector<Stage>& sv, uint64_t pkey, const Fixed& fx, const InputLayout& il,
+                              const DXGI_FORMAT rtv[8], UINT nrt, DXGI_FORMAT dsv, int samples) {
     uint64_t key = hash_of(&sv, 0x9e3779b97f4a7c15ull);
     key = fixed_key(fx, key);
     for (UINT i = 0; i < il.n; i++) {
@@ -3857,7 +3936,6 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
     for (UINT i = 0; i < 8; i++) d.RTVFormats[i] = i < nrt ? rtv[i] : DXGI_FORMAT_UNKNOWN;
     d.DSVFormat = dsv;
     d.SampleDesc.Count = (UINT)std::max(samples, 1);
-    const uint64_t pkey = p.key;
     pe->job = job_push([pe, d, pkey] {
         const int64_t t0 = work_clock();
         bool stored = false;
@@ -3883,6 +3961,23 @@ Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il
         }
     });
     pipelines.emplace(key, std::move(made));
+    return pe;
+}
+
+// doc: docs/d3d12.md#36-workers
+/// A graphics pipeline for a made program and the draw's state, by state key (the last draws' first, RX_D3D12_MEMOS & 8): made on a worker (job_push), its description
+/// copied for it (the draw's input elements are gone by then; the program's DXIL stays where it is for the run). search
+/// (RX_D3D12_GP_TABLE=4): with S's stages (Program::search), not T's
+Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il, const DXGI_FORMAT rtv[8], UINT nrt,
+                        DXGI_FORMAT dsv, int samples, bool search = false) {
+    const std::vector<Stage>& sv = search && !p.search.empty() ? p.search : p.stages;
+    const bool memo = memos_now.load(std::memory_order_relaxed) & 8;
+    if (memo) {
+        st_pipes_asked++;
+        if (Pipe* pe = pipe_asked(&sv, fx, il, rtv, nrt, dsv, samples)) return st_pipes_memo++, pe;
+    }
+    Pipe* const pe = graphics_pipeline_keyed(sv, p.key, fx, il, rtv, nrt, dsv, samples);
+    if (memo) pipe_keep(&sv, fx, il, rtv, nrt, dsv, samples, pe);
     return pe;
 }
 
@@ -4831,8 +4926,13 @@ std::string rings_line() {
         int64_t m[4], v[2];
         memo_counts(m);
         srv_memo_counts(v);
-        snprintf(b, sizeof b, " memos (%d): programs %lld of %lld, answers %lld of %lld, views %lld of %lld,", memos_now.load(),
-                 (long long)m[0], (long long)m[1], (long long)m[2], (long long)m[3], (long long)v[0], (long long)v[1]);
+        snprintf(b, sizeof b,
+                 " memos (%d): programs %lld of %lld, answers %lld of %lld, views %lld of %lld, pipelines %lld of %lld, sampler tables "
+                 "%lld of %lld,",
+                 memos_now.load(), (long long)m[0], (long long)m[1], (long long)m[2], (long long)m[3], (long long)v[0],
+                 (long long)v[1], (long long)st_pipes_memo, (long long)st_pipes_asked, (long long)st_samps_memo,
+                 (long long)st_samps_asked);
+        st_pipes_memo = st_pipes_asked = st_samps_memo = st_samps_asked = 0;
         s += b;
     }
     if (tables_seen.stages) {   // (RX_D3D12_TABLE_CENSUS)

@@ -1043,10 +1043,12 @@ std::unordered_map<uint64_t, std::vector<Code>> codes;                          
 std::unordered_map<uint64_t, std::vector<std::unique_ptr<Program>>> programs;   // by key
 
 // (a thread's: program_for, RX_D3D12_MEMOS & 1) The programs it asked for last, a slot each by the serial's hash: the key's
-// variants, and what the key is made of beside the program's code: the vertex attributes (a graphics program's) and the colour
+// variants, and what the key is made of beside the program's code: the vertex attributes' formats (a graphics program's: what
+// graphics_key reads of them, not their offsets and streams, which differ from model to model of one program) and the colour
 // targets' types (a graphics or a mesh program's), each compared whole. A serial is one program's for good (host new_serial)
-// and `programs` keeps each key's vector (nothing is erased from it), so the same program asked again with the same attributes
-// and types skips its codes, its key and the map; its variants are asked as a miss asks them
+// and `programs` keeps each key's vector (nothing is erased from it), so the same program asked again with the same formats
+// and types skips its codes, its key and the map; its variants are asked as a miss asks them. 4,096 slots: the market draws
+// with some 700 programs a frame, and 512 slots found 58 % of the asks
 struct Asked {
     uint64_t serial = 0;
     std::vector<std::unique_ptr<Program>>* variants = nullptr;
@@ -1054,18 +1056,27 @@ struct Asked {
     uint8_t ct[8]{};
     uint8_t kind = 0;   // (1 compute, 2 mesh, 3 graphics)
 };
-constexpr size_t kAsked = 512;
+constexpr size_t kAsked = 4096;
 std::atomic<int64_t> st_programs_memo{0}, st_programs_asked{0};   // (rings_line's window, memo_counts)
 Asked* asked_slot(uint64_t serial) {
     thread_local std::unique_ptr<Asked[]> asked;
     if (!asked) asked.reset(new Asked[kAsked]);
-    return &asked[(serial * 0x9E3779B97F4A7C15ull) >> 55];
+    return &asked[(serial * 0x9E3779B97F4A7C15ull) >> 52];
+}
+/// Whether two draws' vertex attributes have the same formats (nvn_va_st's fmt)
+bool same_formats(const uint32_t a[16], const uint32_t b[16]) {
+    for (int i = 0; i < 16; i++) {
+        nvn_va_st x, y;
+        std::memcpy(&x, &a[i], sizeof x), std::memcpy(&y, &b[i], sizeof y);
+        if (x.fmt != y.fmt) return false;
+    }
+    return true;
 }
 bool asked_same(const Asked& a, const State& s, bool compute, const uint8_t ct[8]) {
     if (a.serial != s.prog.serial || !a.variants) return false;
     if (compute) return a.kind == 1;
     if (!ct || std::memcmp(a.ct, ct, sizeof a.ct)) return false;
-    return a.kind == 2 || (a.kind == 3 && !std::memcmp(a.vattr, s.vattr, sizeof a.vattr));
+    return a.kind == 2 || (a.kind == 3 && same_formats(a.vattr, s.vattr));
 }
 void asked_keep(Asked& a, const State& s, uint8_t kind, const uint8_t ct[8], std::vector<std::unique_ptr<Program>>* variants) {
     a.serial = s.prog.serial, a.variants = variants, a.kind = kind;

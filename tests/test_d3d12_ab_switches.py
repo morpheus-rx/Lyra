@@ -254,7 +254,7 @@ int main(int argc, char** argv) {
                   asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == (recorder ? 1 : 0) &&
                   asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == (recorder ? 12 : 0) &&
                   asked[9].name == "RX_D3D12_GP_TABLE_DRAWS" && asked[9].normal == 0 &&
-                  asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 7 &&
+                  asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 31 &&
                   asked[11].name == "RX_D3D12_NO_FADD_DISPATCH" && asked[11].normal == 0,
               "the host asked %%zu times, not for each switch with the environment's value as the normal one", asked.size());
     else
