@@ -53,8 +53,12 @@ files for a developer ([setup](../setup.md#upscaler-sdks-optional)). How players
 | DLSS | `dlss`: DLSS v310.9.16; built in from NVIDIA's SDK (`LONGSHOT_NGX_SDK` overrides it, and nothing of NVIDIA's is downloaded) | `nvngx_dlss`, `nvngx_dlssg` in `ngx/` | `RX_VK_DLSS_DIR`, the game folder's `ngx`, then `%LOCALAPPDATA%\Longshot\ngx` (Windows) or `$XDG_DATA_HOME/longshot/ngx`, else `~/.local/share/longshot/ngx` (Linux). NGX takes the newest runtime it finds across them |
 | FSR 4 | `fsr4`: built in from AMD's MIT headers in `third_party/fidelityfx` | Windows: FSR SDK v2.4.0 (FSR 4.1.2), `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`, with `LICENSE-AMD-FSR-SDK.md`, beside the game | `RX_VK_FSR_DIR`, the executable's folder (`bin`), then the game folder |
 | XeSS | `xess` (in every Windows build) | Windows: `libxess.dll` 2.0.2.68 (78 MB), with Intel's license and notices, beside the game | `RX_VK_XESS_DIR`, the executable's folder, then the game folder |
+| DLSS FG through Streamline | `dlss` on Windows, with a developer's `LONGSHOT_SL_SDK=<sdk folder>` (`scripts/fetch.py streamline --accept-nvidia-license`: NVIDIA Streamline 2.14.16); the builder downloads nothing of it | Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`, `NvLowLatencyVk.dll`) beside `longshot.exe` | Beside `longshot.exe` only, and only `sl.interposer.dll` with NVIDIA's signature ([below](#dlss-fg-through-streamline)) |
 
 - A vendor DLL in the game folder that is not the pinned one (a newer one put there by hand) is left alone.
+- A build without Streamline's SDK compiles none of it (`vk_dlssg.cpp` and `vk_dlssg_layer.cpp` are stubs) and takes
+  Streamline's runtime out of a game folder that had it. Streamline has no Linux runtime. No launcher builds with it yet:
+  a player's build has no way to ask for it.
 
 - `longshot-builder update` keeps the folder's upscalers; `--upscaler` given to it changes them (`--upscaler none` takes
   them out).
@@ -280,6 +284,90 @@ The game draws its HUD into the same picture as the scene, after the gameplay up
    the HUD as pixels unchanged while the scene moves. `RX_VK_FSR_FG_HUD=0` runs AMD's passes unpatched, the HUD moving
    with the scene.
 
+### DLSS FG through Streamline
+
+In a Windows build with NVIDIA Streamline's SDK, DLSS FG's frames are made and presented by Streamline's DLSS-G plugin
+([`vk_dlssg.cpp`](../../../gpu/vk/vk_dlssg.cpp)) instead of NGX's DLSS-G called from `framegen_record`. There is no row
+for it: the Frame generation rows choose it.
+
+**When it starts.** Streamline hooks the instance, the device, the swapchain and the present (manual hooking), so
+`dlssg_load` runs before Vulkan is loaded (`load_global`) and decides from the rows as saved in `longshot_options.ini`
+([`dlssg_rules.h`](../../../gpu/vk/dlssg_rules.h)): Frame generation Fixed, Frame generation by DLSS FG and a temporal
+Upscaler, with `RX_VK_DLSSG=0`, `RX_VK_DLSS=0`, `RX_VK_DLSS_FG=0`, `RX_VK_FRAMEGEN=0` and `--prepare-shaders` each
+keeping it off. Then, in order: Streamline's files beside `longshot.exe`, an NVIDIA adapter (DXGI), NVIDIA's signature
+on `sl.interposer.dll`, `slInit`, and `slIsFeatureSupported` for DLSS-G. Any no leaves the run exactly as a build
+without Streamline. When it started, `sl.interposer.dll`'s `vkGetInstanceProcAddr` is the renderer's loader for the
+whole run.
+
+| State | `dlssg_loaded()` | `dlssg_active()` | What runs |
+|---|---|---|---|
+| Not started | no | no | NGX's DLSS-G and the renderer's own frame generation, as without Streamline |
+| Running | yes | yes | Streamline's DLSS-G and Reflex. `framegen_now()` is 0, `framegen_on()`, `fsr3fi::frames_wanted()` and `vk_reflex.cpp`'s own Reflex are off, NGX's DLSS-G is not asked, every present is made on the render thread (`present_thread_on`) |
+| Gave up | yes | no | Streamline said no for the GPU the renderer chose (`dlssg_device`) or its plugins did not load (`dlssg_device_made`): the renderer as without it, over Streamline's loader, which passes every call on |
+
+**A restart.** A change of the rows that brings Streamline in, or takes its frames away (Auto, Built-in FG or FSR 3.1
+FG while it runs: no other frames can be made beside it), applies at the next start. The Frame generation by row
+carries it (`dlssg_restart_needed` is its restart value), so closing the menu asks, and its line says what the restart
+changes. Frame generation Off needs none.
+
+**Each frame.** `dlssg_sleep` after a present (the next frame's token, Reflex's sleep, the simulation-start marker);
+`dlssg_inputs` from the temporal chain once its engine drew (depth and motion tagged, the camera's constants);
+`dlssg_hold` before a game frame's present; `dlssg_before_present`, which turns DLSS-G on for a game frame with inputs
+and off for the Insert menu, the window's own presents, 60 game frames without inputs, or rows that no longer ask. The
+other latency markers come from `vk_reflex.cpp`'s hooks. NGX starts once in a process, and under Streamline that start
+is `sl.common`'s: `dlssg_load` gives Streamline the folders `vk_dlss.cpp` names for DLSS's runtime, or DLSS itself
+fails with 0xbad00004.
+
+**The exit.** `mkwvk_close_asked` calls `dlssg_shutdown` whenever Streamline's loader is the renderer's: no call let in
+any more, a Reflex sleep under way waited for, the present lock and the queue's taken and kept, the device idle, DLSS-G
+off, `slShutdown`. Each wait is 2 s at most; past it Streamline is left as it is. Left to the process's end, the plugin
+tears down in its DLL detach after its threads are gone, an access violation at every exit.
+
+#### The driver's two metering laws
+
+NVIDIA's driver shows a DLSS-G batch (the made frame, then the game's) by a schedule of its own (`VK_NV_present_metering`,
+set by the plugin). At 2x with the game at 60 fps it follows one of two schedules, called laws here: under L1 the frames
+reach the screen at even intervals, under L2 at uneven ones. The game cannot choose, but a gap between two frames on
+the screen a few milliseconds longer than the game's frame makes the driver choose again. The pacing in
+[`dlssg_pace.h`](../../../gpu/vk/dlssg_pace.h) rests on that. Its three numbers are constants there, each with a switch:
+
+| Part | Constant, switch | What it does |
+|---|---|---|
+| The hold | `kHoldUs`, `RX_VK_DLSSG_HOLD` | A game frame's present goes to Streamline that long after the game's own present of it (`present_game_at`), not when the renderer finished: the render time's variation no longer reaches the screen. Scaled with the game's frame above 60 fps. Not held while the game does not reach its cap, or when the present is late already |
+| The grid | `kGridUs`, `RX_VK_DLSSG_HOLD_GRID` | While the game's own presents stay near a line fitted through its last 60, the hold counts from the line instead of the present: the game's own jitter is taken out too |
+| The toggle | `kToggleUs`, `RX_VK_DLSSG_TOGGLE` | When the reader below reads L2, one present is held that long, which leaves the screen gap that makes the driver choose again. Only at 2x with the game near 60 fps (`toggle_fits`), a second apart at least |
+
+The reader ([`dlssg_law.h`](../../../gpu/vk/dlssg_law.h)) tells the laws apart from when the presents reach the screen:
+per half second, from each batch, the time between the first present's call of one batch and `first_pixel_out` of the
+next batch's second present; a spread (p90 less the median) over 0.20 ms is L2. It asks after two L2 half seconds in a
+row, abstains unless it read at least 10 of its last 20 half seconds, reads only batches of two, and bounds its asks:
+after three holds that changed nothing it keeps quiet, each time twice as long, until it reads three L1 half seconds
+with no L2 between them, and never asks more than six times a minute. With VRR off the driver has no such laws and the
+reader stays quiet.
+
+The times come from Longshot's own Vulkan layer ([`vk_dlssg_layer.cpp`](../../../gpu/vk/vk_dlssg_layer.cpp)). Streamline's
+interposer passes the game's instance layers to the loader, so a layer the game names sits between the plugin and the
+driver and sees the plugin's presents, which the game does not. The layer is `longshot_vk.dll` itself: its manifest is
+written at the start in `longshot_vk_layer` beside the DLL and its folder given to the loader in `VK_ADD_LAYER_PATH`.
+
+**The layer's rule: it reads and passes on.** It asks for each present's times (`VK_EXT_present_timing`, a
+`VkPresentTimingsInfoEXT` put ahead of the present's own chain) and never delays, reorders or removes a present, nor
+changes a structure the plugin hands the driver. Only the game's own presents are held, in `dlssg_hold`.
+
+Pitfalls:
+
+- The layer is named only while Streamline is active. When the loader does not list it, the manifest cannot be written
+  (a read-only game folder) or the instance fails with it, the game starts without it: no reader, no toggle, the hold
+  and the grid as they are. The same on a driver without `VK_EXT_present_timing`, `VK_KHR_present_id2` or calibrated
+  timestamps (`dlssg_layer_device_extensions`).
+- The toggle and the reader's band are for 2x at 60 fps. At 3x and 4x (RTX 50) and at other frame rates the toggle is
+  off and the reader reads nothing; the hold and the grid still apply.
+- The NVIDIA app's DLSS override makes Streamline load NVIDIA's own plugins over the ones beside `longshot.exe`; the
+  log says so once.
+- `sl.log` in the game folder is Streamline's own log; its warnings and errors go to `longshot_log.txt` too.
+- `RX_VK_DLSSG_LAYER_CSV=<file>` writes every present the layer sees and every half second the reader read, for
+  measurements (its header comment lists the lines).
+
 ### Setup failures
 
 Built-in interpolation is optional. Each pipeline and image is published only when complete. A failed pipeline,
@@ -295,7 +383,12 @@ A selected menu row proves nothing. Check the log:
 - `vk: <engine>: the game's upscale runs (<reason>)` when the chain falls back (`vk: fsr3: ...` for FSR 3.1 on its own
   inputs);
 - frame generation's maker in the FPS counter and the Frame generation by row (`framegen_maker`), and DLSS-G's skip
-  reason (`dlss_fg_skip`).
+  reason (`dlss_fg_skip`);
+- for DLSS FG through Streamline, `vk: Streamline started for DLSS Frame Generation`, then `vk: Streamline DLSS Frame
+  Generation: on, 2x`; `vk: Streamline: ... DLSS Frame Generation does not go through it in this run` when it gave up;
+  `vk: Longshot's layer under Streamline: reads when DLSS FG's presents reach the screen` and `the driver's metering law
+  is read` for the layer and its reader. No `vk: Streamline` line at all: it was not started (the rows, the files, the
+  GPU or `RX_VK_DLSSG=0`).
 
 ## Switches
 
@@ -317,6 +410,9 @@ All switches are in [`switches.def`](../../../gpu/vk/switches.def) and [switches
 | `RX_VK_PSYCHOV35_DLSS=0` | Turn off the PsychoV35 RGBA16F route |
 | `RX_VK_FRAMEGEN=0`, `RX_VK_FRAMEGEN_MULT` | Frame generation off, or a multiplier for one run |
 | `RX_VK_DLSS_FG`, `RX_VK_FSR_FG` | Force or forbid DLSS-G or FSR 3.1 interpolation |
+| `RX_VK_DLSSG=0` | Never start Streamline: NGX's DLSS-G makes DLSS FG's frames ([Streamline](#dlss-fg-through-streamline)) |
+| `RX_VK_DLSSG_HOLD=<us>`, `RX_VK_DLSSG_HOLD_GRID=<us>`, `RX_VK_DLSSG_TOGGLE=<us>` | A/B the pacing of Streamline's presents, `0` each part off ([the laws](#the-drivers-two-metering-laws)) |
+| `RX_VK_DLSSG_LAYER=0`, `RX_VK_DLSSG_LAYER_CSV=<file>`, `RX_VK_DLSSG_RECT=0` | Without Longshot's layer under Streamline (so no toggle); what the layer sees, in a file; DLSS-G given the whole swapchain image, bars included |
 | `RX_VK_FSR_FG_HUDLESS=0`, `RX_VK_FSR_FG_HUD_LAYER=0`, `RX_VK_FSR_FG_HUD=0` | A/B the HUD handling |
 
 ## Tools and checks
@@ -324,7 +420,10 @@ All switches are in [`switches.def`](../../../gpu/vk/switches.def) and [switches
 | File | What it is |
 |---|---|
 | `scripts/shaders.py fsr3` | Compiles FSR 3.1's upscaler and interpolation passes into `gpu/vk/shaders` |
-| `scripts/fetch.py dlss\|fsr\|xess` | Fetch NVIDIA's, AMD's and Intel's SDK files for a local build ([setup](../setup.md#upscaler-sdks-optional)) |
+| `scripts/fetch.py dlss\|fsr\|xess\|streamline` | Fetch NVIDIA's, AMD's and Intel's SDK files for a local build ([setup](../setup.md#upscaler-sdks-optional)) |
+| `tests/test_dlssg.py` | Streamline's seams in the renderer, the stubs of a build without it, Reflex's frame limit, the exit with a stand-in SDK |
+| `tests/test_dlssg_pace.py` | The start rules, the hold, the grid and the law reader on made-up presents; the switches' defaults |
+| `tests/test_sl_sdk.py` | The Streamline fetch and its file tables |
 | `tests/test_temporal_history.py` | Reprojection, reset rules and every engine's reset assignment |
 | `tests/test_temporal_jitter.py` | Jitter publication, freshness and the host's per-frame cache |
 | `tests/test_dlss_feature_size.py` | DLSS creation size, input range and reuse |
