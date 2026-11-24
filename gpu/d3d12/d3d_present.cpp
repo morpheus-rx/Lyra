@@ -416,6 +416,27 @@ std::function<void()> shots_take(Target* src, const mkwvk::PresentSourceRect& r,
     };
 }
 
+// (replay_mu) a present of a texture with no picture to copy (depth, multisampled, or of a format no swapchain takes as it is:
+// the window shows black): the shots due answered now, as not written, so none waits for a picture that may not come and
+// shot() goes on taking new ones (the Vulkan back end blits any format into its shots). A present of no texture leaves them
+// for the next picture, as the Vulkan back end's present with no image does. Returns nothing to run after the GPU
+std::function<void()> shots_unwritten(const nvn_tex* t, const Target* src, int64_t number) {
+    if (!t) return nullptr;
+    int n = 0;
+    while (!shots.empty() && shots.front().after < number) {
+        const Shot s = shots.front();
+        shots.pop_front();
+        s.done(s.ctx, number, 0);
+        n++;
+    }
+    static int logged;
+    if (n && logged++ < 8)
+        logf("d3d12: present %lld has no picture to copy (%s): %d shot%s not written", (long long)number,
+             !src ? "no render target of its format" : src->depth ? "a depth texture"
+             : src->d.samples > 1 ? "multisampled" : "a format no swapchain takes as it is, or no region", n, n == 1 ? "" : "s");
+    return nullptr;
+}
+
 void mark_written(void* ctx, int64_t present, int ok) {
     logf("d3d12: mark %d: the picture of present %lld %s", (int)(intptr_t)ctx, (long long)present,
          ok ? "written" : "not written");
@@ -547,8 +568,8 @@ void present(const nvn_tex* t, const int crop[4]) {
             if (shot_menu && shown && c) drawn_over = buffers[i].get();
         }
         // (the shots take the game's picture alone, copied from the game's texture; RX_D3D12_SHOT_MENU=1 (a test of the menu):
-        // the buffer the menu drew over)
-        std::function<void()> after = picture ? shots_take(src, r, number, drawn_over) : nullptr;
+        // the buffer the menu drew over. A texture with no picture: not written, shots_unwritten)
+        std::function<void()> after = picture ? shots_take(src, r, number, drawn_over) : shots_unwritten(t, src, number);
         if (number - 1 == draw_log_frame()) {   // (RX_D3D12_DUMP_TARGETS: the logged frame's targets, as it left them)
             if (std::function<void()> dumped = targets_dump(number - 1))
                 after = [shots = std::move(after), dumped = std::move(dumped)] {
