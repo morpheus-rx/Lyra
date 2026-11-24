@@ -2168,6 +2168,7 @@ struct Held {
             target->drawn = true, target->used = ++use_count, target->e5 = false, target->written_present = targets_now;
         } else if (tex) {
             tex->gpu_wrote = ++use_count;
+            tex->uploaded = true;   // (a copy of all of a new one: current with no upload, held_for's all)
             tex->upload_gen = tex->checked_gen = memory_generation();
             tex->mapping = storage_mapping(tex->gpu, tex->L.size), tex->vmap_seen = vmap_generation();
         }
@@ -2204,13 +2205,9 @@ bool held_for(const nvn_tex* t, bool all, Held& h) {
         Tex* x = slot ? slot.get() : tex_make(t, h.f, slot);
         if (!x || !x->res) return false;
         tex_used(x);
-        if (all && !x->uploaded) {
-            x->uploaded = true;
-            x->upload_gen = x->checked_gen = memory_generation();
-            x->mapping = storage_mapping(x->gpu, x->L.size), x->vmap_seen = vmap_generation();
-        } else if (!tex_refresh(x)) {
-            return false;
-        }
+        // (a copy that writes all of a new one: not uploaded first. Current once the copy is recorded, Held::written; a copy
+        // left out after this leaves it to be uploaded at its next use)
+        if (!(all && !x->uploaded) && !tex_refresh(x)) return false;
         h.tex = x, h.res = x->res.get();
     }
     h.rd = desc_of(h.res);
