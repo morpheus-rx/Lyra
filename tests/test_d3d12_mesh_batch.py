@@ -48,7 +48,8 @@ so that a draw's vertex count is the one its own mesh stage counted from what it
 Then broken variants must fail: the draws recorded before the mesh stages, the UAV barrier after the task stages dropped,
 the payloads' offset not moved on, every member's records in slot 0, copy_split_due blind to a batch waiting, the hook
 dropped from cmd(), cmd_open(), cmd_flush() or target_free(), the flag cleared after the list is asked for, the payloads'
-UAV barrier before the task stages dropped, a header not set from its template, and with RX_D3D12_GP_TABLE=4 a member
+UAV barrier before the task stages dropped, a header not set from its template, an indirect draw's 1s not written,
+the words not written at all, and with RX_D3D12_GP_TABLE=4 a member
 that does not search itself left on T's in a batch that searches, S's draw pipeline not set, S's stages' not set.
 
     python -I -B tests/test_d3d12_mesh_batch.py [--cxx clang++] [-v]
@@ -440,6 +441,8 @@ struct State {
 @ring@
 
 @fallback@
+@template@;
+@immediates@
 
 @compute_runtime@
 
@@ -1743,8 +1746,7 @@ void init() {
     indirect_args.p = new_res("the indirect ring", (uint64_t)kIndirectSlots * kIndirectStride, false, false);
     dispatch_signature.p = &sig_dispatch, draw_signature.p = &sig_draw;
     fb.consts.p = new_res("the header's template", 256, true, false);
-    @template@;
-    for (int i = 0; i < 10; i++) fb.consts->w[i] = words[i], fb.consts->who[i] = kTemplate;
+    for (int i = 0; i < 10; i++) fb.consts->w[i] = kHeaderTemplate[i], fb.consts->who[i] = kTemplate;
     for (ID3D12Resource*& p : pools) p = new_res("a pool opened in place", 8192, false, false);
     live_buf = new_res("a live copy", 8192, false, false);
     texture_res = new_res("a texture", 0, false, true);
@@ -1884,8 +1886,9 @@ BROKEN = [
     ("the flag cleared after the list is asked for", "emit", flag_late),
     ("the payloads' UAV barrier before the task stages dropped", "emit",
      "    if (tasks && buffer_state(payloads) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) br.uav(payloads);\n", ""),
-    ("a header not set from its template", "emit",
-     "        l->CopyBufferRegion(records(x), 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);\n", ""),
+    ("a header not set from its template", "emit", "        im.header(records(x));\n", ""),
+    ("an indirect draw's 1s not written", "emit", "        im.ones(indirect_args.get(), x.count_at);\n", ""),
+    ("the words written past the batch's copies", "immediates", "        if (n) list6(l)->WriteBufferImmediate(n, w, nullptr), list_copied();\n", ""),
     ("=4: a member that does not search itself left on T's in a batch that searches", "emit",
      "if (!gp_two(*x.p) || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;",
      "if (!gp_two(*x.p) || !x.search || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;"),
@@ -1952,7 +1955,8 @@ def cuts_of():
         "list_copied": block(draw, "void list_copied() {"),
         "ring": between(draw, "constexpr uint32_t kIndirectSlots", "bool indirect_ready() {"),
         "fallback": block(draw, "struct Fallback {") + " fb;\n" + between(draw, "constexpr uint64_t kOnesAt", "\n"),
-        "template": between(draw, "const uint32_t words[10] = ", ";"),
+        "template": between(draw, "constexpr uint32_t kHeaderTemplate[10] = ", ";"),
+        "immediates": block(draw, "struct Immediates {") + ";",
         "compute_runtime": block(draw, "void compute_runtime(ID3D12GraphicsCommandList* l, uint32_t x, uint32_t y, uint32_t z) {"),
         "batch": batch.replace(join, join.replace("mesh_batch_join(", "mesh_batch_join_cut(")),
         "emit": block(draw, "void mesh_batch_emit() {").replace("void mesh_batch_emit() {", "void mesh_batch_emit_cut() {"),

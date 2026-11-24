@@ -446,8 +446,11 @@ public:
         Pack(0).call([l, Mask] { l->SetViewInstanceMask(Mask); });
     }
     void STDMETHODCALLTYPE WriteBufferImmediate(UINT Count, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER *pParams, const D3D12_WRITEBUFFERIMMEDIATE_MODE *pModes) override {
-        at_once("WriteBufferImmediate");
-        return real->WriteBufferImmediate(Count, pParams, pModes);
+        ID3D12GraphicsCommandList6* l = real;
+        Pack k(Count * (sizeof(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER) + sizeof(D3D12_WRITEBUFFERIMMEDIATE_MODE)));
+        const auto* p = k.put(pParams, Count);
+        const auto* m = k.put(pModes, Count);
+        k.call([l, Count, m, p] { l->WriteBufferImmediate(Count, p, m); });
     }
     void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession) override {
         at_once("SetProtectedResourceSession");

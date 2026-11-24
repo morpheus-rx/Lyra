@@ -6452,6 +6452,9 @@ struct Fallback {
     bool tried = false;
 } fb;
 constexpr uint64_t kOnesAt = 32;   // (in consts: two 1s after the header's template, for an indirect draw's {count, 1, 1})
+/// The header's template, then the two 1s: the draw's command (no vertices, one instance), the allocator at 0, the mesh dispatch
+/// (no workgroups, its y and z 1)
+constexpr uint32_t kHeaderTemplate[10] = {0, 1, 0, 0, 0, 0, 1, 1, 1, 1};
 
 /// A buffer of `bytes` in a heap of `type` (default: one views may write; upload: one the CPU writes)
 bool make_buffer(Ref<ID3D12Resource>& out, uint64_t bytes, D3D12_HEAP_TYPE type, const char* what) {
@@ -6500,9 +6503,7 @@ bool fallback_ready(uint64_t payload) {
         const D3D12_RANGE none{0, 0};
         if (!device_ok(fb.consts->Map(0, &none, reinterpret_cast<void**>(&w)), "Map (the mesh draws' header)"))
             return fb.records.reset(), fb.consts.reset(), false;
-        // (the draw's command: no vertices, one instance; the allocator at 0; the mesh dispatch: no workgroups, its y and z 1)
-        const uint32_t words[10] = {0, 1, 0, 0, 0, 0, 1, 1, 1, 1};
-        std::memcpy(w, words, sizeof words);
+        std::memcpy(w, kHeaderTemplate, sizeof kHeaderTemplate);
         fb.consts->Unmap(0, nullptr);
         whole_view(fb.records.get(), bytes, kRecordsView);
         logf("d3d12: mesh draws: Eden's compute fallback, a %llu MB records buffer", (unsigned long long)(bytes >> 20));
@@ -6836,6 +6837,26 @@ ID3D12GraphicsCommandList6* list6(ID3D12GraphicsCommandList* l) {
     return as6.get();
 }
 
+/// (mesh_batch_emit, mesh_one) A mesh draw's header from its template and an indirect draw's {count, 1, 1}'s 1s, written by
+/// the command processor with WriteBufferImmediate, all of a batch's in one call: a copy each from the template was a blit
+/// (on the B580 about 4 us each, 0.3 ms a frame). Each buffer is in COPY_DEST, as for a copy
+struct Immediates {
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER w[kBatchSlots * (Shader::Backend::SPIRV::MESH_FALLBACK_HEADER_WORDS + 4)];
+    UINT n = 0;
+    void header(ID3D12Resource* records) {
+        const D3D12_GPU_VIRTUAL_ADDRESS at = records->GetGPUVirtualAddress();
+        for (uint32_t i = 0; i < Shader::Backend::SPIRV::MESH_FALLBACK_HEADER_WORDS; i++) w[n++] = {at + 4 * i, kHeaderTemplate[i]};
+    }
+    void ones(ID3D12Resource* ring, uint64_t slot) {   // (the {count, 1, 1} at slot and slot + 12)
+        const D3D12_GPU_VIRTUAL_ADDRESS at = ring->GetGPUVirtualAddress() + slot;
+        for (const uint64_t o : {4, 8, 16, 20}) w[n++] = {at + o, 1};
+    }
+    void send(ID3D12GraphicsCommandList* l) {
+        if (n) list6(l)->WriteBufferImmediate(n, w, nullptr), list_copied();
+        n = 0;
+    }
+};
+
 /// RX_D3D12_MESH_NATIVE=1: a mesh draw by its program's native half where it has one (off until it is measured against the
 /// fallback, docs/d3d12.md section 11). Read once a list, so HOS_AB may flip it: the native halves are made either way
 bool mesh_native_on() {
@@ -7020,17 +7041,17 @@ void mesh_batch_emit() {
     if (tasks && buffer_state(payloads) == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) br.uav(payloads);
     br.send(l);
     diag_mesh_step(l, 0, "1a. the transitions before the copies in");   // (RX_D3D12_GPU_TIMES=<presents>,draws: each step timed)
+    static Immediates im;
     for (MeshMember& x : ms) {
-        l->CopyBufferRegion(records(x), 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4);
+        im.header(records(x));
         if (!x.indirect) continue;
         x.count_at = indirect_slot();
-        for (const uint64_t at : {x.count_at, x.count_at + 12}) {
-            l->CopyBufferRegion(indirect_args.get(), at, x.args, x.arg_off, 4);
-            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8);
-        }
+        im.ones(indirect_args.get(), x.count_at);
+        for (const uint64_t at : {x.count_at, x.count_at + 12}) l->CopyBufferRegion(indirect_args.get(), at, x.args, x.arg_off, 4);
     }
+    im.send(l);
     list_copied();
-    diag_mesh_step(l, 0, "1b. the headers and counts copied in");
+    diag_mesh_step(l, 0, "1b. the headers written, the counts copied in");
     for (const MeshMember& x : ms) {
         br.use(records(x), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (x.indirect) br.use(x.args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);   // (as the pools' views take it)
@@ -7359,7 +7380,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     ID3D12Resource* const payloads = fb.payload.get();
     // 1. the header from its template (the transition orders it after the last mesh draw's reads)
     buffer_use(l, records, D3D12_RESOURCE_STATE_COPY_DEST);
-    l->CopyBufferRegion(records, 0, fb.consts.get(), 0, MESH_FALLBACK_HEADER_WORDS * 4), list_copied();
+    static Immediates im;
+    im.header(records), im.send(l);
     buffer_use(l, records, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     buffer_use(l, payloads, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     if (compute_root_at != flushes) {
@@ -7375,10 +7397,8 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
         const uint64_t slot = indirect_slot();
         buffer_use(l, args, D3D12_RESOURCE_STATE_COPY_SOURCE);
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_COPY_DEST);
-        for (const uint64_t at : {slot, slot + 12}) {
-            l->CopyBufferRegion(indirect_args.get(), at, args, arg_off, 4);
-            l->CopyBufferRegion(indirect_args.get(), at + 4, fb.consts.get(), kOnesAt, 8), list_copied();
-        }
+        for (const uint64_t at : {slot, slot + 12}) l->CopyBufferRegion(indirect_args.get(), at, args, arg_off, 4), list_copied();
+        im.ones(indirect_args.get(), slot), im.send(l);
         buffer_use(l, indirect_args.get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         buffer_use(l, args, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         return slot;

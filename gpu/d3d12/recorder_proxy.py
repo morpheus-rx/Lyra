@@ -79,6 +79,9 @@ HAND = {
                                       "ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, v, NumRects, r"),
     "SetMarker": ("Size", ["const uint8_t* d = k.put(static_cast<const uint8_t*>(pData), Size);"], "Metadata, d, Size"),
     "BeginEvent": ("Size", ["const uint8_t* d = k.put(static_cast<const uint8_t*>(pData), Size);"], "Metadata, d, Size"),
+    "WriteBufferImmediate": ("Count * (sizeof(D3D12_WRITEBUFFERIMMEDIATE_PARAMETER) + sizeof(D3D12_WRITEBUFFERIMMEDIATE_MODE))",
+                             ["const auto* p = k.put(pParams, Count);", "const auto* m = k.put(pModes, Count);"],
+                             "Count, p, m"),
     "RSSetShadingRate": ("2 * sizeof(D3D12_SHADING_RATE_COMBINER)", ["const auto* c = k.put(combiners, 2);"],
                          "baseShadingRate, c"),
 }
