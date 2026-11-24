@@ -214,6 +214,24 @@ static void check_visual_fps_target() {
     }
 }
 
+template <class Input = mkwvk::framegen_auto::AutoInput>
+static mkwvk::framegen_auto::AutoDecision step_auto(
+    mkwvk::framegen_auto::AutoGuard& g, int64_t span_ns, int64_t gpu_ns, bool have_gpu, bool pace_bad,
+    int cap_made, int64_t base_period, bool enabled, int target_choice = 0, bool heavy_maker = true) {
+    Input in{span_ns, gpu_ns, have_gpu, pace_bad, cap_made, base_period, enabled};
+    if constexpr (requires(Input& x) { x.target_choice = target_choice; }) {
+        in.target_choice = target_choice;
+    } else {
+        (void)target_choice;
+    }
+    if constexpr (requires(Input& x) { x.heavy_maker = heavy_maker; }) {
+        in.heavy_maker = heavy_maker;
+    } else {
+        (void)heavy_maker;
+    }
+    return g.step(in);
+}
+
 static void check_overload_guard() {
     namespace fa = mkwvk::framegen_auto;
     const int64_t p120 = fa::target_period_ns(120000, 0);
@@ -466,6 +484,141 @@ static void check_overload_guard() {
         }
         CHECK(g.step_downs == downs_at_zero);
     }
+
+    // 15. Capped 30 FPS recovery (33.3 ms span, 19.5-20.0 ms GPU, >13 ms spare): recovers 3 -> 1 -> >=2 (step_ups >= 1)
+    for (bool heavy : {false, true}) {
+        fa::AutoGuard g;
+        const int64_t p100 = fa::target_period_ns(100000, 4);
+        // Force step-down 3 -> 2 -> 1 under temporary heavy load
+        for (int i = 0; i < 60; i++) {
+            const int64_t span = g.max_made >= 2 ? 41700000LL : 33333333LL;
+            const int64_t gpu = g.max_made >= 2 ? 35000000LL : 19500000LL;
+            step_auto(g, span, gpu, true, g.max_made >= 2, 3, p100, true, 4, heavy);
+        }
+        CHECK(g.max_made == 1);
+        const uint32_t downs_before = g.step_downs;
+        // Steady capped 30 FPS with 19.5 ms GPU (>13.8 ms spare budget) must recover past 1 made frame
+        for (int i = 0; i < 360; i++) {
+            step_auto(g, 33333333LL, 19500000LL, true, false, 3, p100, true, 4, heavy);
+        }
+        CHECK(g.step_ups >= 1);
+        CHECK(g.max_made >= 2);
+        CHECK(g.step_downs == downs_before);
+        if (!heavy) CHECK(g.max_made == 3);   // Built-in FG recovers all the way to full cap
+    }
+
+    // 16. Maker asymmetry: Built-in FG (heavy_maker=false) at 22 ms on 33.3 ms holds & recovers cleanly vs
+    // FSR 3.1 FI (heavy_maker=true) under real saturation (29-33 ms) still steps down without seesawing
+    {
+        // Built-in FG holds full cap at 22 ms / 33.3 ms (66% busy, 11.3 ms spare) with zero step-downs
+        fa::AutoGuard g_hold;
+        for (int i = 0; i < 120; i++) {
+            auto d = step_auto(g_hold, 33333333LL, 22000000LL, true, false, 3, p120, true, 0, false);
+            CHECK(d.max_made == 3 && d.period_ns == p120);
+        }
+        CHECK(g_hold.step_downs == 0);
+
+        // Built-in FG stepped down to 1 recovers cleanly 1 -> 2 -> 3 at 22 ms / 33.3 ms
+        fa::AutoGuard g_rec;
+        for (int i = 0; i < 60; i++) {
+            const int64_t span = g_rec.max_made >= 2 ? 40000000LL : 33333333LL;
+            const int64_t gpu = g_rec.max_made >= 2 ? 35000000LL : 22000000LL;
+            step_auto(g_rec, span, gpu, true, g_rec.max_made >= 2, 3, p120, true, 0, false);
+        }
+        CHECK(g_rec.max_made == 1);
+        const uint32_t downs_rec = g_rec.step_downs;
+        for (int i = 0; i < 400; i++) {
+            step_auto(g_rec, 33333333LL, 22000000LL, true, false, 3, p120, true, 0, false);
+        }
+        CHECK(g_rec.max_made == 3 && g_rec.step_ups >= 2 && g_rec.step_downs == downs_rec);
+
+        // Built-in FG under real saturation (33 ms on 38 ms) still steps down cleanly
+        fa::AutoGuard g_light_sat;
+        for (int i = 0; i < 60; i++) {
+            const int64_t span = g_light_sat.max_made >= 2 ? 38000000LL : 33333333LL;
+            const int64_t gpu = g_light_sat.max_made >= 2 ? 33000000LL : 25000000LL;
+            step_auto(g_light_sat, span, gpu, true, false, 3, p120, true, 0, false);
+        }
+        CHECK(g_light_sat.max_made == 1);
+
+        // FSR 3.1 FI under real saturation (29-33 ms on 33.3 ms) steps down 3 -> 2 -> 1 and never seesaws at 25 ms
+        fa::AutoGuard g_fsr;
+        for (int i = 0; i < 60; i++) {
+            const int64_t gpu = g_fsr.max_made == 3 ? 33000000LL : g_fsr.max_made == 2 ? 29000000LL : 25000000LL;
+            step_auto(g_fsr, 33333333LL, gpu, true, false, 3, p120, true, 0, true);
+        }
+        CHECK(g_fsr.max_made == 1 && g_fsr.step_downs == 2);
+        const uint32_t fsr_downs = g_fsr.step_downs, fsr_ups = g_fsr.step_ups;
+        for (int i = 0; i < 400; i++) {
+            auto d = step_auto(g_fsr, 33333333LL, 25000000LL, true, false, 3, p120, true, 0, true);
+            CHECK(d.max_made == 1);   // borderline 25 ms (8.3 ms spare) must NOT seesaw up to 2 on heavy FSR 3.1 FI
+        }
+        CHECK(g_fsr.step_downs == fsr_downs && g_fsr.step_ups == fsr_ups);
+    }
+
+    // 17. Reset on target_choice change OR heavy_maker change even when cap == last_cap, plus RX_VK_FG_AUTO_GUARD=0/1
+    {
+        // On 100 Hz, Display Hz (choice 0) and 120 FPS (choice 4) both produce cap 4 (cap_made = 3)
+        CHECK(fa::target_cap(100000, 0) == 4 && fa::target_cap(100000, 4) == 4);
+        const int64_t p100 = fa::target_period_ns(100000, 0);
+
+        fa::AutoGuard g;
+        // Step down under Display Hz (target_choice=0, cap_made=3, heavy_maker=true)
+        for (int i = 0; i < 60; i++) {
+            const int64_t span = g.max_made >= 2 ? 39000000LL : 33333333LL;
+            const int64_t gpu = g.max_made >= 2 ? 33000000LL : 26000000LL;
+            step_auto(g, span, gpu, true, g.max_made >= 2, 3, p100, true, 0, true);
+        }
+        CHECK(g.max_made == 1 && g.cooldown > 0);
+        // Simulate elevated backoff before switching Visual FPS target
+        g.backoff = 4;
+
+        // Switching Visual FPS target 0 (Display Hz) -> 4 (120 FPS) with unchanged cap_made=3 must reset immediately
+        auto d_target = step_auto(g, 33333333LL, 20000000LL, true, false, 3, p100, true, 4, true);
+        CHECK(d_target.max_made == 3 && g.max_made == 3 && g.backoff == 1 && g.cooldown == 0);
+
+        // Step down again under target_choice=4, heavy_maker=true (stale GPU time ~32 ms)
+        for (int i = 0; i < 60; i++) {
+            const int64_t span = g.max_made >= 2 ? 39000000LL : 33333333LL;
+            const int64_t gpu = g.max_made >= 2 ? 33000000LL : 26000000LL;
+            step_auto(g, span, gpu, true, g.max_made >= 2, 3, p100, true, 4, true);
+        }
+        CHECK(g.max_made == 1 && g.cooldown > 0);
+        g.backoff = 4;
+
+        // Switching heavy_maker true (FSR 3.1 FI) -> false (Built-in FG) with unchanged cap_made=3 & target_choice=4
+        // must reset immediately and hold 3 across draining pre-switch frames (settle window) + steady Built-in FG load
+        auto d_maker = step_auto(g, 33333333LL, 36000000LL, true, false, 3, p100, true, 4, false);
+        CHECK(d_maker.max_made == 3 && g.max_made == 3 && g.backoff == 1 && g.cooldown == 0);
+        const uint32_t downs_after_switch = g.step_downs;
+        // 8 stale draining pre-switch frames inside settle window must not trip a false drop
+        for (int i = 0; i < 8; i++) {
+            auto d = step_auto(g, 33333333LL, 36000000LL, true, false, 3, p100, true, 4, false);
+            CHECK(d.max_made == 3);
+        }
+        for (int i = 0; i < 40; i++) {
+            auto d = step_auto(g, 33333333LL, 22000000LL, true, false, 3, p100, true, 4, false);
+            CHECK(d.max_made == 3);
+        }
+        CHECK(g.step_downs == downs_after_switch);
+
+        // Missing first GPU delta after Fixed -> Auto switch (have_gpu_time=false, gpu_ns=0) must not seed EMA with 0
+        {
+            fa::AutoGuard g_sw;
+            step_auto(g_sw, 33333333LL, 0, false, false, 3, p100, true, 0, true);
+            CHECK(g_sw.gpu_samples == 0 && g_sw.smooth_gpu_ns == 0);
+            for (int i = 0; i < 4; i++) step_auto(g_sw, 33333333LL, 33000000LL, true, false, 3, p100, true, 0, true);
+            CHECK(g_sw.gpu_samples == 4 && g_sw.smooth_gpu_ns == 33000000LL);
+        }
+
+        // RX_VK_FG_AUTO_GUARD=0 (enabled=false) vs =1 (enabled=true) both-way verification with new inputs
+        fa::AutoGuard g_off;
+        for (int i = 0; i < 60; i++) {
+            auto d = step_auto(g_off, 41700000LL, 35000000LL, true, true, 3, p100, false, 4, true);
+            CHECK(d.max_made == 3 && d.period_ns == p100 && !d.hitch);
+        }
+        CHECK(g_off.step_downs == 0 && g_off.step_ups == 0);
+    }
 }
 
 int main() {
@@ -525,7 +678,10 @@ def main():
     for needle in ('"RX_VK_FG_AUTO_GUARD"', "menu_framegen_target()", "framegen_auto::target_period_ns",
                    "framegen_auto::target_cap", "auto_guard.step(", "framegen_auto::clamp_auto_made",
                    "if (guard_on && (dec.max_made <= 0 || dec.max_made < cap_made))",
-                   "if (!on || opts.framegen != 1) fg_auto.was_auto = false;"):
+                   "if (!on || opts.framegen != 1) fg_auto.was_auto = false;",
+                   "fsr3fi::frames_wanted() != 0",
+                   "const bool have_gpu_delta = !gap && fg_auto.last_gpu_ns > 0 && gpu_now >= fg_auto.last_gpu_ns;",
+                   "have_gpu_delta, pace_bad"):
         if needle not in source:
             raise SystemExit(f"FAIL: vk_framegen.cpp missing {needle}")
     vk_menu = (ROOT / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
