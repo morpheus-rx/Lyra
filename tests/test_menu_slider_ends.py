@@ -6,7 +6,8 @@ slider that has always gone round, 100% to 0%: it says so with wraps. The rows t
 before the menu was a model (vk_menu.cpp's stops_at_ends list then: Microphone gain, Aspect ratio, Mouse sensitivity,
 Vibration strength, Motion sensitivity X and Y, Volume, Camera speed, Field of view), and the ImGui menu and the model
 both follow the rows' own flags. The Custom HUD position and size sliders stop at their limits too, as do the
-Simulated turf page's sliders (#2093): an area's four values and their four multipliers.
+Simulated turf page's sliders (#2093): an area's four values and their four multipliers, and the Fog page's Ground and
+Sky density multipliers and optical controls.
 
     python -I -B tests/test_menu_slider_ends.py
 """
@@ -28,7 +29,10 @@ STOPS = {"microphone_gain", "pad_speaker_volume", "pad_speaker_sync", "pad_speak
          "sim_turf_fade_start_multiplier", "sim_turf_density_multiplier", "sim_turf_minimum_blades_multiplier",
          "sim_turf_far_power_multiplier",
          "dlss5_resolution", "dlss5_detail", "dlss5_colour", "dlss5_intensity", "dlss5_local_structure", "dlss5_local_tone",
-         "dlss5_skin", "dlss5_highlight", "stick_range"}
+         "dlss5_skin", "dlss5_highlight", "stick_range",
+         "fog_ground_near_density", "fog_ground_far_density", "fog_ground_noise", "fog_ground_scattering",
+         "fog_ground_absorption", "fog_ground_emission", "fog_sky_near_density", "fog_sky_far_density",
+         "fog_sky_noise", "fog_sky_scattering", "fog_sky_absorption", "fog_sky_emission"}
 WRAPS = {"sharpness"}
 
 

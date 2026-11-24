@@ -70,6 +70,7 @@
 #include "menu/bindings.h"   // (the Controls page's module, still used here: the grid, the options file, menu_tick)
 #include "menu/sprint.h"   // (the Sprint module's, still used here: the Controls page's Reset lays Sprint out again)
 #include "menu/sim_turf.h"   // (the Simulated turf page's area observation, persistence and live resource edits)
+#include "menu/fog.h"   // (the Fog page's palette discovery and live resource edits)
 #include "menu/pipeline_list.h"   // (Save my pipeline list's, still used here: its worker finished, its line measured)
 #include "menu/dlss5.h"   // (the DLSS 5 module's: the renderer told what its rows hold, at the start)
 #include "menu/nfc.h"   // (the NFC module's, still used here: its tags listed when the menu opens, a scan followed)
@@ -127,7 +128,8 @@ enum MenuTab {
     TAB_RECORDINGS = TAB_FPS_DEV + 1,   // (longshot: nor this, the input recordings to play, from the Debug tab: menu/input_recording.cpp)
     TAB_SIM_TURF = TAB_RECORDINGS + 1,   // (the Simulated turf page, opened by the Graphics tab's row)
     TAB_DLSS5 = TAB_SIM_TURF + 1,   // (longshot: the DLSS 5 settings page, opened by the Graphics tab's row: menu/dlss5.cpp)
-    TAB_PAGE = TAB_DLSS5 + 1   // (longshot: the Controls page's rows, above its grid; no tab shows them)
+    TAB_FOG = TAB_DLSS5 + 1,   // (the Fog page, opened by the Graphics tab's row)
+    TAB_PAGE = TAB_FOG + 1   // (longshot: the Controls page's rows, above its grid; no tab shows them)
 };
 
 struct Row {
@@ -414,10 +416,10 @@ const char* (ini_key)(const Row& r);   // (spelled apart from its definition: th
 /// The model's page for each MenuTab: the strip's tabs, then the pages a row opens
 const char* const kTabIds[TAB_PAGE + 1] = {"graphics", "audio",  "gameplay",    "controls",     "nfc",
                                            "mods",     "debug",  "motion",      "controller_speaker", "fps_details",
-                                           "recordings", "sim_turf_settings", "dlss5_settings", "controls_page"};
+                                           "recordings", "sim_turf_settings", "dlss5_settings", "fog_settings", "controls_page"};
 const char* const kTabLabels[TAB_PAGE + 1] = {"Graphics", "Audio", "Gameplay", "Controls",            "NFC",
                                               "Mods",     "Debug", "Motion",   "Controller speaker",  "FPS counter details",
-                                              "Play recording", "Simulated turf", "DLSS 5 settings", "Controls"};
+                                              "Play recording", "Simulated turf", "DLSS 5 settings", "Volumetric Fog", "Controls"};
 int page_tab(const char* id);   // (a page's MenuTab by its id: below)
 // (rows modules describe, headings included; past it a row is left out, and logged. Every row is a module's: 110 of them
 // when the last moved, so room to grow; tests/test_menu_module_slots.py keeps the menu within it)
@@ -801,7 +803,7 @@ void outputs_sync() {
 }
 
 int cur_tab = TAB_GRAPHICS;
-int tab_selected[TAB_DLSS5 + 1] = {};   // (and the pages a row opens: Motion, Controller speaker, FPS details, recordings, Simulated turf and DLSS 5)
+int tab_selected[TAB_FOG + 1] = {};   // (the tabs and the pages a row opens)
 bool is_motion_row(const Row& r) {
     return row_opens(r) == TAB_MOTION || (r.tab == TAB_CONTROLS && !r.value && !r.setting && !strcmp(r.name, "Motion"));
 }
@@ -812,8 +814,9 @@ bool is_fps_dev_row(const Row& r) {
 bool is_recordings_row(const Row& r) { return row_opens(r) == TAB_RECORDINGS; }
 bool is_sim_turf_row(const Row& r) { return row_opens(r) == TAB_SIM_TURF; }
 bool is_dlss5_row(const Row& r) { return row_opens(r) == TAB_DLSS5; }
+bool is_fog_row(const Row& r) { return row_opens(r) == TAB_FOG; }
 /// (the page a page of the menu goes back to: Motion to Controls, FPS details to Gameplay, recordings to Debug, simulated
-/// turf settings and DLSS 5's to Graphics; -1 a tab of the strip)
+/// turf, DLSS 5 and fog settings to Graphics; -1 a tab of the strip)
 int page_parent(int tab) {
     return tab == TAB_MOTION       ? TAB_CONTROLS
          : tab == TAB_SPEAKER      ? TAB_AUDIO
@@ -821,6 +824,7 @@ int page_parent(int tab) {
          : tab == TAB_RECORDINGS   ? TAB_DEBUG
          : tab == TAB_SIM_TURF     ? TAB_GRAPHICS
          : tab == TAB_DLSS5        ? TAB_GRAPHICS
+         : tab == TAB_FOG          ? TAB_GRAPHICS
                                    : -1;
 }
 
@@ -895,13 +899,30 @@ std::mutex options_save_mu;
 /// runs); HDR's paper white, peak brightness and contrast only with HDR on. A row that comes or goes moves those after it: the
 /// selection is a place on its tab (tab_selected), so a row hidden after the selected one leaves the selection where it is,
 /// and menu_tick brings back one past the end
-bool row_shown(int i) {
+bool row_condition_shown(int i) {
     const int* v = rows[i].value;
     return ((rows[i].cheat < 0 && v != &opts.damage_taken) || cheats_on()) &&
            // (longshot) who makes the frames only with Frame generation on; the CRT raster only with a CRT filter
            (v != &opts.framegen_by || opts.framegen != 0) &&
            // (#1633) a module's row: its own shown()
            (!rows[i].setting || !rows[i].setting->shown || rows[i].setting->shown());
+}
+/// A heading is visible only while its section has a visible row. Module settings can hide every row of a section
+/// together (the Fog page's named presets do this), and an orphan heading would otherwise remain on screen.
+bool row_shown(int i) {
+    if (!row_condition_shown(i)) return false;
+    if (!rows[i].heading) return true;
+    bool after_heading = false;
+    for (int section_row : row_order(rows[i].tab)) {
+        if (section_row == i) {
+            after_heading = true;
+            continue;
+        }
+        if (!after_heading) continue;
+        if (rows[section_row].heading) break;
+        if (row_condition_shown(section_row)) return true;
+    }
+    return false;
 }
 int tab_row_count(int t) {
     int c = 0;
@@ -1792,12 +1813,12 @@ double fps_target_ms() {
     return fps_stats::target_ms_for(cap, fifo, fifo ? (display_refresh_mhz() + 500) / 1000 : 0);
 }
 menu_hit::Map hits;      // (the menu's controls as last drawn: the mouse's, menu_tick)
-float scroll_at[TAB_DLSS5 + 2];   // (the first row shown, eased toward the selection: the tabs and subpages, then
+float scroll_at[TAB_FOG + 2];   // (the first row shown, eased toward the selection: the tabs and subpages, then
                                    // the Controls page: kControlsSlot)
-constexpr int kControlsSlot = TAB_DLSS5 + 1;
-int wheel_rows[TAB_DLSS5 + 2];   // (the mouse wheel's notches since the last drawing, a slot each: scroll_rows scrolls by them)
-int scrolled_to[TAB_DLSS5 + 2] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // (selection last brought into view)
-float scroll_want[TAB_DLSS5 + 2];   // (where scroll_at is going: the wheel moves it, a new selection too)
+constexpr int kControlsSlot = TAB_FOG + 1;
+int wheel_rows[TAB_FOG + 2];   // (the mouse wheel's notches since the last drawing, a slot each: scroll_rows scrolls by them)
+int scrolled_to[TAB_FOG + 2] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};   // (selection last brought into view)
+float scroll_want[TAB_FOG + 2];   // (where scroll_at is going: the wheel moves it, a new selection too)
 float ease_step = 0;     // (this drawing's share of the way: the time since the last one)
 
 ui::Ctx ui_ctx(uint32_t w, uint32_t h) {
@@ -2830,6 +2851,7 @@ void draw_tune_bar(ui::Ctx& c) {
     if (cur_tab == TAB_SPEAKER) cur_name = "Controller speaker";
     if (cur_tab == TAB_SIM_TURF) cur_name = "Simulated turf";
     if (cur_tab == TAB_DLSS5) cur_name = "DLSS 5 settings";
+    if (cur_tab == TAB_FOG) cur_name = "Volumetric Fog";
     const float header_y = by0 + 13 * s;
     ui::text_mid(c, c.f.heading, 14 * s, bx0 + 16 * s, header_y, ui::kGoldHi, cur_name);
 
@@ -4106,6 +4128,7 @@ void menu_row_top(const int* value, int hi) {
 }
 void menu_save_options() {
     sim_turf_settings_flush();
+    fog_settings_flush();
     save();
 }
 void menu_redraw() { menu_refresh = true; }
@@ -4350,6 +4373,7 @@ void menu_init() {
     toggle_set(HOS_KEY_SPRINT, opts.sprint_toggle != 0);   // (the host's as loaded: the default with no line)
     first_start = !has_options;
     sim_turf_settings_init();
+    fog_settings_init();
     menu_colour_vision_changed(opts.colour_vision);
     menu_sync_hud_placement();
     sync_transition_autosave();
@@ -5080,6 +5104,7 @@ void menu_tick() {
     game_lang_tick();
     outputs_follow_screen();
     sim_turf_settings_tick(prof_now());
+    fog_settings_tick(prof_now());
     if (const uint64_t size = output_preview_take_rebuilt_size())
         menu_output_rebuilt((uint32_t)(size >> 32), (uint32_t)size);
     if (output_preview_target.w) {
@@ -5681,6 +5706,7 @@ void menu_tick() {
         if (press[5] && cur_tab == TAB_SPEAKER) cur_tab = TAB_AUDIO, press[5] = false, changed = true;   // (back)
         if (press[5] && cur_tab == TAB_SIM_TURF) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
         if (press[5] && cur_tab == TAB_DLSS5) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
+        if (press[5] && cur_tab == TAB_FOG) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
         if (press[5] && cur_tab == TAB_MODS && mods_grab >= 0) mods_grab = -1, press[5] = false, changed = true;   // (puts the mod down)
         if (press[5] && pending) pending = nullptr, changed = true;   // (a Restart or Quit waiting for its second press: cancelled)
         else if (press[5] && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS, press[5] = false, changed = true;   // (back)
@@ -5689,6 +5715,7 @@ void menu_tick() {
         else if (press[5] && cur_tab == TAB_SPEAKER) cur_tab = TAB_AUDIO, press[5] = false, changed = true;   // (back)
         else if (press[5] && cur_tab == TAB_SIM_TURF) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
         else if (press[5] && cur_tab == TAB_DLSS5) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
+        else if (press[5] && cur_tab == TAB_FOG) cur_tab = TAB_GRAPHICS, press[5] = false, changed = true;   // (back)
         else if (press[5] && restart_ask()) page = 5, ask_sel = 0, changed = true;   // (the restart question first)
         else if (press[5]) open_now = false, tune_mode = false, quick_debug = false;
         // (the tabs: LB and RB, Q and E, or Tab; from the Motion page, as from Controls)
@@ -5698,6 +5725,7 @@ void menu_tick() {
         if ((tab_left || tab_right) && cur_tab == TAB_SPEAKER) cur_tab = TAB_AUDIO;
         if ((tab_left || tab_right) && cur_tab == TAB_SIM_TURF) cur_tab = TAB_GRAPHICS;
         if ((tab_left || tab_right) && cur_tab == TAB_DLSS5) cur_tab = TAB_GRAPHICS;
+        if ((tab_left || tab_right) && cur_tab == TAB_FOG) cur_tab = TAB_GRAPHICS;
         if (tab_left || tab_right) {   // (the tabs shown: the Mods tab only with mods)
             if (drag_state.active()) {
                 if (!drag_state.deferred) save();
@@ -5759,6 +5787,7 @@ void menu_tick() {
             else if (press[7] && is_speaker_row(r)) cur_tab = TAB_SPEAKER, tab_selected[TAB_SPEAKER] = 0, press[7] = false, changed = true;
             else if (press[7] && is_sim_turf_row(r)) cur_tab = TAB_SIM_TURF, tab_selected[TAB_SIM_TURF] = 0, press[7] = false, changed = true;
             else if (press[7] && is_dlss5_row(r)) cur_tab = TAB_DLSS5, tab_selected[TAB_DLSS5] = 0, press[7] = false, changed = true;
+            else if (press[7] && is_fog_row(r)) cur_tab = TAB_FOG, tab_selected[TAB_FOG] = 0, press[7] = false, changed = true;
             else if (press[7] && r.setting && r.setting->on_activate &&   // (#1633: a module's button, unless locked)
                      !(r.setting->locked && r.setting->locked()))
                 r.setting->on_activate(), press[7] = false, changed = true;
@@ -5794,6 +5823,7 @@ void menu_tick() {
                 drag_state.cancel();
             }
             sim_turf_settings_flush();
+            fog_settings_flush();
             hover_tab = -1, mouse_read = false;
             pending = nullptr;
             edit_end(false);   // (longshot: a text field being edited, its text as it was)

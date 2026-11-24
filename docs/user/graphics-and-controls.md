@@ -129,6 +129,7 @@ elements retain their usual placement, including the width limit on very wide sc
 | | Anisotropic filtering | Game's, 2x, 4x, 8x, 16x | 16x |
 | | Grass distance | Game's, 2x, 3x, 4x: how far the short grass blades reach | Game's |
 | | Simulated turf | Opens the area's six-row simulated-turf page: Use global multipliers; Fade start; Turf density; Minimum blades; Far power; Reset current area. With global multipliers on, the four value rows become multipliers of each area's installed profile. Fade start and Minimum blades can both be 0 for no simulated turf. Changes apply at once and save per area in `sim_turf_settings.ini`. | Each area's installed profile |
+| | Volumetric Fog | Opens volumetric-fog presets: Game's; Less close Fog; Clear Ground; Clear Sky; Fully clear; Custom. Custom reveals the Ground and Sky controls and can use one global profile or separate profiles for each area. | Game's |
 | | Shadow resolution | Auto (for the card's memory), Game's (1600), High (2200), Highest (3072): the sun's shadow maps, applies at once; Highest also keeps the nearest shadows from shimmering as much | Auto |
 | | GPU device | Auto, or each graphics card by name (after a restart) | Auto |
 | Audio | Volume | 0 to 100%, in steps of 5 | 100% |
@@ -226,6 +227,22 @@ helper asks you to.
   turf for lower-end systems; flowers, shrubs and the short decorative blades controlled by **Grass distance** can remain.
   The renderer measures the resulting turf-list demand and grows its record capacity with headroom when an area needs
   more than the game's own lists hold; sustained lower demand releases that extra capacity, down to the game's own size.
+- **Volumetric Fog** controls the two environment-palette volumetric layers. **Game's** changes nothing. **Less close Fog** sets
+  Ground fog's Scattering strength to 3.0. **Clear Ground** and **Clear Sky** disable one complete layer, while
+  **Fully clear** disables both. These named presets apply globally. **Custom** reveals the manual Ground and Sky
+  sections and a **Use global settings** switch. With it on, one Custom profile applies everywhere; with it off, each
+  visited area has its own Custom profile. Those profiles save automatically in `fog_settings.ini`.
+  **Near density multiplier** and **Far density multiplier** scale each palette's effective values from 0x to 20x.
+  At 1x they use the game's amount, and 0x removes that density. Neither
+  density describes all visible haze. **Noise strength** scales each palette's cloud-like variation from 0% to 300%; 0%
+  makes that layer uniform, 100% retains the game's amount and 300% triples it. **Scattering strength** controls the combined atmospheric haze and light shafts
+  from 0.0 to 5.0 while retaining each palette's colour balance. **Emission attenuation** uses **Game's**, then a
+  0.0-to-5.0 scale in 0.1 steps; higher values reduce the layer's own glow. **Absorption** uses Game's, then -1.0 to 3.0;
+  higher values remove more light, from weakest at -1.0 to strongest at 3.0. Extreme high absorption can black out the
+  scene. Set **Layer enabled** to
+  **Off** for complete removal of one layer. The master switch takes precedence and can remove gameplay fog such as the
+  Lost Woods' black exits. Placed mist effects and local fog volumes are separate from these Ground and Sky controls.
+  After starting the game, resource discovery can take a little while before Custom values first apply.
 - **Auto (this PC)** chooses for the PC it runs on: the memory tier from the card's video memory (Minimum on an
   integrated GPU, a Steam Deck or a card without mesh shaders), DLSS on an NVIDIA RTX card or FSR 4 on an AMD RDNA 4 card (RX 9000)
   where the build has them. In the first minute of play it lowers the Render resolution a step while frames are missed

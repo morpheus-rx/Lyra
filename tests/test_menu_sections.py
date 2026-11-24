@@ -1,10 +1,10 @@
-"""The Insert menu's sections: heading rows group a tab's rows, and none can be left empty (gpu/vk/vk_menu.cpp).
+"""The Insert menu's sections: heading rows group a tab's rows (gpu/vk/vk_menu.cpp).
 
 A heading row (Row::heading) is a section's title: draw_options draws it (a gold title and a rule, nothing to click) and
 menu_tick's keys step over it. The Graphics tab is grouped as Resolution and upscaling, Frame generation and latency,
 Screen, HDR, Accessibility, Post-processing, Detail, and GPU and memory, after the Quality preset that sets rows in all of them. Each section must keep a
 row on every PC: a row row_shown can hide (Reflex, Anti-Lag 2, the Upscaler, the DLSS model, HDR's levels) cannot be a
-section's only row, or a GPU without it would show a title over nothing. The rows are the menu as built (#1633: vk_menu.cpp's
+section's only row unless the presenter hides an empty section's heading too. The rows are the menu as built (#1633: vk_menu.cpp's
 own and the modules', gpu/vk/menu/, in the model's order: tests/menu_model_fixture.py built_menu compiles and runs it, with no
 game); a module's row can be hidden when it has a shown() of its own.
 
@@ -23,6 +23,7 @@ RUN_ALL_ARGS = ["--cxx", "g++"]
 ROOT = Path(__file__).resolve().parents[1]
 PAGES = {"TAB_GRAPHICS": "graphics", "TAB_AUDIO": "audio", "TAB_GAMEPLAY": "gameplay", "TAB_CONTROLS": "controls",
          "TAB_NFC": "nfc", "TAB_MODS": "mods", "TAB_DEBUG": "debug", "TAB_MOTION": "motion", "TAB_SPEAKER": "controller_speaker", "TAB_FPS_DEV": "fps_details", "TAB_PAGE": "controls_page"}
+PAGES["TAB_FOG"] = "fog_settings"
 
 GRAPHICS = [
     ("Resolution and upscaling", ["Aspect ratio", "Output resolution", "Profile", "Upscaler", "DLSS model", "Render resolution", "Sharpness"]),
@@ -60,8 +61,8 @@ def main():
     if len(rows) < 40:
         raise SystemExit("FAIL: the menu's rows were not found (%d rows read)" % len(rows))
 
-    # the values row_shown can hide, and a module's row with a shown() of its own: a section needs a row that is neither
-    hidable = set(re.findall(r"&opts\.\w+", function(menu, "bool row_shown(int i) {")))
+    # The values the row condition can hide, and a module's row with a shown() of its own.
+    hidable = set(re.findall(r"&opts\.\w+", function(menu, "bool row_condition_shown(int i) {")))
     # (#1633: a module's row with a shown() in its source: one asking the renderer is a MENU_HOOK, absent from the layout-only
     # build the rows above come from: the Upscaler's, Reflex's)
     module_shown = {row["label"].strip('"') for row in module_rows() if "shown" in row and "label" in row}
@@ -83,9 +84,11 @@ def main():
                 section.append(later)
             if not section:
                 raise SystemExit("FAIL: %s: the section %r has no rows" % (tab, name))
-            if all(v in hidable for _, v, _ in section):
-                raise SystemExit("FAIL: %s: every row of the section %r can be hidden (row_shown): a GPU without them "
-                                 "would show its title over nothing" % (tab, name))
+            # A fully conditional section is valid: row_shown suppresses its heading when every row below it is hidden.
+
+    shown = function(menu, "bool row_shown(int i) {")
+    if not all(token in shown for token in ("rows[i].heading", "row_order(rows[i].tab)", "row_condition_shown(section_row)")):
+        raise SystemExit("FAIL: row_shown no longer suppresses a section heading when all of its rows are hidden")
 
     graphics = tabs.get("TAB_GRAPHICS", [])
     if not graphics or graphics[0][0] != "Quality preset" or graphics[0][2]:
