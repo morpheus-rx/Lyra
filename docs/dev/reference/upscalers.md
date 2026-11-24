@@ -339,11 +339,20 @@ the screen a few milliseconds longer than the game's frame makes the driver choo
 
 The reader ([`dlssg_law.h`](../../../gpu/vk/dlssg_law.h)) tells the laws apart from when the presents reach the screen:
 per half second, from each batch, the time between the first present's call of one batch and `first_pixel_out` of the
-next batch's second present; a spread (p90 less the median) over 0.20 ms is L2. It asks after two L2 half seconds in a
-row, abstains unless it read at least 10 of its last 20 half seconds, reads only batches of two, and bounds its asks:
-after three holds that changed nothing it keeps quiet, each time twice as long, until it reads three L1 half seconds
-with no L2 between them, and never asks more than six times a minute. With VRR off the driver has no such laws and the
-reader stays quiet.
+next batch's second present; a spread (p90 less the median) over the band's threshold (below) is L2. It asks after two
+L2 half seconds in a row, abstains unless it read at least 10 of its last 20 half seconds, reads only batches of two,
+and bounds its asks: after three holds that changed nothing it keeps quiet, each time twice as long, until it reads
+three L1 half seconds with no L2 between them, and never asks more than six times a minute. With VRR off the driver has
+no such laws and the reader stays quiet.
+
+Which frame `first_pixel_out` follows is the driver's state, not the game's: the batch before's made frame (that time
+near 6.6 ms under L1) or its game frame, shown 8.3 ms later (near 14 to 15 ms). One PC showed both with the same build
+(RTX 4090, driver 621.24): the game frame after VRR was turned off and on, and again the next morning; the made frame
+after a restart. The reader has a band for each, 5.5 to 9 ms with L2 over 0.20 ms, and 11.5 to 17 ms with L2
+over 0.50 ms, which takes only batches a 60 fps frame apart (at 40 fps the time falls in it too). It reads each half
+second in the band most of its values fall in, and asks only on two L2 half seconds of the same band. The log says
+which frame it follows (`the driver's present timing follows ...`), and once after 30 s unread (`the driver's metering
+law has not been read for 30 s`).
 
 The times come from Longshot's own Vulkan layer ([`vk_dlssg_layer.cpp`](../../../gpu/vk/vk_dlssg_layer.cpp)). Streamline's
 interposer passes the game's instance layers to the loader, so a layer the game names sits between the plugin and the

@@ -2,7 +2,8 @@
 // its asks for the toggle. Made-up presents and screen times on a made-up counter (10 MHz, QueryPerformanceCounter's
 // usual): the game at 60 fps presenting batches of two, each batch's second present reaching the screen about 7 ms after
 // the batch before's first call, steadily (the even law, L1 here) or spread over more than a millisecond (the uneven one,
-// L2). Nothing here comes from a run of the game
+// L2); or about 14 ms after it, where the driver's time follows the game's image instead of the made one, with a quarter of
+// them near 12 ms under L1, and spread over 3 ms under L2. Nothing here comes from a run of the game
 #include "../gpu/vk/dlssg_law.h"
 
 #include <cmath>
@@ -24,6 +25,8 @@ static double noise(double most) {   // (-most to most, the same on every run)
 }
 static double l1() { return 7.0 + noise(0.1); }
 static double l2() { return 7.0 + noise(0.6); }
+static double g1() { return noise(1.0) > 0.5 ? 12.1 + noise(0.1) : 14.2 + noise(0.15); }   // (the game's image's band)
+static double g2() { return 14.2 + noise(1.5); }
 
 /// The game, the DLSS-G plugin and the layer around the reader
 struct Sim {
@@ -97,7 +100,8 @@ static void even_law() {
     CHECK(s.count('r') >= 117 && s.count('r', '1') == s.count('r') && s.count('w') == 0 && s.asks.empty());
     int read = 0;
     for (const Event& e : s.log) {
-        CHECK(e.values >= 29 && e.in_band == e.values && e.spread_ms < kSpreadMs && e.median_ms > 6.9 && e.median_ms < 7.1);
+        CHECK(e.values >= 29 && e.in_band == e.values && e.band == 'm' && e.spread_ms < kBands[0].spread_ms);
+        CHECK(e.median_ms > 6.9 && e.median_ms < 7.1);
         CHECK(e.reading == (++read >= kReadable));
     }
 }
@@ -115,6 +119,58 @@ static void uneven_law() {
     CHECK(s.asks.size() == 1 && s.holds.size() == 1 && s.count('w') == 1 && s.count('r', '2') == kRun);
     CHECK(s.count('r', 'p') >= 1 && s.count('r', 'p') <= 3 && s.count('r', '-') == 0);
     CHECK(s.r.in_a_row == 0 && s.log.back().reading);
+}
+
+static void the_game_image() {
+    // (the driver's time following the game's image: read in its band, L1 then L2, asked about as soon, once)
+    Sim s;
+    s.run(15, g1);
+    CHECK(s.count('r') >= 29 && s.count('r', '1') == s.count('r') && s.count('w') == 0 && s.log.back().reading);
+    for (const Event& e : s.log) CHECK(e.band == 'g' && e.in_band == e.values && e.median_ms > 13.9 && e.median_ms < 14.5);
+    const int64_t from = s.t;
+    while (s.asks.empty() && s.t < from + 10 * kS) s.frame(g2());
+    CHECK(s.asks.size() == 1 && s.asks[0] - from >= 1 * kS && s.asks[0] - from <= 17 * kS / 10);
+    CHECK(s.count('r', '2') == kRun && s.count('w', 'a') == 1);
+    s.run(20, g1);
+    CHECK(s.asks.size() == 1 && s.count('r', '2') == kRun && s.r.in_a_row == 0 && s.log.back().reading);
+}
+
+static void bands() {
+    // (each half second read in the band most of its values fall in, the made image's on a tie; two half seconds L2 in a
+    // row in the same band only; the game's band takes only values whose batches are a 60 fps frame apart)
+    Reader r;
+    r.hz = kHz;
+    r.toggle = false;
+    int64_t a = 1000 * kS;
+    const auto slice = [&](int m, int g, bool spread, bool paced = true) {
+        for (int i = 0; i < m; i++) r.values.push_back({a + i, 7.0 + (spread ? (i % 4) * 0.4 : 0), true});
+        for (int i = 0; i < g; i++) r.values.push_back({a + m + i, 14.2 + (spread ? (i % 4) * 0.8 : 0), paced});
+        r.read_slice(a, a + kS / 2, a + kS / 2 + 100 * kMs);
+        a += kS / 2;
+        return r.events.back().kind == 'w' ? r.events[r.events.size() - 2] : r.events.back();
+    };
+    Event e = slice(12, 3, true);
+    CHECK(e.band == 'm' && e.state == '2' && e.l2_run == 1 && e.in_band == 12 && e.values == 15);
+    e = slice(2, 12, true);
+    CHECK(e.band == 'g' && e.state == '2' && e.l2_run == 1 && r.events.back().kind == 'r');
+    e = slice(0, 12, true);
+    CHECK(e.band == 'g' && e.state == '2' && e.l2_run == 2 && r.events.back().kind == 'w' && r.events.back().why == 'o');
+    e = slice(10, 10, false);
+    CHECK(e.band == 'm' && e.state == '1' && e.in_band == 10);
+    e = slice(0, 12, false, false);
+    CHECK(e.band == 0 && e.state == '-' && e.in_band == 0 && e.values == 12);
+    // (from the game's presents: a batch a 40 fps frame after the one before is not paced, one a 60 fps frame after is)
+    Reader p;
+    p.hz = kHz;
+    p.batch_first(10, 1000 * kS);
+    p.other_present(11, 1000 * kS + kMs / 5);
+    p.batch_first(12, 1000 * kS + 25 * kMs - kMs);
+    p.other_present(13, 1000 * kS + 24 * kMs + kMs / 5);
+    p.batch_first(14, 1000 * kS + 24 * kMs + kFrame);
+    p.other_present(15, 1000 * kS + 24 * kMs + kFrame + kMs / 5);
+    p.time(13, (uint64_t)(1000 * kS + 12 * kMs), true);
+    p.time(15, (uint64_t)(1000 * kS + 24 * kMs + 14 * kMs), true);
+    CHECK(p.values.size() == 2 && !p.values[0].paced && p.values[1].paced && std::abs(p.values[1].x - 14.0) < 1e-6);
 }
 
 static void not_reading_yet() {
@@ -208,7 +264,8 @@ static void not_read() {
     Sim slow;
     slow.run(60, l2, 2 * kFrame);
     CHECK(slow.count('r') > 100 && slow.count('r', 'p') == slow.count('r') && slow.count('w') == 0 && !slow.r.reading);
-    // (at 120 fps the screen time falls under the band, at 40 fps over it: not read either, whatever its spread)
+    // (at 120 fps the screen time falls under the bands, at 40 fps between them, and the game's band takes no value from
+    // batches that far apart: not read either, whatever its spread)
     for (const double x : {3.2, 12.0}) {
         Sim s;
         for (int i = 0; i < 6000; i++) s.frame(x + noise(0.6), x < 5 ? kFrame / 2 : kFrame * 3 / 2 - kMs);
@@ -314,6 +371,8 @@ int main() {
     batches();
     even_law();
     uneven_law();
+    the_game_image();
+    bands();
     not_reading_yet();
     holds_that_change_nothing();
     a_law_that_comes_back();
@@ -323,7 +382,7 @@ int main() {
     not_read();
     gaps();
     time_domain();
-    std::puts("PASS: the driver's uneven law is read from the presents' screen times and asked about once it is read for a "
-              "second, within its bounds, and nothing is asked where the reader does not read");
+    std::puts("PASS: the driver's uneven law is read from the presents' screen times, whichever image they follow, and asked "
+              "about once it is read for a second, within its bounds, and nothing is asked where the reader does not read");
     return 0;
 }

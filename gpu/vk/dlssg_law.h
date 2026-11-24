@@ -5,16 +5,21 @@
 // image changes the law, so the game holds one present that long when L2 is read (dlssg_pace.h, the toggle).
 //
 // The rule, from what Longshot's layer under Streamline (vk_dlssg_layer.cpp) sees: the first_pixel_out time
-// VK_EXT_present_timing gives for batch j's second present follows the screen time of batch j-1's made image. So
+// VK_EXT_present_timing gives for batch j's second present follows the screen time of one of batch j-1's images. So
 //   x = that time, less the call of batch j-1's first present
-// is steady under L1 and spread under L2. Per half second, over the x in the band the rule knows (kBandLowMs to
-// kBandHighMs): L2 when their 90th percentile is more than kSpreadMs above their median, L1 otherwise, not read under
-// kValues of them. A half second touching a gap is a pause, not read: two batches kGapMs or more apart, and each hold the
-// game reports. After kRun half seconds L2 in a row the reader asks for the toggle, while it reads at all (kReadable of
-// its last kReadableOf half seconds outside pauses).
+// is steady under L1 and spread under L2. Which image it follows is the driver's state, not the game's: the made one
+// (x near 6.6 ms under L1), or the game's own, shown 8.3 ms later (x near 14 to 15 ms). One PC showed both, 23 and 24/11
+// 2026 (RTX 4090, driver 621.24): the game's after the variable refresh was turned off and on, and after a night with the
+// display asleep; the made one after a restart. Each has its band (kBands), with its own spread. Per half second, over the
+// x in the band most of them fall in: L2 when their 90th percentile is more than the band's spread above their median, L1
+// otherwise, not read under kValues of them. A half second touching a gap is a pause, not read: two batches kGapMs or more
+// apart, and each hold the game reports. After kRun half seconds L2 in a row in the same band the reader asks for the toggle,
+// while it reads at all (kReadable of its last kReadableOf half seconds outside pauses).
 //
-// The band and the spread are those of 2 images a batch with the game at 60 fps. Elsewhere the reader does not read:
-// batches of another size are not taken, and at another frame rate x falls outside the band. Where it would read wrongly
+// The bands and the spreads are those of 2 images a batch with the game at 60 fps. Elsewhere the reader does not read:
+// batches of another size are not taken, and at another frame rate x falls outside the made image's band; the game's band
+// is wide enough to take some of them (x near 12 ms at 40 fps), so it takes only values whose two batches are the game's
+// frame at 60 fps apart (kFrameMs, within kFrameSlackMs). Where it would read wrongly
 // all the same (a screen without variable refresh has no such laws), the asks are bounded: after kAsksInARow asks the
 // reader keeps quiet, each time twice as long, until the law is even again, which is kEvenRun half seconds L1 with none L2
 // between them (one half second L1 now and then is what a reader reading wrongly gives too); and it never asks more than
@@ -25,6 +30,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <utility>
@@ -33,8 +39,17 @@
 namespace mkwvk::dlssg_law {
 
 constexpr uint32_t kBatch = 2;            // (the images of a batch the rule reads)
-constexpr double kBandLowMs = 5.5, kBandHighMs = 9.0;
-constexpr double kSpreadMs = 0.20;
+/// A band x falls in, by the image the driver's first_pixel_out follows, and the spread over which it reads L2
+struct Band {
+    double low_ms, high_ms, spread_ms;
+    bool paced;   // (only values whose batches are kFrameMs apart)
+    char name;    // (the layer's CSV and log)
+};
+constexpr Band kBands[2] = {
+    {5.5, 9.0, 0.20, false, 'm'},   // (the made image's: set on runs of 23/11 before 18:30)
+    {11.5, 17.0, 0.50, true, 'g'},  // (the game's image's: set on 24/11 on runs of 23/11 22:01 to 22:15 and 24/11 08:41 to 09:27)
+};
+constexpr double kFrameMs = 1000.0 / 60, kFrameSlackMs = 2.5;   // (two batches' calls apart: the game at 60 fps)
 constexpr int kValues = 10;
 constexpr int kRun = 2;
 constexpr int kReadable = 10, kReadableOf = 20;
@@ -62,7 +77,8 @@ struct Event {
     char kind = 0;         // 'r' a half second read; 'w' kRun half seconds L2 in a row
     int64_t from = 0, to = 0;   // (r: the half second; w: from the time)
     char state = 0;        // r: '1' L1, '2' L2, '-' not read, 'p' a pause
-    int values = 0, in_band = 0;
+    int values = 0, in_band = 0;   // (in_band: in the band most of them fall in)
+    char band = 0;                 // r: the band read ('m' the made image, 'g' the game's; 0 not read)
     double spread_ms = 0, median_ms = 0;
     int l2_run = 0;
     bool reading = false;
@@ -81,6 +97,7 @@ struct Reader {
     struct Value {
         int64_t at;   // (batch j-1's first call)
         double x;     // (ms)
+        bool paced;   // (batch j kFrameMs after batch j-1, within kFrameSlackMs)
     };
     std::deque<Batch> batches;   // (the last 64)
     // first_pixel_out's time domain against the counter: the first point and the last 5, (domain time, counter)
@@ -92,6 +109,7 @@ struct Reader {
     std::vector<Value> values;                        // (not in a half second read yet)
     int64_t origin = 0, slice = 0;                    // (origin 0: no batch yet; slice: the next half second to read)
     int l2_run = 0, l1_run = 0;
+    char l2_band = 0;            // (the band of the L2 half seconds in a row)
     std::deque<bool> readable;   // (the last kReadableOf half seconds outside pauses: read or not)
     bool reading = false;
     // the asks
@@ -105,7 +123,7 @@ struct Reader {
     void reset() {
         batches.clear(), pauses.clear(), values.clear();
         cal_first = false, n_pts = pts_head = 0;
-        origin = slice = 0, l2_run = l1_run = 0;
+        origin = slice = 0, l2_run = l1_run = 0, l2_band = 0;
         readable.clear(), reading = false;
         ask_at = 0;
     }
@@ -135,7 +153,9 @@ struct Reader {
             double t = 0;
             if (b.call0 - before.call0 >= hz * kGapMs / 1000 || !to_counter(first_pixel_out, counter_domain, t)) return;
             if (before.call0 < origin + slice * (hz / 2)) return;   // (its half second is read already)
-            values.push_back({before.call0, (t - (double)before.call0) * 1000.0 / (double)hz});
+            const double apart_ms = (double)(b.call0 - before.call0) * 1000.0 / (double)hz;
+            values.push_back({before.call0, (t - (double)before.call0) * 1000.0 / (double)hz,
+                              std::fabs(apart_ms - kFrameMs) <= kFrameSlackMs});
             return;
         }
     }
@@ -182,7 +202,7 @@ struct Reader {
             read_slice(origin + slice * half, origin + (slice + 1) * half, now), slice++;
     }
     void read_slice(int64_t a, int64_t b, int64_t now) {
-        std::vector<double> in;
+        std::vector<double> in[2];
         Event e;
         e.kind = 'r', e.from = a, e.to = b;
         size_t keep = 0;
@@ -194,24 +214,28 @@ struct Reader {
             }
             if (v.at < a) continue;
             e.values++;
-            if (v.x >= kBandLowMs && v.x <= kBandHighMs) in.push_back(v.x);
+            for (int k = 0; k < 2; k++)
+                if (v.x >= kBands[k].low_ms && v.x <= kBands[k].high_ms && (v.paced || !kBands[k].paced)) in[k].push_back(v.x);
         }
         values.resize(keep);
-        e.in_band = (int)in.size();
+        const int k = in[1].size() > in[0].size() ? 1 : 0;   // (the band most values fall in; the made image's on a tie)
+        e.in_band = (int)in[k].size();
         while (!pauses.empty() && pauses.front().second <= a) pauses.pop_front();
         e.state = '-';
         for (const auto& p : pauses)
             if (p.first < b && p.second > a) e.state = 'p';
         if (e.state != 'p') {
-            if ((int)in.size() >= kValues) {
-                std::sort(in.begin(), in.end());
-                e.median_ms = percentile(in, 50), e.spread_ms = percentile(in, 90) - e.median_ms;
-                e.state = e.spread_ms > kSpreadMs ? '2' : '1';
+            if (e.in_band >= kValues) {
+                std::sort(in[k].begin(), in[k].end());
+                e.band = kBands[k].name;
+                e.median_ms = percentile(in[k], 50), e.spread_ms = percentile(in[k], 90) - e.median_ms;
+                e.state = e.spread_ms > kBands[k].spread_ms ? '2' : '1';
             }
             readable.push_back(e.state != '-');
             if ((int)readable.size() > kReadableOf) readable.pop_front();
         }
-        l2_run = e.state == '2' ? l2_run + 1 : 0;
+        l2_run = e.state == '2' ? (e.band == l2_band ? l2_run + 1 : 1) : 0;   // (in the same band)
+        l2_band = e.state == '2' ? e.band : 0;
         l1_run = e.state == '1' ? l1_run + 1 : e.state == '2' ? 0 : l1_run;   // (a pause is neither)
         if (l1_run >= kEvenRun) in_a_row = 0, quiets = 0, quiet_until = 0;
         reading = (int)std::count(readable.begin(), readable.end(), true) >= kReadable;

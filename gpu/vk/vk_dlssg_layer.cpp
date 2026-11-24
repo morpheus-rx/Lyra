@@ -25,8 +25,8 @@
 //        one present's stages (0: not reported) in the domain's time, n the present's (results in the presents' order)
 //   c,qpc_before,swapchain,domain,domain_id,stage,value,qpc_value,max_deviation,qpc_after   the domain against QPC, once a second
 //   e,qpc,text,value                                          an error, or an ask not made
-//   r,from_qpc,to_qpc,state,values,in_band,spread_us,median_us,l2_run,reading   a half second read by the law's reader;
-//        state L1, L2, - (not read) or pause
+//   r,from_qpc,to_qpc,state,values,in_band,spread_us,median_us,l2_run,reading,band   a half second read by the law's
+//        reader; state L1, L2, - (not read) or pause; band m (first_pixel_out follows the made image), g (the game's) or -
 //   w,qpc,asked                                               the reader's half seconds L2 in a row: the toggle asked (1) or not (0)
 //   k,call_qpc,sent_qpc,held                                  the game's answer to an ask: held 0 when it let it go
 #include "vk_dlssg_layer.h"
@@ -215,6 +215,9 @@ struct Law {
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     dlssg_law::Reader reader;
     bool reading = false;
+    int unread = 0;   // (half seconds in a row not read: the log says so once, at 30 s, until the law is read again)
+    char band = 0;    // (the last band read; the log says when it changes, 8 times at most)
+    int bands_told = 0;
     int asks_told = 0;
 };
 Law& law() {
@@ -227,13 +230,23 @@ void law_settle(Law& l) {
     dlssg_law::Reader& r = l.reader;
     for (const dlssg_law::Event& e : r.events) {
         if (e.kind == 'r') {
-            line("r,%lld,%lld,%s,%d,%d,%.0f,%.0f,%d,%d", (long long)e.from, (long long)e.to,
+            line("r,%lld,%lld,%s,%d,%d,%.0f,%.0f,%d,%d,%c", (long long)e.from, (long long)e.to,
                  e.state == '1' ? "L1" : e.state == '2' ? "L2" : e.state == 'p' ? "pause" : "-", e.values, e.in_band,
-                 e.spread_ms * 1000, e.median_ms * 1000, e.l2_run, e.reading ? 1 : 0);
+                 e.spread_ms * 1000, e.median_ms * 1000, e.l2_run, e.reading ? 1 : 0, e.band ? e.band : '-');
+            if (e.band && e.band != l.band && l.bands_told < 8) {
+                l.band = e.band, l.bands_told++;
+                logf("vk: Longshot's layer under Streamline: the driver's present timing follows %s (median %.1f ms)",
+                     e.band == 'm' ? "DLSS FG's made frame" : "the game's frame", e.median_ms);
+            }
             if (e.reading != l.reading) {
                 l.reading = e.reading;
                 logf("vk: Longshot's layer under Streamline: the driver's metering law %s", e.reading ? "is read" : "is no longer read: no toggle is asked");
             }
+            // (a law never read from the start says nothing above: the log says so once the reader has read nothing for
+            // 30 s: no batches of two (DLSS FG off or paused), or present times in neither of the reader's bands)
+            l.unread = e.reading ? 0 : l.unread + 1;
+            if (l.unread == 60)
+                logf("vk: Longshot's layer under Streamline: the driver's metering law has not been read for 30 s: no toggle is asked");
         } else if (e.kind == 'w') {
             line("w,%lld,%d", (long long)e.from, e.asked ? 1 : 0);
             if (e.asked && l.asks_told < 32) {
@@ -582,7 +595,7 @@ VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR*
             Swapchain& s = it->second;
             if (s.waiting.size() >= kMaxWaiting) {
                 if (!s.said_full)
-                    logf("vk: Longshot's layer under Streamline: %zu presents wait for their times: the next ones ask none", s.waiting.size());
+                    logf("vk: Longshot's layer under Streamline: %zu presents wait for their times: none asked until some come back (said once)", s.waiting.size());
                 s.said_full = true;
                 line("e,%lld,ask_dropped_waiting,%zu", (long long)qpc(), s.waiting.size());
             } else {
