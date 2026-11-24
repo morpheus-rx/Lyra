@@ -12,8 +12,9 @@
 //    Streamline reads the uneven law (dlssg_law.h), one present is held that long.
 //
 // The three defaults were found at 2x with the game at 60 fps. The hold and the grid's reach shrink with the game's frame
-// time below that, since a hold of most of a frame at 60 fps is more than a whole frame at 120; the toggle is asked only
-// at 2x with the game at 60 fps (Hold::toggle_fits), where the law's reader reads (dlssg_law.h).
+// time below that, since a hold of most of a frame at 60 fps is more than a whole frame at 120; the toggle holds only
+// at 2x with the game at 60 fps (Hold::toggle_fits), the rate the law's reader was made for (dlssg_law.h): an ask
+// elsewhere is let go.
 // Nothing of Vulkan or of Streamline here, and no clock: tests/dlssg_pace_test.cpp checks it.
 #pragma once
 
@@ -140,8 +141,8 @@ struct Hold {
     }
 
     /// Whether the toggle may hold a present now: at 2x (frames: the made frames a set), with the game at its cap and
-    /// within a twentieth of 60 fps. Elsewhere the law's reader does not read, and a hold that long is not known to
-    /// change the law
+    /// within a twentieth of 60 fps. Elsewhere the law's reader is not known to read right (its bands are 60 fps's,
+    /// though it reads some at 90 fps), nor a hold that long to change the law
     bool toggle_fits(uint32_t frames) const {
         return frames == 1 && !below && frame > 0 && std::llabs(frame - kFrame60) <= kFrame60 / 20;
     }

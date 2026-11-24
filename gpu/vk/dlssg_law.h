@@ -16,10 +16,11 @@
 // apart, and each hold the game reports. After kRun half seconds L2 in a row in the same band the reader asks for the toggle,
 // while it reads at all (kReadable of its last kReadableOf half seconds outside pauses).
 //
-// The bands and the spreads are those of 2 images a batch with the game at 60 fps. Elsewhere the reader does not read:
-// batches of another size are not taken, and at another frame rate x falls outside the made image's band; the game's band
-// is wide enough to take some of them (x near 12 ms at 40 fps), so it takes only values whose two batches are the game's
-// frame at 60 fps apart (kFrameMs, within kFrameSlackMs). Where it would read wrongly
+// The bands and the spreads are those of 2 images a batch with the game at 60 fps. Batches of another size are not
+// taken. At another frame rate the reader can still read: the game's band is wide enough to take some x (x near 12 ms
+// at 40 fps), so it takes only values whose two batches are the game's frame at 60 fps apart (kFrameMs, within
+// kFrameSlackMs), but the made image's band takes x at 90 fps too (x near 6 ms, 24/11 2026). The game lets such an ask
+// go: it holds only at 2x with the game at 60 fps (dlssg_pace.h, Hold::toggle_fits). Where it would read wrongly
 // all the same (a screen without variable refresh has no such laws), the asks are bounded: after kAsksInARow asks the
 // reader keeps quiet, each time twice as long, until the law is even again, which is kEvenRun half seconds L1 with none L2
 // between them (one half second L1 now and then is what a reader reading wrongly gives too); and it never asks more than

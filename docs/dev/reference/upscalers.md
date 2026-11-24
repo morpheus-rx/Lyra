@@ -369,8 +369,10 @@ Pitfalls:
   (a read-only game folder) or the instance fails with it, the game starts without it: no reader, no toggle, the hold
   and the grid as they are. The same on a driver without `VK_EXT_present_timing`, `VK_KHR_present_id2` or calibrated
   timestamps (`dlssg_layer_device_extensions`).
-- The toggle and the reader's band are for 2x at 60 fps. At 3x and 4x (RTX 50) and at other frame rates the toggle is
-  off and the reader reads nothing; the hold and the grid still apply.
+- The toggle and the reader's bands are for 2x at 60 fps. At 3x and 4x (RTX 50) and at other frame rates the toggle
+  holds nothing; the hold and the grid still apply. At 3x and 4x the reader takes no batches. At 2x at another frame
+  rate it can still read and ask (at 90 fps the made image's band takes some values): the log then says `one present's
+  hold asked`, and the game lets the ask go (`k,...,0` in the layer's CSV).
 - The NVIDIA app's DLSS override makes Streamline load NVIDIA's own plugins over the ones beside `longshot.exe`; the
   log says so once.
 - `sl.log` in the game folder is Streamline's own log; its warnings and errors go to `longshot_log.txt` too.
