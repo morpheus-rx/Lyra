@@ -613,7 +613,9 @@ def main():
          "a binding of textures, samplers, images or storage buffers (or a new pool) does not move its stage's generation")
     texture = (vk / "vk_texture.cpp").read_text(encoding="utf-8")
     later = block(texture, "void destroy_later(Texture& tex, uint64_t completed) {")
-    need(later.split("{", 1)[1].lstrip().startswith("destroy_gen++;") and
+    # (since main's #2343 the generation moves in gone_note, which notes the texture that went with it, called first)
+    need(later.split("{", 1)[1].lstrip().startswith("gone_note(tex.id);") and
+         block(texture, "void gone_note(uint32_t id) {").rstrip().rstrip("}").rstrip().endswith("destroy_gen++;") and
          "return destroy_gen;" in block(texture, "uint64_t texture_destroy_generation() {"),
          "destroy_later does not move the destroy generation before anything else (what a section's texture pointers rely on)")
     erases = [m.start() for m in re.finditer(r"\btextures\.erase\(", texture)]
