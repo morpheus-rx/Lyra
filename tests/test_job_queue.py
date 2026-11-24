@@ -177,7 +177,11 @@ class Environment(unittest.TestCase):
                 self.assertEqual(added, set(), mode)
                 self.assertEqual(env["LONGSHOT_JOB_NAME"], "a-job")
             self.assertIn("__GL_SHADER_DISK_CACHE_PATH", q.job_env(base, "g", "shared", s, 42))
-            self.assertNotIn("__GL_SHADER_DISK_CACHE_PATH", q.job_env(base, "b", "build", s, 42))
+            # (a build too: its shader preparation runs on the GPU, and must not fill the player's game's cache)
+            self.assertEqual(q.job_env(base, "b", "build", s, 42)["__GL_SHADER_DISK_CACHE_PATH"],
+                             q.job_env(base, "g", "shared", s, 42)["__GL_SHADER_DISK_CACHE_PATH"])
+            own = dict(base, __GL_SHADER_DISK_CACHE_PATH="/mine")
+            self.assertEqual(q.job_env(own, "b", "build", s, 42)["__GL_SHADER_DISK_CACHE_PATH"], "/mine")
 
     def test_run_named_on_screen(self):
         # (a game run says what it tests under the version: desc, else what the run set, else the job's name; a build never)
