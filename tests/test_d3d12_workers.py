@@ -23,7 +23,9 @@ quickly, slowly or never meanwhile. may_leave_out, mesh_role and the hold are cu
 made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. mesh_half_done is cut out of
 d3d_shader.cpp and run on two threads, a half each, many times: the program is kept once, by the last, with both halves' work;
 with one half, once; a failure kept as failed, but not the preparation's. The wiring is read from the sources: what the replay reads of a program or a pipeline only once it is
-made, what a back half leaves alone, and what marks a target drawn.
+made, what a back half leaves alone, what marks a target drawn, and that a colour mesh draw holds its list at each place
+it is left out while its program or a pipeline is made (its read-only depth pipeline's too: mesh_one is too wide to cut
+out and run).
 
     python -I -B tests/test_d3d12_workers.py [--cxx clang++]
 """
@@ -969,6 +971,22 @@ def wiring(fails):
     order(mesh, ["if (p->failed) {", "if (role == MeshRole::Colour) mesh_list_hold(m.indirect, false);",
                  'return left(st_no_program, "its program does not translate");'],
           fails, "mesh_one: a list held while its program was made is let go when the program failed")
+    # mesh_one: a colour draw left out while its program or a pipeline is made holds its list at each place it is left out,
+    # its read-only depth pipeline's (a draw that samples its depth target) among them: the hold is let go once its
+    # pipelines are made, before that branch, and its depth-only draw would run meanwhile (the sky through the grass)
+    held = 0
+    for found in re.finditer(r"return left_pending\(", mesh):
+        before = mesh[:found.start()].rstrip()
+        if before.endswith("if (role == MeshRole::DepthOnly && mesh_list_held(m.indirect))"):
+            continue   # (the depth-only draw, held with its list)
+        if before.endswith("if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);"):
+            held += 1
+            continue
+        fails.append("mesh_one: a colour draw left out (%s) does not hold its list first: its depth-only draw runs meanwhile"
+                     % mesh[found.start():mesh.index(";", found.start()) + 1])
+    if held < 4:
+        fails.append("mesh_one: %d places hold a colour draw's list as it is left out, not 4 (its program, its pipelines, its "
+                     "read-only depth pipeline, its search's)" % held)
     made = block(shader, "bool program_made(const Program& p) {")
     if "return job_done(p.making);" not in made:
         fails.append("program_made: the back half's job is done")
