@@ -350,6 +350,22 @@ Ref<ID3D12RootSignature> root_graphics, root_compute;
 // tests/test_d3d12_gp_table_rule.py has the rule)
 int gp_mode = 0;
 int gp_table_mode() { return gp_mode; }
+// (mesh_batch_emit looks again at its members' clean live copies: none kept here, as the members' push blocks are made by
+// mesh_one_part; tests/test_d3d12_mesh_batch_gp.py has that look)
+struct ListSwitches {
+    int gp_draws = 0;
+};
+const ListSwitches& list_switches() {
+    static const ListSwitches w;
+    return w;
+}
+struct LiveRange {
+    uint64_t lo = 0, hi = 0;
+    bool dirty = false;
+};
+struct NoLiveCopies {
+    LiveRange* holding(uint64_t, uint64_t) { return nullptr; }
+} live;
 
 @gp@
 @split@

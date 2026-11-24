@@ -6560,6 +6560,8 @@ struct MeshMember {
     Tables ct[2], gt[2];
     uint32_t push[kPushWords]{};
     bool search = false;               // (its draw's own rule: its loads search; one that does makes the batch's members all search)
+    std::vector<std::pair<uint64_t, uint64_t>> clean;   // (RX_D3D12_GP_TABLE=3 and 4: the live copies its stages bound clean, as
+                                                        // its push block was made: mesh_batch_emit looks at them again)
     Pipe* spipe = nullptr;             // (RX_D3D12_GP_TABLE=4: S's pipeline for its draw, null where S's code is T's)
     Pipe* scpipe[2]{};                 // (and for its task and mesh stages)
     bool indirect = false;
@@ -6982,7 +6984,15 @@ void mesh_batch_emit() {
     for (const MeshMember& x : ms) counts |= x.indirect, tasks |= x.p->mesh_task;
     if (gp_decides()) {   // (RX_D3D12_GP_TABLE=3 and 4: side by side, one member that searches makes them all search)
         bool search = false;
-        for (const MeshMember& x : ms) search |= x.search;
+        for (MeshMember& x : ms) {   // (a clean live copy a member bound, written since its push block was made: it searches)
+            if (!x.search && list_switches().gp_draws == 0)
+                for (const auto& [lo, hi] : x.clean)
+                    if (const LiveRange* r = live.holding(lo, hi); r && r->dirty) {
+                        x.search = true, gp_rule.searched++, gp_rule.by[kGpBatch]++;
+                        break;
+                    }
+            search |= x.search;
+        }
         if (search)
             for (MeshMember& x : ms) {
                 if (gp_per_draw(*x.p)) gp_push_search(x.push);   // (3: the pushed bit)
@@ -7272,13 +7282,9 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     // stage reads it from its arguments), the payload, the records, an indirect draw's arguments
     uint32_t push[kPushWords];
     bool search = push_block(*p, tg.width, tg.height, push);
-    // (RX_D3D12_GP_TABLE=3 and 4: a batch's members run side by side, so a clean live copy one binds may be written by another's
-    // stage before it reads: the search, by the pushed bit with 3)
-    if (gp_decides() && batchable && !search && !gp_rule.clean.empty() && list_switches().gp_draws == 0) {
-        search = true;
-        gp_rule.searched++, gp_rule.by[kGpBatch]++;
-        if (gp_per_draw(*p)) gp_push_search(push);
-    }
+    // (RX_D3D12_GP_TABLE=3 and 4: a clean live copy is the pool's bytes, and no member of a batch writes memory
+    // (mesh_batchable); a member keeps its clean copies, and mesh_batch_emit makes it search if one is written by the time the
+    // batch is recorded. Drawn alone, the push block's look is the last)
     // (RX_D3D12_GP_TABLE=4: S's pipelines, where S's code is not T's. A draw that must search draws with them, made as T's are,
     // mesh_pipes_ready; a member of a batch asks for them too, which another member's search makes search: mesh_batch_emit)
     Pipe* spipe = nullptr;
@@ -7324,6 +7330,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
             std::copy(ct, ct + 2, x.ct), std::copy(gt, gt + 2, x.gt);
             std::memcpy(x.push, push, sizeof push);
             x.search = search, x.spipe = spipe, x.scpipe[0] = scpipe[0], x.scpipe[1] = scpipe[1];   // (T's until the batch says)
+            x.clean = gp_rule.clean;
             x.indirect = indirect, x.groups = groups, x.task_groups = task_groups;
             x.args = args, x.arg_off = arg_off;
             if (indirect) live_source(m.indirect, 8, &x.args, &x.arg_off);
