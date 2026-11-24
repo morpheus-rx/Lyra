@@ -175,6 +175,8 @@ DXGI_FORMAT family(DXGI_FORMAT f) {
 }
 struct SampleFormat {
     DXGI_FORMAT res = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
+    uint8_t widen = 0;   // (what key_of reads of the upload: none of these formats is widened or decoded)
+    bool astc = false;
 };
 SampleFormat sample_format(int f) {
     SampleFormat s;

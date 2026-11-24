@@ -18,8 +18,10 @@ those lookups took 4.9 % of the replay threads' time on the CPU, most of it wait
     changes, and each makes what was found go (found_gen);
   - with RX_D3D12_MEMOS' bit 4 (texture_srv keeps what each texture id found, while the id's registration and found_gen
     stand): the 30,000 takes again by texture id, ids registered anew now and then, each take still getting what the maps
-    hold; an id registered anew as another texture gets that one; two ids in one memo slot each get their own. The memo cut
-    with its found_gen, its version or its id unchecked fails.
+    hold; an id registered anew as another texture gets that one; two ids in one memo slot each get their own; an id's
+    texture let go and made again gets the new one, the id at its version. The memo cut with its found_gen, its version or
+    its id unchecked fails (found_gen's by that last case: the 30,000 takes catch it or not as the key's hash orders the
+    maps).
 
     python -I -B tests/test_d3d12_texture_found.py [--cxx clang++]
 """
@@ -124,6 +126,8 @@ DXGI_FORMAT family(DXGI_FORMAT f) {
 }
 struct SampleFormat {
     DXGI_FORMAT res = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
+    uint8_t widen = 0;   // (what key_of reads of the upload: none of these formats is widened or decoded)
+    bool astc = false;
 };
 SampleFormat sample_format(int f) {
     SampleFormat s;
@@ -356,6 +360,13 @@ void rebind() {   // (the memo: an id registered anew as another texture; two id
         take(a, 7, 3), took("id 7 registered anew as the first again", round, a);
         take(c, 7 + 4096, 3), took("an id in id 7's slot of the memo, at its version", round, c);
         take(a, 7, 3), took("id 7 after an id in its slot", round, a);
+    }
+    // (an id's texture let go and made again: the id at its version gets the new one, what was found going with found_gen)
+    const nvn_tex d = tex_at(0x93000000ull, 32, 32, NVN_FORMAT_RGBA8);
+    for (int round = 0; round < 3; round++) {
+        take(d, 9, 1), took("id 9", round, d);
+        let_go(key_of(&d, sample_format(d.d.format).res));
+        take(d, 9, 1), took("id 9 at its version, its texture let go and made again", round, d);
     }
 }
 

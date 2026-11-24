@@ -893,11 +893,18 @@ DrawColour draw_colour;
 namespace {
 
 /// A texture of its own, for sampled textures no render target holds (gpu/vk/vk_texture.cpp's image key: storage, shape,
-/// layout and format family; a cube map and a 2D array of its layers are one, as are sRGB and UNORM)
+/// layout and format family; a cube map and a 2D array of its layers are one, as are sRGB and UNORM), and what its upload does
+/// to the texels (the Vulkan back end's format_class). Without the upload, one texture held for another at its storage and
+/// shape answered for it: at the save's spot an ASTC 5x5 texture answered an ASTC 8x6 sRGB one's draws, its texels decoded
+/// for 5x5 blocks (tests/test_d3d12_texture_upload_key.py)
 struct Key {
     uint64_t gpu;
-    uint32_t target, width, height, depth, levels, samples, layout;
+    uint32_t target, width, height, depth, levels, layout;
+    uint16_t samples;
+    uint16_t upload;   // (0: the texels as they are; 3 or 12: widened from that many bytes a texel, SampleFormat::widen;
+                       // kAstc + the block size's index, 0-13: decoded, an sRGB twin alike, as the decoder has no sRGB)
     DXGI_FORMAT fam;
+    static constexpr uint16_t kAstc = 0x100;
     bool operator==(const Key& o) const { return !std::memcmp(this, &o, sizeof *this); }
 };
 /// (8 bytes at a time, each mixed in with MurmurHash3's two multiplies, as d3d_draw.cpp's hash_bytes, and its finish: the low
@@ -1210,6 +1217,7 @@ uint64_t tex_bytes = 0;   // (replay_mu) the VRAM of sampled's textures
 uint64_t tex_now = 0;     // (replay_mu) the presents counted: a texture's age
 std::unordered_set<uint64_t> tex_gone;   // (replay_mu) the keys' hashes of textures the budget let go: those made again are counted
 int64_t st_evicted = 0, st_evicted_bytes = 0, st_remade = 0;
+int64_t st_upload_other = 0;   // (replay_mu) textures made where one of another upload is held (upload_other)
 std::atomic<int64_t> st_frame_ns{0};   // (textures_frame's time: the performance summary's tex_frame_ms)
 
 /// A texture a draw, a copy or an upload takes, in the frame that ends at the next present
@@ -1326,11 +1334,34 @@ Key key_of(const nvn_tex* t, DXGI_FORMAT fam) {
     k.width = t->d.width, k.height = t->d.height;
     k.depth = t->d.target == NVN_TEXTURE_TARGET_3D ? t->d.depth : t->L.layers;
     k.levels = std::max(1u, t->d.levels);
-    k.samples = (uint32_t)std::max(t->d.samples, 1);
+    k.samples = (uint16_t)std::max(t->d.samples, 1);
     k.layout = nvn_tex_is_linear(&t->d) ? 0x80000000u | (t->d.stride ? t->d.stride : host->tex_linear_stride(&t->d))
                                         : t->L.tileH | t->L.tileD << 4;
+    const SampleFormat f = sample_format(t->d.format);
+    k.upload = (uint16_t)(f.astc ? Key::kAstc + (t->d.format - 0x79) % 14 : f.widen);
     k.fam = fam;
     return k;
+}
+
+/// (tex_make) A texture made where one of another upload is held at its storage and shape (Key::upload), which answered for it
+/// before the key held the upload. Counted (textures_line) and told, the first 8 and then at each power of two. Each upload
+/// keeps its own texture there: lookups going from one to the other make neither again
+void upload_other(const Key& key, const nvn_tex* t) {
+    static constexpr uint16_t kPlain[] = {0, 3, 12};   // (as they are, and widened; then Key::kAstc's 14 block sizes)
+    for (int i = 0; i < 3 + 14; i++) {
+        Key o = key;
+        o.upload = (uint16_t)(i < 3 ? kPlain[i] : Key::kAstc + (i - 3));
+        if (o.upload == key.upload) continue;
+        const auto it = sampled.find(o);
+        if (it == sampled.end() || !it->second) continue;
+        const int64_t n = ++st_upload_other;
+        if (n <= 8 || !(n & (n - 1)))
+            logf("d3d12: a texture made where one of another upload is held at its storage and shape (NVN format %#x, the held "
+                 "one's %#x; %ux%u, %u levels): %lld so far",
+                 (unsigned)t->d.format, (unsigned)it->second->d.format, t->d.width, t->d.height, std::max(1u, t->d.levels),
+                 (long long)n);
+        return;
+    }
 }
 
 /// A level's shape in the storage (gpu/vk/vk_texture.cpp level_geo)
@@ -1618,7 +1649,9 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     name_object(x->res.get(), "texture %#llx %ux%ux%u, NVN format %#x", (unsigned long long)t->gpu, w, h, rd.DepthOrArraySize,
                 (unsigned)t->d.format);
     tex_bytes += x->bytes;
-    if (tex_gone.count(KeyHash{}(key_of(t, f.res)))) st_remade++;
+    const Key key = key_of(t, f.res);
+    if (tex_gone.count(KeyHash{}(key))) st_remade++;
+    upload_other(key, t);
     x->levels = levels;
     x->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : layers;
     st_textures++;
@@ -2504,12 +2537,14 @@ void textures_frame(int64_t present) {
 std::string textures_line() {
     unsigned heaps = 0;
     for (const TexHeap& h : tex_heaps) heaps += h.heap ? 1 : 0;
-    char b[400];
+    char b[512];
     snprintf(b, sizeof b,
-             "textures: %zu held, %llu MB; %lld let go (%lld MB), %lld of them made again; %lld placed in heaps, %u heaps of "
-             "%llu MB held (%llu MB of them free), %lld made, %lld let go; %lld moved (%lld MB), %lld heaps emptied",
+             "textures: %zu held, %llu MB; %lld let go (%lld MB), %lld of them made again; %lld made where one of another "
+             "upload is held; %lld placed in heaps, %u heaps of %llu MB held (%llu MB of them free), %lld made, %lld let go; "
+             "%lld moved (%lld MB), %lld heaps emptied",
              sampled.size(), (unsigned long long)(tex_bytes >> 20), (long long)st_evicted, (long long)(st_evicted_bytes >> 20),
-             (long long)st_remade, (long long)st_tex_placed, heaps, (unsigned long long)(kTexHeapBytes >> 20),
+             (long long)st_remade, (long long)st_upload_other, (long long)st_tex_placed, heaps,
+             (unsigned long long)(kTexHeapBytes >> 20),
              (unsigned long long)(tex_heaps_free() >> 20), (long long)st_tex_heaps_made, (long long)st_tex_heaps_gone,
              (long long)st_tex_moved, (long long)(st_tex_moved_bytes >> 20), (long long)st_tex_drained);
     return b;
