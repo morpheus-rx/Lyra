@@ -226,10 +226,14 @@ SampleFormat sample_format(int f) {
     case NVN_FORMAT_R11G11B10F: return as(DXGI_FORMAT_R11G11B10_FLOAT);      // (B10G11R11_UFLOAT_PACK32)
     case NVN_FORMAT_RGB9E5F: return as(DXGI_FORMAT_R9G9B9E5_SHAREDEXP);      // (E5B9G9R9_UFLOAT_PACK32)
     case NVN_FORMAT_RGBA4: s.swap_rb = true; return as(DXGI_FORMAT_B4G4R4A4_UNORM);   // (A4B4G4R4_PACK16: R in bits 0-3)
-    case NVN_FORMAT_RGB5A1: return as(DXGI_FORMAT_B5G5R5A1_UNORM);           // (A1R5G5B5_PACK16: the same bits)
+    // (the 5-5-5 formats: DXGI's B5G5R5A1 holds B in bits 0-4, BGR5A1's and BGR5's; RGB5A1 and RGB5 have R there, so their
+    // views swap R and B, as the Vulkan back end's do. The X5 ones read alpha as one. A1BGR5, alpha in bit 0: no DXGI format)
+    case NVN_FORMAT_RGB5A1: s.swap_rb = true; return as(DXGI_FORMAT_B5G5R5A1_UNORM);   // (A1R5G5B5_PACK16 swapped)
+    case NVN_FORMAT_RGB5: s.swap_rb = true, s.alpha_one = true; return as(DXGI_FORMAT_B5G5R5A1_UNORM);
     case NVN_FORMAT_RGB565: s.swap_rb = true; return as(DXGI_FORMAT_B5G6R5_UNORM);    // (B5G6R5_PACK16: R in bits 0-4)
     case NVN_FORMAT_BGR565: return as(DXGI_FORMAT_B5G6R5_UNORM);             // (R5G6B5_PACK16: the same bits)
     case NVN_FORMAT_BGR5A1: return as(DXGI_FORMAT_B5G5R5A1_UNORM);           // (as its render targets, dxgi_format)
+    case NVN_FORMAT_BGR5: s.alpha_one = true; return as(DXGI_FORMAT_B5G5R5A1_UNORM);
     case NVN_FORMAT_BGRX8: s.alpha_one = true; return as(DXGI_FORMAT_B8G8R8A8_UNORM);
     case NVN_FORMAT_BGRX8_SRGB: s.alpha_one = true; return as(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
     case NVN_FORMAT_BGRA8: return as(DXGI_FORMAT_B8G8R8A8_UNORM);
