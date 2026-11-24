@@ -20,6 +20,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <dlfcn.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -79,6 +82,7 @@ std::string area;
 bool apply_requested = false;
 bool config_dirty = false;
 bool save_failed = false;
+bool config_authoritative = false;
 int64_t dirty_at = 0;
 
 template<class T> bool read(uint64_t address, T& out) {
@@ -152,7 +156,11 @@ void load_config() {
     const bool valid = in >> key >> version && key == "version" && version == 1;
     if (valid) {
         while (in >> key) {
-            if (key == "preset") {
+            if (key == "master") {
+                int value = 0;
+                if (!(in >> value)) break;
+                master = value != 0;
+            } else if (key == "preset") {
                 int value = games_preset;
                 if (!(in >> value)) break;
                 selected_preset = std::clamp(value, int(games_preset), int(custom_preset));
@@ -173,7 +181,7 @@ void load_config() {
                 std::getline(in, key);
             }
         }
-    } else if (migrated != Profiles{defaults, defaults}) {
+    } else if (migrated != Profiles{defaults, defaults} && selected_preset == games_preset) {
         // Before presets and per-area storage, these rows were one global Custom profile in longshot_options.ini.
         selected_preset = custom_preset;
         use_global = 1;
@@ -183,6 +191,8 @@ void load_config() {
     for (auto& [name, saved] : area_profiles) normalized |= normalize_profiles(saved);
     if (normalized) mark_dirty();
     profiles = use_global ? global_profiles : Profiles{defaults, defaults};
+    // Establish the dedicated file before dropping legacy rows from the shared options file.
+    mark_dirty();
 }
 
 void flush_config() {
@@ -199,7 +209,7 @@ void flush_config() {
     temp += ".tmp." + std::to_string((long long)getpid());
 #endif
     std::ofstream out(temp, std::ios::trunc);
-    out << "version 1\npreset " << selected_preset << "\nuse_global " << (use_global != 0) << "\nglobal";
+    out << "version 1\nmaster " << (master != 0) << "\npreset " << selected_preset << "\nuse_global " << (use_global != 0) << "\nglobal";
     write_profiles(out, global_profiles);
     out << '\n';
     for (const auto& [name, saved] : area_profiles) {
@@ -221,6 +231,7 @@ void flush_config() {
     save_failed = !moved;
     if (moved) {
         config_dirty = false;
+        config_authoritative = true;
         return;
     }
 #ifdef _WIN32
@@ -255,7 +266,7 @@ struct Target {
 
 std::vector<Target> targets, discovered;
 uint64_t scan_cursor = 0;
-int64_t scan_at = 0, retry_until = 0;
+int64_t scan_at = 0;
 
 void capture_child(const Target& root, uint64_t link, TargetKind kind) {
     auto target = root;
@@ -289,10 +300,7 @@ void finish_scan(int64_t now) {
     targets.swap(discovered);
     discovered.clear();
     scan_cursor = 0;
-    const bool found = std::any_of(targets.begin(), targets.end(), [](const Target& target) {
-        return target.kind == TargetKind::palette && target.matches();
-    });
-    scan_at = !found && now < retry_until ? now + 250'000'000 : 0;
+    scan_at = now + 250'000'000;
     apply_requested = true;
 }
 
@@ -339,8 +347,49 @@ void scan_step(int64_t now) {
         ++reads;
     }
 #else
+    // The shared guest memfd's holes acquire real pages when read. Seek its data extents; for an
+    // anonymous window, pagemap identifies present or swapped pages without faulting empty ones in.
+    using MemfdFn = int (*)();
+    const auto memfd_fn = reinterpret_cast<MemfdFn>(dlsym(RTLD_DEFAULT, "hos_posix_guest_memfd"));
+    int memfd = memfd_fn ? memfd_fn() : -1;
+    static const int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     while (reads < 8 && scan_cursor < limit) {
-        const auto bytes = std::min<uint64_t>(limit - scan_cursor, words.size() * sizeof(uint64_t));
+        uint64_t high = limit;
+        if (memfd >= 0) {
+            const auto data = lseek(memfd, static_cast<off_t>(scan_cursor), SEEK_DATA);
+            if (data < 0) {
+                if (errno == ENXIO) { scan_cursor = limit; break; }
+                memfd = -1;
+                continue;
+            }
+            scan_cursor = static_cast<uint64_t>(data);
+            if (scan_cursor >= limit) break;
+            const auto hole = lseek(memfd, data, SEEK_HOLE);
+            if (hole <= data) { memfd = -1; continue; }
+            high = std::min<uint64_t>(limit, static_cast<uint64_t>(hole));
+        } else {
+            std::array<uint64_t, 512> entries{};
+            const uint64_t page = reinterpret_cast<uintptr_t>(base + scan_cursor) / 4096;
+            const size_t count = std::min<uint64_t>(entries.size(), (limit - scan_cursor + 4095) / 4096);
+            const size_t bytes = count * sizeof(uint64_t);
+            if (pagemap < 0 || pread(pagemap, entries.data(), bytes, static_cast<off_t>(page * sizeof(uint64_t))) != static_cast<ssize_t>(bytes)) {
+                scan_cursor = limit;
+                break;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (!(entries[i] & ((uint64_t{1} << 63) | (uint64_t{1} << 62)))) continue;
+                const uint64_t address = scan_cursor + i * 4096;
+                const size_t page_bytes = std::min<uint64_t>(4096, limit - address);
+                std::memcpy(words.data(), base + address, page_bytes);
+                for (size_t j = 0; j < page_bytes / sizeof(uint64_t); ++j)
+                    if (words[j] == palette_type) capture_root(address + j * sizeof(uint64_t));
+            }
+            scan_cursor += count * 4096;
+            ++reads;
+            if (host->now_ns && host->now_ns() >= deadline) break;
+            continue;
+        }
+        const auto bytes = std::min<uint64_t>(high - scan_cursor, words.size() * sizeof(uint64_t));
         std::memcpy(words.data(), base + scan_cursor, bytes);
         for (size_t i = 0; i < bytes / sizeof(uint64_t); ++i)
             if (words[i] == palette_type) capture_root(scan_cursor + i * sizeof(uint64_t));
@@ -602,7 +651,6 @@ void request_scan(int64_t now) {
     scan_cursor = 0;
     discovered.clear();
     scan_at = now ? now : 1;
-    retry_until = now + 3'000'000'000;
 }
 
 bool tick(int64_t now) {
@@ -646,6 +694,7 @@ bool tick(int64_t now) {
 }
 
 void master_changed() {
+    mark_dirty();
     apply_requested = true;
 }
 

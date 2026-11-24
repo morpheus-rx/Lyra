@@ -1109,6 +1109,7 @@ void save() {
     const auto write_lines = [&](FILE* f) {
         for (const Row& r : rows) {
             if (r.setting && r.setting->unsaved) continue;
+            if (r.value && fog_settings_authoritative() && !strncmp(ini_key(r), "fog_", 4)) continue;
             if (r.value == &opts.output_res) {   // (the size itself: host/nn_applet.c reads it)
                 const int v = saved_value(r.value);
                 const Out o = v == custom_index() && player_custom_output.w && env_holds(r.value) ? player_custom_output : output_at(v);
@@ -4433,6 +4434,8 @@ void menu_init() {
     fsr4_set_model(opts.fsr4_model ? FSR4_MODEL_LITE : FSR4_MODEL_AUTO);
     outputs_sync();   // (the Aspect ratio follows the size read)
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
+    // Once the dedicated file is safely written, remove the old fog rows from the shared file.
+    if (has_options && fog_settings_authoritative()) save();
 }
 
 /// (longshot) The Quality preset "Auto (this PC)", once the card is chosen (vk_main.cpp pick_device): the profile auto_settings.h

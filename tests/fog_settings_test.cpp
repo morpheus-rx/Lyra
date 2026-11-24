@@ -333,6 +333,51 @@ int main(int argc, char** argv) {
     assert(global_profiles[sky][noise] == 225);
     assert(area_profiles.at("KokiriForest_Adult")[ground][mie] == 0);
 
+    // A completed scan always schedules another, even after finding a palette and after three seconds.
+    const auto scan = [](int64_t now) {
+        discovered.clear();
+        scan_cursor = resource_start;
+        while (scan_cursor) scan_step(now);
+    };
+    scan(1'000'000'000);
+    assert(scan_at == 1'250'000'000);
+    constexpr uint64_t late_root = resource_start + 0x50000;
+    constexpr uint64_t late_child = resource_start + 0x60000;
+    commit(late_root, 0x20000);
+    palette_data(late_root, 0, 0);
+    scan(5'000'000'000);
+    assert(scan_at == 5'250'000'000 && targets.size() == 4);
+    child_data(late_child, 0.5f);
+    put(late_root + 0x40, late_child);
+    scan(6'000'000'000);
+    assert(targets.size() == 5);
+    selected_preset = clear_ground_preset;
+    master = 0;
+    apply();
+    assert(get<uint8_t>(late_root + 0x24a) == 0);
+    selected_preset = custom_preset;
+    profiles = Profiles{defaults, defaults};
+    profiles[ground][near_density] = 200;
+    apply();
+    assert(get<float>(late_child + fields[near_density].offset) == 1.0f);
+
+    // After legacy rows have been removed, deleting the dedicated file resets either saved preset.
+    for (const int preset : {int(custom_preset), int(clear_sky_preset)}) {
+        selected_preset = preset;
+        master = 1;
+        mark_dirty();
+        flush_config();
+        assert(std::filesystem::remove(config_path()));
+        master = 0;
+        selected_preset = games_preset;
+        use_global = 1;
+        profiles = global_profiles = Profiles{defaults, defaults};
+        area_profiles.clear();
+        load_config();
+        assert(master == 0 && selected_preset == games_preset && use_global == 1);
+        assert((profiles == Profiles{defaults, defaults}));
+    }
+
 #ifdef _WIN32
     assert(VirtualFree(memory, 0, MEM_RELEASE));
 #else
