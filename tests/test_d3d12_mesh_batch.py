@@ -18,6 +18,8 @@ markers, lists sent, targets let go and made again, sampler heaps going round, u
 command list runs the GPU's part as it is recorded: each buffer's state, the uses no barrier has ordered yet, and the data,
 so that a draw's vertex count is the one its own mesh stage counted from what its own task stage wrote. It checks:
   - each member: its header set, then its task stage, then its mesh stage, then its draw's arguments copied, then its draw;
+    its header and an indirect draw's {count, 1, 1}'s 1s written as words (WriteBufferImmediate, in COPY_DEST), the
+    template's, never copied from the template (a blit each);
   - a UAV barrier between the task stages and the mesh stages, the mesh dispatches copied out after it, and no barrier
     missing between GPU work that writes a buffer and work that reads or writes it (the batch before's payloads included);
   - every transition from the state the buffer is in on the list (a take's view of it counted as its use, as
@@ -147,6 +149,12 @@ struct D3D12_GPU_DESCRIPTOR_HANDLE { UINT64 ptr; };
 struct D3D12_VIEWPORT { float TopLeftX, TopLeftY, Width, Height, MinDepth, MaxDepth; };
 struct D3D12_RECT { LONG left, top, right, bottom; };
 struct D3D12_RESOURCE_DESC { int unused; };
+typedef UINT64 D3D12_GPU_VIRTUAL_ADDRESS;
+struct D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+    D3D12_GPU_VIRTUAL_ADDRESS Dest;
+    UINT Value;
+};
+enum D3D12_WRITEBUFFERIMMEDIATE_MODE { D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT = 0 };
 struct ID3D12Resource;
 struct D3D12_RESOURCE_TRANSITION_BARRIER {
     ID3D12Resource* pResource;
@@ -184,6 +192,8 @@ struct ID3D12Resource {
     int marked = -1;                        // (the event whose take marked it UNORDERED_ACCESS before GPU work on the list used it)
     const char* marked_by = "";             // (what that event was)
     std::vector<Access> pending;
+    D3D12_GPU_VIRTUAL_ADDRESS va = 0;       // (its index + 1 above 32 bits)
+    D3D12_GPU_VIRTUAL_ADDRESS GetGPUVirtualAddress() const { return va; }
 };
 enum PipeKind { kNoKind, kTaskStage, kMeshStage, kMeshDraw, kCulling };
 struct ID3D12PipelineState { int kind = kNoKind; };
@@ -220,6 +230,7 @@ struct ID3D12GraphicsCommandList {
     UINT stencil = 0;
     void ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b);
     void CopyBufferRegion(ID3D12Resource* dst, UINT64 dst_at, ID3D12Resource* src, UINT64 src_at, UINT64 n);
+    void WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* w, const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes);
     void SetPipelineState(ID3D12PipelineState* p);
     void SetComputeRootSignature(ID3D12RootSignature* r);
     void SetGraphicsRootSignature(ID3D12RootSignature* r);
@@ -241,6 +252,8 @@ struct ID3D12GraphicsCommandList {
 
 // ---------------------------------------------------------------- what the cut code calls
 [[noreturn]] void fail(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+using ID3D12GraphicsCommandList6 = ID3D12GraphicsCommandList;   // (WriteBufferImmediate: the list's own here)
+ID3D12GraphicsCommandList6* list6(ID3D12GraphicsCommandList* l) { return l; }
 ID3D12GraphicsCommandList* cmd();
 ID3D12GraphicsCommandList* cmd_open();
 uint64_t cmd_flush();
@@ -497,6 +510,7 @@ ID3D12Resource* new_res(const char* what, uint64_t bytes, bool upload, bool text
     r->what = what, r->bytes = bytes, r->upload = upload, r->texture = texture;
     const size_t words = texture ? 0 : (size_t)(std::min<uint64_t>(bytes, 32768) / 4);
     r->w.assign(words, 0), r->who.assign(words, kNobody);
+    r->va = (D3D12_GPU_VIRTUAL_ADDRESS)(resources.size() + 1) << 32;
     resources.push_back(std::move(r));
     return resources.back().get();
 }
@@ -567,6 +581,7 @@ struct Member {
     uint32_t slot = 0;
     uint64_t off = 0, list = 0, drawn_list = ~0ull, draw_at = ~0ull;
     int step = 0;           // (1 its header set, 2 its task stage run, 3 its mesh stage, 4 its arguments copied, 5 drawn)
+    unsigned header = 0;    // (its header's words written since it joined, a bit each)
     bool ordered = false;   // (a UAV barrier since its task stage)
 };
 std::map<int, Member> members;
@@ -890,13 +905,11 @@ void ID3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource* dst, UINT64 dst
         dst->w[d] = known ? src->w[s] : 0xdeadbeefu, dst->who[d] = known ? src->who[s] : kNobody;
     }
     const int into = records_slot(dst), from = records_slot(src);
-    if (into >= 0) {   // (1. a member's header, from the template)
-        if (!in_emit) fail("slot %d's records written outside mesh_batch_emit", into);
-        if (src != fb.consts.get() || src_at || dst_at || n != MESH_FALLBACK_HEADER_WORDS * 4)
-            fail("slot %d's records written other than from the header's template", into);
-        Member* m = waiting_at(into, 0);
-        if (!m) fail("slot %d's header set again, or with no member of the batch at that slot", into);
-        m->step = 1;
+    if (src == fb.consts.get())
+        fail("%s copied from the header's template: a blit each, where the words are written (WriteBufferImmediate)",
+             into >= 0 ? "a header" : "an indirect draw's 1s");
+    if (into >= 0) {
+        fail("slot %d's records written by a copy", into);
     } else if (from >= 0) {
         if (!in_emit) fail("slot %d's records read outside mesh_batch_emit", from);
         if (dst != indirect_args.get()) fail("slot %d's records copied elsewhere than the indirect ring", from);
@@ -911,6 +924,34 @@ void ID3D12GraphicsCommandList::CopyBufferRegion(ID3D12Resource* dst, UINT64 dst
         } else {
             fail("slot %d's records copied from %#llx, %llu bytes: neither a dispatch nor a draw", from, U(src_at), U(n));
         }
+    }
+}
+
+void ID3D12GraphicsCommandList::WriteBufferImmediate(UINT n, const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER* w,
+                                                     const D3D12_WRITEBUFFERIMMEDIATE_MODE* modes) {
+    using namespace Shader::Backend::SPIRV;
+    op(this, "words written");
+    has_copy = true;   // (as a copy: list_copied)
+    for (UINT i = 0; i < n; i++) {
+        if (modes && modes[i] != D3D12_WRITEBUFFERIMMEDIATE_MODE_DEFAULT) fail("a word written in a marker's mode");
+        ID3D12Resource* r = nullptr;
+        for (const auto& q : resources)
+            if (q->va && q->va == (w[i].Dest & ~0xffffffffull)) r = q.get();
+        const uint64_t at = w[i].Dest & 0xffffffffull;
+        if (!r || r->texture || (at & 3)) fail("a word written at %#llx: in no buffer, or not a word", U(w[i].Dest));
+        access(r, at, at + 4, true, false, D3D12_RESOURCE_STATE_COPY_DEST, "a word written");
+        if (at / 4 < r->w.size()) r->w[at / 4] = w[i].Value, r->who[at / 4] = kTemplate;
+        const int into = records_slot(r);
+        if (into < 0) continue;
+        // (1. a member's header, from the template)
+        if (!in_emit) fail("slot %d's records written outside mesh_batch_emit", into);
+        if (at >= MESH_FALLBACK_HEADER_WORDS * 4) fail("slot %d's records written past its header", into);
+        if (w[i].Value != fb.consts->w[at / 4])
+            fail("slot %d's header word %llu written %u, not the template's", into, U(at / 4), w[i].Value);
+        Member* m = waiting_at(into, 0);
+        if (!m || (m->header >> (at / 4) & 1)) fail("slot %d's header set again, or with no member of the batch at that slot", into);
+        m->header |= 1u << (at / 4);
+        if (m->header == (1u << MESH_FALLBACK_HEADER_WORDS) - 1) m->step = 1;
     }
 }
 

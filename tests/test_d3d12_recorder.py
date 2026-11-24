@@ -23,7 +23,7 @@ of its slot must keep their order); a list the recorder takes is reset, closed, 
 signaled whether the list closed or not (a wait on it would never end); the present settles the recorder before XeLL's mark,
 XeFG and the present; XeSS records on the list itself (cmd_direct); the proxy answers QueryInterface for the list's
 interfaces up to ID3D12GraphicsCommandList6 with itself, and its methods are what gpu/d3d12/recorder_proxy.py makes from
-the headers now.
+the headers now; WriteBufferImmediate (the mesh draws' headers, every frame) is packed, not made at once.
 
     python -I -B tests/test_d3d12_recorder.py [--cxx clang++]
 """
@@ -401,6 +401,9 @@ def wiring():
     for level in ["", "1", "2", "3", "4", "5", "6"]:
         if "riid == __uuidof(ID3D12GraphicsCommandList%s)" % level not in qi:
             problems.append("the proxy does not answer QueryInterface for ID3D12GraphicsCommandList%s with itself" % level)
+    for name in ["WriteBufferImmediate"]:   # (the replay's every frame: the mesh draws' headers)
+        if 'at_once("%s");' % name in source:
+            problems.append("the proxy makes %s at once, the recorder settled first: the replay waits for it" % name)
     made = subprocess.run([sys.executable, "-I", "-B", str(D3D12 / "recorder_proxy.py"), "--check"],
                           capture_output=True, text=True)
     if made.returncode:
