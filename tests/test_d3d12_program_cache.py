@@ -13,9 +13,16 @@ d3d_shader.h's Stage and Program:
 - a record cut short, or with a byte more, reads as none, and one damaged anywhere reads without a byte read past its end (the
   bytes end where a page no read may touch starts) or a count past its bytes; one with a descriptor array of more than
   kMaxDescriptorCount reads as none;
+- a record with a texture answer past its program's stages, or past its stage's descriptors, reads as none (one within
+  reads), and a record damaged anywhere that reads has none such;
 - the file: its records listed when it opens again, each read once and in its order; a record added in a run listed and read
   in it too (the preparation's, d3d_prepare.cpp, by the run's draws); a record cut short by a run's end cut off, the records
-  added after it read; another stamp, magic or layout, or a file too short to have a head, started again.
+  added after it read; another stamp, magic or layout, or a file too short to have a head, started again;
+- a record damaged on the disk, a byte of a stage's DXIL or of its key: not read, the records beside it read.
+
+A record damaged on the disk was read as it lay: a stage's DXIL went to the driver unchecked (its hash the BYPASS value,
+docs/d3d12.md section 3.5: nothing on the way checks it), and an answer whose stage or descriptor no longer was one of the
+program's had d3d_shader.cpp canonical_answer and still_valid index past its stages or their descriptors at the next draw.
 
 Read from the sources: that Shader::Info's members but INFO_CONTAINERS are plain data (its bytes are written as they lie, an
 address of this run in them none); that every member of Stage and Program is in the records but the key and this run's
@@ -226,6 +233,22 @@ static void fill_stage(Stage& st, Rng& rng, const std::vector<bool>& mask) {
     fill_info(st.info, rng, mask);
 }
 
+/// The stage an answer numbers: the program's stages, then a mesh program's mesh_cs (d3d_shader.cpp stage_at)
+static const Stage& stage_of(const Program& p, size_t k) {
+    return k < p.stages.size() ? p.stages[k] : p.mesh_cs[k - p.stages.size()];
+}
+
+/// Each answer names one of its program's stages and one of that stage's descriptors: what d3d_shader.cpp canonical_answer and
+/// still_valid index by it
+static bool answers_within(const Program& p) {
+    for (const Program::Answer& a : p.answers) {
+        if (a.stage >= p.stages.size() + p.mesh_cs.size()) return false;
+        const Shader::Info& info = stage_of(p, a.stage).info;
+        if (a.desc >= (a.image ? info.image_descriptors.size() : info.texture_descriptors.size())) return false;
+    }
+    return true;
+}
+
 static std::unique_ptr<Program> random_program(Rng& rng, const std::vector<bool>& mask) {
     auto p = std::make_unique<Program>();
     p->key = rng();
@@ -235,12 +258,19 @@ static std::unique_ptr<Program> random_program(Rng& rng, const std::vector<bool>
     p->mesh_task_threads = (uint32_t)rng();
     p->mesh_payload_words = (uint32_t)rng();
     p->mesh_prim = (int)rng();
-    p->answers.resize(rng() % 6);
-    for (Program::Answer& a : p->answers) a.stage = (uint16_t)rng(), a.desc = (uint16_t)rng(), a.type = (uint8_t)rng(), a.image = rng() & 1;
     p->stages.resize(rng() % 4);   // (made in place: no Shader::Info is copied)
     for (Stage& st : p->stages) fill_stage(st, rng, mask);
     p->mesh_cs.resize(rng() % 3);
     for (Stage& st : p->mesh_cs) fill_stage(st, rng, mask);
+    // (each answer a descriptor of one of its stages, as record_answers makes them)
+    const size_t total = p->stages.size() + p->mesh_cs.size();
+    for (int n = total ? (int)(rng() % 6) : 0; n > 0; n--) {
+        const size_t k = rng() % total;
+        const bool image = rng() & 1;
+        const Shader::Info& info = stage_of(*p, k).info;
+        const size_t descs = image ? info.image_descriptors.size() : info.texture_descriptors.size();
+        if (descs) p->answers.push_back({(uint16_t)k, (uint16_t)(rng() % descs), (uint8_t)rng(), image});
+    }
     return p;
 }
 
@@ -321,6 +351,16 @@ static void write_file(const std::string& path, const char* mode, const void* d,
     fclose(f);
 }
 
+/// A byte of a file written over with its complement (damaged on the disk)
+static void flip_byte(const std::string& path, int64_t at) {
+    FILE* f = fopen(path.c_str(), "r+b");
+    int c = EOF;
+    if (f && !_fseeki64(f, at, SEEK_SET)) c = fgetc(f);
+    if (c == EOF || _fseeki64(f, at, SEEK_SET) || fputc(c ^ 0xFF, f) == EOF)
+        std::printf("FAIL: byte %lld of %s not written over\n", (long long)at, path.c_str()), fails++;
+    if (f) fclose(f);
+}
+
 using Payloads = std::vector<std::vector<uint8_t>>;
 
 // A record with a descriptor array of count elements in a list of a stage's Shader::Info: it reads only within kMaxDescriptorCount
@@ -328,7 +368,7 @@ using Payloads = std::vector<std::vector<uint8_t>>;
 template <class F> static void count_case(Rng& rng, Guarded& g, const std::vector<bool>& mask, const char* what, F list_of) {
     for (const uint32_t count : {kMaxDescriptorCount, kMaxDescriptorCount + 1}) {
         const auto p = random_program(rng, mask);
-        if (p->stages.empty()) p->stages.resize(1);
+        if (p->stages.empty()) p->stages.resize(1), p->answers.clear();   // (its answers numbered its stages without it)
         auto& list = list_of(p->stages[0].info);
         if (list.empty()) list.resize(1);
         list[0].count = count;
@@ -359,11 +399,13 @@ static void records(Rng& rng, Guarded& g, const std::vector<bool>& mask) {
         std::vector<uint8_t> more = rec;
         more.push_back((uint8_t)rng());
         EXPECT(!program_of(p->key, g.place(more.data(), more.size()), more.size()), "program %d with a byte more reads", t);
-        // damaged: what it reads as is not checked, only that it reads within its bytes and its counts
+        // damaged: what it reads as is not checked, only that it reads within its bytes and its counts, its answers within its
+        // stages and their descriptors
         for (int c = 0; c < 24; c++) {
             std::vector<uint8_t> bad = rec;
             for (int k = 1 + (int)(rng() % 4); k > 0; k--) bad[rng() % bad.size()] = (uint8_t)rng();
-            (void)program_of(p->key, g.place(bad.data(), bad.size()), bad.size());
+            const auto q = program_of(p->key, g.place(bad.data(), bad.size()), bad.size());
+            EXPECT(!q || answers_within(*q), "program %d damaged reads with an answer past its stages or their descriptors", t);
         }
     }
 #define COUNT_CASE(m) count_case(rng, g, mask, #m, [](Shader::Info& i) -> auto& { return i.m; });
@@ -378,10 +420,51 @@ static void records(Rng& rng, Guarded& g, const std::vector<bool>& mask) {
             for (const uint8_t v : {(uint8_t)0xFF, (uint8_t)0}) {
                 std::vector<uint8_t> bad = rec;
                 bad[at] = v;
-                (void)program_of(p->key, g.place(bad.data(), bad.size()), bad.size());
+                const auto q = program_of(p->key, g.place(bad.data(), bad.size()), bad.size());
+                EXPECT(!q || answers_within(*q),
+                       "a record with its byte %zu at %02x reads with an answer past its stages or their descriptors", at,
+                       (unsigned)v);
             }
     }
     std::printf("records: %zu programs of 300 read back, the largest record %zu bytes\n", programs, most);
+}
+
+// A texture answer past its program's stages, or past its stage's descriptors: the record reads as none (canonical_answer and
+// still_valid index the stages and their descriptors by it); one within reads
+static void answer_cases(Rng& rng, Guarded& g, const std::vector<bool>& mask) {
+    struct Case {
+        size_t stage, desc;
+        bool reads;
+        const char* what;
+    };
+    int programs = 0;
+    for (int t = 0; t < 400 && programs < 40; t++) {
+        const auto p = random_program(rng, mask);
+        const size_t total = p->stages.size() + p->mesh_cs.size();
+        if (!total) continue;
+        const size_t k = rng() % total;
+        const bool image = rng() & 1;
+        const Shader::Info& info = stage_of(*p, k).info;
+        const size_t n = image ? info.image_descriptors.size() : info.texture_descriptors.size();
+        if (!n) continue;
+        programs++;
+        const std::vector<Program::Answer> answers = p->answers;
+        const Case cases[] = {{k, n - 1, true, "its stage's last descriptor"},
+                              {total, 0, false, "a stage past its stages"},
+                              {k, n, false, "a descriptor past its stage's"},
+                              {0xFFFF, 0xFFFF, false, "stage and descriptor 0xFFFF"}};
+        for (const Case& c : cases) {
+            p->answers = answers;
+            p->answers.insert(p->answers.begin() + (ptrdiff_t)(rng() % (answers.size() + 1)),
+                              Program::Answer{(uint16_t)c.stage, (uint16_t)c.desc, (uint8_t)rng(), image});
+            const std::vector<uint8_t> rec = record_of(*p);
+            const bool read = program_of(p->key, g.place(rec.data(), rec.size()), rec.size()) != nullptr;
+            EXPECT(read == c.reads, "an answer of %s (%s: stage %zu of %zu, descriptor %zu of %zu) %s", c.what,
+                   image ? "an image" : "a texture", c.stage, total, c.desc, n, read ? "reads" : "does not read");
+        }
+    }
+    EXPECT(programs == 40, "answers: %d programs with a descriptor to answer for", programs);
+    std::printf("answers: one past its program's stages or their descriptors reads as none, in %d programs\n", programs);
 }
 
 static void file(Rng& rng, const std::string& folder, const std::vector<bool>& mask) {
@@ -496,7 +579,40 @@ static void file(Rng& rng, const std::string& folder, const std::vector<bool>& m
         f.close();
     }
     std::remove(path.c_str());
-    std::printf("file: listed, read once each, cut back after a run's end, started again for another stamp or layout\n");
+    // a record damaged on the disk: none of it read, the records beside it read. A byte of a stage's DXIL, which would go to
+    // the driver as it lies (its hash the BYPASS value: nothing on the way checks it), and a byte of a record's key
+    {
+        auto p = random_program(rng, mask);
+        while (p->stages.empty()) p = random_program(rng, mask);
+        std::vector<uint8_t>& dxil = p->stages[0].dxil;
+        dxil.resize(1500);
+        random_bytes(dxil.data(), dxil.size(), rng);
+        const std::vector<uint8_t> rec = record_of(*p);
+        const int64_t in = std::search(rec.begin(), rec.end(), dxil.begin(), dxil.end()) - rec.begin();
+        {
+            ProgramFile f;
+            EXPECT(f.open(path.c_str(), stamp) && f.add(7, a) && f.add(p->key, rec) && f.add(9, c) && f.add(8, e),
+                   "a new file");
+            f.close();
+        }
+        const int64_t second = kFileHead + kRecordHead + (int64_t)a.size();   // (p's record)
+        const int64_t third = second + kRecordHead + (int64_t)rec.size();     // (key 9's)
+        flip_byte(path, second + kRecordHead + in + 700);   // (a byte of its first stage's DXIL)
+        flip_byte(path, third);                             // (its key's lowest byte: 9 is 0xF6)
+        ProgramFile f;
+        EXPECT(f.open(path.c_str(), stamp) && !f.cut && f.kept == 4, "a file with damaged records opens: %zu listed", f.kept);
+        const Payloads got = f.take(p->key);
+        const auto q = got.size() == 1 ? program_of(p->key, got[0].data(), got[0].size()) : nullptr;
+        const bool other = q && !q->stages.empty() && q->stages[0].dxil != dxil;
+        EXPECT(got.empty(), "a record whose DXIL was damaged on the disk is read%s",
+               other ? ": its program's DXIL is not the DXIL translation made" : "");
+        EXPECT(f.take(9 ^ 0xFF).empty(), "a record whose key was damaged on the disk is read, under the key it has now");
+        EXPECT(f.take(7) == Payloads{a} && f.take(8) == Payloads{e}, "the records beside damaged ones are read");
+        f.close();
+    }
+    std::remove(path.c_str());
+    std::printf("file: listed, read once each, cut back after a run's end, started again for another stamp or layout; a record "
+                "damaged on the disk not read\n");
 }
 
 int main(int argc, char** argv) {
@@ -505,6 +621,7 @@ int main(int argc, char** argv) {
     const std::vector<bool> mask = container_bytes();
     Guarded g(1 << 20);
     records(rng, g, mask);
+    answer_cases(rng, g, mask);
     file(rng, argv[1], mask);
     if (fails) return 1;
     std::printf("ok: program cache records\n");
