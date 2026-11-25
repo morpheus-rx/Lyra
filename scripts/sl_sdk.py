@@ -1,5 +1,5 @@
 """NVIDIA Streamline's SDK files for a Windows build with NVIDIA DLSS Frame Generation through Streamline (LONGSHOT_SL_SDK,
-gpu/vk/vk_dlssg.cpp): scripts/fetch.py streamline, and nx2/make_game.py --fetch-sl-sdk, which loads this file as a module.
+gpu/vk/vk_dlssg.cpp): scripts/fetch.py streamline, which loads this file as a module.
 
 NVIDIA's files are not part of Longshot and are never committed or bundled: Streamline is under its own license (the SDK's
 license.txt), DLSS Frame Generation's runtime under the NVIDIA RTX SDKs license (nvngx_dlss.license.txt) and Reflex's under
@@ -15,10 +15,10 @@ For the Windows game only (a Linux PC can fetch it for a build with RX_TARGET=wi
 Usage:  python -I scripts/fetch.py streamline [--accept-nvidia-license] [--game <game folder>] [--build-only] [<sdk folder>]
   <sdk folder>: default sdk/sl in the development folder (`dev.py paths sdk`); work/sl-sdk when this file is run itself
   --game: the runtime copied beside the game's longshot.exe too (<game folder>/bin when it has one, else the folder itself;
-          nx2/make_game.py does the same for the folder it builds when LONGSHOT_SL_SDK is set)
+          longshot-builder builds with Streamline's headers but puts none of its runtime in a game folder)
   --build-only: only what the build reads, not the runtime (a compile check)
-  --accept-nvidia-license: NVIDIA's licenses accepted without the question (scripts, the Longshot Builder, CI)
-Then build with LONGSHOT_SL_SDK=<sdk folder>.
+  --accept-nvidia-license: NVIDIA's licenses accepted without the question (scripts, CI)
+Then build with LONGSHOT_SL_SDK=<sdk folder> and --upscaler dlss (Windows).
 """
 import argparse
 import hashlib
@@ -103,7 +103,7 @@ def runtime(sdk):
 
 
 def headers(sdk):
-    """This SDK folder has the headers the build reads (what nx2/build.py looks for)"""
+    """This SDK folder has the headers the build reads (what longshot-builder's packages::sl_sdk looks for)"""
     return os.path.isfile(os.path.join(sdk, "include", "sl.h"))
 
 

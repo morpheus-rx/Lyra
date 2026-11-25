@@ -53,12 +53,12 @@ files for a developer ([setup](../setup.md#upscaler-sdks-optional)). How players
 | DLSS | `dlss`: DLSS v310.9.16; built in from NVIDIA's SDK (`LONGSHOT_NGX_SDK` overrides it, and nothing of NVIDIA's is downloaded) | `nvngx_dlss`, `nvngx_dlssg` in `ngx/` | `RX_VK_DLSS_DIR`, the game folder's `ngx`, then `%LOCALAPPDATA%\Longshot\ngx` (Windows) or `$XDG_DATA_HOME/longshot/ngx`, else `~/.local/share/longshot/ngx` (Linux). NGX takes the newest runtime it finds across them |
 | FSR 4 | `fsr4`: built in from AMD's MIT headers in `third_party/fidelityfx` | Windows: FSR SDK v2.4.0 (FSR 4.1.2), `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`, with `LICENSE-AMD-FSR-SDK.md`, beside the game | `RX_VK_FSR_DIR`, the executable's folder (`bin`), then the game folder |
 | XeSS | `xess` (in every Windows build) | Windows: `libxess.dll` 2.0.2.68 (78 MB), with Intel's license and notices, beside the game | `RX_VK_XESS_DIR`, the executable's folder, then the game folder |
-| DLSS FG through Streamline | `dlss` on Windows, with a developer's `LONGSHOT_SL_SDK=<sdk folder>` (`scripts/fetch.py streamline --accept-nvidia-license`: NVIDIA Streamline 2.14.16); the builder downloads nothing of it | Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`, `NvLowLatencyVk.dll`) beside `longshot.exe` | Beside `longshot.exe` only, and only `sl.interposer.dll` with NVIDIA's signature ([below](#dlss-fg-through-streamline)) |
+| DLSS FG through Streamline | `dlss` on Windows, with a developer's `LONGSHOT_SL_SDK=<sdk folder>` (`scripts/fetch.py streamline --accept-nvidia-license`: NVIDIA Streamline 2.14.16); the builder downloads nothing of it | Nothing: `scripts/fetch.py streamline --game <game folder>` puts Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`, `NvLowLatencyVk.dll`) beside `longshot.exe` | Beside `longshot.exe` only, and only `sl.interposer.dll` with NVIDIA's signature ([below](#dlss-fg-through-streamline)) |
 
 - A vendor DLL in the game folder that is not the pinned one (a newer one put there by hand) is left alone.
-- A build without Streamline's SDK compiles none of it (`vk_dlssg.cpp` and `vk_dlssg_layer.cpp` are stubs) and takes
-  Streamline's runtime out of a game folder that had it. Streamline has no Linux runtime. No launcher builds with it yet:
-  a player's build has no way to ask for it.
+- A build without Streamline's SDK compiles none of it (`vk_dlssg.cpp` and `vk_dlssg_layer.cpp` are stubs): a game
+  folder that has Streamline's runtime beside `longshot.exe` then runs as without it. Streamline has no Linux runtime.
+  No launcher builds with it yet: a player's build has no way to ask for it.
 
 - `longshot-builder update` keeps the folder's upscalers; `--upscaler` given to it changes them (`--upscaler none` takes
   them out).

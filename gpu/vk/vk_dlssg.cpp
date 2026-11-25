@@ -28,7 +28,7 @@
 // longshot.exe or NGX had a DLSS of its own downloads (C:\ProgramData\NVIDIA\NGX\models).
 //
 // Streamline's binaries are NVIDIA's, under NVIDIA's licenses (the SDK's license.txt, nvngx_dlss.license.txt and
-// reflex.license.txt), never part of Longshot: nx2/make_game.py copies them from LONGSHOT_SL_SDK's bin/x64 beside
+// reflex.license.txt), never part of Longshot: scripts/fetch.py streamline --game copies them from the SDK's bin/x64 beside
 // longshot.exe (sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll,
 // NvLowLatencyVk.dll), and sl.interposer.dll is loaded only on a PC with an NVIDIA GPU and with NVIDIA's valid signature.
 // Streamline's own log goes to sl.log in the game folder, its warnings and errors to longshot_log.txt too.
