@@ -12,7 +12,8 @@
 //    motion tagged (copied by Streamline at once, eOnlyValidNow, into the chain's command buffer) and the frame's constants
 //    from the scene camera, its jitter taken off. Without that chain (the game's own menus, movies, loading screens) there
 //    are no inputs and frame generation stays off;
-//  - dlssg_hold before a game frame's acquire: the present held to an even time (dlssg_pace.h);
+//  - dlssg_hold before a game frame's present, after its acquire and its copy's submit: the present held to an even time
+//    (dlssg_pace.h);
 //  - dlssg_marker for the rest of the frame (vk_reflex.cpp's hooks), and dlssg_before_present: frame generation on for a
 //    game frame, off with the Insert menu open, for the window's own presents, and after a while without inputs.
 // The renderer's own frame generation (vk_framegen.cpp, vk_fsr3fi.cpp), NGX's DLSS-G (vk_dlss.cpp) and its own Reflex
@@ -847,7 +848,7 @@ std::string vrr_range(const edid_vrr::Range& v) {
 
 }  // namespace
 
-bool dlssg_toggles() { return pace().toggle > 0; }   // (from the screen: never 0)
+bool dlssg_toggles() { return pace().toggle > 0; }   // (0 only with RX_VK_DLSSG_TOGGLE=0: the screen's hold is never 0)
 
 void dlssg_swapchain_made() {
     if (!dlssg_active()) return;   // (given up: nothing is held, and the log says nothing of a hold)

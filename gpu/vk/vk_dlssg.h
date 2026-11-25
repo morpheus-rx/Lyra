@@ -37,8 +37,8 @@ int dlssg_frames_most();
 /// Who makes the frames now, for the menu's lines and the FPS counter (vk_framegen.h FgMaker): 0 nobody, 1 DLSS-G, 2
 /// DLSS-G with nothing to make them from (the game's own menus, movies and loading screens: the game's frames alone)
 int dlssg_making();
-/// Whether the two Frame generation rows as they are take a restart (dlssg_rules.h restart_needed): 1, else 0. 0 until
-/// the device is made, the value the rows start with
+/// Whether the three rows (Frame generation, Frame generation by, Upscaler) as they are take a restart (dlssg_rules.h
+/// restart_needed): 1, else 0. 0 until the device is made, the value the rows start with
 int dlssg_restart_needed();
 
 /// Reflex through Streamline while it is active (vk_reflex.cpp's own Reflex is off then): the frame's latency markers and its
@@ -57,7 +57,8 @@ void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float proje
 /// Where the game's picture is in the swapchain image this present shows (x, y, w, h of full_w x full_h): DLSS-G is told
 /// with the next frame's inputs, so it makes the picture alone and leaves the bars beside it (RX_VK_DLSSG_RECT)
 void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t full_w, uint32_t full_h);
-/// A game frame's present, before its acquire, on the thread that presents (no lock held: it waits): held to an even
+/// A game frame's present, after its acquire and its copy's submit, before vkQueuePresentKHR, on the render thread (no
+/// lock held: it waits; not called without Threaded rendering, where the game's own thread presents): held to an even
 /// time after the game's own present (dlssg_pace.h: the hold, the grid, the toggle). game_at: when the game's thread
 /// presented the frame, on bh_now's clock (0: not known); game_wait: how long that thread then waited for the renderer
 void dlssg_hold(int64_t game_at, int64_t game_wait);
