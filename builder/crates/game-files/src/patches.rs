@@ -326,7 +326,12 @@ pub struct Main<'a> {
 
 impl<'a> Main<'a> {
     /// main's tables, from its module.
-    pub fn new(nso: &'a Nso) -> Main<'a> {
+    ///
+    /// # Errors
+    ///
+    /// A dynamic table whose extent overflows or lies outside main's image: a damaged dynamic section, said,
+    /// rather than added up (the extent is what a patch may not write into, so it is not read loosely).
+    pub fn new(nso: &'a Nso) -> Result<Main<'a>> {
         let d = |t| nso.dyn_value(t);
         let mut tables = Vec::new();
         let rel =
@@ -341,23 +346,35 @@ impl<'a> Main<'a> {
         use crate::nso::{
             DT_JMPREL, DT_PLTRELSZ, DT_RELA, DT_RELASZ, DT_RELR, DT_RELRSZ, DT_STRSZ, DT_STRTAB, DT_SYMTAB,
         };
-        for (s, n) in [(DT_RELA, DT_RELASZ), (DT_JMPREL, DT_PLTRELSZ), (DT_RELR, DT_RELRSZ)] {
+        let mut table = |start: u64, size: u64, what: &str| -> Result<()> {
+            let end = start.checked_add(size).filter(|&end| end <= nso.image.len() as u64).ok_or_else(|| {
+                Error::format(
+                    &nso.name,
+                    format!("the {what} table {start:#x} for {size:#x} bytes is outside the module"),
+                )
+            })?;
+            tables.push((start, end));
+            Ok(())
+        };
+        for ((s, n), what) in
+            [((DT_RELA, DT_RELASZ), "RELA"), ((DT_JMPREL, DT_PLTRELSZ), "JMPREL"), ((DT_RELR, DT_RELRSZ), "RELR")]
+        {
             if d(s) != 0 && d(n) != 0 {
-                tables.push((d(s), d(s) + d(n)));
+                table(d(s), d(n), what)?;
             }
         }
         if d(DT_SYMTAB) != 0 && d(DT_STRTAB) > d(DT_SYMTAB) {
-            tables.push((d(DT_SYMTAB), d(DT_STRTAB)));
+            table(d(DT_SYMTAB), d(DT_STRTAB) - d(DT_SYMTAB), "symbols")?;
         }
         if d(DT_STRTAB) != 0 && d(DT_STRSZ) != 0 {
-            tables.push((d(DT_STRTAB), d(DT_STRTAB) + d(DT_STRSZ)));
+            table(d(DT_STRTAB), d(DT_STRSZ), "strings")?;
         }
-        Main {
+        Ok(Main {
             nso,
             code_end: nso.segments[1].offset,
             tables,
             bound: nso.relocs.iter().map(|r| (r.offset, r.kind)).collect(),
-        }
+        })
     }
 
     /// One file's writes: (kind, note, the writes kept: bytes that differ from main's).
@@ -468,7 +485,7 @@ pub fn collect(main: &Nso, mods: &[Mod], log: &mut dyn FnMut(String)) -> Result<
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let m = Main::new(main);
+    let m = Main::new(main)?;
     let mut out = Vec::new();
     for (name, path, on, f) in files {
         let p = path.join("exefs").join(&f);
@@ -668,7 +685,7 @@ mod tests {
     #[test]
     fn writes_are_classified_against_main() {
         let n = Nso::parse("main".into(), &crate::nso::tests::synthetic(0xe0, false)).unwrap();
-        let m = Main::new(&n);
+        let m = Main::new(&n).unwrap();
         let w = |v: &[(i64, u8)]| v.iter().copied().collect::<Writes>();
         assert_eq!(m.classify(&w(&[(0x40, 0)])).0, Kind::Code);
         assert_eq!(m.classify(&w(&[(0x330, 7)])).0, Kind::Data);

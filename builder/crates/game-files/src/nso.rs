@@ -330,9 +330,14 @@ impl Nso {
             i32_at(&self.image, m + 4 + 4 * k).and_then(|v| m.checked_add_signed(v)).ok_or("MOD0 cut short or before 0")
         };
         let (dynamic, bss_s, bss_e, eh_s, eh_e) = (rel(0)?, rel(1)?, rel(2)?, rel(3)?, rel(4)?);
-        // (a bss before its start, or past any module's size: a damaged MOD0, said, not a panic or a huge allocation)
-        if bss_s > bss_e || bss_e > MAX_MODULE as u64 {
-            return Err(format!("the bss {bss_s:#x}..{bss_e:#x} is not inside a module"));
+        // (the image is the segments plus the header's bss size, which `parse` bounded before allocating the
+        // segments: MOD0's bss may not reach past that end. A 400-byte module naming a gigabyte of bss is a damaged
+        // MOD0, said, not an image grown to the number it names.)
+        let whole = (self.image.len() as u64)
+            .checked_add(self.bss_size)
+            .ok_or_else(|| format!("the bss {bss_s:#x}..{bss_e:#x} is not inside the module"))?;
+        if bss_s > bss_e || bss_e > whole {
+            return Err(format!("the bss {bss_s:#x}..{bss_e:#x} is not inside the module's {whole:#x} bytes"));
         }
         self.mod0 = m;
         self.bss = (bss_s, bss_e);
@@ -396,7 +401,7 @@ impl Nso {
                 self.relocs.push(Reloc { offset, kind: RelocKind::Relative, symbol: None, addend });
             }
         }
-        self.eh_funcs = self.eh_frame_hdr_table(eh_s, eh_e);
+        self.eh_funcs = self.eh_frame_hdr_table(eh_s, eh_e)?;
         Ok(())
     }
 
@@ -440,19 +445,28 @@ impl Nso {
     }
 
     /// Function starts from `.eh_frame_hdr`'s binary-search table (datarel sdata4 entries); none for another form.
-    fn eh_frame_hdr_table(&self, s: u64, e: u64) -> Vec<u64> {
+    ///
+    /// The table's entries end at the section's declared end (and at the image's): a header naming more than fit
+    /// there is damaged, and refused, rather than read on to the image's end.
+    fn eh_frame_hdr_table(&self, s: u64, e: u64) -> std::result::Result<Vec<u64>, String> {
         if e <= s {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Some(h) = self.image.get(s as usize..s as usize + 4) else { return Vec::new() };
+        let Some(h) = self.image.get(s as usize..s as usize + 4) else { return Ok(Vec::new()) };
         let (version, ptr_enc, count_enc, table_enc) = (h[0], h[1], h[2], h[3]);
         if version != 1 || table_enc != 0x3B || count_enc != 0x03 || !matches!(ptr_enc & 0x0F, 0x0B | 0x03) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Some(count) = u32_at(&self.image, s as usize + 8) else { return Vec::new() };
-        (0..u64::from(count))
+        let Some(count) = u32_at(&self.image, s as usize + 8) else { return Ok(Vec::new()) };
+        let room = (e.min(self.image.len() as u64) - s).saturating_sub(12) / 8;
+        if u64::from(count) > room {
+            return Err(format!(
+                "the .eh_frame_hdr table of {count} entries at {s:#x} is past its section's end {e:#x}"
+            ));
+        }
+        Ok((0..u64::from(count))
             .map_while(|i| i32_at(&self.image, s + 12 + 8 * i).map(|v| s.wrapping_add_signed(v)))
-            .collect()
+            .collect())
     }
 }
 
@@ -710,6 +724,16 @@ pub(crate) mod tests {
         raw[0xC] &= !(8 << 1); // (.rodata's hash not checked: the edit is to be read, not refused as damage)
         let n = Nso::parse("m".into(), &raw).unwrap();
         assert!(n.init_array_offsets().is_err(), "DT_INIT_ARRAY {:#x}", u64::MAX - 8);
+    }
+
+    #[test]
+    fn a_table_whose_count_is_past_its_section_is_refused_with_its_section() {
+        // (`.eh_frame_hdr` 0x2e0..0x300, room for two 8-byte entries, its count made 3: a damaged header, said)
+        let mut raw = synthetic(1, false);
+        raw[0x3e8..0x3ec].copy_from_slice(&3u32.to_le_bytes());
+        raw[0xC] &= !(8 << 1); // (.rodata's hash not checked: the edit is to be read, not refused as damage)
+        let e = Nso::parse("m".into(), &raw).unwrap_err().to_string();
+        assert!(e.contains(".eh_frame_hdr table of 3 entries") && e.contains("0x2e0"), "{e}");
     }
 
     #[test]
