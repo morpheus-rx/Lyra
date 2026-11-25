@@ -172,6 +172,7 @@ struct Mirror {
 struct Opened {
     uint64_t lo = 0, hi = 0;
     Held<ID3D12Resource> buf;
+    std::vector<int64_t> views;   // (its page views, made at its first map: pages_map, where the source keeps them)
 };
 """
 
@@ -425,6 +426,8 @@ BROKEN = [
 ORDER = ["marked_in", "pool_views", "page_table", "page_table_shadow", "page_view", "mirror_view_take", "mirror_pages_range",
          "mirror_pages_mirror", "mirror_pages_due", "pages_map"]
 DUE = "void mirror_pages_due() {"
+# (pages_map keeps each pool's views in it since pools close: its own before)
+PAGES_MAP = ("void pages_map(Opened& o, uint64_t lo, uint64_t hi) {", "void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {")
 
 
 def cuts():
@@ -439,7 +442,7 @@ def cuts():
         "mirror_view_take": block(draw, "int64_t mirror_view_take() {"),
         "mirror_pages_range": block(draw, "void mirror_pages_range(uint64_t lo, uint64_t hi) {"),
         "mirror_pages_mirror": block(draw, "void mirror_pages_mirror(ID3D12Resource* pool, const Mirror& m, bool made) {"),
-        "pages_map": block(memory, "void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {"),
+        "pages_map": block(memory, next((m for m in PAGES_MAP if m in memory), PAGES_MAP[0])),
         # (none in the source before the fix: the twin took a mirror's views where mirror_pages_mirror made them)
         "mirror_pages_due": block(draw, DUE) if DUE in draw else "static void mirror_pages_due() {}",
     }

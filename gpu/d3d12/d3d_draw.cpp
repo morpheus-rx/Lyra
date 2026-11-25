@@ -184,13 +184,15 @@ int copy_stress() {
 }
 Ref<ID3D12Resource> pages_buf;     // (guest memory's page table, in the GPU upload heap: the CPU writes its entries)
 uint64_t* pages_cpu = nullptr;
-uint64_t pool_views_used = 0;      // (of kPoolViewsMax)
+uint64_t pool_views_used = 0;      // (made, of kPoolViewsMax: page_view)
 // (RX_D3D12_MIRROR_PAGES) the page table's twin, in the GPU upload heap: a page's entry is the page table's, but into its pool's
-// VRAM mirror where the pool has one and no GPU work wrote the page (mirror_pages_range). With it, the page table's entries as the
-// CPU wrote them (the GPU upload heap is write-combined: slow to read back), and each pool view's buffer and range (page_view)
-// with its mirror's view, when there is one. A draw's push block points at the twin when its list's switch is on (push_block)
+// VRAM mirror where the pool has one and no GPU work wrote the page (mirror_pages_range). With it, each pool view's buffer and
+// range (page_view) with its mirror's view, when there is one. A draw's push block points at the twin when its list's switch
+// is on (push_block)
 Ref<ID3D12Resource> mirror_pages_buf;
 uint64_t* mirror_pages_cpu = nullptr;
+// (the page table's entries as the CPU wrote them, beside the table, which is in the GPU upload heap: write-combined, slow to read
+// back. The twin's are made from them, and a pool closing finds its own in them: d3d_memory.cpp pages_unmap)
 std::vector<uint64_t> pages_shadow;
 struct PoolView {
     ID3D12Resource* buf = nullptr;
@@ -201,6 +203,11 @@ struct PoolView {
     uint64_t mirror_at = 0;
 };
 std::vector<PoolView> pool_views;   // (by slot - kPoolViews)
+// (the pool views given back as their pools closed, page_view_free: taken again once all kPoolViewsMax were made and the GPU passed
+// the list open when their null view was written, as a list in flight may hold a slot's old view in a GPU cache line it read for a
+// neighbour, mirror_pages_due)
+std::vector<uint64_t> pool_views_free;
+std::vector<std::pair<uint64_t, uint64_t>> pool_views_cooling;   // (the open list's value then, the slot)
 // (mirrors made whose views the twin takes once the GPU passed `at`: their guest ranges, mirror_pages_due)
 struct TwinDue {
     uint64_t at, lo, hi;
@@ -736,8 +743,8 @@ bool setup() {
     }
     // Guest memory's page table (gpu/vk/vk_memory.cpp memory_guest_pages; page_table_census.h's two windows): a 4 KB page's entry
     // is Mesa's pointer into a view of the pool opened in place that holds it (page_view); 0: none, and the shader reads 0 as
-    // before. In the GPU upload heap, zeroed as it is made; d3d_memory.cpp writes a pool's entries when it opens, and pools are
-    // never closed, so an entry only ever goes from 0 to the memory itself. RX_D3D12_NO_FOLLOW=1: no table
+    // before. In the GPU upload heap, zeroed as it is made; d3d_memory.cpp writes a pool's entries when it opens, and they go back
+    // to 0 when it closes, once the game freed it and nothing in flight reads them (pools_present). RX_D3D12_NO_FOLLOW=1: no table
     if (storage.size && !env_on("RX_D3D12_NO_FOLLOW")) {
         D3D12_HEAP_PROPERTIES gp{};
         gp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
@@ -754,6 +761,7 @@ bool setup() {
             u.Buffer.NumElements = (UINT)(pd.Width / 4);
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             view_uav(pages_buf.get(), nullptr, &u, {view_cpu.ptr + (SIZE_T)kPagesView * view_step});
+            pages_shadow.assign(mkwvk::kPageTableEntries, 0);
             logf("d3d12: draws: guest memory's page table made (%llu MB): shaders follow pointers into the pools opened in place",
                  (unsigned long long)(pd.Width >> 20));
             if (mirror_pages_wanted() &&
@@ -763,7 +771,6 @@ bool setup() {
                 name_object(mirror_pages_buf.get(), "guest memory's page table, over the VRAM mirrors");
                 view_uav(mirror_pages_buf.get(), nullptr, &u,
                                                    {view_cpu.ptr + (SIZE_T)kMirrorPagesView * view_step});
-                pages_shadow.assign(mkwvk::kPageTableEntries, 0);
                 logf("d3d12: RX_D3D12_MIRROR_PAGES: the page table's twin made (%llu MB): pointers no bound buffer holds read the "
                      "VRAM mirrors where their pages have one and no GPU work wrote them",
                      (unsigned long long)(pd.Width >> 20));
@@ -2469,9 +2476,11 @@ void inplace_count(int64_t ns, int64_t bytes) {   // (ns < 0: not timed)
 // pages it writes are marked as its work is recorded (mirror_mark: a storage buffer a stage may store through, a live copy
 // going back), and a read over a marked page stays in place, so no read takes a mirror older than its pool. The open list's
 // switch (list_switches: HOS_AB may flip it) says where its reads go; the mirrors are made and kept in step whenever either
-// side wants them (mirrors_wanted). A pool the game frees leaves its buffer opened in place (never closed), and its mirror is
-// given up within 8 presents (mirrors_make): no collection looks at those pages any more, and the game puts other data
-// there. A pool made again at the same start, no larger, takes the same buffer, and its first read wants a new mirror
+// side wants them (mirrors_wanted). A pool the game frees leaves its buffer opened in place until it closes (d3d_memory.cpp
+// pools_present), and its mirror is given up within 8 presents (mirrors_make): no collection looks at those pages any more,
+// and the game puts other data there. A pool made again at the same start, no larger, before it closes takes the same buffer,
+// and its first read wants a new mirror. As it closes its mirror is forgotten (pool_closing): a buffer made later at the same
+// address would find it
 struct Mirror {
     Ref<ID3D12Resource> buf;   // (null: none now)
     uint8_t* cpu = nullptr;    // (buf, mapped)
@@ -2485,6 +2494,14 @@ struct Mirror {
     std::vector<uint8_t> read;    // (RX_D3D12_MIRROR_AUDIT: the pages a read took the mirror for)
 };
 std::unordered_map<ID3D12Resource*, Mirror> mirrors;   // (replay_mu) a pool's buffer -> its mirror
+// (RX_D3D12_MIRROR_AUDIT) pages of guest memory that differed from their sums, looked at again once the CPU's writes were next
+// collected (mirrors_audit); a mirror forgotten takes its own with it (mirror_forget)
+struct MirrorSuspect {
+    Mirror* m;      // (a node of mirrors)
+    uint64_t page;
+    uint32_t gen;   // (memory_generation when it differed)
+};
+std::vector<MirrorSuspect> mirror_suspects;
 std::map<uint64_t, uint64_t> gpu_pages;   // (replay_mu) the guest memory GPU work writes, in 4 KB pages: disjoint, lo -> hi
 // (replay_mu) the whole pools the pointer tables (c0+0x880, d3d_bank.cpp pointer_table) of stages that may store through them
 // name, marked apart as gpu_pages are: unless RX_D3D12_POINTER_MARKS=1 a list takes the mirrors over them, as Vulkan binds those
@@ -2801,6 +2818,15 @@ ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t plo, uint64_t phi, ui
     return (*n)++, m.buf.get();
 }
 
+/// (pool_closing) A pool's mirror node gone, with the audit's suspects in it: its mirror was given up before
+void mirror_forget(std::unordered_map<ID3D12Resource*, Mirror>::iterator it) {
+    const Mirror* m = &it->second;
+    mirror_suspects.erase(std::remove_if(mirror_suspects.begin(), mirror_suspects.end(),
+                                         [m](const MirrorSuspect& s) { return s.m == m; }),
+                          mirror_suspects.end());
+    mirrors.erase(it);
+}
+
 /// (memory_collect_written, through homes_collected: replay_mu) the pages the CPU wrote that this collection found, copied
 /// into the mirrors over them
 void mirrors_collected(uint32_t before) {
@@ -2824,12 +2850,7 @@ void mirrors_collected(uint32_t before) {
 /// The first 40 of each are logged, with whether a read took the mirror there
 void mirrors_audit() {
     if (!mirror_audit_on() || mirrors.empty()) return;
-    struct Suspect {
-        Mirror* m;      // (a node of mirrors: never erased, so it stays)
-        uint64_t page;
-        uint32_t gen;   // (memory_generation when it differed)
-    };
-    static std::vector<Suspect> suspects;
+    std::vector<MirrorSuspect>& suspects = mirror_suspects;
     static uint64_t at = 0, back_at = 0;   // (where the last looks ended: guest addresses)
     static int64_t pages = 0, differed = 0, missed = 0, missed_read = 0, outside = 0, outside_read = 0, sampled = 0,
                    changed = 0, changed_read = 0, dropped = 0, frames = 0;
@@ -2863,8 +2884,8 @@ void mirrors_audit() {
              (unsigned long long)first, (unsigned long long)mw, (unsigned long long)gw);
     };
     // (guest memory: the suspects of earlier looks, which a collection since may have found written)
-    std::vector<Suspect> still;
-    for (const Suspect& s : suspects) {
+    std::vector<MirrorSuspect> still;
+    for (const MirrorSuspect& s : suspects) {
         Mirror& m = *s.m;
         if (!known(m, s.page) || gpu_marked(s.page, s.page + 4096) ||
             m.sums[(s.page - m.lo) >> 12] == page_sum(g + s.page, bytes(m, s.page)))
@@ -5032,7 +5053,7 @@ std::string rings_line() {
 }
 
 uint64_t* page_table() { return pages_cpu; }
-uint64_t* page_table_shadow() { return mirror_pages_cpu ? pages_shadow.data() : nullptr; }
+uint64_t* page_table_shadow() { return pages_cpu ? pages_shadow.data() : nullptr; }
 
 /// (RX_D3D12_MIRROR_PAGES) The twin's entries of the pages of [lo, hi) in the page table's windows, from the page table's (the
 /// CPU's copy of them, pages_shadow): into the page's pool's mirror where the pool view the entry points into has a mirror's view
@@ -5065,8 +5086,23 @@ void mirror_pages_range(uint64_t lo, uint64_t hi) {
 }
 
 int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
-    if (!pages_cpu || pool_views_used >= kPoolViewsMax || (offset & 15) || !bytes || bytes > (4ull << 27)) return -1;
-    const uint64_t slot = kPoolViews + pool_views_used++;
+    if (!pages_cpu || (offset & 15) || !bytes || bytes > (4ull << 27)) return -1;
+    uint64_t slot;
+    if (pool_views_used < kPoolViewsMax) {
+        slot = kPoolViews + pool_views_used++;
+    } else {   // (all made: one given back, once the GPU passed the list open when its null view was written)
+        if (!pool_views_cooling.empty()) {
+            const uint64_t done = dev.fence->GetCompletedValue();
+            size_t kept = 0;
+            for (const auto& c : pool_views_cooling)
+                if (c.first > done) pool_views_cooling[kept++] = c;
+                else pool_views_free.push_back(c.second);
+            pool_views_cooling.resize(kept);
+        }
+        if (pool_views_free.empty()) return -1;
+        slot = pool_views_free.back();
+        pool_views_free.pop_back();
+    }
     if (mirror_pages_cpu) {   // (RX_D3D12_MIRROR_PAGES: a mirror's view of the same bytes, mirror_pages_mirror)
         if (pool_views.size() <= slot - kPoolViews) pool_views.resize(slot - kPoolViews + 1);
         pool_views[slot - kPoolViews] = {buf, offset, bytes, 0};
@@ -5086,6 +5122,23 @@ int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes) {
 }
 
 int64_t page_views_used() { return (int64_t)pool_views_used; }
+
+void page_view_free(int64_t slot) {
+    if (slot < (int64_t)kPoolViews || slot >= (int64_t)(kPoolViews + pool_views_used)) return;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format = DXGI_FORMAT_R32_TYPELESS;
+    u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    view_uav(nullptr, nullptr, &u, {view_cpu.ptr + (SIZE_T)slot * view_step});   // (the buffer goes: no view of it is left)
+    if ((uint64_t)slot - kPoolViews < pool_views.size()) {   // (RX_D3D12_MIRROR_PAGES)
+        PoolView& v = pool_views[(uint64_t)slot - kPoolViews];
+        if (v.mirror) mirror_views_dying.push_back({dev.signaled + 1, v.mirror});
+        v = PoolView{};
+    }
+    pool_views_cooling.push_back({dev.signaled + 1, (uint64_t)slot});
+}
+
+int64_t page_views_free() { return (int64_t)(pool_views_free.size() + pool_views_cooling.size()); }
 
 uint64_t blocks_key() {
     static const uint64_t k = getenv("RX_D3D12_BLOCKS") ? strtoull(getenv("RX_D3D12_BLOCKS"), nullptr, 16) : 0;
@@ -5162,6 +5215,25 @@ void draws_frame_end() {
         had.swap(now);
     }
 }
+
+bool pool_closing(ID3D12Resource* buf) {
+    for (const LiveRange& r : live.v)
+        if (r.pool == buf) return false;
+    std::vector<uint64_t> drop;
+    for (const auto& [lo, h] : homes.m) {
+        if (h.pool != buf) continue;
+        if (h.live) return false;
+        drop.push_back(lo);
+    }
+    if (const auto it = mirrors.find(buf); it != mirrors.end()) {
+        if (it->second.buf) return false;   // (given up first, as the game freed its pool: mirrors_make)
+        mirror_forget(it);
+    }
+    for (const uint64_t lo : drop) homes.drop(lo);   // (homes are taken by range: a pool opened since over it makes its own)
+    return true;
+}
+
+void pool_closed(ID3D12Resource* buf) { buffer_uses.erase(buf); }
 
 void homes_note(const char* what) {
     if (home_trace_size()) home_trace("%s", what);

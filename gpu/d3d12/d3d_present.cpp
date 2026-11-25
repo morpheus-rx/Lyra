@@ -513,6 +513,16 @@ void present_resize(int, int) {}   // (DXGI stretches the buffers to the window:
 
 HWND present_window() { return window; }
 
+bool system_memory_use(uint64_t* used, uint64_t* budget) {
+    Ref<IDXGIAdapter3> a3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO m{};
+    if (!dev.adapter || FAILED(dev.adapter->QueryInterface(IID_PPV_ARGS(a3.put()))) ||
+        FAILED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &m)) || !m.Budget)
+        return false;
+    *used = m.CurrentUsage, *budget = m.Budget;
+    return true;
+}
+
 void present(const nvn_tex* t, const int crop[4]) {
     static FrameTrace trace = frame_trace_open();   // (RX_VK_FRAME_TRACE: replay_mu)
     xell_present_begins();   // (XeLL: the frame's simulation ends, its submission starts)
@@ -633,6 +643,7 @@ void present(const nvn_tex* t, const int crop[4]) {
         }
         mark_key(number);   // (RX_D3D12_MARK_KEY: F9 marks the next frame)
         draws_frame_end();
+        pools_present(number);   // (the pools opened in place the game freed retired, those retired long enough closed)
         textures_frame(number);
         diag_present(number, draw_log_frame());   // (the GPU times; RX_D3D12_PIX and RX_D3D12_RENDERDOC's captures)
         work_add(kWorkFrameEnd, work_clock() - end_at);

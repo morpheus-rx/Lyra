@@ -6,6 +6,7 @@
 #include "d3d_internal.h"
 
 #include "../vk/page_table_census.h"   // (the page table's windows, as the shaders read it)
+#include "../vk/retired_give_back.h"   // (when a retired pool closes: as the Vulkan back end's retired imports go back)
 
 #include <algorithm>
 #include <array>
@@ -230,24 +231,66 @@ void ub_read(uint64_t gpu, void* out, size_t n) {
 // stores reaches later passes, indirect arguments and the CPU, and nothing is copied for it. From the pool's start rounded down to
 // 64 KB (a buffer placed in an opened range needs that start) to its end rounded up; the pages there the game never touched are
 // only reserved, and are committed first (a range that reaches reserved pages does not open). Pools are opened whole (the game's
-// are a few hundred MB together; dxprobe: 7-27 ms for 256 MB) and never closed: a pool made again at the same start with a larger
-// size opens again, and the old one stays, as command lists may still use it
+// are a few hundred MB together; dxprobe: 7-27 ms for 256 MB) and closed once the game freed them. A pool gone from the game's
+// table, or made again at the same start with a larger size (which opens again), is retired: command lists may still use it.
+// It closes 30 s later (2 s while the system memory DXGI counts is past 85 % of its budget, until 75 %), once the GPU passed the
+// list open when it was retired, as the Vulkan back end gives back its retired imports on Windows AMD and Intel
+// (gpu/vk/retired_give_back.h): its page table entries go, and once the GPU passed the list open then, its buffer and heap, and
+// its page views are given back (pools_present). A pool made again at its start, no larger, before then takes it back. Kept for
+// the session, as before, they were 33,644 in a 21-minute session: the 8,192 page views were all taken, and each opening, the
+// loads and the system memory DXGI counts grew with them. RX_D3D12_KEEP_RETIRED=1 keeps them (0: closed without the wait)
 namespace {
 
 struct Opened {
-    uint64_t lo = 0, hi = 0;   // guest addresses, 64 KB aligned
+    uint64_t lo = 0, hi = 0;      // guest addresses, 64 KB aligned
+    uint64_t pool_lo = 0;         // (the start of the game's pool it was opened or taken back for)
     Ref<ID3D12Heap> heap;
     Ref<ID3D12Resource> buf;
+    std::vector<int64_t> views;   // (its page views, one per 512 MB of it, made at its first map: pages_map; -1: none)
+    int64_t retired_ms = -1;      // (when the game freed its pool, on work_clock; -1: in use)
+    uint64_t retired_at = 0;      // (the open list's timeline value then)
+    uint64_t closed_at = 0;       // (not 0: its entries went while this value's list was open; released once the GPU passed it)
 };
 std::shared_mutex opened_mu;                       // (inplace_covers asks on the game's threads)
 std::map<uint64_t, Opened*> opened;                // (opened_mu) by the pool's start: the newest
-std::vector<std::unique_ptr<Opened>> opened_all;   // (opened_mu) every one, the replaced ones too
-std::atomic<uint64_t> opened_gen{1};               // (bumped with each entry of opened: inplace_buffer's last pool)
+std::vector<std::unique_ptr<Opened>> opened_all;   // (opened_mu) every one not closed, the retired ones too
+std::atomic<uint64_t> opened_gen{1};               // (bumped with each change of opened: inplace_buffer's last pool)
 std::map<uint64_t, uint64_t> open_refused;         // (replay_mu) pool start -> its end, when it did not open
+std::vector<Opened*> retired;                      // (replay_mu) those retired, the oldest first, until they close
+std::vector<uint64_t> unsettled;                   // (replay_mu) the starts of those the game freed since pools_open_all looked
+uint64_t closing_bytes = 0;                        // (replay_mu) those whose entries went, until the GPU passes them
+int64_t closed_n = 0, taken_back = 0;              // (replay_mu) since the start
+uint64_t closed_bytes = 0;
 Ref<ID3D12Device13> dev13;
 bool dev13_tried = false;
 constexpr uint64_t kOpenAlign = 64 * 1024;
 uint64_t opening_lo = 0, opening_hi = 0;   // (opened_mu) the pool open_pool opens now, from before its commit to its entry in opened
+
+/// Whether retired pools are kept for the session, closed at once, or closed after the wait (gpu/vk/retired_give_back.h): the
+/// wait on every card, as the Vulkan back end's on Windows AMD and Intel (its NVIDIA's at once is not measured here).
+/// RX_D3D12_KEEP_RETIRED=1 keeps them, as before; =0 closes them once the GPU passed them, without the wait
+retired_give_back::Mode keep_mode() {
+    static const retired_give_back::Mode m = [] {
+        const char* v = getenv("RX_D3D12_KEEP_RETIRED");
+        return retired_give_back::mode(v && *v, env_on("RX_D3D12_KEEP_RETIRED"), true, false);
+    }();
+    return m;
+}
+
+/// o retired (replay_mu): the game freed its pool, or made it again larger. unsettle: pools_open_all looks at its start again
+void retire(Opened* o, bool unsettle) {
+    o->retired_ms = work_clock() / 1000000, o->retired_at = dev.signaled + 1;
+    retired.push_back(o);
+    if (unsettle) unsettled.push_back(o->pool_lo);
+}
+
+/// o the newest opening at pool start lo (replay_mu, opened_mu held): the one there before, smaller, retired (its pages are o's)
+void opened_set(uint64_t lo, Opened* o) {
+    Opened*& at = opened[lo];
+    if (at && at != o && keep_mode() != retired_give_back::Mode::KEEP) retire(at, false);
+    at = o;
+    opened_gen.fetch_add(1, std::memory_order_release);
+}
 
 /// The pages of [p, p + n) that are only reserved, committed (false: part of it is not in the guest window's reserve)
 bool commit_reserved(uint8_t* p, uint64_t n) {
@@ -282,17 +325,20 @@ uint64_t not_committed(uint8_t* p, uint64_t n, uint8_t** first, DWORD* state) {
 }
 
 /// The pool [lo, hi), opened as o, in guest memory's page table (d3d_draw.cpp page_table): each 4 KB page of it in the table's
-/// windows points into a raw view of o's buffer, one view per 512 MB of it (a raw view's reach: 2^27 words). A pool opened again
-/// larger takes its pages over; the old one's views stay as good, over the same memory
-void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {
+/// windows points into a raw view of o's buffer, one view per 512 MB of it (a raw view's reach: 2^27 words), made at its first
+/// map and kept until it closes. A pool opened again larger takes its pages over; the old one's views stay as good, over the
+/// same memory, until it closes
+void pages_map(Opened& o, uint64_t lo, uint64_t hi) {
     uint64_t* t = page_table();
     if (!t) return;
     constexpr uint64_t kReach = 1ull << 29;
+    if (const size_t n = (size_t)((o.hi - o.lo + kReach - 1) / kReach); o.views.size() < n) o.views.resize(n, -1);
     const uint64_t m0 = std::max(lo & ~0xFFFull, o.lo), m1 = std::min((hi + 0xFFF) & ~0xFFFull, o.hi);
     for (uint64_t c = o.lo; c < o.hi; c += kReach) {
         const uint64_t n = std::min(o.hi - c, kReach), c0 = std::max(c, m0), c1 = std::min(c + n, m1);
         if (c0 >= c1 || mkwvk::page_table_outside(c0, c1) == c1 - c0) continue;
-        const int64_t h = page_view(o.buf.get(), c - o.lo, n);
+        int64_t& h = o.views[(c - o.lo) / kReach];
+        if (h < 0) h = page_view(o.buf.get(), c - o.lo, n);
         if (h < 0) {
             static bool told;
             if (!told) told = true, logf("d3d12: the page table has no view left for pool %#llx: pointers into it read 0", (unsigned long long)lo);
@@ -313,6 +359,27 @@ void pages_map(const Opened& o, uint64_t lo, uint64_t hi) {
     }
 }
 
+/// The page table's entries over o that point into its views gone, and its twin's (RX_D3D12_MIRROR_PAGES): those of a pool
+/// opened since over the same pages stay. Found in the table's copy the CPU wrote (the table itself is write-combined)
+void pages_unmap(const Opened& o) {
+    uint64_t* const t = page_table();
+    uint64_t* const shadow = page_table_shadow();
+    if (!t || !shadow) return;
+    for (const mkwvk::PageWindow& w : mkwvk::kPageWindows) {
+        const uint64_t a0 = std::max(o.lo, w.base), a1 = std::min(o.hi, w.base + w.bytes);
+        if (a0 >= a1) continue;
+        const uint64_t first = w.first + ((a0 - w.base) >> 12), count = (a1 - a0) >> 12;
+        uint64_t from = count, to = 0;
+        for (uint64_t i = 0; i < count; i++) {
+            const uint64_t e = shadow[first + i];
+            if (!e || std::find(o.views.begin(), o.views.end(), (int64_t)(e >> 32)) == o.views.end()) continue;
+            t[first + i] = 0, shadow[first + i] = 0;
+            from = std::min(from, i), to = i + 1;
+        }
+        if (from < to) mirror_pages_range(a0 + (from << 12), a0 + (to << 12));
+    }
+}
+
 /// The pool [lo, hi) opened (replay_mu held; null: it did not, and why is logged)
 Opened* open_pool(uint64_t lo, uint64_t hi) {
     if (!dev13_tried) {
@@ -321,6 +388,21 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
             logf("d3d12: no ID3D12Device13 in this runtime: guest memory is not opened in place, storage buffers are copies");
     }
     if (!dev13) return nullptr;
+    // (made again at the start of a pool the game freed, no larger, before that one closed: that one is taken back, its entries
+    // made again where they went)
+    const uint64_t end = (hi + kOpenAlign - 1) & ~(kOpenAlign - 1);
+    for (size_t i = retired.size(); i-- > 0;) {
+        Opened* const back = retired[i];
+        if (back->pool_lo != lo || back->hi < end) continue;
+        retired.erase(retired.begin() + (std::ptrdiff_t)i);
+        if (back->closed_at) closing_bytes -= back->hi - back->lo;
+        back->retired_ms = -1, back->retired_at = 0, back->closed_at = 0;
+        taken_back++;
+        pages_map(*back, lo, hi);
+        std::unique_lock lk(opened_mu);
+        opened_set(lo, back);
+        return back;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     auto o = std::make_unique<Opened>();
     o->lo = lo & ~(kOpenAlign - 1);
@@ -403,12 +485,12 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
         logf("d3d12: pool %#llx (%.1f MB) opened in place in %.1f ms", (unsigned long long)lo, (double)(hi - lo) / 1048576.0, ms);
     name_object(o->heap.get(), "guest pool %#llx-%#llx, opened in place", (unsigned long long)o->lo, (unsigned long long)o->hi);
     name_object(o->buf.get(), "guest pool %#llx-%#llx", (unsigned long long)o->lo, (unsigned long long)o->hi);
+    o->pool_lo = lo;
     pages_map(*o, lo, hi);
     std::unique_lock lk(opened_mu);
     Opened* raw = o.get();
-    opened[lo] = raw;
-    opened_gen.fetch_add(1, std::memory_order_release);
     opened_all.push_back(std::move(o));
+    opened_set(lo, raw);
     return raw;
 }
 
@@ -491,9 +573,11 @@ void pools_open_all() {
     static bool once = false;
     static int told = 0;
     // (by start, the pools the last look left opened or outside the page table: while a pool's range is the same it stays so, as
-    // opened pools are never closed and one opened again at their start is larger, and a look passes over it. The game maps
-    // and unmaps memory several times a frame, and the look after each change went over every pool, a shared lock and two
-    // lookups each: 4-7.5 % of the replay threads' time on the CPU walking in Castle Town's market)
+    // one opened again at their start is larger, and a look passes over it; one the game freed since, retired, is looked at
+    // again (unsettled). The game maps and unmaps memory several times a frame, and the look after each change went over every
+    // pool, a shared lock and two lookups each: 4-7.5 % of the replay threads' time on the CPU walking in Castle Town's market.
+    // A pool made again at its start, within what is opened there, is mapped again: of its pages, those past the one before
+    // pointed nowhere, or into a pool opened over them before, which closes)
     static std::vector<Pool> all, settled, next;
     if (off || dev.lost) return;
     const uint32_t g = host->maps_generation();
@@ -503,6 +587,13 @@ void pools_open_all() {
     {
         std::shared_lock lk(pools_mu);
         all = pools;
+    }
+    if (!unsettled.empty()) {
+        std::sort(unsettled.begin(), unsettled.end());
+        settled.erase(std::remove_if(settled.begin(), settled.end(),
+                                     [](const Pool& p) { return std::binary_search(unsettled.begin(), unsettled.end(), p.lo); }),
+                      settled.end());
+        unsettled.clear();
     }
     int made = 0, refused = 0;
     uint64_t bytes = 0;
@@ -515,12 +606,14 @@ void pools_open_all() {
             next.push_back(p);
             continue;
         }
-        bool in = false;
+        Opened* at = nullptr;
         {
             std::shared_lock lk(opened_mu);
-            if (const auto it = opened.find(p.lo); it != opened.end() && it->second->hi >= p.hi) in = true;
+            if (const auto it = opened.find(p.lo); it != opened.end() && it->second->hi >= p.hi) at = it->second;
         }
-        if (!in) {
+        if (at) {
+            pages_map(*at, p.lo, p.hi);
+        } else {
             if (const auto it = open_refused.find(p.lo); it != open_refused.end() && it->second == p.hi) continue;
             if (!open_pool(p.lo, p.hi)) {
                 refused++;
@@ -558,6 +651,104 @@ bool inplace_covers(uint64_t lo, uint64_t hi) {
     for (const auto& o : opened_all)
         if (lo < o->hi && o->lo < hi) return true;
     return false;
+}
+
+namespace {
+
+/// (pools_present, replay_mu) The retired pools due closing: once the wait is over (keep_mode) and the GPU passed the list open
+/// when they were retired, their entries go (pages_unmap) and what d3d_draw.cpp keeps of them (pool_closing: not while a live
+/// copy holds one, or its VRAM mirror is not given up yet); once the GPU passed the list open then, their buffer and heap go and
+/// their page views are given back. Under pressure (the system memory DXGI counts past 85 % of its budget, asked every 16th
+/// present) the wait is 2 s, until what brings it under 75 % is closing
+void pools_close(retired_give_back::Mode mode) {
+    const uint64_t done = dev.fence->GetCompletedValue();
+    const int64_t now = work_clock() / 1000000;
+    uint64_t want = 0;
+    if (mode == retired_give_back::Mode::GRACE) {
+        static uint64_t calls = 0;
+        uint64_t used = 0, budget = 0;
+        if (++calls % 16 == 0 && system_memory_use(&used, &budget))
+            want = retired_give_back::want(retired_give_back::settled(used, closing_bytes), budget, 85, 75);
+    }
+    static std::vector<std::unique_ptr<Opened>> gone;
+    size_t kept = 0;
+    for (Opened* o : retired) {
+        if (o->closed_at && o->closed_at <= done) {
+            pool_closed(o->buf.get());
+            for (const int64_t v : o->views)
+                if (v >= 0) page_view_free(v);
+            closing_bytes -= o->hi - o->lo;
+            closed_n++, closed_bytes += o->hi - o->lo;
+            std::unique_lock lk(opened_mu);
+            const auto it = std::find_if(opened_all.begin(), opened_all.end(),
+                                         [o](const std::unique_ptr<Opened>& p) { return p.get() == o; });
+            gone.push_back(std::move(*it));
+            opened_all.erase(it);
+            continue;
+        }
+        if (!o->closed_at && o->retired_at <= done &&
+            retired_give_back::due(mode, (uint64_t)std::max<int64_t>(0, now - o->retired_ms), 30000, 2000, want > 0) &&
+            pool_closing(o->buf.get())) {
+            pages_unmap(*o);
+            o->closed_at = dev.signaled + 1;
+            closing_bytes += o->hi - o->lo;
+            want -= std::min(want, o->hi - o->lo);
+        }
+        retired[kept++] = o;
+    }
+    retired.resize(kept);
+    gone.clear();   // (released out of opened_mu: each buffer, then its heap)
+}
+
+}  // namespace
+
+void pools_present(int64_t number) {
+    const retired_give_back::Mode mode = keep_mode();
+    if (mode != retired_give_back::Mode::KEEP && dev13 && !dev.lost) {
+        // (the pools the game freed since retired: those of opened whose start is not in the game's table now, the two walked
+        // together by start, when the host's maps changed)
+        static uint32_t walked = 0;
+        static bool once = false;
+        if (const uint32_t g = host->maps_generation(); !once || !g || g != walked) {
+            once = true, walked = g;
+            pools_refresh();
+            static std::vector<uint64_t> starts;
+            starts.clear();
+            {
+                std::shared_lock lk(pools_mu);
+                for (const Pool& p : pools) starts.push_back(p.lo);
+            }
+            std::unique_lock lk(opened_mu);
+            bool any = false;
+            auto s = starts.cbegin();
+            for (auto it = opened.begin(); it != opened.end();) {
+                while (s != starts.cend() && *s < it->first) ++s;
+                if (s != starts.cend() && *s == it->first) {
+                    ++it;
+                    continue;
+                }
+                retire(it->second, true);
+                it = opened.erase(it);
+                any = true;
+            }
+            if (any) opened_gen.fetch_add(1, std::memory_order_release);
+        }
+        if (!retired.empty()) pools_close(mode);
+    }
+    if (number % 600 == 0) {
+        size_t n = 0;
+        uint64_t bytes = 0, retired_bytes = 0;
+        {
+            std::shared_lock lk(opened_mu);
+            for (const auto& [lo, o] : opened) n++, bytes += o->hi - o->lo;
+        }
+        for (const Opened* o : retired) retired_bytes += o->hi - o->lo;
+        logf("d3d12: pools opened in place: %zu in use (%.1f MB), %zu retired (%.1f MB, %.1f MB of them closing as the GPU passes "
+             "them); %lld closed (%.1f MB), %lld taken back; page views: %lld made, %lld given back and free%s",
+             n, (double)bytes / 1048576.0, retired.size(), (double)retired_bytes / 1048576.0, (double)closing_bytes / 1048576.0,
+             (long long)closed_n, (double)closed_bytes / 1048576.0, (long long)taken_back, (long long)page_views_used(),
+             (long long)page_views_free(), mode == retired_give_back::Mode::KEEP ? " (RX_D3D12_KEEP_RETIRED=1: kept)" : "");
+    }
 }
 
 void ub_update(uint64_t value, uint64_t dst, uint64_t n, const void* data) {

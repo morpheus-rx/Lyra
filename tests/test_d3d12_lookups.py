@@ -19,7 +19,9 @@ pools:
   - views in turn in five pools, each looked up once since they were opened, answer with their own pool and take no lock:
     a thread keeps its last eight pools (at the commit before, its last one, and 1,000 such views took 2,000 locks);
   - RX_D3D12_LOCKED_LOOKUPS=1: the same answers, each lookup under the locks.
-And open_pool moves the opened pools' generation as it adds one (read here).
+And each function that changes the opened pools moves their generation after (read here): open_pool's opened_set, as it
+adds one or takes one back, and a present's, as it retires those the game freed (their buffers stay until they close, 30 s
+later at the least, so a thread's last pools never point at one gone).
 
     python -I -B tests/test_d3d12_lookups.py [--cxx clang++]
 """
@@ -371,12 +373,14 @@ def counted(cut):
 def source_checks(bank, memory):
     """What the stand-ins above take as given"""
     bad = []
-    open_pool = block(memory, "Opened* open_pool(uint64_t lo, uint64_t hi) {")
-    added = open_pool.find("opened[lo] = raw;")
-    if added < 0 or not re.search(r"opened\[lo\] = raw;\s*opened_gen\.fetch_add\(1", open_pool[added:]):
-        bad.append("open_pool adds a pool to opened without moving opened_gen")
-    if len(re.findall(r"\bopened\[", memory)) != 1 or re.search(r"\bopened\.(erase|clear|emplace|insert)", memory):
-        bad.append("opened changes somewhere other than open_pool (where opened_gen moves with it)")
+    changes = [m.start() for m in re.finditer(r"\bopened(\[|\.(erase|clear|emplace|insert|swap)\b)", memory)]
+    if not changes:
+        bad.append("opened is changed nowhere: the check reads the source wrong")
+    for at in changes:   # (the function around each change: from the brace closing the one before to its own)
+        start, end = memory.rfind("\n}\n", 0, at), memory.find("\n}\n", at)
+        name = re.search(r"\n(?:[\w:<>*&]+ )+(\w+)\(", memory[start:at])
+        if not re.search(r"opened_gen\.fetch_add\(1, std::memory_order_release\)", memory[at:end]):
+            bad.append("%s changes opened without moving opened_gen after" % (name.group(1) if name else "a function"))
     rest = bank
     for marker in ("void register_texture(int id, const nvn_tex* t, const nvn_view* v) {",
                    "void register_sampler(int id, const nvn_samp_par* p) {",

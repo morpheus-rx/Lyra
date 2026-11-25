@@ -5,15 +5,17 @@ changed goes over the pools that changed since the last look, not over every poo
 The game maps and unmaps GPU memory several times a frame, and each change moves the host's maps generation. The look after
 it went over every pool of the table, a shared lock and two map lookups each: in Castle Town's market, 7.5 % of the replay
 threads' time on the CPU. A pool the last look left opened, or outside the page table's windows, stays so while its range
-is the same (opened pools are never closed, and an opening at the same start is only ever replaced by a larger one), and a
-look passes over it. pools_open_all and pools_refresh are cut out of the source and run here on stand-ins for the host's
-pool table and open_pool, with the opened and refused pools' maps counting their lookups:
+is the same (one the game freed is retired at a present, which has the next look look at its start again, and an opening
+at the same start is only ever replaced by a larger one), and a look passes over it. pools_open_all and pools_refresh are
+cut out of the source and run here on stand-ins for the host's pool table, open_pool and pages_map, with the opened and
+refused pools' maps counting their lookups:
   - the first look opens the pools in the page table's windows, not one outside them or above the virtual base; a look with
     the maps as they were looks at nothing;
   - after 4,000 pools came, each is opened; after one more came, it is opened and the look looks a few times into the
     opened and refused pools, not 4,000 (at the commit before, 4,005);
-  - a pool gone and back at the range it was opened at is not opened again; one grown at its start is; 100 opened by
-    views before a look (inplace_buffer) are not opened again, and the looks after pass over them;
+  - a pool gone and back at the range it was opened at is not opened again, and is mapped again (its pages may have been
+    another's meanwhile); one retired at a present and back is looked at and opened; one grown at its start is opened;
+    100 opened by views before a look (inplace_buffer) are not opened again, and the looks after pass over them;
   - a pool open_pool refused is not tried again while its range is the same, and is tried once it grows;
   - each of those looks takes a few lookups.
 
@@ -103,6 +105,8 @@ template <class K, class V> struct Counted : std::map<K, V> {
 constexpr uint64_t kVirtualBase = 1ull << 40;
 %(opened)s;
 %(opened_vars)s
+int maps = 0;
+void pages_map(const Opened&, uint64_t, uint64_t) { maps++; }   // (stands in: the real one points the pool's pages into it)
 std::set<uint64_t> refuse;   // (pool starts open_pool refuses)
 int opens = 0, tries = 0;
 Opened* open_pool(uint64_t lo, uint64_t hi) {   // (stands in: the real one opens a heap over the pool's pages)
@@ -176,7 +180,7 @@ void looks() {
     CHECK(l.lookups <= kFew, "a look after one pool came looked %%ld times into the opened and refused pools (%%zu pools in the "
           "table): it went over the pools that did not change", l.lookups, table.size());
 
-    // (gone, then back at the range it was opened at: opened pools are never closed)
+    // (gone, then back at the range it was opened at with no present between: its opening is still there)
     table.pop_back();
     maps_changed();
     l = look();
@@ -184,9 +188,24 @@ void looks() {
     CHECK(l.lookups <= kFew, "a look after a pool went looked %%ld times into the opened and refused pools", l.lookups);
     table.push_back({e, 0x10000});
     maps_changed();
+    int maps0 = maps;
     l = look();
     CHECK(l.tries == 0, "a pool back at the range it was opened at is opened again (%%d tries)", l.tries);
+    CHECK(maps == maps0 + 1, "a pool back at the range it was opened at is not mapped again (%%d maps): its pages may have been "
+          "another's", maps - maps0);
     CHECK(l.lookups <= kFew, "a look after a pool came back looked %%ld times into the opened and refused pools", l.lookups);
+
+    // (retired at a present, as the game freed it, and back at the same range: its start is looked at again)
+    {
+        std::unique_lock lk(opened_mu);
+        opened.Base::erase(e);
+    }
+    unsettled.push_back(e);
+    maps_changed();
+    l = look();
+    CHECK(l.tries == 1 && l.opens == 1 && opened_end(e), "a pool retired at a present, back at the same range: %%d opens tried, "
+          "%%d opened", l.tries, l.opens);
+    CHECK(l.lookups <= kFew, "a look after a pool was retired looked %%ld times into the opened and refused pools", l.lookups);
 
     // (grown at its start: the larger range opened)
     table[0] = {a, 0x30000};

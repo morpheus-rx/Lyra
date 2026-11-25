@@ -208,7 +208,7 @@ struct VaSpan {
     std::string what;
 };
 void draw_spans(std::vector<VaSpan>& out);   // (d3d_draw.cpp) its rings and buffers
-void pool_spans(std::vector<VaSpan>& out);   // (d3d_memory.cpp) the pools opened in place, the replaced ones too
+void pool_spans(std::vector<VaSpan>& out);   // (d3d_memory.cpp) the pools opened in place, the retired ones too until they close
 void debug_messages();                  // (RX_D3D12_DEBUG without the info queue's callback) the stored messages into the log
 void name_object(ID3D12Object* o, const char* fmt, ...) __attribute__((format(printf, 2, 3)));   // its debug name, UTF-8
 /// The replay's passes (gpu/vk's render passes, as near as D3D12 has them): draws to one set of targets, then dispatches, copies,
@@ -497,17 +497,33 @@ void ub_read(uint64_t gpu, void* out, size_t n);
 /// RX_D3D12_NO_INPLACE=1: none
 ID3D12Resource* inplace_buffer(uint64_t gpu, uint64_t* offset, uint64_t* avail);
 /// (replay_mu) Whether buf, a buffer inplace_buffer gave for guest memory [lo, hi), is still the one of a pool the game has: a
-/// pool freed leaves its buffer (never closed), and a pool made again at the same start, no larger, takes it again
+/// pool freed leaves its buffer until it closes (pools_present), and a pool made again at the same start, no larger, before then
+/// takes it again
 bool inplace_current(ID3D12Resource* buf, uint64_t lo, uint64_t hi);
 /// (replay_mu) the game's pools in the page table's windows opened in place, those that came since the last call: the page table
 /// reaches them all
 void pools_open_all();
+/// (replay_mu, at each present after draws_frame_end) The pools opened in place the game freed since retired, and those retired
+/// long enough closed: 30 s after (2 s while the system memory DXGI counts is past 85 % of its budget), once the GPU passed them.
+/// RX_D3D12_KEEP_RETIRED=1: kept for the session, as before; =0: closed without the wait. A line every 600 presents
+void pools_present(int64_t number);
+/// (d3d_draw.cpp, replay_mu) A pool opened in place closing, its entries gone now: false while a live copy holds its buffer or
+/// its VRAM mirror is not given up yet (asked again at a later present); else its homes given up and its mirror forgotten.
+/// Closed (the GPU passed the list open then): what the lists knew of its buffer forgotten, before it is released
+bool pool_closing(ID3D12Resource* buf);
+void pool_closed(ID3D12Resource* buf);
+/// (d3d_present.cpp) the system memory DXGI counts the process's (its non-local segment), and its budget; false: unknown
+bool system_memory_use(uint64_t* used, uint64_t* budget);
 /// (d3d_draw.cpp) guest memory's page table: its entries (null: there is none); a raw view of `bytes` of buf from `offset`, at a
 /// slot of its own, for entries to point into (its heap index; -1: none, the slots are used up or there is no table); views made
 uint64_t* page_table();
 int64_t page_view(ID3D12Resource* buf, uint64_t offset, uint64_t bytes);
-/// (RX_D3D12_MIRROR_PAGES) the CPU's copy of the page table's entries, written beside them (null: no twin), and the twin's entries
-/// over [lo, hi) made again from it
+/// A page view's slot given back as its pool closes (no entry points at it): a null view written there, and the slot taken
+/// again once the GPU passed the list open then; those given back and free or cooling
+void page_view_free(int64_t slot);
+int64_t page_views_free();
+/// the CPU's copy of the page table's entries, written beside them (null: no table; the table is write-combined, slow to read);
+/// (RX_D3D12_MIRROR_PAGES) the twin's entries over [lo, hi) made again from it
 uint64_t* page_table_shadow();
 void mirror_pages_range(uint64_t lo, uint64_t hi);
 int64_t page_views_used();

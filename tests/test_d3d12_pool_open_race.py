@@ -44,6 +44,7 @@ HARNESS = r"""
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -51,6 +52,7 @@ HARNESS = r"""
 #include <mutex>
 #include <shared_mutex>
 #include <vector>
+#include "retired_give_back.h"   // (the pools retired, closed and taken back: gpu/vk)
 
 typedef unsigned long DWORD;
 typedef size_t SIZE_T;
@@ -159,7 +161,8 @@ struct ID3D12Device {
 };
 struct Dev {
     ID3D12Device* dev;
-} dev{new ID3D12Device};
+    uint64_t signaled;   // (the timeline's last value sent: when a pool is retired)
+} dev{new ID3D12Device, 0};
 struct Host {
     uint8_t* guest_base() { return window; }
     uint64_t guest_size() { return kWindow; }
@@ -177,11 +180,16 @@ void logf(const char* f, ...) {
 template <class... A> void name_object(const void*, const char*, A...) {}
 
 namespace d3d {
+bool env_on(const char* name) {
+    const char* e = getenv(name);
+    return e && *e && strcmp(e, "0") != 0;
+}
+int64_t work_clock() { return 0; }
 bool diag_maps_pools() { return false; }   // (RenderDoc is not in the process)
 enum Work { kWorkPoolOpen };   // (d3d_internal.h's: the pools opened in place, the frame trace's pool_open_ms)
 void work_add(Work, int64_t, int64_t = 0) {}
-namespace {
 %(globals)s
+namespace {   // (the globals outside it here: those the pools' closing alone reads would be unused)
 %(commit)s
 void pages_map(const Opened&, uint64_t, uint64_t) {}
 %(open)s
@@ -285,7 +293,7 @@ def main():
         (folder / "pool_open_test.cpp").write_text(code, encoding="utf-8")
         exe = folder / "d3d12_pool_open_test.exe"
         if run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-unused-parameter",
-                str(folder / "pool_open_test.cpp"), "-o", str(exe)] + static):
+                "-I", str(ROOT / "gpu" / "vk"), str(folder / "pool_open_test.cpp"), "-o", str(exe)] + static):
             fails.append("open_pool and inplace_covers do not build")
         elif run([str(exe)]):
             fails.append("a pool opened in place takes a page the game frees as it opens")
