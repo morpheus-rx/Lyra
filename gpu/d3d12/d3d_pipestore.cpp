@@ -18,8 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "d3d_cachefile.h"   // (cache_file, cache_lock: the game folder's cache/, one Longshot at a time)
 #include "d3d_internal.h"
-#include "../vk/vk_paths.h"   // (cache_path: the game folder's cache/)
 
 namespace d3d {
 namespace {
@@ -159,7 +159,10 @@ void file_open() {
     if (env_on("RX_D3D12_NO_PIPELINE_STORE")) return logf("d3d12: the pipeline store is off (RX_D3D12_NO_PIPELINE_STORE=1)");
     if (debug_level() > 0) return logf("d3d12: the pipeline store is off while RX_D3D12_DEBUG is set");
     const int mb = std::max(env_int("RX_D3D12_PIPELINE_STORE_MB", 4096), 1);
-    const std::string path = mkwvk::cache_path("longshot_d3d12_pipelines.bin");
+    const std::string path = cache_file("longshot_d3d12_pipelines.bin");
+    const int lock = cache_lock(path);
+    if (!lock) return logf("d3d12: the pipeline store: another Longshot uses %s (its lock is held): off for this run", path.c_str());
+    if (lock < 0) logf("d3d12: the pipeline store: %s.lock does not open: the file is used without its lock", path.c_str());
     const int64_t t0 = work_clock();
     if (!file.open(path.c_str(), store_stamp(), (int64_t)mb << 20))
         return logf("d3d12: the pipeline store: %s does not open: off", path.c_str());

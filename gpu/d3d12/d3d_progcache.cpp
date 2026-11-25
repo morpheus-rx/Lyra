@@ -29,8 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "d3d_cachefile.h"   // (cache_file, cache_lock: the game folder's cache/, one Longshot at a time)
 #include "d3d_shader.h"
-#include "../vk/vk_paths.h"   // (cache_path: the game folder's cache/)
 
 namespace d3d {
 namespace {
@@ -356,7 +356,10 @@ void file_open() {
     // each side, not one file made again at each change of side. A name only: one with a path in it is not taken)
     const char* name = getenv("RX_D3D12_PROGRAM_CACHE_FILE");
     if (name && (!*name || strpbrk(name, "/\\:"))) name = nullptr;
-    const std::string path = mkwvk::cache_path(name ? name : "longshot_d3d12_programs.bin");
+    const std::string path = cache_file(name ? name : "longshot_d3d12_programs.bin");
+    const int lock = cache_lock(path);
+    if (!lock) return logf("d3d12: the program cache: another Longshot uses %s (its lock is held): off for this run", path.c_str());
+    if (lock < 0) logf("d3d12: the program cache: %s.lock does not open: the file is used without its lock", path.c_str());
     if (!file.open(path.c_str(), stamp)) return logf("d3d12: the program cache: %s does not open: off", path.c_str());
     logf("d3d12: the program cache: %s%zu programs kept, %.1f MB%s (%s)", file.started ? "made again, " : "", file.kept,
          (double)file.kept_bytes / 1048576.0, file.cut ? ", the last record cut short and cut off" : "", path.c_str());
