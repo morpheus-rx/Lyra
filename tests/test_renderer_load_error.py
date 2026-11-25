@@ -52,11 +52,14 @@ def check_source():
     failed = load[load.index("if (!m) {"):load.index("return NULL;", load.index("if (!m) {"))]
     if "#ifdef _WIN32" not in failed or "hos_load_error()" not in failed.split("#else")[1]:
         raise SystemExit("load_vulkan: the Linux renderer's failure to load is logged without its reason")
+    # (each line ends in what the failure leaves, then: nothing drawn after the Vulkan back end's, nothing more after
+    # longshot_d3d12.dll's, which Vulkan's start follows; tests/test_d3d12_host_report.py runs both)
     linux = failed.split("#else")[1].split("#endif")[0]
-    if "why += n_path + 2;" not in linux or ": WebGPU" in linux or ": nothing is drawn" not in linux:
+    if "why += n_path + 2;" not in linux or ": WebGPU" in linux or "then);" not in linux:
         raise SystemExit("load_vulkan: the Linux line repeats dlerror()'s path, or names a WebGPU Linux does not have")
-    if ": WebGPU" in load or ": nothing is drawn" not in failed.split("#else")[0]:   # (Windows has none either now)
-        raise SystemExit("load_vulkan: a failure names a WebGPU renderer the build does not have")
+    if ": WebGPU" in load or '": nothing is drawn"' not in load or "then);" not in failed.split("#else")[0]:
+        raise SystemExit("load_vulkan: a failure names a WebGPU renderer the build does not have, or not that nothing "
+                         "is drawn")   # (Windows has none either now)
     vk = (ROOT / "gpu" / "vk" / "vk_main.cpp").read_text(encoding="utf-8")
     vk_failed = vk[vk.index("if (!load_global()) {"):]
     vk_failed = vk_failed[:vk_failed.index("return nullptr;")]
