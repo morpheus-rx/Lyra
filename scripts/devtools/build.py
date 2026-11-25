@@ -424,17 +424,18 @@ def cmd_vk(a):
 
 def cmd_d3d12(a):
     """(Windows) the Direct3D 12 back end alone (gpu/d3d12/build.py): longshot_d3d12.dll, which host/rx_backend.c
-    starts in place of the Vulkan back end with RX_D3D12=1 (docs/d3d12.md), compiled with as many compilers at once as
-    `dev.py vk`. --copy-to: into that game folder's bin/ (the folder itself when it has none), with its linker map
+    starts in place of the Vulkan back end with RX_D3D12=1 (docs/d3d12.md), in environment()'s variables: an exported
+    LONGSHOT_JOBS its compilers at once, as longshot-builder takes it for `dev.py vk` (none: build.py's own count).
+    --copy-to: into that game folder's bin/ (the folder itself when it has none), with its linker map
     (longshot_d3d12.map, for scripts/perf.py --maps)"""
     if not common.WINDOWS:
         die("the Direct3D 12 back end is Windows only")
     work = os.path.join(own_dir(), "d3d12-work")
     not_on_ram(work, "the work folder")
-    py, env = environment()
+    env = environment()
     dll = os.path.join(work, "longshot_d3d12.dll")
-    jobs = packs.renderer_build_cmd(dict(env, LONGSHOT_JOB_MODE="light"), os.cpu_count() or 1, py)[-2:]   # (--jobs N)
-    queued("d3d12-" + pack_name(), "light", [py, "-I", "gpu/d3d12/build.py", "--out", work] + jobs, env)
+    jobs = ["--jobs", env["LONGSHOT_JOBS"]] if env.get("LONGSHOT_JOBS", "").isdigit() else []
+    queued("d3d12-" + pack_name(), "light", [sys.executable, "-I", "gpu/d3d12/build.py", "--out", work] + jobs, env)
     if not os.path.isfile(dll):
         die("no %s after the build" % dll)
     check_dll_exports(dll, env)
