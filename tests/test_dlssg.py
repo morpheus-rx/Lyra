@@ -2,8 +2,9 @@
 or NVIDIA's SDK: Reflex's frame limit for the frames shown; the stubs of a build without Streamline; what is checked before
 sl.interposer.dll is loaded; the places the renderer hands over to Streamline (its loader, Longshot's layer under it, its
 Reflex, the frame chain's inputs, the present and its hold) and stands its own frame generation, NGX's and its Reflex aside;
-the Frame generation by row's restart; the folders NGX is told of through Streamline; and the exit: Streamline shut down
-when the window closes, run with a stand-in SDK whose Reflex sleep blocks. When it starts, the pacing and the law reader:
+the Frame generation by row's restart; the folders NGX is told of through Streamline; and, run with a stand-in SDK whose
+Reflex sleep blocks, the exit (Streamline shut down when the window closes) and Streamline giving up when the Upscaler's
+engine does not run. When it starts, the pacing and the law reader:
 tests/test_dlssg_pace.py.
 
 python -I -B tests/test_dlssg.py [--cxx g++]
@@ -109,8 +110,10 @@ enum class DLSSGMode { eOff, eOn };
 enum class DLSSGFlags : uint32_t { eRetainResourcesWhenOff = 1 };
 struct DLSSGOptions { DLSSGMode mode = DLSSGMode::eOff; uint32_t numFramesToGenerate = 1; DLSSGFlags flags{}; };
 struct ViewportHandle { ViewportHandle(int) {} };
+struct DLSSGState { uint64_t numFramesActuallyPresented = 0; uint32_t status = 0; };
 }  // namespace sl
 #define SL_FAILED(r, f) sl::Result r = f; r != sl::Result::eOk
+#define SL_SUCCEEDED(r, f) sl::Result r = f; r == sl::Result::eOk
 using PFun_slInit = sl::Result();
 using PFun_slIsFeatureSupported = sl::Result();
 using PFun_slSetTagForFrame = sl::Result();
@@ -118,7 +121,7 @@ using PFun_slSetConstants = sl::Result();
 using PFun_slGetFeatureFunction = sl::Result();
 using PFun_slGetNewFrameToken = sl::Result(sl::FrameToken*& token, const uint32_t* frameIndex);
 using PFun_slDLSSGSetOptions = sl::Result(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options);
-using PFun_slDLSSGGetState = sl::Result();
+using PFun_slDLSSGGetState = sl::Result(const sl::ViewportHandle& viewport, sl::DLSSGState& state, const void* options);
 using PFun_slReflexSetOptions = sl::Result();
 using PFun_slReflexSleep = sl::Result(const sl::FrameToken& frame);
 using PFun_slPCLSetMarker = sl::Result(sl::PCLMarker marker, const sl::FrameToken& frame);
@@ -196,8 +199,15 @@ struct {
     std::atomic<bool> closing{false};   // (vk_internal.h: the window is closing, no swapchain is made again)
 } dev;
 void device_wait_idle_locked() { note("idle"); }
+// (the rows, the Insert menu, the FPS counter and the temporal chain's engine: vk_menu.h, vk_temporal.h)
+struct { int framegen = 0, framegen_by = 0, dlss = 0, reflex = 0; } opts;
+bool menu_open = false, engine_runs = true;
+bool menu_is_open() { return menu_open; }
+void menu_note_frame(bool, int) {}
+bool temporal_wanted() { return engine_runs; }
 /* STATE */
-void apply_reflex(bool, uint32_t) {}
+int limits_off = 0;   // (Reflex's frame limit taken off)
+void apply_reflex(bool on, uint32_t) { limits_off += !on; }
 /* CUT */
 // (the stand-in SDK)
 sl::FrameToken tokens[64];
@@ -224,6 +234,7 @@ sl::Result fake_options(const sl::ViewportHandle&, const sl::DLSSGOptions& o) {
     note(o.mode == sl::DLSSGMode::eOff ? "off" : "on");
     return sl::Result::eOk;
 }
+sl::Result fake_state(const sl::ViewportHandle&, sl::DLSSGState&, const void*) { return sl::Result::eOk; }
 sl::Result fake_shutdown() {
     note("slShutdown");
     return sl::Result::eOk;
@@ -245,7 +256,7 @@ int main(int argc, char** argv) {
     State& s = st();
     s.loaded = mode != "not_loaded", s.active = s.loaded && mode != "gave_up", s.ready = true;
     s.new_token = fake_token, s.reflex_sleep = fake_sleep, s.pcl_marker = fake_marker;
-    s.dlssg_set_options = fake_options, s.shutdown = fake_shutdown;
+    s.dlssg_set_options = fake_options, s.dlssg_get_state = fake_state, s.shutdown = fake_shutdown;
     s.mode = s.active ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff, s.frames = 1;
     dlssg_marker(DLSSG_SIM_END);   /* while Streamline makes the frames, a marker goes to it; never otherwise */
     CHECK(count("marker") == (s.active ? 1 : 0));
@@ -340,8 +351,35 @@ int main(int argc, char** argv) {
         sleeper.join();
         for (size_t i = after; i < size(); i++) CHECK(event(i) != "marker");
         std::printf("PASS: a Reflex sleep stuck at the exit leaves Streamline as it is after the wait, the presents free\n");
+    } else if (mode == "no_engine") {
+        /* DLSS FG asked (Frame generation 2x by DLSS FG, a temporal Upscaler) and making frames; then the Upscaler's engine
+           does not run here (its runtime missing, NGX's answer, XeSS's DLL): DLSS-G has nothing to make frames from */
+        opts.framegen = 2, opts.framegen_by = 0, opts.dlss = 1;
+        s.frames_max = 1, s.inputs_frame = 0;   /* (the stand-in's first token: its inputs given) */
+        for (int i = 0; i < 3; i++) dlssg_before_present(true);
+        CHECK(s.active && s.mode == sl::DLSSGMode::eOn);   /* the engine runs: on */
+        engine_runs = false;
+        dlssg_before_present(false);   /* the window's own present: not a game frame, nothing decided */
+        CHECK(s.active);
+        menu_open = true;   /* the Insert menu open: the row may be changing, nothing decided */
+        dlssg_before_present(true);
+        CHECK(s.active);
+        menu_open = false, engine_runs = true;
+        dlssg_before_present(true);
+        CHECK(s.active && s.mode == sl::DLSSGMode::eOn);
+        const int limits_before = limits_off;
+        engine_runs = false;
+        dlssg_before_present(true);   /* a game frame, the menu closed, no engine: Streamline gives up */
+        CHECK(!s.active && s.making == 0 && logged("DLSS Frame Generation does not go through it in this run"));
+        CHECK(s.mode == sl::DLSSGMode::eOff && event(size() - 1) == "off" && limits_off == limits_before + 1);
+        const size_t after = size();
+        engine_runs = true;   /* once given up, for the run */
+        dlssg_before_present(true);
+        CHECK(!s.active && size() == after);
+        std::printf("PASS: with the Upscaler's engine not running, Streamline gives up on a game frame (DLSS-G off, Reflex's "
+                    "limit off), not under the menu\n");
     } else {
-        CHECK(!"a mode: order, stuck_present, stuck_sleep, gave_up or not_loaded");
+        CHECK(!"a mode: order, stuck_present, stuck_sleep, gave_up, not_loaded or no_engine");
     }
 }
 """
@@ -533,18 +571,20 @@ def main():
 
         # the exit, with vk_dlssg.cpp's own code and a stand-in Streamline (SHUTDOWN_FIXTURE)
         enums = re.search(r"enum DlssgMarker \{[^}]*\};", header).group(0)
-        state = "\n".join((block(sl, "struct State {") + ";", block(sl, "State& st() {"), block(sl, "bool runs(const State& s) {")))
+        state = "\n".join((block(sl, "struct State {") + ";", block(sl, "State& st() {"), block(sl, "bool runs(const State& s) {"),
+                           block(sl, "dlssg_rules::Start rows_now(const State& s) {"),
+                           block(sl, "void give_up(State& s, const char* why, int result) {")))
         cut = "\n".join(block(sl, m) for m in ("template <class M>\nbool lock_within(M& m) {", "sl::FrameToken* token() {",
                                                "sl::Result set_dlssg(State& s, sl::DLSSGMode mode, uint32_t frames) {",
                                                "void dlssg_marker(DlssgMarker m) {", "void dlssg_sleep() {",
-                                               "bool dlssg_shutdown() {"))
+                                               "bool dlssg_shutdown() {", "void dlssg_before_present(bool game_frame) {"))
         cpp = Path(tmp) / "shutdown.cpp"
         exe = Path(tmp) / "shutdown"
         cpp.write_text(SHUTDOWN_FIXTURE.replace("/* HEADER_ENUMS */", enums).replace("/* STATE */", state)
                        .replace("/* CUT */", cut), encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(VK), str(cpp), "-o", str(exe)],
                        check=True)
-        for mode in ("order", "stuck_present", "stuck_sleep", "gave_up", "not_loaded"):
+        for mode in ("order", "stuck_present", "stuck_sleep", "gave_up", "not_loaded", "no_engine"):
             subprocess.run([str(exe), mode], check=True, timeout=60)
 
 
