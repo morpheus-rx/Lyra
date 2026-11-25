@@ -3,6 +3,7 @@ longshot.exe and NVIDIA's license gate, without the network (a small zip of the 
 
 Run with: python -I tests/test_sl_sdk.py
 """
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -166,6 +167,29 @@ class FetchTests(unittest.TestCase):
         flat = Path(self.temp.name, "flat")   # (a development build: longshot.exe in the folder itself)
         flat.mkdir()
         self.assertEqual(Path(sl_sdk.beside_exe(str(flat))), flat)
+
+    def test_a_runtime_file_of_another_release_there_is_left_alone(self):
+        # (a player's own nvngx_dlssg.dll, or another release's: neither replaced nor joined by this release's files, since
+        # Streamline's interposer and plugins go together; what is kept is said, and deleting it gets this release's)
+        sl_sdk.fetch(self.sdk, Opener(self.zip), say=lambda *_: None)
+        game = Path(self.temp.name, "game")
+        game.mkdir()
+        (game / "nvngx_dlssg.dll").write_bytes(b"the player's")
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            placed = sl_sdk.install_runtime(self.sdk, str(game))
+        self.assertEqual((game / "nvngx_dlssg.dll").read_bytes(), b"the player's")
+        self.assertEqual(sorted(os.listdir(game)), ["nvngx_dlssg.dll"])
+        self.assertEqual(placed, [])
+        self.assertIn("nvngx_dlssg.dll", said.getvalue())
+        self.assertIn(sl_sdk.VERSION, said.getvalue())
+        # (this release's own file there already is no other: the rest is copied beside it, and nothing is said)
+        (game / "nvngx_dlssg.dll").write_bytes(Path(self.sdk, "bin", "x64", "nvngx_dlssg.dll").read_bytes())
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            placed = sl_sdk.install_runtime(self.sdk, str(game))
+        self.assertEqual(sorted(Path(p).name for p in placed), ["nvngx_dlssg.dll", "sl.interposer.dll"])
+        self.assertEqual(said.getvalue(), "")
 
 
 class LicenseTests(unittest.TestCase):
