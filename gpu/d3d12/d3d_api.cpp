@@ -60,9 +60,26 @@ bool translator_found() {
     return false;
 }
 
+/// Whether the host loaded this DLL as longshot_vk.dll, Vulkan's: a game whose host knows no Direct3D 12 back end, this one
+/// put in Vulkan's place (the swap zip's use-d3d12.bat). Such a host has logged "report: renderer Vulkan" before start()
+bool loaded_as_vulkan() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&loaded_as_vulkan), &self);
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
+    const std::wstring p(path, n);
+    const size_t slash = p.find_last_of(L"\\/");
+    return !_wcsicmp(p.c_str() + (slash == std::wstring::npos ? 0 : slash + 1), L"longshot_vk.dll");
+}
+
 int api_start(void* hwnd) {
     static bool started;
     if (started) return 1;
+    // (the crash report's renderer is the log's last "report: renderer " line, builder/crates/crash/src/facts.rs. Under its
+    // own name host/rx_backend.c has said Direct3D 12 before this start(); under Vulkan's the host said Vulkan, so this
+    // start says it, before the swapchain, Intel XeSS and the shader preparation)
+    if (loaded_as_vulkan()) logf("report: renderer Direct3D 12");
     mkwvk::switches::report(_environ, [](const char* line) {
         logf("d3d12: %s", strncmp(line, "vk: ", 4) ? line : line + 4);
     });

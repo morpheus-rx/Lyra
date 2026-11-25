@@ -192,6 +192,7 @@ struct MkwVkRenderer { unsigned version; int (*start)(void*); };
 namespace d3d {
 const MkwVkHost* host;
 static bool translator_found() { return true; }   // (Mesa's spirv_to_dxil.dll there: tests/test_d3d12_mesa_missing.py)
+static bool loaded_as_vulkan() { return false; }   // (the DLL under its own name: tests/test_d3d12_swap_report.py)
 static bool device_create() { return true; }
 static void settings_load() {}
 }
