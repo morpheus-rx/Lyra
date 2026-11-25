@@ -504,8 +504,9 @@ def main():
     ordered(image[image.index(held):], "present_game_at = 0;", "qk.unlock();", "dlssg_hold(game_at, present_game_wait);", "qk.lock();",
             "dlssg_before_present(src != VK_NULL_HANDLE);", "present_out(index, qk, trial, preview_path);",
             what="present_image: Streamline is not told about each present in its place, or the hold keeps the queue's lock")
-    ordered(block(replay, "bool present_commit("), "dlssg_before_present(true);", "present_out(p.index, qk)",
-            what="present_commit: Streamline is not told about a deferred present in its place")
+    # (present_commit is the display threads' alone, vk_framegen.cpp's and present_thread_on's, and neither runs while
+    # Streamline makes the frames: nothing of it there)
+    need("dlssg_" not in block(replay, "bool present_commit("), "present_commit: a call to Streamline where none runs")
     need("vkQueuePresentKHR(" in block(replay, "static bool present_out(uint32_t index, std::unique_lock<decltype(dev.present_mu)>& qk, "
                                                 "OutputTrialSource trial, bool preview_path) {"),
          "present_out no longer presents: Streamline's hook may not be before vkQueuePresentKHR")

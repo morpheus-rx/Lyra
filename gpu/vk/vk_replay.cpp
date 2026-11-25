@@ -6806,7 +6806,6 @@ bool present_commit(const PendingPresent& p) {
     const uint64_t was = reflex_present_frame, al_was = antilag_present_frame;
     reflex_present_frame = p.reflex_frame;   // (NVIDIA Reflex: the frame this present shows, as at its copy)
     antilag_present_frame = p.antilag_frame;   // (AMD Anti-Lag 2: the same)
-    dlssg_before_present(true);   // (longshot: a deferred present is the display thread's, which Streamline keeps off)
     const bool shown = present_out(p.index, qk);
     reflex_present_frame = was, antilag_present_frame = al_was;
     return shown;
