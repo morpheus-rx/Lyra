@@ -15,7 +15,8 @@ For the Windows game only (a Linux PC can fetch it for a build with RX_TARGET=wi
 Usage:  python -I scripts/fetch.py streamline [--accept-nvidia-license] [--game <game folder>] [--build-only] [<sdk folder>]
   <sdk folder>: default sdk/sl in the development folder (`dev.py paths sdk`); work/sl-sdk when this file is run itself
   --game: the runtime copied beside the game's longshot.exe too (<game folder>/bin when it has one, else the folder itself;
-          longshot-builder builds with Streamline's headers but puts none of its runtime in a game folder)
+          longshot-builder builds with Streamline's headers but puts none of its runtime in a game folder). A runtime file
+          there already that is not this release's is left alone, and then none of the runtime is copied
   --build-only: only what the build reads, not the runtime (a compile check)
   --accept-nvidia-license: NVIDIA's licenses accepted without the question (scripts, CI)
 Then build with LONGSHOT_SL_SDK=<sdk folder> and --upscaler dlss (Windows).
@@ -174,17 +175,26 @@ def fetch(sdk, opener=urllib.request.urlopen, say=print, runtime=True):
     return True
 
 
-def install_runtime(sdk, folder):
-    """The SDK folder's runtime copied into folder (made when missing), beside longshot.exe: the files placed"""
+def install_runtime(sdk, folder, say=print):
+    """The SDK folder's runtime copied into folder (made when missing), beside longshot.exe: the files placed. A runtime file
+    there already that is not this release's (a player's own nvngx_dlssg.dll, another release's plugins) is left alone and
+    nothing is copied, as fetch.py does for FSR 4 and XeSS: Streamline's interposer and plugins go together, so this release's
+    files are not put beside another's. say tells which, and [] is returned"""
     os.makedirs(folder, exist_ok=True)
-    placed = []
-    for src in runtime(sdk):
-        dst = os.path.join(folder, os.path.basename(src))
-        if not (os.path.isfile(dst) and os.path.getsize(dst) == os.path.getsize(src) and sha256(dst) == sha256(src)):
+    pairs = [(src, os.path.join(folder, os.path.basename(src))) for src in runtime(sdk)]
+    same = lambda src, dst: os.path.getsize(dst) == os.path.getsize(src) and sha256(dst) == sha256(src)
+    kept = [os.path.basename(dst) for src, dst in pairs if os.path.isfile(dst) and not same(src, dst)]
+    if kept:
+        one = len(kept) == 1
+        say("sl-sdk: %s in %s %s not Streamline %s's: left as %s, and none of its runtime copied (delete %s to get %s's)" % (
+            " and ".join(kept), folder, "is" if one else "are", VERSION, "it is" if one else "they are",
+            "it" if one else "them", VERSION))
+        return []
+    for src, dst in pairs:
+        if not (os.path.isfile(dst) and same(src, dst)):
             shutil.copyfile(src, dst + ".part")
             os.replace(dst + ".part", dst)
-        placed.append(dst)
-    return placed
+    return [dst for _, dst in pairs]
 
 
 def beside_exe(game):
