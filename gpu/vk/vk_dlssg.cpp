@@ -93,11 +93,9 @@ void mul(const float* a, const float* b, float* out) {
         }
     std::memcpy(out, r, sizeof r);
 }
+constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
 /// The inverse (dlss_math::reprojection of the identity: identity * m^-1); false when singular or not finite
-bool inverse(const float* m, float* out) {
-    static const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    return dlss_math::reprojection(m, id, out);
-}
+bool inverse(const float* m, float* out) { return dlss_math::reprojection(m, kIdentity, out); }
 
 struct State {
     std::mutex mu;
@@ -571,10 +569,9 @@ void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float proje
     mul(ip, vp, view);   // (view = P^-1 * VP)
     if (!inverse(view, cam)) return;
     // (this clip to the frame before's, VP_prev * VP^-1, and back; none across a new history)
-    static const float id[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     const bool motion_ok = s.have_last && motion;
     float to_prev[16], from_prev[16];
-    if (!motion_ok || !dlss_math::reprojection(vp, s.last_vp, to_prev)) std::memcpy(to_prev, id, sizeof id);
+    if (!motion_ok || !dlss_math::reprojection(vp, s.last_vp, to_prev)) std::memcpy(to_prev, kIdentity, sizeof kIdentity);
     if (!inverse(to_prev, from_prev)) return;
     std::memcpy(s.last_vp, vp, sizeof vp), s.have_last = true;
     // (Streamline's matrices are row major for row vectors, position * M: the game's, transposed)
@@ -584,7 +581,7 @@ void dlssg_inputs(VkCommandBuffer cmd, const TemporalFrame& f, const float proje
     sl::Constants c{};
     put(c.cameraViewToClip, p);
     put(c.clipToCameraView, ip);
-    put(c.clipToLensClip, id);
+    put(c.clipToLensClip, kIdentity);
     put(c.clipToPrevClip, to_prev);
     put(c.prevClipToClip, from_prev);
     c.jitterOffset = sl::float2(f.jitter[0], f.jitter[1]);
