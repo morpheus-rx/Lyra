@@ -607,7 +607,7 @@ def set_row_steps():
     problems = []
     if not re.search(r"if \(r\.value == &opts\.dlss\) v = ur::step_engine\(upscaler\(\), dir, upscalers_available\(\)\);", body):
         problems.append("set_row does not step the Upscaler with ur::step_engine(upscaler(), dir, upscalers_available())")
-    if not re.search(r"if \(r\.value == &opts\.dlss \|\|[^)]*\)\s*temporal_reset_failure\(\);", body):
+    if not re.search(r"if \(r\.value == &opts\.dlss \|\|[^;{}]*\)\s*temporal_reset_failure\(\);", body):
         problems.append("set_row does not call temporal_reset_failure() when the Upscaler changes")
     if not re.search(r"open_now\.load\(\)\)[^;]*\bxess_probe\(\);", menu):
         problems.append("the menu's open does not ask xess_probe()")
