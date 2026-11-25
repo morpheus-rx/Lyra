@@ -550,8 +550,8 @@ def main():
              "dlss_runtime_folders: not the folders vk_dlss.cpp's runtime_dirs names for DLSS's runtime (%s)" % ours)
     ordered(load, "s.paths = {s.dir};", "dlss_runtime_folders(s.game_dir)", "pref.pathsToPlugins = s.path_list.data();",
             "s.init(pref", what="dlssg_load: Streamline is not told the folders of DLSS's runtime after the plugins' own")
-    need("NVSDK_NGX_Result_FAIL_FeatureNotFound && dlssg_loaded()" in block(ngx, "bool ngx_init() {"),
-         "vk_dlss.cpp ngx_init: 0xbad00004 under Streamline's loader is said as the GPU's fault, not NGX's folders")
+    need("NVSDK_NGX_Result_FAIL_FeatureNotFound && dlssg_loaded()" in block(ngx, "bool ngx_init_locked() {"),
+         "vk_dlss.cpp ngx_init_locked: 0xbad00004 under Streamline's loader is said as the GPU's fault, not NGX's folders")
     need("game_module_path(" not in load, "dlssg_load: the game folder through the ANSI code page (game_module_path), not wide")
 
     # the exit: from mkwvk_close_asked (the window's close, Quit, Restart), last, whenever Streamline's loader is the
