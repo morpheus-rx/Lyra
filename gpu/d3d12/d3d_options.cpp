@@ -31,6 +31,9 @@ std::atomic<int> native_zstd{0};   // (HOS_OPT_NATIVE_ZSTD: this GPU's default o
 // end answers among these cases, each case returning the Vulkan back end's expression for it, or the one the check names as
 // this back end's own)
 int options_answer(int id) {
+    // (the game's rows, game/menu/: Field of view, Text speed and size, Skip title screen, Skip opening, Discord status,
+    // Ultrawide menus, by their option ids; a Toggle's 0 or 1. As the Vulkan back end answers them: gpu/vk/menu/game_rows.cpp)
+    if (int v; mkwvk::menu_game_option(id, &v)) return v;
     // (the controller speaker's sound classes, as the Vulkan back end answers them: HOS_OPT_PAD_SPEAKER_OF, 141 to 152. The
     // count's 9 taken first: no arithmetic of two enums)
     if (id >= HOS_OPT_PAD_SPEAKER_CLASS && id < HOS_OPT_PAD_SPEAKER_CLASS + 9)
@@ -43,12 +46,10 @@ int options_answer(int id) {
     case 2: return mkwvk::resolution_auto();   // (the game's dynamic resolution: Resolution Auto)
     case 3: return mkwvk::resolution_scale();
     case 4: return opts.pad_background;
-    case 5: return opts.text_speed;
     case 6: return opts.mouse_native;
     case 7: return opts.mouse_sens;
     case 8: return opts.mouse_invert;
     case 9: return opts.rumble;
-    case HOS_OPT_TEXT_SIZE: return opts.text_size;
     case 11: return opts.stick_dead_zone;
     case 16: return opts.invert_cam_x;
     case 17: return opts.invert_cam_y;
@@ -72,16 +73,12 @@ int options_answer(int id) {
     case HOS_OPT_HDR_NATIVE: return 0;   // (no HDR here: the picture is SDR)
     case HOS_OPT_HDR_PEAK: return std::clamp(opts.hdr_peak, 400, 10000);
     case HOS_OPT_HDR_WHITE: return std::clamp(opts.hdr_white, 80, 500);
-    case HOS_OPT_DISCORD: return opts.discord != 0;
-    case HOS_OPT_SKIP_TITLE: return opts.skip_title != 0;
     case HOS_OPT_DISABLE_CAMERA_CENTERING: return opts.disable_camera_centering;
     case HOS_OPT_PROMPTS: return opts.prompts;
     case HOS_OPT_HDR_TONEMAP: return 0;
     case HOS_OPT_CAMERA_SPEED: return opts.camera_speed;
     case HOS_OPT_WALK_MODE: return opts.walk_mode;
     case HOS_OPT_WALK_SPEED: return opts.walk_speed;
-    case HOS_OPT_FOV: return opts.fov;
-    case HOS_OPT_SKIP_OPENING: return opts.skip_opening;
     case HOS_OPT_FPS_CAP: return opts.fps_cap;
     case HOS_OPT_HOLD_TOGGLE: return opts.hold_toggle;
     case HOS_OPT_DAMAGE_TAKEN: return mkwvk::menu_damage_taken();   // (Normal while the tools are off)
@@ -101,7 +98,6 @@ int options_answer(int id) {
     case HOS_OPT_SPRINT: return opts.sprint;
     case HOS_OPT_SPRINT_TOGGLE:   // (Sprint's Toggle: the Controls page's, which the host keeps with the bindings)
         return host && host->binding ? host->binding(HOS_BIND_SPRINT_TOGGLE, 0, 0) : 0;
-    case HOS_OPT_WIDE_MENUS: return opts.wide_menus;   // (host/hos_wide_ui.c, at each present)
     case HOS_OPT_PAD_SPEAKER_VOLUME: return opts.pad_speaker_volume;   // (the controller speaker: host/pad_speaker.c)
     case HOS_OPT_PAD_SPEAKER_SYNC: return opts.pad_speaker_sync;
     case HOS_OPT_PAD_SPEAKER_HEADPHONES: return opts.pad_speaker_headphones;
@@ -116,6 +112,12 @@ void options_set(int id, int value) { mkwvk::menu_option_set(id, value); }
 int options_setting(int index, MkwVkSetting* out) { return mkwvk::menu_setting(index, out); }
 int options_setting_set(const char* key, int value, MkwVkSetting* out) { return mkwvk::menu_setting_set(key, value, out); }
 
+/// A game row's value (game/menu/rows.c), 0 when the game has no row with this id
+static int game_value(int id) {
+    const int* v = mkwvk::menu_game_value(id);
+    return v ? *v : 0;
+}
+
 std::string options_summary() {
     static const char* const shadows[] = {"1600 (the game's)", "2200", "3072"};
     char res[40], b[400];
@@ -126,8 +128,8 @@ std::string options_summary() {
     snprintf(b, sizeof b,
              "Resolution %s, Shadow resolution %s, Field of view %d%%, Camera speed %d%%, Game speed %s, Text speed %d, "
              "Text size %d, Frame rate cap %d, Volume %d%%",
-             res, shadows[shadow], opts.fov, opts.camera_speed, opts.realtime ? "Real time" : "Per frame", opts.text_speed,
-             opts.text_size, opts.fps_cap, opts.volume);
+             res, shadows[shadow], game_value(HOS_OPT_FOV), opts.camera_speed, opts.realtime ? "Real time" : "Per frame",
+             game_value(HOS_OPT_TEXT_SPEED), game_value(HOS_OPT_TEXT_SIZE), opts.fps_cap, opts.volume);
     return b;
 }
 
