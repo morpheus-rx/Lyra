@@ -50,7 +50,7 @@ uint64_t pin_mask() {
 }
 bool pin_on() {
     static const bool on = env_int("RX_D3D12_REPLAY_PIN", 0) != 0;
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     return ab ? host->ab_value("RX_D3D12_REPLAY_PIN", on) != 0 : on;
 }
 }  // namespace
@@ -785,7 +785,7 @@ void stopped_update() {
 // HOS_AB at each stop; nothing is kept between two)
 void send_at_stop() {
     static const bool kept = env_on("RX_D3D12_NO_SEND_AT_STOP");
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     if ((ab ? host->ab_value("RX_D3D12_NO_SEND_AT_STOP", kept) != 0 : kept) || !cmd_open()) return;
     const int64_t n = ++stop_sends;
     stop_drawn += drawn_unsent();
@@ -894,7 +894,7 @@ void settle() {
 // watcher
 bool signal_thread() {
     static const bool on = env_int("RX_D3D12_SIGNAL_THREAD", 1) != 0;
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     return ab ? host->ab_value("RX_D3D12_SIGNAL_THREAD", on) != 0 : on;
 }
 

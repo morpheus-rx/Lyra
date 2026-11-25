@@ -48,7 +48,7 @@ UINT swap_buffers() {
 // back). HOS_AB may flip it (host->ab_value), the swapchain given it again at the present that sees it change
 UINT frame_latency() {
     static const int env = std::clamp(env_int("RX_D3D12_FRAME_LATENCY", 2), 0, 16);
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     return (UINT)(ab ? std::clamp(host->ab_value("RX_D3D12_FRAME_LATENCY", env), 0, 16) : env);
 }
 std::atomic<int64_t> presents{0};
@@ -81,8 +81,8 @@ std::deque<Shot> shots;   // (replay_mu)
 /// frame api_present ended: game_ms the game's code, render_ms the renderer's entries less their waits, gpu_wait_ms the
 /// swapchain's latency wait (the frames before on the GPU), pace_ms the swapchain's Present and XeLL's sleep,
 /// wait_render_ms and wait_gpu_ms the game's fence waits for work not replayed yet or not run yet, wait_main_ms a present's
-/// wait for a queue stopped at a wait), and the game's main thread over the frame (MkwVkHost main_thread_times, from a host of
-/// version 27; else 0): main_cpu_ms on the CPU, main_blocked_ms blocked in waits and sleeps, main_vcore_ms waiting for a
+/// wait for a queue stopped at a wait), and the game's main thread over the frame (MkwVkHost main_thread_times, from a host
+/// that has it; else 0): main_cpu_ms on the CPU, main_blocked_ms blocked in waits and sleeps, main_vcore_ms waiting for a
 /// virtual core. Then the replay's runs (d3d_replay.cpp work_ran's RunDetail, on with the trace: run_detail_on): replay_runs
 /// how many, replay_cpu_ms the time the replaying thread ran on a CPU in them (its cycles over the time stamp counter's, times
 /// each run's time; the rest of replay_ms is the waits named above and time off the CPU), replay_slow_ms their time begun on
@@ -111,13 +111,13 @@ struct FrameTrace {
         namespace fs = mkwvk::fps_stats;
         const fs::Frame ff = mkwvk::fps_last_frame();
         int64_t mt[3] = {0, 0, 0};
-        if (host->version >= 27 && host->main_thread_times) host->main_thread_times(mt);
+        if (host->main_thread_times) host->main_thread_times(mt);
         const int64_t draws = draws_recorded(), dispatches = dispatches_recorded();
         if (last_ns) {
             const auto n = [&](Work k) { return (long long)(t.n[k] - last.n[k]); };
             const auto ms = [&](Work k) { return (double)(t.ns[k] - last.ns[k]) / 1e6; };
-            // (the frame from the last present to this one, by its end: from a host of version 34 on)
-            const int side = host->version >= 34 && host->ab_frame ? host->ab_frame(last_at, at) : -1;
+            // (the frame from the last present to this one, by its end)
+            const int side = host->ab_frame ? host->ab_frame(last_at, at) : -1;
             fprintf(f, "%lld,%.2f,%lld,%.2f,%lld,%.2f,%.2f,%lld,%.2f,%.2f,%.2f,%lld,%lld,%.2f,%lld,%.2f,%.2f,%.2f,%.2f,%.2f,"
                        "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%lld,%d,%lld,%.2f,%.2f,%.2f,%lld,%.2f\n", (long long)number,
                     (double)(now_ns - last_ns) / 1e6, n(kWorkWaitProgram) + n(kWorkWaitPipeline),

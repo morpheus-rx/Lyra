@@ -157,7 +157,7 @@ void shading_rate_open(Slot& s) {
     s.coarse = false;
     if (dev.caps.vrs_tier < 1) return;
     static const int env = std::clamp(env_int("RX_D3D12_VRS", 0), 0, 2);
-    const int v = host->version >= 36 && host->ab_value ? std::clamp(host->ab_value("RX_D3D12_VRS", env), 0, 2) : env;
+    const int v = host && host->ab_value ? std::clamp(host->ab_value("RX_D3D12_VRS", env), 0, 2) : env;
     if (!v) return;
     Ref<ID3D12GraphicsCommandList5> l5;
     if (FAILED(s.now->QueryInterface(IID_PPV_ARGS(l5.put()))) || !l5) return;

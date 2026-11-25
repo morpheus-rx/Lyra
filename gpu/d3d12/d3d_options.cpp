@@ -100,7 +100,7 @@ int options_answer(int id) {
     case HOS_OPT_NATIVE_ZSTD: return native_zstd.load(std::memory_order_acquire);   // (host/hos_zstd.c)
     case HOS_OPT_SPRINT: return opts.sprint;
     case HOS_OPT_SPRINT_TOGGLE:   // (Sprint's Toggle: the Controls page's, which the host keeps with the bindings)
-        return host && host->version >= 40 && host->binding ? host->binding(HOS_BIND_SPRINT_TOGGLE, 0, 0) : 0;
+        return host && host->binding ? host->binding(HOS_BIND_SPRINT_TOGGLE, 0, 0) : 0;
     case HOS_OPT_WIDE_MENUS: return opts.wide_menus;   // (host/hos_wide_ui.c, at each present)
     case HOS_OPT_PAD_SPEAKER_VOLUME: return opts.pad_speaker_volume;   // (the controller speaker: host/pad_speaker.c)
     case HOS_OPT_PAD_SPEAKER_SYNC: return opts.pad_speaker_sync;

@@ -478,7 +478,7 @@ bool same_ask(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
 /// (any thread) RX_D3D12_TARGET_POOL_MB in bytes: read at each put and take, so HOS_AB may flip it
 uint64_t pool_most() {
     static const int mb = env_int("RX_D3D12_TARGET_POOL_MB", 256);
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     return (uint64_t)std::max(0, ab ? host->ab_value("RX_D3D12_TARGET_POOL_MB", mb) : mb) << 20;
 }
 
@@ -1118,7 +1118,7 @@ bool tex_place_moved(uint64_t bytes, uint64_t align, uint32_t* heap, uint64_t* a
 /// may flip it; one placed stays where it is until it goes
 bool tex_heaps_on() {
     static const bool env = env_int("RX_D3D12_TEX_HEAPS", 1) != 0;
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     return ab ? host->ab_value("RX_D3D12_TEX_HEAPS", env) != 0 : env;
 }
 

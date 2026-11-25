@@ -684,7 +684,7 @@ uint8_t* rec::reserve_slow(size_t need) {
 
 bool recorder_list_opens() {
     static const bool env = env_int("RX_D3D12_RECORDER", 1) != 0;   // (on unless =0)
-    const bool ab = host->version >= 36 && host->ab_value;
+    const bool ab = host && host->ab_value;
     bool want = (ab ? host->ab_value("RX_D3D12_RECORDER", env) != 0 : env) && !unusable;
     if (want && !started) want = start();
     if (!want && prod.on) rec::settle();

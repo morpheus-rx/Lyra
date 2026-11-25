@@ -276,14 +276,14 @@ int64_t st_batches = 0, st_batched = 0, st_batch_ends[kBatchEnds]{}, st_alone_wr
 std::atomic<int64_t> st_pending{0};   // (left out while their program or pipeline was made)
 int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the level they write into it: rings_line's window)
 
-/// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value: interface 36), read
+/// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value), read
 /// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM, RX_D3D12_MIRRORS,
 /// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS, RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE,
 /// RX_D3D12_GP_TABLE_DRAWS, RX_D3D12_MEMOS and RX_D3D12_NO_FADD_DISPATCH. A list's draws all see one value, so
 /// what it keeps for
 /// its later draws (BankCache, CbufCopy: nothing
-/// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host older
-/// than version 36
+/// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host without
+/// ab_value
 struct ListSwitches {
     uint64_t list = ~0ull;
     bool whole_cbufs = false;
@@ -315,7 +315,7 @@ const ListSwitches& list_switches() {
     static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");
     static ListSwitches w;
     if (w.list != flushes) {
-        const bool ab = host->version >= 36 && host->ab_value;
+        const bool ab = host && host->ab_value;
         w.list = flushes;
         w.whole_cbufs = ab ? host->ab_value("RX_D3D12_WHOLE_CBUFS", whole) != 0 : whole;
         w.send_every = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every)) : every;
@@ -359,7 +359,7 @@ bool mirror_pages_on() {
     static bool on = false;
     if (at != flushes) {
         at = flushes;
-        const bool ab = host->version >= 36 && host->ab_value;
+        const bool ab = host && host->ab_value;
         on = mirror_pages_cpu && list_switches().mirrors && (ab ? host->ab_value("RX_D3D12_MIRROR_PAGES", env) != 0 : env);
     }
     return on;
@@ -6594,7 +6594,7 @@ uint32_t mesh_batch_most() {
     static uint32_t n = 0;
     if (at != flushes) {
         at = flushes;
-        const bool ab = host->version >= 36 && host->ab_value;
+        const bool ab = host && host->ab_value;
         n = (uint32_t)std::clamp(ab ? host->ab_value("RX_D3D12_MESH_BATCH", env) : env, 0, (int)kBatchSlots);
     }
     return n >= 2 && !dlog && markers < 2 && !serial ? n : 0;
@@ -6865,7 +6865,7 @@ bool mesh_native_on() {
     static bool on = false;
     if (at != flushes) {
         at = flushes;
-        const bool ab = host->version >= 36 && host->ab_value;
+        const bool ab = host && host->ab_value;
         on = ab ? host->ab_value("RX_D3D12_MESH_NATIVE", env) != 0 : env;
     }
     return on;
