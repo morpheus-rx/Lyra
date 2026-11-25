@@ -401,8 +401,9 @@ class Windows(OnSystem):
             self.assertIn('GetProcAddress(m, "%s")' % name, host)
 
     def test_d3d12_builds_and_copies(self):
-        """`dev.py d3d12` builds longshot_d3d12.dll in build-windows/d3d12-work through the queue, as a light job with
-        the compilers at once `dev.py vk` takes, checks its export, and with --copy-to puts it in the game folder's bin/
+        """`dev.py d3d12` builds longshot_d3d12.dll in build-windows/d3d12-work through the queue, as a light job in
+        environment()'s variables (an exported LONGSHOT_JOBS its compilers at once, as longshot-builder takes it for
+        `dev.py vk`; none, build.py's own count), checks its export, and with --copy-to puts it in the game folder's bin/
         (the folder itself when it has none)"""
         ran = []
         work = os.path.join(self.tmp, "d3d12-work")
@@ -417,17 +418,18 @@ class Windows(OnSystem):
         os.makedirs(os.path.join(game, "bin"))
         flat = os.path.join(self.tmp, "flat")
         os.makedirs(flat)
-        for copy_to, dst in ((None, None), (game, os.path.join(game, "bin")), (flat, flat)):
+        for copy_to, dst, env in ((None, None, {}), (game, os.path.join(game, "bin"), {"LONGSHOT_JOBS": "4"}),
+                                  (flat, flat, {"LONGSHOT_JOBS": "4", "LONGSHOT_MINGW": "m"})):
             with mock.patch.object(db, "own_dir", return_value=self.tmp), mock.patch.object(db, "not_on_ram"), \
                     mock.patch.object(db, "queued", queued), mock.patch.object(db, "check_dll_exports") as exports, \
-                    mock.patch.object(db, "environment", return_value=("/the/python", {})), \
-                    mock.patch.object(db.os, "cpu_count", return_value=16), \
+                    mock.patch.object(db, "environment", return_value=dict(env)), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(db.cmd_d3d12(mock.Mock(copy_to=copy_to)), 0)
             mode, cmd = ran[-1]
             self.assertEqual(mode, "light")
-            self.assertEqual(cmd, ["/the/python", "-I", "gpu/d3d12/build.py", "--out", work, "--jobs", "4"])
-            exports.assert_called_once_with(os.path.join(work, "longshot_d3d12.dll"), {})
+            self.assertEqual(cmd, [sys.executable, "-I", "gpu/d3d12/build.py", "--out", work] +
+                             (["--jobs", "4"] if "LONGSHOT_JOBS" in env else []))
+            exports.assert_called_once_with(os.path.join(work, "longshot_d3d12.dll"), env)
             if dst:
                 with open(os.path.join(dst, "longshot_d3d12.dll")) as f:
                     self.assertEqual(f.read(), "built")
