@@ -48,7 +48,10 @@ starts inside the read or to the one the read starts in, a mirror's marks looked
 the list's switch, a pointer table's pools' marks ignored, kept whatever the list's switch, left out of a mirror's marks or
 taken for GPU work's own, an audit blind to a pointer table's pool, a mirror filled from the wrong place, mirrors made without GPU upload heaps, the cap ignored, an audit
 that never logs, one that never reads the mirrors back, a freed pool's mirror kept, one released while the GPU may read it,
-its room never given back, and a pool made again never mirrored again.
+its room never given back, a pool made again never mirrored again, and of the lists the walks pass (mirrors_held,
+mirrors_waiting): a collection that walks every node, a pool wanting a mirror left off the waiting list, a mirror made left
+out of those held, a pool refused for room dropped from the waiting list, a mirror made or a node dropped still marked
+waiting, a pool freed while it waited still made, and a node forgotten left on the waiting list.
 
     python -I -B tests/test_d3d12_mirrors.py [--cxx clang++] [-v]
 """
@@ -720,12 +723,29 @@ BROKEN = [
     ("an audit that never logs", "if (told_missed < 40) {", "if (told_missed < 0) {"),
     ("an audit that never reads the mirrors back", "if (page_sum(back, bytes(m, p)) == m.sums[(p - m.lo) >> 12]) return;",
      "if ((void)back, true) return;"),
-    ("a freed pool's mirror kept", "if ((!m.buf && !m.wanted) || inplace_current(pool, m.lo, m.hi)) continue;",
-     "if ((!m.buf && !m.wanted) || true) continue;"),
+    ("a freed pool's mirror kept", "if (inplace_current(h.first, m.lo, m.hi)) {", "if (true) {"),
     ("a mirror given up released while the GPU may read it", "if (d.first > done) dying[kept++] = d;",
      "if ((void)done, false) dying[kept++] = d;"),
     ("the room of a mirror given up never back", "held -= m.hi - m.lo, dropped_all++", "dropped_all++"),
-    ("a pool made again never mirrored again", "if (!m.buf) return m.wanted = true, pool;", "if (!m.buf) return pool;"),
+    ("a pool made again never mirrored again", "return m.wanted = true, pool;", "return pool;"),
+    ("a collection that walks every node",
+     "    for (const auto& h : mirrors_held) {\n        Mirror& m = *h.second;\n        runs.clear();",
+     "    for (auto& [pool, node] : mirrors) {\n        Mirror& m = node;\n        if (!m.cpu) continue;\n"
+     "        runs.clear();"),
+    ("a pool wanting a mirror left off the waiting list", "m.waiting = true, mirrors_waiting.push_back({pool, &m});",
+     "m.waiting = true;"),
+    ("a mirror made left out of those held", "        mirrors_held.push_back(w);\n", ""),
+    ("a pool refused for room dropped from the waiting list", "mst.refused++;\n            mirrors_waiting[waits++] = w;",
+     "mst.refused++;"),
+    ("a mirror made still marked waiting", "        m.waiting = false;\n        D3D12_HEAP_PROPERTIES hp{};",
+     "        D3D12_HEAP_PROPERTIES hp{};"),
+    ("a node dropped from the waiting list still marked waiting",
+     "if (m.buf || !m.wanted || m.failed) {   // (wanted no more: its pool freed)\n            m.waiting = false;",
+     "if (m.buf || !m.wanted || m.failed) {   // (wanted no more: its pool freed)"),
+    ("a pool freed while waiting still made", "if (m->wanted && !inplace_current(pool, m->lo, m->hi)) m->wanted = false;",
+     "if (false && m->wanted && !inplace_current(pool, m->lo, m->hi)) m->wanted = false;"),
+    ("a node forgotten left on the waiting list", "    if (m->waiting)\n        mirrors_waiting.erase(",
+     "    if (false)\n        mirrors_waiting.erase("),
 ]
 
 # the wiring, read from the source: (where, what must be there, why)
@@ -869,7 +889,8 @@ def main():
         return 1
     print("PASS: every read from a VRAM mirror finds its pool's bytes over CPU writes, collections, GPU writes and a pool freed "
           "and made again; a freed pool's mirror given up once the GPU passed it, its room back; none without GPU upload heaps; "
-          "the cap holds; the audit finds a missed write and nothing else; the wiring is in the source; %d broken variants fail"
+          "the cap holds; the walks pass only the pools with a mirror or wanting one, among thousands of nodes; the audit finds a "
+          "missed write and nothing else; the wiring is in the source; %d broken variants fail"
           % len(BROKEN))
     return 0
 

@@ -2490,10 +2490,15 @@ struct Mirror {
     bool wanted = true;        // (a read asked for it while it had none: made at a present with room for it)
     bool refused = false;      // (refused for room, counted once: made once there is room)
     bool failed = false;       // (the device did not make it: never asked again)
+    bool waiting = false;      // (in mirrors_waiting)
     std::vector<uint64_t> sums;   // (RX_D3D12_MIRROR_AUDIT: each page's sum as the CPU last wrote it in)
     std::vector<uint8_t> read;    // (RX_D3D12_MIRROR_AUDIT: the pages a read took the mirror for)
 };
 std::unordered_map<ID3D12Resource*, Mirror> mirrors;   // (replay_mu) a pool's buffer -> its mirror
+// (replay_mu) The nodes the walks pass: those with a mirror (each collection's, each present's give-up, the audit's), and those
+// wanting one (each present's). A pool a read reached keeps its node until it closes, so most nodes are those of the pools the
+// game freed in the last 30 s (d3d_memory.cpp pools_close), or in the whole session with RX_D3D12_KEEP_RETIRED=1
+std::vector<std::pair<ID3D12Resource*, Mirror*>> mirrors_held, mirrors_waiting;
 // (RX_D3D12_MIRROR_AUDIT) pages of guest memory that differed from their sums, looked at again once the CPU's writes were next
 // collected (mirrors_audit); a mirror forgotten takes its own with it (mirror_forget)
 struct MirrorSuspect {
@@ -2806,7 +2811,10 @@ ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t plo, uint64_t phi, ui
     auto [it, fresh] = mirrors.try_emplace(pool);
     Mirror& m = it->second;
     if (fresh) m.lo = plo, m.hi = phi;
-    if (!m.buf) return m.wanted = true, pool;
+    if (!m.buf) {
+        if (!m.waiting && !m.failed) m.waiting = true, mirrors_waiting.push_back({pool, &m});
+        return m.wanted = true, pool;
+    }
     if (!list_switches().mirrors) return pool;
     if (m.marks != marks_gen)
         m.marked = gpu_marked(m.lo, m.hi) || marked_in(pointer_pages, m.lo, m.hi),
@@ -2818,22 +2826,29 @@ ID3D12Resource* mirror_read(ID3D12Resource* pool, uint64_t plo, uint64_t phi, ui
     return (*n)++, m.buf.get();
 }
 
-/// (pool_closing) A pool's mirror node gone, with the audit's suspects in it: its mirror was given up before
+/// (pool_closing) A pool's mirror node gone, with the audit's suspects in it and its place on the waiting list: its mirror was
+/// given up before
 void mirror_forget(std::unordered_map<ID3D12Resource*, Mirror>::iterator it) {
     const Mirror* m = &it->second;
     mirror_suspects.erase(std::remove_if(mirror_suspects.begin(), mirror_suspects.end(),
                                          [m](const MirrorSuspect& s) { return s.m == m; }),
                           mirror_suspects.end());
+    // (waiting: refused for room, or past a present's 128 MB, as its pool closes before a give-up saw it freed: at once with
+    // RX_D3D12_KEEP_RETIRED=0)
+    if (m->waiting)
+        mirrors_waiting.erase(std::remove_if(mirrors_waiting.begin(), mirrors_waiting.end(),
+                                             [m](const std::pair<ID3D12Resource*, Mirror*>& w) { return w.second == m; }),
+                              mirrors_waiting.end());
     mirrors.erase(it);
 }
 
 /// (memory_collect_written, through homes_collected: replay_mu) the pages the CPU wrote that this collection found, copied
 /// into the mirrors over them
 void mirrors_collected(uint32_t before) {
-    if (!mirrors_wanted() || mirrors.empty()) return;
+    if (!mirrors_wanted() || mirrors_held.empty()) return;
     static std::vector<std::pair<uint64_t, uint64_t>> runs;
-    for (auto& [pool, m] : mirrors) {
-        if (!m.cpu) continue;
+    for (const auto& h : mirrors_held) {
+        Mirror& m = *h.second;
         runs.clear();
         memory_written_runs(m.lo, m.hi - m.lo, before, &runs);
         for (const auto& [a, b] : runs) mirror_fill(m, a, b), mst.synced += (int64_t)(b - a);
@@ -2915,8 +2930,8 @@ void mirrors_audit() {
     suspects.swap(still);
     if (suspects.size() > 2048) dropped += (int64_t)suspects.size() - 2048, suspects.resize(2048);
     std::vector<Mirror*> order;   // (the mirrors in the order of their guest addresses)
-    for (auto& [pool, m] : mirrors)
-        if (m.cpu && !m.sums.empty()) order.push_back(&m);
+    for (const auto& h : mirrors_held)
+        if (!h.second->sums.empty()) order.push_back(h.second);
     if (order.empty()) return;
     std::sort(order.begin(), order.end(), [](const Mirror* a, const Mirror* b) { return a->lo < b->lo; });
     // (the next pages from *cursor on, round again from the first mirror past the last: look(m, p) for each)
@@ -2985,16 +3000,25 @@ void mirrors_make() {
     static uint64_t presents = 0;
     if (const uint32_t maps = host->maps_generation(); ++presents % 8 == 0 && (!maps || maps != maps_seen)) {
         maps_seen = maps;
-        for (auto& [pool, m] : mirrors) {
-            if ((!m.buf && !m.wanted) || inplace_current(pool, m.lo, m.hi)) continue;
-            m.wanted = false;   // (wanted again by the first read of a pool made again over the same buffer)
-            if (!m.buf) continue;   // (one refused for room: not made for a pool the game freed)
-            mirror_pages_mirror(pool, m, false);   // (RX_D3D12_MIRROR_PAGES: its pointers read the pool again)
+        // (one waiting, refused for room or past a present's 128 MB: not made for a pool the game freed, off the list below.
+        // Wanted again, as a mirror given up is, by the first read of a pool made again over the same buffer)
+        for (const auto& [pool, m] : mirrors_waiting)
+            if (m->wanted && !inplace_current(pool, m->lo, m->hi)) m->wanted = false;
+        size_t kept = 0;
+        for (const auto& h : mirrors_held) {
+            Mirror& m = *h.second;
+            if (inplace_current(h.first, m.lo, m.hi)) {
+                mirrors_held[kept++] = h;
+                continue;
+            }
+            m.wanted = false;
+            mirror_pages_mirror(h.first, m, false);   // (RX_D3D12_MIRROR_PAGES: its pointers read the pool again)
             dying.push_back({dev.signaled + 1, m.buf.p});
             m.buf.p = nullptr, m.cpu = nullptr;
             m.sums.clear(), m.read.clear();
             held -= m.hi - m.lo, dropped_all++, mst.dropped += (int64_t)(m.hi - m.lo);
         }
+        mirrors_held.resize(kept);
     }
     if (!dying.empty()) {
         const uint64_t done = dev.fence->GetCompletedValue();
@@ -3005,14 +3029,25 @@ void mirrors_make() {
         dying.resize(kept);
     }
     uint64_t now = 0;
-    for (auto& [pool, m] : mirrors) {
-        if (m.buf || !m.wanted || m.failed) continue;
+    size_t waits = 0;   // (those left waiting: refused for room, or past this present's 128 MB)
+    for (size_t i = 0; i < mirrors_waiting.size(); i++) {
+        const std::pair<ID3D12Resource*, Mirror*> w = mirrors_waiting[i];
+        Mirror& m = *w.second;
+        if (m.buf || !m.wanted || m.failed) {   // (wanted no more: its pool freed)
+            m.waiting = false;
+            continue;
+        }
         const uint64_t n = m.hi - m.lo;
         if (held + n > cap) {   // (refused for room: its reads stay in place until there is room)
             if (!m.refused) m.refused = true, refused_all++, mst.refused++;
+            mirrors_waiting[waits++] = w;
             continue;
         }
-        if (now >= (128ull << 20)) break;
+        if (now >= (128ull << 20)) {   // (made at the next present)
+            mirrors_waiting[waits++] = w;
+            continue;
+        }
+        m.waiting = false;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
         D3D12_RESOURCE_DESC rd{};
@@ -3035,9 +3070,11 @@ void mirrors_make() {
         if (mirror_audit_on()) m.sums.assign((n + 4095) >> 12, 0), m.read.assign((n + 4095) >> 12, 0);
         mirror_fill(m, m.lo, m.hi);
         name_object(m.buf.get(), "the VRAM mirror of pool %#llx-%#llx", (unsigned long long)m.lo, (unsigned long long)m.hi);
-        mirror_pages_mirror(pool, m, true);   // (RX_D3D12_MIRROR_PAGES: its pointers read it)
+        mirror_pages_mirror(w.first, m, true);   // (RX_D3D12_MIRROR_PAGES: its pointers read it)
+        mirrors_held.push_back(w);
         made_all += (int64_t)n, held += n, now += n, mst.made += (int64_t)n;
     }
+    mirrors_waiting.resize(waits);
     mirrors_audit();
     static int64_t frames;
     if (++frames % 600 == 0) {
