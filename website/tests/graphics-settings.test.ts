@@ -176,6 +176,16 @@ test('the DLSS 5 rows name their conditions; their registered preset and page ro
   }
 });
 
+test('the Graphics catalogue shows the registered Volumetric Fog submenu', () => {
+  const setting = readGraphicsSettings(page, menu).flatMap(group => group.settings)
+    .find(setting => setting.name === 'Volumetric Fog');
+  assert.equal(setting.id, 'setting-volumetric-fog');
+  assert.match(setting.summary, /two environment-palette volumetric fog layers/);
+  assert.match(setting.choices, /Fully clear; Custom/);
+  assert.throws(() => readGraphicsSettings(page, menu.replace('.opens = "fog_settings"', '.opens = "other_page"')),
+    /coverage mismatch at Volumetric Fog/);
+});
+
 test('the menu table reader joins C strings, reads escapes and skips comments', () => {
   const rows = readMenuRows(`Row rows[] = {
     // {TAB_GRAPHICS, "Commented out", &opts.x},
