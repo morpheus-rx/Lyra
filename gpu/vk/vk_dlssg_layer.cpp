@@ -218,7 +218,7 @@ struct Law {
     int unread = 0;   // (half seconds in a row not read: the log says so once, at 30 s, until the law is read again)
     char band = 0;    // (the last band read; the log says when it changes, 8 times at most)
     int bands_told = 0;
-    int asks_told = 0;
+    int holds_told = 0;   // (the toggle's holds the log said, 32 at most)
 };
 Law& law() {
     static Law& l = *new Law;
@@ -249,11 +249,6 @@ void law_settle(Law& l) {
                 logf("vk: Longshot's layer under Streamline: the driver's metering law has not been read for 30 s: no toggle is asked");
         } else if (e.kind == 'w') {
             line("w,%lld,%d", (long long)e.from, e.asked ? 1 : 0);
-            if (e.asked && l.asks_told < 32) {
-                l.asks_told++;
-                logf("vk: Longshot's layer under Streamline: the driver shows DLSS FG's frames unevenly: one present's hold asked%s",
-                     l.asks_told == 32 ? " (the next ones are not said)" : "");
-            }
         }
     }
     r.events.clear();
@@ -781,6 +776,13 @@ void dlssg_layer_held(int64_t call, int64_t sent, bool held) {
     if (held) l.reader.held(call);
     else l.reader.ask_dropped();
     line("k,%lld,%lld,%d", (long long)call, (long long)sent, held ? 1 : 0);
+    // (said where a present is held, not where the reader asks: an ask the game lets go, at a frame rate the toggle does not
+    // fit, holds nothing)
+    if (held && l.holds_told < 32) {
+        l.holds_told++;
+        logf("vk: Longshot's layer under Streamline: the driver showed DLSS FG's frames unevenly: one present held %.1f ms%s",
+             (sent - call) * 1000.0 / qpc_hz(), l.holds_told == 32 ? " (the next ones are not said)" : "");
+    }
 }
 
 }  // namespace mkwvk
