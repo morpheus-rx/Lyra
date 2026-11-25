@@ -695,6 +695,7 @@ void dlssg_before_present(bool game_frame) {
             s.presented += state.numFramesActuallyPresented, s.own++;
             const int64_t extra = s.presented - s.own - s.noted;
             if (extra > 0) menu_note_frame(false, (int)extra), s.noted += extra;
+            else if (extra < 0) s.own += extra;   // (fewer than its own presented, a frame it dropped: no debt carried on)
             if ((uint32_t)state.status != s.status && s.status_told < 16) {   // (DLSS-G's own word on why it makes none)
                 s.status = (uint32_t)state.status, s.status_told++;
                 logf("vk: Streamline DLSS Frame Generation: status %#x", s.status);
