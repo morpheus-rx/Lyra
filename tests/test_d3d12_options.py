@@ -100,6 +100,15 @@ int menu_damage_taken() { return 507; }
 int menu_take_cheat_action() { return 999; }
 int menu_vibration_status_option() { return 509; }
 const char* display_vsync_env() { return nullptr; }   // (menu_module.h: no V-Sync switch set)
+// (the game's rows, gpu/vk/menu/game_rows.cpp: Field of view at 90, a Slider; Discord status at 5, a Toggle's 1)
+int game_fov = 90, game_discord = 5;
+int* menu_game_value(int id) { return id == HOS_OPT_FOV ? &game_fov : id == HOS_OPT_DISCORD ? &game_discord : nullptr; }
+bool menu_game_option(int id, int* out) {
+    const int* v = menu_game_value(id);
+    if (!v) return false;
+    *out = id == HOS_OPT_DISCORD ? *v != 0 : *v;
+    return true;
+}
 }  // namespace mkwvk
 
 namespace {
@@ -124,6 +133,8 @@ int main(int argc, char** argv) {
         printf("answer %d %d\n", id, d3d::options_answer(id));
     mkwvk::scale_auto = true;
     printf("answer auto2 %d\n", d3d::options_answer(2));
+    printf("game %d %d %d\n", d3d::options_answer(HOS_OPT_FOV), d3d::options_answer(HOS_OPT_DISCORD),
+           d3d::options_answer(HOS_OPT_TEXT_SIZE));
     MkwVkHost h{};
     h.binding = binding;
     mkwvk::host = &h;
@@ -168,6 +179,25 @@ def enums(text, prefix):
             value = (int(m.group(2)) if m.group(2).isdigit() else out.get(m.group(2), -999)) if m.group(2) else value + 1
             if m.group(1).startswith(prefix):
                 out[m.group(1)] = value
+    return out
+
+
+def option_names():
+    """{HOS_OPT_ name: id}: the renderer's and the host's (vk_api.h) and the game's (game/options.h, which vk_api.h includes)"""
+    return {**enums((VK / "vk_api.h").read_text(encoding="utf-8"), "HOS_OPT_"),
+            **enums((ROOT / "game" / "options.h").read_text(encoding="utf-8"), "HOS_OPT_")}
+
+
+def game_row_ids(names, fails):
+    """The option ids of the game's Insert menu rows (game/menu/rows.c .option = X): menu_game_option answers them"""
+    rows = (ROOT / "game" / "menu" / "rows.c").read_text(encoding="utf-8")
+    out = set()
+    for token in re.findall(r"\.option\s*=\s*(\w+)", rows):
+        i = id_of(token, names, "game/menu/rows.c", fails)
+        if i is not None:
+            out.add(i)
+    if len(out) < 5:
+        fails.append("game/menu/rows.c: %d rows' option ids read; the check reads .option = X" % len(out))
     return out
 
 
@@ -239,12 +269,11 @@ def d3d12_answers(options, names, fails):
 
 
 def sources_checks(fails):
-    api = (VK / "vk_api.h").read_text(encoding="utf-8")
-    names = enums(api, "HOS_OPT_")
+    names = option_names()
     options = OPTIONS.read_text(encoding="utf-8")
     mine = d3d12_answers(options, names, fails)
     host = set()
-    for path in sorted((ROOT / "host").rglob("*")):
+    for path in sorted([*(ROOT / "host").rglob("*"), *(ROOT / "game").rglob("*")]):
         if path.suffix not in (".c", ".h", ".cpp"):
             continue
         for token in re.findall(r"\brx_option\(\s*(\w+)\s*,", path.read_text(encoding="utf-8", errors="replace")):
@@ -254,6 +283,18 @@ def sources_checks(fails):
                     host.add(i)
     if len(host) < 40:
         fails.append("host/: %d option ids asked; the check reads rx_option(id, otherwise) calls" % len(host))
+    games = game_row_ids(names, fails)
+    first = "if (int v; mkwvk::menu_game_option(id, &v)) return v;"
+    answer = block(options, "int options_answer(int id) {")
+    if first not in answer or answer.index(first) > answer.find("switch (id)"):
+        fails.append("d3d_options.cpp options_answer does not answer the game's rows (menu_game_option) before its cases")
+    for i in sorted(games & set(mine)):
+        fails.append("d3d_options.cpp options_answer has a case for option %d, a game row's (game/menu/rows.c): "
+                     "menu_game_option answers it" % i)
+    if "if (int v; menu_game_option(id, &v)) return v;" not in block((VK / "vk_replay.cpp").read_text(encoding="utf-8"),
+                                                                     "t.option = [](int id) -> int {"):
+        fails.append("vk_replay.cpp option no longer answers the game's rows through menu_game_option: follow it here")
+    mine = {**mine, **{i: "<game row>" for i in games}}
     for i in sorted(host - set(mine)):
         fails.append("the host asks option %d, which d3d_options.cpp options_answer has no case for: answer it on purpose" % i)
     vulkan = vulkan_answers((VK / "vk_replay.cpp").read_text(encoding="utf-8"), names, fails)
@@ -318,7 +359,7 @@ def stand_in_header(fails):
     used = sorted(set(re.findall(r"\bmkwvk::(\w+)\(", OPTIONS.read_text(encoding="utf-8"))))
     lines = ['#include "vk_api.h"', "namespace mkwvk {", "extern const MkwVkHost* host;"]
     for name in used:
-        m = re.search(r"^\s*((?:bool|int|void|const char\*)\s+%s\([^;]*\);)" % name, header, re.M)
+        m = re.search(r"^\s*((?:bool|int\*|int|void|const char\*)\s+%s\([^;]*\);)" % name, header, re.M)
         if not m:
             fails.append("d3d_options.cpp asks mkwvk::%s, which neither vk_menu.h nor menu_module.h declares" % name)
             continue
@@ -337,7 +378,7 @@ def behaviour(exe, fails):
             fails.append("%s: exit %d %s" % (" ".join(argv), r.returncode, r.stderr.strip()[-300:]))
         return r.stdout.splitlines()
 
-    api = enums((VK / "vk_api.h").read_text(encoding="utf-8"), "HOS_OPT_")
+    api = option_names()
     out = run("answers")
     got = {}
     for line in out:
@@ -354,8 +395,12 @@ def behaviour(exe, fails):
             fails.append("option %s: %s, not %d" % (key, got.get(i), value))
     if got.get("auto2") != 1:
         fails.append("option 2 with Resolution Auto: %s, not 1 (the game's dynamic resolution)" % got.get("auto2"))
+    if "game 90 1 0" not in out:
+        fails.append("the game's rows through menu_game_option (Field of view 90, Discord status a Toggle's 1, Text size no "
+                     "row here 0): %s, not game 90 1 0" % [line for line in out if line.startswith("game ")])
     sprint = [line for line in out if line.startswith("sprint ")]
-    if sprint != ["sprint 0 0", "sprint 1 1", "sprint none 0"]:
+    if sprint != ["sprint 0 0", "sprint 1 1",
+                  "sprint none 0"]:
         fails.append("Sprint's Toggle by the host's binding, none without a host: %s" % sprint)
     if "zstd 0 2 1" not in out:
         fails.append("HOS_OPT_NATIVE_ZSTD before the GPU is told, on an Intel integrated GPU, on another: %s, not zstd 0 2 1" %
@@ -365,6 +410,7 @@ def behaviour(exe, fails):
                      [line for line in out if line.startswith("set ")])
     summaries = [line for line in out if line.startswith("summary ")]
     if len(summaries) != 2 or "Resolution 75%" not in summaries[0] or "Shadow resolution 3072" not in summaries[0] or \
+            "Field of view 90%" not in summaries[0] or \
             "Resolution Auto" not in summaries[1]:
         fails.append("the summary: %s" % summaries)
     # (Intel XeSS asked for: the Upscaler row's Intel XeSS (7) or its Native AA (8), RX_VK_XESS over the row: 0 never, 1 and 2
@@ -399,6 +445,8 @@ def main():
                                 errors="replace", timeout=900)
         if result.returncode:
             print(result.stdout + result.stderr)
+            for f in fails:   # (the sources' failures first: they often say why it does not compile)
+                print("FAIL: " + f)
             raise SystemExit("FAIL: d3d_options.cpp and the menu's stand-ins did not compile")
         behaviour(exe, fails)
     for f in fails:
