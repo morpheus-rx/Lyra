@@ -38,7 +38,10 @@ NX2 = os.path.join(HERE, "tools")   # (nx2/'s helpers this build reads, carried:
 IMGUI = os.path.join(ROOT, "third_party", "imgui")
 ZSTD = os.path.join(ROOT, "third_party", "zstd", "lib")
 DLL = "longshot_d3d12.dll"
-TARGET = ["--target=x86_64-w64-mingw32"]
+TRIPLE = ["--target=x86_64-w64-mingw32"]
+# (every compile's: the checkout's folder written as "." where an object keeps a source's path, __FILE__ in the
+# translator's checks, so the DLL names no folder of the PC that built it, as longshot-builder's -ffile-prefix-map does)
+TARGET = TRIPLE + ["-ffile-prefix-map=%s=." % ROOT]
 # (Microsoft's D3D12 headers, third_party/directx-headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's)
 DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
 # (Mesa's spirv_to_dxil interface: the DLL is loaded at run time, nothing of Mesa's is linked)
@@ -127,7 +130,7 @@ def shader_stamp():
 
 
 # (its C++ runtime inside, as the Vulkan back end's: no DLLs of the toolchain beside the game)
-LINK = TARGET + ["-fuse-ld=lld", "-static", "-shared"]
+LINK = TRIPLE + ["-fuse-ld=lld", "-static", "-shared"]
 LIBS = ["-ld3d12", "-ldxgi", "-ldxguid", "-luser32", "-lole32"]
 
 
