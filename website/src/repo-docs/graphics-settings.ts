@@ -188,7 +188,11 @@ export function readMenuRows(menu) {
   for (const row of additional) row.section = sectionOf(row);
   const shown = menu.match(/bool row_shown\(int i\) \{([\s\S]*?)\n\}/)?.[1];
   if (!shown) throw new Error('Missing menu row_shown');
-  const conditional = new Set([...shown.matchAll(/&opts\.\w+/g)].map(match => match[0]));
+  const coreConditions = shown.includes('row_condition_shown(')
+    ? menu.match(/bool row_condition_shown\(int i\) \{([\s\S]*?)\n\}/)?.[1]
+    : '';
+  if (coreConditions === undefined) throw new Error('Missing menu row_condition_shown');
+  const conditional = new Set([...(shown + coreConditions).matchAll(/&opts\.\w+/g)].map(match => match[0]));
   for (const row of rows) row.shown = !row.moduleShown && !conditional.has(row.value) && row.shown !== false;
   if (!rows.some(row => !row.shown)) throw new Error('Unrecognized menu row_shown');
   return rows;
@@ -319,14 +323,16 @@ export function readGraphicsSettings(page, menu) {
     // the DLSS 5 preset, the tuning rows and the DLSS 5 model)
     const dlss5Page = row.key === '@DLSS 5 settings' && row.name === 'DLSS 5 settings' && row.value === 'nullptr' &&
       row.kind === 'menu::Kind::Page' && row.opens === 'dlss5_settings';
+    const fogPage = row.key === '@Fog' && row.name === 'Volumetric Fog' && row.value === 'nullptr' &&
+      row.kind === 'menu::Kind::Page' && row.opens === 'fog_settings';
     // (Dynamic resolution, gpu/vk/menu/upscaler.cpp, and Frame generation multiplier, framegen.cpp: views of opts.resolution
     // and opts.framegen, which they set; they save nothing themselves)
     const uiMirror = (row.key === 'dynamic_resolution' && row.name === 'Dynamic resolution' && row.value === '&dyn_res_ui' &&
       row.kind === 'menu::Kind::Toggle') ||
       (row.key === 'frame_generation_multiplier' && row.name === 'Frame generation multiplier' && row.value === '&fg_mult_ui' &&
       row.kind === 'menu::Kind::Slider');
-    if (!row.value.startsWith('&opts.') && !row.textField && !row.monitorSelector && !hudReset && !reshadeAction && !reshadeFile && !simTurfPage &&
-        !dlss5Page && !uiMirror && !row.gameRow)
+    if (!row.value.startsWith('&opts.') && !row.textField && !row.monitorSelector && !hudReset && !reshadeAction && !reshadeFile &&
+        !simTurfPage && !dlss5Page && !fogPage && !uiMirror && !row.gameRow)
       throw new Error(`table/menu graphics coverage mismatch at ${row.name}`);
     if (row.section !== groups.at(-1).section) {
       if (!titles.has(row.section) || groups.some(group => group.section === row.section)) throw new Error(`table/menu graphics order mismatch at ${row.name}`);
