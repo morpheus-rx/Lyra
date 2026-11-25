@@ -19,11 +19,46 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace d3d {
 namespace {
 
 std::string description;
+
+/// This DLL's folder (as the translator's own_folder, d3d_shader.cpp)
+std::wstring own_folder() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&own_folder), &self);
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
+    std::wstring p(path, n);
+    const size_t slash = p.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? L"." : p.substr(0, slash);
+}
+
+/// Whether Mesa's spirv_to_dxil.dll is where the translator looks for it (d3d_shader.cpp mesa(): RX_D3D12_MESA, a folder or
+/// the DLL, else beside this DLL, else the game's folder), with the two calls it takes. Without it this back end draws
+/// nothing, so mkwvk_init does not start it and the host starts Vulkan (host/rx_backend.c rx_start). The one found stays
+/// loaded: the translator's LoadLibraryExW takes the same
+bool translator_found() {
+    std::vector<std::wstring> tries;
+    if (const char* e = getenv("RX_D3D12_MESA"); e && *e) {
+        std::wstring w = widen(e);
+        if (w.size() < 4 || _wcsicmp(w.c_str() + w.size() - 4, L".dll")) w += L"\\spirv_to_dxil.dll";
+        tries.push_back(w);
+    }
+    tries.push_back(own_folder() + L"\\spirv_to_dxil.dll");
+    tries.push_back(L"spirv_to_dxil.dll");
+    for (const std::wstring& t : tries) {
+        HMODULE h = LoadLibraryExW(t.c_str(), nullptr, t.find(L'\\') != std::wstring::npos ? LOAD_WITH_ALTERED_SEARCH_PATH : 0);
+        if (!h) continue;
+        if (GetProcAddress(h, "spirv_to_dxil") && GetProcAddress(h, "spirv_to_dxil_free")) return true;
+        FreeLibrary(h);
+    }
+    return false;
+}
 
 int api_start(void* hwnd) {
     static bool started;
@@ -182,6 +217,11 @@ void settings_load() {
 const MkwVkRenderer* mkwvk_init(const MkwVkHost* host) {
     if (!host || host->version != MKWVK_API_VERSION) return nullptr;
     d3d::host = host;
+    if (!d3d::translator_found()) {   // (nothing would be drawn: nothing made here, the host starts Vulkan instead)
+        d3d::logf("d3d12: no spirv_to_dxil.dll (beside longshot_d3d12.dll, or RX_D3D12_MESA): this back end does not "
+                  "start");
+        return nullptr;
+    }
     if (!d3d::device_create()) return nullptr;
     d3d::description = d3d::dev.name + " (Direct3D 12)";
     d3d::settings_load();   // (Intel XeSS and the preparation start with the back end: api_start, the swapchain made)
