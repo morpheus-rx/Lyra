@@ -735,9 +735,11 @@ void hold_until(int64_t at) {
     while (hold_now() < at) YieldProcessor();
 }
 
-/// A pace switch (dlssg_pace.h): its microseconds, 0 off; its default unset, or when it is not a number from 0 to most
-int64_t pace_switch(const char* name, int64_t def, int64_t most) {
+/// A pace switch (dlssg_pace.h): its microseconds, 0 off; its default unset, or when it is not a number from 0 to most.
+/// given: whether it gave its own value
+int64_t pace_switch(const char* name, int64_t def, int64_t most, bool* given = nullptr) {
     const char* e = getenv(name);
+    if (given) *given = false;
     if (!e || !*e) return def;
     char* end = nullptr;
     const long long v = strtoll(e, &end, 10);
@@ -745,6 +747,7 @@ int64_t pace_switch(const char* name, int64_t def, int64_t most) {
         logf("vk: %s=%s is not a number of microseconds from 0 to %lld: its default, %lld", name, e, (long long)most, (long long)def);
         return def;
     }
+    if (given) *given = true;
     return v;
 }
 
@@ -753,7 +756,7 @@ int64_t pace_switch(const char* name, int64_t def, int64_t most) {
 struct Pace {
     dlssg_pace::Hold hold;
     std::atomic<int64_t> toggle{0};
-    bool from_screen = false;   // (RX_VK_DLSSG_TOGGLE unset: the toggle's hold from the screen's VRR floor, at each swapchain)
+    bool from_screen = false;   // (RX_VK_DLSSG_TOGGLE unset or not valid, its default: the hold from the screen's VRR floor)
     int64_t toggled = 0;        // (when the last toggle's hold ended)
 };
 Pace& pace() {
@@ -761,9 +764,9 @@ Pace& pace() {
         auto* n = new Pace;
         n->hold.hold = pace_switch("RX_VK_DLSSG_HOLD", dlssg_pace::kHoldUs, 16000) * 1000;
         n->hold.grid_max = pace_switch("RX_VK_DLSSG_HOLD_GRID", dlssg_pace::kGridUs, 8000) * 1000;
-        n->toggle = pace_switch("RX_VK_DLSSG_TOGGLE", dlssg_pace::kToggleUs, 50000) * 1000;
-        const char* t = getenv("RX_VK_DLSSG_TOGGLE");
-        n->from_screen = !t || !*t;
+        bool given = false;
+        n->toggle = pace_switch("RX_VK_DLSSG_TOGGLE", dlssg_pace::kToggleUs, 50000, &given) * 1000;
+        n->from_screen = !given;
         logf("vk: Streamline DLSS Frame Generation: a game frame's present held %.1f ms after the game's own (within %.1f ms "
              "of the line through its presents: from the line), and once for %.1f ms%s when the driver shows the frames unevenly",
              n->hold.hold / 1e6, n->hold.grid_max / 1e6, n->toggle / 1e6, n->from_screen ? " (until the screen's VRR floor is read)" : "");

@@ -60,18 +60,18 @@ def check_source():
         says = rows.get(switch, "")
         need(says.startswith(value.group(1) + " microseconds") if const != "kToggleUs" else "else %s microseconds" % value.group(1) in says,
              "gpu/vk/switches.def: %s's row does not say its default, %s microseconds (dlssg_pace.h %s)" % (switch, value.group(1), const))
-        need(re.search(r'n->%s = pace_switch\("%s", dlssg_pace::%s, \d+\) \* 1000;' % (re.escape(field), switch, const), pace_fn),
+        need(re.search(r'n->%s = pace_switch\("%s", dlssg_pace::%s, \d+(?:, &given)?\) \* 1000;' % (re.escape(field), switch, const), pace_fn),
              "vk_dlssg.cpp pace(): %s is not read with dlssg_pace.h's %s as its default" % (switch, const))
     need("int64_t hold = kHoldUs * 1000;" in pace and "int64_t grid_max = kGridUs * 1000;" in pace,
          "dlssg_pace.h: Hold's own defaults are not the switches'")
     # a value that is no number, or out of its range, is the default and not a hold of any length
-    sw = block(dlssg, "int64_t pace_switch(const char* name, int64_t def, int64_t most) {")
+    sw = block(dlssg, "int64_t pace_switch(const char* name, int64_t def, int64_t most, bool* given = nullptr) {")
     need("v < 0 || v > most" in sw and sw.count("return def;") == 2, "pace_switch: a value out of range is not the default")
 
-    # the toggle's hold from the screen: unset only, at each swapchain made, from the HDMI Forum's block on HDMI alone, 22 ms
+    # the toggle's hold from the screen: unset or not valid (its default), at each swapchain made, from the HDMI Forum's block on HDMI alone, 22 ms
     # where not read; the row says the rule's numbers
     made = block(dlssg, "void dlssg_swapchain_made() {")
-    need("if (!p.from_screen) return;" in made and 'n->from_screen = !t || !*t;' in pace_fn,
+    need("if (!p.from_screen) return;" in made and 'n->from_screen = !given;' in pace_fn and "if (given) *given = true;" in sw,
          "vk_dlssg.cpp: the toggle's hold is taken from the screen with RX_VK_DLSSG_TOGGLE set")
     need("} else if (!hdmi) {" in made and "edid_vrr::hdmi_forum(edid.data(), edid.size())" in made and
          "dlssg_pace::toggle_for_floor(v.min_hz)" in made and "if (!us) us = dlssg_pace::kToggleUs;" in made,
