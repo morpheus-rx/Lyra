@@ -131,6 +131,98 @@ void at_once(const char* name) {
     }
 }
 
+/// (replay_mu, RX_D3D12_MEMOS & 32) What a proxy's list holds of the graphics roots' constants and tables and of the vertex and
+/// index buffers, as the calls packed for it set them: a call that sets what the list holds is left out (docs/d3d12.md section
+/// 4.3). It knows only the calls it saw, so it forgets wherever the list may hold something else: all of it when the list is
+/// reset past the proxy (cmd) or handed out itself (cmd_direct; recorder_memo_forget), at ClearState, ExecuteBundle and
+/// ExecuteIndirect (a bundle or a command signature may set any of it) and at every call the proxy makes at once (the real
+/// list used past it); the root arguments at SetGraphicsRootSignature; the tables at SetDescriptorHeaps. With the bit off it
+/// keeps track all the same: turned on within a list, it leaves out only what the list holds
+struct ListMemo {
+    static constexpr UINT kRoots = 64, kWords = 64;   // (a root signature's most parameters, and words)
+    static constexpr UINT kSlots = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
+    static inline int64_t asked = 0, left = 0;        // (recorder_line's: the calls it was asked about, left out)
+    uint64_t words_known[kRoots]{};                   // (a root's constants: a bit a word, its value in words)
+    uint32_t words[kRoots][kWords]{};
+    uint64_t tables_known = 0;                        // (a bit a root parameter: its table in tables)
+    UINT64 tables[kRoots]{};
+    uint32_t slots_known = 0;                         // (a bit a vertex buffer slot: its view in slots)
+    D3D12_VERTEX_BUFFER_VIEW slots[kSlots]{};
+    bool index_known = false;
+    D3D12_INDEX_BUFFER_VIEW index{};
+
+    void forget() {
+        forget_roots();
+        slots_known = 0;
+        index_known = false;
+    }
+    void forget_roots() {
+        std::memset(words_known, 0, sizeof words_known);
+        tables_known = 0;
+    }
+    void forget_tables() { tables_known = 0; }
+
+    static bool same(const D3D12_VERTEX_BUFFER_VIEW& a, const D3D12_VERTEX_BUFFER_VIEW& b) {
+        return a.BufferLocation == b.BufferLocation && a.SizeInBytes == b.SizeInBytes && a.StrideInBytes == b.StrideInBytes;
+    }
+    static bool same(const D3D12_INDEX_BUFFER_VIEW& a, const D3D12_INDEX_BUFFER_VIEW& b) {
+        return a.BufferLocation == b.BufferLocation && a.SizeInBytes == b.SizeInBytes && a.Format == b.Format;
+    }
+    /// Whether the call is left out: the list holds what it sets, and the bit is on
+    static bool leave_out(bool held) {
+        asked++;
+        if (!held || !(memos_now.load(std::memory_order_relaxed) & 32)) return false;
+        left++;
+        return true;
+    }
+    bool constants(UINT root, UINT n, const void* src, UINT at) {
+        if (root >= kRoots) return false;
+        if (!src || !n || at >= kWords || n > kWords - at) {   // (none a root signature takes: made, and the root forgotten)
+            words_known[root] = 0;
+            return false;
+        }
+        const uint64_t bits = (n == 64 ? ~0ull : (1ull << n) - 1) << at;
+        const bool held = (words_known[root] & bits) == bits && !std::memcmp(&words[root][at], src, n * 4u);
+        if (!held) {
+            std::memcpy(&words[root][at], src, n * 4u);
+            words_known[root] |= bits;
+        }
+        return leave_out(held);
+    }
+    bool table(UINT root, UINT64 ptr) {
+        if (root >= kRoots) return false;
+        const bool held = (tables_known >> root & 1) && tables[root] == ptr;
+        tables[root] = ptr;
+        tables_known |= 1ull << root;
+        return leave_out(held);
+    }
+    bool vertex_buffers(UINT first, UINT n, const D3D12_VERTEX_BUFFER_VIEW* v) {
+        if (first >= kSlots || !n || n > kSlots - first) return false;
+        const uint32_t bits = (uint32_t)(((1ull << n) - 1) << first);
+        if (!v) {   // (the slots emptied: made, and not kept)
+            slots_known &= ~bits;
+            return false;
+        }
+        bool held = (slots_known & bits) == bits;
+        for (UINT i = 0; held && i < n; i++) held = same(slots[first + i], v[i]);
+        if (!held) {
+            std::memcpy(&slots[first], v, n * sizeof *v);
+            slots_known |= bits;
+        }
+        return leave_out(held);
+    }
+    bool index_buffer(const D3D12_INDEX_BUFFER_VIEW* v) {
+        if (!v) {   // (emptied: made, and not kept)
+            index_known = false;
+            return false;
+        }
+        const bool held = index_known && same(index, *v);
+        index = *v;
+        index_known = true;
+        return leave_out(held);
+    }
+};
+
 /// The proxy of one slot's list (d3d_device.cpp's): it lives as long as the slot, as the list does
 class ListProxy final : public ID3D12GraphicsCommandList6 {
 public:
@@ -152,40 +244,51 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return 2; }   // (the slot holds it)
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
 
+    ListMemo memo;   // (RX_D3D12_MEMOS & 32: what the list holds of what the calls below set; recorder_memo_forget)
+
     // ---- made from the headers (gpu/d3d12/recorder_proxy.py) ----
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) override {
+        memo.forget();
         at_once("GetPrivateData");
         return real->GetPrivateData(guid, pDataSize, pData);
     }
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override {
+        memo.forget();
         at_once("SetPrivateData");
         return real->SetPrivateData(guid, DataSize, pData);
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) override {
+        memo.forget();
         at_once("SetPrivateDataInterface");
         return real->SetPrivateDataInterface(guid, pData);
     }
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override {
+        memo.forget();
         at_once("SetName");
         return real->SetName(Name);
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **ppvDevice) override {
+        memo.forget();
         at_once("GetDevice");
         return real->GetDevice(riid, ppvDevice);
     }
     D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override {
+        memo.forget();
         at_once("GetType");
         return real->GetType();
     }
     HRESULT STDMETHODCALLTYPE Close() override {
+        memo.forget();
         at_once("Close");
         return real->Close();
     }
     HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) override {
+        memo.forget();
         at_once("Reset");
         return real->Reset(pAllocator, pInitialState);
     }
     void STDMETHODCALLTYPE ClearState(ID3D12PipelineState *pPipelineState) override {
+        memo.forget();
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, pPipelineState] { l->ClearState(pPipelineState); });
     }
@@ -218,6 +321,7 @@ public:
         Pack(0).call([l, pDstResource, pSrcResource] { l->CopyResource(pDstResource, pSrcResource); });
     }
     void STDMETHODCALLTYPE CopyTiles(ID3D12Resource *pTiledResource, const D3D12_TILED_RESOURCE_COORDINATE *pTileRegionStartCoordinate, const D3D12_TILE_REGION_SIZE *pTileRegionSize, ID3D12Resource *pBuffer, UINT64 BufferStartOffsetInBytes, D3D12_TILE_COPY_FLAGS Flags) override {
+        memo.forget();
         at_once("CopyTiles");
         return real->CopyTiles(pTiledResource, pTileRegionStartCoordinate, pTileRegionSize, pBuffer, BufferStartOffsetInBytes, Flags);
     }
@@ -262,10 +366,12 @@ public:
         k.call([l, NumBarriers, b] { l->ResourceBarrier(NumBarriers, b); });
     }
     void STDMETHODCALLTYPE ExecuteBundle(ID3D12GraphicsCommandList *pCommandList) override {
+        memo.forget();
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, pCommandList] { l->ExecuteBundle(pCommandList); });
     }
     void STDMETHODCALLTYPE SetDescriptorHeaps(UINT NumDescriptorHeaps, ID3D12DescriptorHeap *const *ppDescriptorHeaps) override {
+        memo.forget_tables();
         ID3D12GraphicsCommandList6* l = real;
         Pack k(NumDescriptorHeaps * sizeof(ID3D12DescriptorHeap*));
         ID3D12DescriptorHeap* const* h = k.put(ppDescriptorHeaps, NumDescriptorHeaps);
@@ -276,6 +382,7 @@ public:
         Pack(0).call([l, pRootSignature] { l->SetComputeRootSignature(pRootSignature); });
     }
     void STDMETHODCALLTYPE SetGraphicsRootSignature(ID3D12RootSignature *pRootSignature) override {
+        memo.forget_roots();
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, pRootSignature] { l->SetGraphicsRootSignature(pRootSignature); });
     }
@@ -284,6 +391,7 @@ public:
         Pack(0).call([l, RootParameterIndex, BaseDescriptor] { l->SetComputeRootDescriptorTable(RootParameterIndex, BaseDescriptor); });
     }
     void STDMETHODCALLTYPE SetGraphicsRootDescriptorTable(UINT RootParameterIndex, D3D12_GPU_DESCRIPTOR_HANDLE BaseDescriptor) override {
+        if (memo.table(RootParameterIndex, BaseDescriptor.ptr)) return;
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, RootParameterIndex, BaseDescriptor] { l->SetGraphicsRootDescriptorTable(RootParameterIndex, BaseDescriptor); });
     }
@@ -292,6 +400,7 @@ public:
         Pack(0).call([l, RootParameterIndex, SrcData, DestOffsetIn32BitValues] { l->SetComputeRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues); });
     }
     void STDMETHODCALLTYPE SetGraphicsRoot32BitConstant(UINT RootParameterIndex, UINT SrcData, UINT DestOffsetIn32BitValues) override {
+        if (memo.constants(RootParameterIndex, 1, &SrcData, DestOffsetIn32BitValues)) return;
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, RootParameterIndex, SrcData, DestOffsetIn32BitValues] { l->SetGraphicsRoot32BitConstant(RootParameterIndex, SrcData, DestOffsetIn32BitValues); });
     }
@@ -302,6 +411,7 @@ public:
         k.call([l, DestOffsetIn32BitValues, Num32BitValuesToSet, RootParameterIndex, c] { l->SetComputeRoot32BitConstants(RootParameterIndex, Num32BitValuesToSet, c, DestOffsetIn32BitValues); });
     }
     void STDMETHODCALLTYPE SetGraphicsRoot32BitConstants(UINT RootParameterIndex, UINT Num32BitValuesToSet, const void *pSrcData, UINT DestOffsetIn32BitValues) override {
+        if (memo.constants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues)) return;
         ID3D12GraphicsCommandList6* l = real;
         Pack k(Num32BitValuesToSet * 4u);
         const uint32_t* c = k.put(static_cast<const uint32_t*>(pSrcData), Num32BitValuesToSet);
@@ -332,18 +442,21 @@ public:
         Pack(0).call([l, RootParameterIndex, BufferLocation] { l->SetGraphicsRootUnorderedAccessView(RootParameterIndex, BufferLocation); });
     }
     void STDMETHODCALLTYPE IASetIndexBuffer(const D3D12_INDEX_BUFFER_VIEW *pView) override {
+        if (memo.index_buffer(pView)) return;
         ID3D12GraphicsCommandList6* l = real;
         Pack k(sizeof(D3D12_INDEX_BUFFER_VIEW));
         const auto* v = k.put(pView, 1);
         k.call([l, v] { l->IASetIndexBuffer(v); });
     }
     void STDMETHODCALLTYPE IASetVertexBuffers(UINT StartSlot, UINT NumViews, const D3D12_VERTEX_BUFFER_VIEW *pViews) override {
+        if (memo.vertex_buffers(StartSlot, NumViews, pViews)) return;
         ID3D12GraphicsCommandList6* l = real;
         Pack k(NumViews * sizeof(D3D12_VERTEX_BUFFER_VIEW));
         const auto* v = k.put(pViews, NumViews);
         k.call([l, NumViews, StartSlot, v] { l->IASetVertexBuffers(StartSlot, NumViews, v); });
     }
     void STDMETHODCALLTYPE SOSetTargets(UINT StartSlot, UINT NumViews, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *pViews) override {
+        memo.forget();
         at_once("SOSetTargets");
         return real->SOSetTargets(StartSlot, NumViews, pViews);
     }
@@ -382,6 +495,7 @@ public:
         k.call([l, NumRects, ViewCPUHandle, ViewGPUHandleInCurrentHeap, pResource, r, v] { l->ClearUnorderedAccessViewFloat(ViewGPUHandleInCurrentHeap, ViewCPUHandle, pResource, v, NumRects, r); });
     }
     void STDMETHODCALLTYPE DiscardResource(ID3D12Resource *pResource, const D3D12_DISCARD_REGION *pRegion) override {
+        memo.forget();
         at_once("DiscardResource");
         return real->DiscardResource(pResource, pRegion);
     }
@@ -418,14 +532,17 @@ public:
         Pack(0).call([l] { l->EndEvent(); });
     }
     void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount, ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset, ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override {
+        memo.forget();
         ID3D12GraphicsCommandList6* l = real;
         Pack(0).call([l, pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset] { l->ExecuteIndirect(pCommandSignature, MaxCommandCount, pArgumentBuffer, ArgumentBufferOffset, pCountBuffer, CountBufferOffset); });
     }
     void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override {
+        memo.forget();
         at_once("AtomicCopyBufferUINT");
         return real->AtomicCopyBufferUINT(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, Dependencies, ppDependentResources, pDependentSubresourceRanges);
     }
     void STDMETHODCALLTYPE AtomicCopyBufferUINT64(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies, ID3D12Resource *const *ppDependentResources, const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override {
+        memo.forget();
         at_once("AtomicCopyBufferUINT64");
         return real->AtomicCopyBufferUINT64(pDstBuffer, DstOffset, pSrcBuffer, SrcOffset, Dependencies, ppDependentResources, pDependentSubresourceRanges);
     }
@@ -434,10 +551,12 @@ public:
         Pack(0).call([l, Min, Max] { l->OMSetDepthBounds(Min, Max); });
     }
     void STDMETHODCALLTYPE SetSamplePositions(UINT NumSamplesPerPixel, UINT NumPixels, D3D12_SAMPLE_POSITION *pSamplePositions) override {
+        memo.forget();
         at_once("SetSamplePositions");
         return real->SetSamplePositions(NumSamplesPerPixel, NumPixels, pSamplePositions);
     }
     void STDMETHODCALLTYPE ResolveSubresourceRegion(ID3D12Resource *pDstResource, UINT DstSubresource, UINT DstX, UINT DstY, ID3D12Resource *pSrcResource, UINT SrcSubresource, D3D12_RECT *pSrcRect, DXGI_FORMAT Format, D3D12_RESOLVE_MODE ResolveMode) override {
+        memo.forget();
         at_once("ResolveSubresourceRegion");
         return real->ResolveSubresourceRegion(pDstResource, DstSubresource, DstX, DstY, pSrcResource, SrcSubresource, pSrcRect, Format, ResolveMode);
     }
@@ -453,10 +572,12 @@ public:
         k.call([l, Count, m, p] { l->WriteBufferImmediate(Count, p, m); });
     }
     void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *pProtectedResourceSession) override {
+        memo.forget();
         at_once("SetProtectedResourceSession");
         return real->SetProtectedResourceSession(pProtectedResourceSession);
     }
     void STDMETHODCALLTYPE BeginRenderPass(UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets, const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil, D3D12_RENDER_PASS_FLAGS Flags) override {
+        memo.forget();
         at_once("BeginRenderPass");
         return real->BeginRenderPass(NumRenderTargets, pRenderTargets, pDepthStencil, Flags);
     }
@@ -465,22 +586,27 @@ public:
         Pack(0).call([l] { l->EndRenderPass(); });
     }
     void STDMETHODCALLTYPE InitializeMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pInitializationParametersData, SIZE_T InitializationParametersDataSizeInBytes) override {
+        memo.forget();
         at_once("InitializeMetaCommand");
         return real->InitializeMetaCommand(pMetaCommand, pInitializationParametersData, InitializationParametersDataSizeInBytes);
     }
     void STDMETHODCALLTYPE ExecuteMetaCommand(ID3D12MetaCommand *pMetaCommand, const void *pExecutionParametersData, SIZE_T ExecutionParametersDataSizeInBytes) override {
+        memo.forget();
         at_once("ExecuteMetaCommand");
         return real->ExecuteMetaCommand(pMetaCommand, pExecutionParametersData, ExecutionParametersDataSizeInBytes);
     }
     void STDMETHODCALLTYPE BuildRaytracingAccelerationStructure(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC *pDesc, UINT NumPostbuildInfoDescs, const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs) override {
+        memo.forget();
         at_once("BuildRaytracingAccelerationStructure");
         return real->BuildRaytracingAccelerationStructure(pDesc, NumPostbuildInfoDescs, pPostbuildInfoDescs);
     }
     void STDMETHODCALLTYPE EmitRaytracingAccelerationStructurePostbuildInfo(const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pDesc, UINT NumSourceAccelerationStructures, const D3D12_GPU_VIRTUAL_ADDRESS *pSourceAccelerationStructureData) override {
+        memo.forget();
         at_once("EmitRaytracingAccelerationStructurePostbuildInfo");
         return real->EmitRaytracingAccelerationStructurePostbuildInfo(pDesc, NumSourceAccelerationStructures, pSourceAccelerationStructureData);
     }
     void STDMETHODCALLTYPE CopyRaytracingAccelerationStructure(D3D12_GPU_VIRTUAL_ADDRESS DestAccelerationStructureData, D3D12_GPU_VIRTUAL_ADDRESS SourceAccelerationStructureData, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode) override {
+        memo.forget();
         at_once("CopyRaytracingAccelerationStructure");
         return real->CopyRaytracingAccelerationStructure(DestAccelerationStructureData, SourceAccelerationStructureData, Mode);
     }
@@ -489,6 +615,7 @@ public:
         Pack(0).call([l, pStateObject] { l->SetPipelineState1(pStateObject); });
     }
     void STDMETHODCALLTYPE DispatchRays(const D3D12_DISPATCH_RAYS_DESC *pDesc) override {
+        memo.forget();
         at_once("DispatchRays");
         return real->DispatchRays(pDesc);
     }
@@ -579,6 +706,10 @@ ID3D12GraphicsCommandList* recorder_proxy(ID3D12GraphicsCommandList* real) {
     return p;
 }
 
+void recorder_memo_forget(ID3D12GraphicsCommandList* proxy) {
+    if (proxy) static_cast<ListProxy*>(proxy)->memo.forget();
+}
+
 ID3D12GraphicsCommandList* recorder_real(ID3D12GraphicsCommandList* l) {
     std::lock_guard<std::mutex> g(proxies_mu);
     for (const auto& [p, real] : proxies)
@@ -604,6 +735,11 @@ std::string recorder_line() {
         s += b;
         a.n = 0;
     }
+    // (RX_D3D12_MEMOS & 32: the calls setting what their list held, of those the memo was asked about)
+    snprintf(b, sizeof b, ", left out as the list held them %lld of %lld calls", (long long)ListMemo::left,
+             (long long)ListMemo::asked);
+    s += b;
+    ListMemo::left = ListMemo::asked = 0;
     s += ",";
     last_busy = busy, last_packets = (int64_t)prod.packets, last_bytes = (int64_t)prod.w, last_lists = st.lists;
     st.settles = st.settle_ns = st.wakes = st.full = st.full_ns = 0;

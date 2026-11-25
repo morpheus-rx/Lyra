@@ -275,6 +275,7 @@ ID3D12GraphicsCommandList* cmd() {
             if (device_ok(a->Reset(), "ID3D12CommandAllocator::Reset"))
                 device_ok(l->Reset(a, nullptr), "ID3D12GraphicsCommandList::Reset");
         });
+        recorder_memo_forget(s->proxy);   // (the list reset past the proxy: it holds nothing of what its memo knew)
         s->now = s->proxy;
     } else {
         if (!device_ok(s->alloc->Reset(), "ID3D12CommandAllocator::Reset") ||
@@ -303,6 +304,7 @@ ID3D12GraphicsCommandList* cmd_direct() {
     ID3D12GraphicsCommandList* l = cmd();
     if (!l || l == open_slot->list.get()) return l;
     rec::settle();   // (all the proxy packed made on it first)
+    recorder_memo_forget(l);   // (what is recorded on the list itself, the proxy does not see)
     return open_slot->list.get();
 }
 

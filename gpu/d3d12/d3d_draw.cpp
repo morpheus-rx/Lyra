@@ -51,7 +51,7 @@
 
 namespace d3d {
 
-std::atomic<int> memos_now{31};   // (RX_D3D12_MEMOS: list_switches)
+std::atomic<int> memos_now{63};   // (RX_D3D12_MEMOS: list_switches)
 
 namespace {
 
@@ -297,7 +297,7 @@ struct ListSwitches {
     int send_idle = 0;           // (RX_D3D12_SEND_IDLE=n: the list sent once it holds n draws while the GPU is idle; 0 never)
     int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
                                  // draw reads the table alone, push_block)
-    int memos = 31;              // (RX_D3D12_MEMOS: memos_now)
+    int memos = 63;              // (RX_D3D12_MEMOS: memos_now)
     bool no_fadd = false;        // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: dispatch_one leaves out a dispatch with float adds)
 };
 const ListSwitches& list_switches() {
@@ -311,7 +311,7 @@ const ListSwitches& list_switches() {
     static const bool keep = env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0) != 0;
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
-    static const int memos = env_int("RX_D3D12_MEMOS", 31) & 31;
+    static const int memos = env_int("RX_D3D12_MEMOS", 63) & 63;
     static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");
     static ListSwitches w;
     if (w.list != flushes) {
@@ -327,7 +327,7 @@ const ListSwitches& list_switches() {
         w.keep_live = ab ? host->ab_value("RX_D3D12_KEEP_LIVE", keep) != 0 : keep;
         w.send_idle = ab ? std::max(0, host->ab_value("RX_D3D12_SEND_IDLE", idle)) : idle;
         w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
-        w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 31;
+        w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 63;
         memos_now.store(w.memos, std::memory_order_relaxed);
         w.no_fadd = ab ? host->ab_value("RX_D3D12_NO_FADD_DISPATCH", no_fadd) != 0 : no_fadd;
     }

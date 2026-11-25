@@ -7,6 +7,10 @@ part): every method of ID3D12GraphicsCommandList6 and its bases, in their order.
 - every other: the recorder settled first (everything handed to it made), then made on the real list at once (counted in the
   rings line).
 
+The proxy's memo of what its list holds (d3d_recorder.cpp ListMemo, RX_D3D12_MEMOS & 32) starts the methods in MEMO: a call
+that sets what the list holds returns at once; the calls after which the list may hold something else make it forget. Every
+method made at once forgets it all first: the real list is used past the proxy.
+
     python -I gpu/d3d12/recorder_proxy.py           the made part, printed
     python -I gpu/d3d12/recorder_proxy.py --write   d3d_recorder.cpp's made part replaced with it
     python -I gpu/d3d12/recorder_proxy.py --check   exit 1 when d3d_recorder.cpp's made part is not what it makes now
@@ -87,6 +91,22 @@ HAND = {
 }
 
 
+# name -> the memo's line the method starts with (ListMemo)
+MEMO = {
+    "SetGraphicsRoot32BitConstant": "if (memo.constants(RootParameterIndex, 1, &SrcData, DestOffsetIn32BitValues)) return;",
+    "SetGraphicsRoot32BitConstants":
+        "if (memo.constants(RootParameterIndex, Num32BitValuesToSet, pSrcData, DestOffsetIn32BitValues)) return;",
+    "SetGraphicsRootDescriptorTable": "if (memo.table(RootParameterIndex, BaseDescriptor.ptr)) return;",
+    "IASetVertexBuffers": "if (memo.vertex_buffers(StartSlot, NumViews, pViews)) return;",
+    "IASetIndexBuffer": "if (memo.index_buffer(pView)) return;",
+    "SetGraphicsRootSignature": "memo.forget_roots();",
+    "SetDescriptorHeaps": "memo.forget_tables();",
+    "ClearState": "memo.forget();",
+    "ExecuteBundle": "memo.forget();",
+    "ExecuteIndirect": "memo.forget();",
+}
+
+
 def methods(src):
     """[(interface, return type, name, [parameters], [parameter names])] in vtable order"""
     out = []
@@ -121,9 +141,12 @@ def made():
             captured = sorted({w.strip() for w in call_args.split(",")})
             body.append("        k.call([l, %s] { l->%s(%s); });" % (", ".join(captured), name, call_args))
         else:
-            body = ['        at_once("%s");' % name, "        return real->%s(%s);" % (name, args)]
+            assert name not in MEMO, name
+            body = ["        memo.forget();", '        at_once("%s");' % name, "        return real->%s(%s);" % (name, args)]
+        if name in MEMO:
+            body.insert(0, "        " + MEMO[name])
         out.append("\n".join([sig] + body + ["    }"]) + "\n")
-    missing = (VALUE | set(HAND)) - found
+    missing = (VALUE | set(HAND) | set(MEMO)) - found
     if missing:
         raise SystemExit("recorder_proxy.py: not in the interfaces: %s" % sorted(missing))
     return "".join(out)
