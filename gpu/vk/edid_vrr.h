@@ -28,7 +28,7 @@ inline Range hdmi_forum(const uint8_t* e, size_t n) {
         for (size_t i = 4; i < end;) {
             const int tag = x[i] >> 5, len = x[i] & 31;
             const uint8_t* p = x + i + 1;
-            if (i + 1 + (size_t)len > 128) break;
+            if (i + 1 + (size_t)len > end) break;   // (a block running into the detailed timings)
             if (tag == 3 && len >= 10 && (p[0] | p[1] << 8 | p[2] << 16) == 0xC45DD8) {
                 const int lo = p[8] & 0x3F, hi = (p[8] >> 6) << 8 | p[9];
                 if (lo > 0 && (hi == 0 || hi > lo)) return {lo, hi};

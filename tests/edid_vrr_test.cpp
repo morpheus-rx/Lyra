@@ -23,12 +23,12 @@ struct Edid {
         uint8_t* d = &e[72];
         d[3] = 0xFD, d[5] = (uint8_t)limits_min, d[6] = (uint8_t)limits_max;
         e[128] = 0x02, e[129] = 0x03;
-        e[130] = (uint8_t)at;
+        e[130] = (uint8_t)(at - 128);   // (the offset in the extension where the detailed timings start)
     }
     void block(int tag, std::vector<uint8_t> payload) {
         e[at++] = (uint8_t)(tag << 5 | payload.size());
         for (uint8_t b : payload) e[at++] = b;
-        e[130] = (uint8_t)at;   // (the detailed timings start after the last data block)
+        e[130] = (uint8_t)(at - 128);   // (the detailed timings start after the last data block)
     }
     void freesync(int lo, int hi) { block(3, {0x1A, 0x00, 0x00, 0x02, 0x00, (uint8_t)lo, (uint8_t)hi, 0x00}); }
     void hdmi_forum(int lo, int hi) {
@@ -77,6 +77,11 @@ static void edids() {
     for (int i = 0; i < 4; i++) cut.e[128 + 120 + i] = hf[i];
     cut.e[130] = 127;
     CHECK(cut.range().min_hz == 0);
+    // (an HDMI Forum block running past where the data blocks end, into the detailed timings: not read)
+    Edid over(48, 240);
+    over.hdmi_forum(48, 240);
+    over.e[130] = (uint8_t)(over.at - 128 - 2);
+    CHECK(over.range().min_hz == 0);
     // (a DisplayID extension first is passed over, the CTA-861 one after it read)
     Edid later(48, 240);
     later.hdmi_forum(48, 240);
