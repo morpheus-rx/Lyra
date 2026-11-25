@@ -3,8 +3,9 @@ the GPU upload heap of each pool opened in place that a draw's geometry or a rea
 fills as it is made and into which it copies the pages it wrote as each submit's writes are collected; GPU work still writes
 the pools in place, and a read over a page it writes stays there.
 
-The mirrors' code (Mirror, mirrors_wanted, mirror_mark, gpu_wrote, mirror_read, mirrors_collected, mirrors_audit,
-mirrors_make) is cut out of the source with the real write tracking (gpu/d3d12/d3d_memory.cpp: the pages' generations,
+The mirrors' code (Mirror, mirrors_wanted, mirror_mark, gpu_wrote, mirror_read, mirror_forget, mirrors_collected,
+mirrors_audit, mirrors_make, pool_closing; its map a std::unordered_map whose walks count the nodes they pass and whose
+nodes' memory is never handed out again) is cut out of the source with the real write tracking (gpu/d3d12/d3d_memory.cpp: the pages' generations,
 memory_collect_written, memory_written_since, memory_written_runs) and env_on and env_int (gpu/d3d12/d3d_device.cpp), over the
 real MkwVkHost (gpu/vk/vk_api.h), a stand-in host whose write watch hands back the pages the model's CPU wrote, and a
 stand-in device that makes buffers in system memory, with a timeline the GPU passes 64 submits late. A model then runs
@@ -21,6 +22,15 @@ apart, never written), and each list keeps their marks or not. It checks:
   - with no GPU upload heaps, no mirror is made and every read stays in place;
   - RX_D3D12_MIRROR_MB caps the mirrors held at once, a pool refused for room is read in place, and the room of a mirror
     given up goes to the pools refused before;
+  - the walks over the mirrors (each collection's, each present's, the audit's) pass only the nodes of pools with a mirror
+    or wanting one, not those of the thousands of pools read and freed since: in two runs the game also makes about 19,000
+    pools over the first megabyte, reads each at once and now and then, frees it 10 to 70 submits later (one in eight 1 to
+    4 later) and closes it at once, 600 submits later or never (its node forgotten, pool_closing), or makes it again over
+    the same buffer before. The nodes one call's walks pass (the map's steps) stay within twice those held or waiting, no
+    walk reaches the node of a pool that closed, the reads of those pools take mirrors with their bytes, with no cap each
+    pool the game has, read since it was made (again), has its mirror after a present, and under RX_D3D12_MIRROR_MB=8 the
+    pools refused for room are made once there is room and nodes are forgotten while they wait; and no mirror is held for
+    a pool the game freed more than 9 presents before (the give-up looks every 8);
   - RX_D3D12_MIRROR_AUDIT=1 logs a write the collections missed (bytes changed under a mirror with no page marked written)
     and nothing in a run with none, the CPU's writes not yet collected at a present and the freed pool's included; and
     says whose it was:
@@ -68,6 +78,7 @@ HARNESS = r"""
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
 #include <random>
@@ -119,6 +130,8 @@ void released(ID3D12Resource* r);   // (the model's: a mirror's buffer released)
 struct ID3D12Resource {
     std::vector<uint8_t> bytes;   // (a mirror's memory)
     uint64_t lo = 0, hi = 0;      // (a pool's guest range)
+    bool freed = false, closed = false;   // (a pool the nodes runs made: the game freed it; it closed, its node forgotten)
+    int freed_at = 0;                     // (the submit the game freed it at)
     HRESULT Map(UINT, const D3D12_RANGE*, void** p) {
         *p = bytes.data();
         return 0;
@@ -223,7 +236,13 @@ uint32_t host_maps_generation(void) { return maps_gen; }
 // ---- the game's pools: their buffers opened in place, and whether the game has each now
 ID3D12Resource pools[4];
 bool alive[4] = {true, true, true, true};
-bool inplace_current(ID3D12Resource* buf, uint64_t, uint64_t) { return buf < pools || buf >= pools + 4 || alive[buf - pools]; }
+int64_t touched = 0;   // (the times a walk over the mirrors reached the node of a pool that closed: forgotten, mirror_forget)
+bool inplace_current(ID3D12Resource* buf, uint64_t, uint64_t) {
+    touched += buf->closed;
+    for (int i = 0; i < 4; i++)
+        if (buf == &pools[i]) return alive[i];
+    return !buf->freed;   // (a pool the nodes runs made)
+}
 uint64_t pool_start(uint64_t gpu) {
     for (int i = 0; i < 4; i++)
         if (alive[i] && gpu >= pools[i].lo && gpu < pools[i].hi) return pools[i].lo;
@@ -250,8 +269,68 @@ namespace {
 // ---- the page table's twin over the mirrors (RX_D3D12_MIRROR_PAGES): none here
 void mirror_pages_range(uint64_t, uint64_t) {}
 struct Mirror;
-void mirror_pages_mirror(ID3D12Resource*, const Mirror&, bool) {}
+void mirror_pages_mirror(ID3D12Resource* pool, const Mirror&, bool) { touched += pool->closed; }
 void mirror_pages_due() {}
+
+// ---- the mirrors' map (the source's std::unordered_map): its walks count the nodes they pass (a lookup none), and a node's
+// memory is never handed out again, so one forgotten keeps what it held: a walk that still reaches it is told by the
+// stand-ins (touched), not by a crash
+int64_t node_steps = 0;
+template <class T>
+struct Kept {
+    using value_type = T;
+    Kept() = default;
+    template <class U>
+    Kept(const Kept<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(::operator new(n * sizeof(T))); }
+    void deallocate(T*, size_t) {}
+    template <class U>
+    bool operator==(const Kept<U>&) const { return true; }
+    template <class U>
+    bool operator!=(const Kept<U>&) const { return false; }
+};
+template <class K, class V>
+struct NodeMap {
+    using Map = std::unordered_map<K, V, std::hash<K>, std::equal_to<K>, Kept<std::pair<const K, V>>>;
+    Map map;
+    struct iterator {
+        typename Map::iterator i;
+        auto& operator*() const { return *i; }
+        auto* operator->() const { return &*i; }
+        iterator& operator++() {
+            node_steps++;
+            ++i;
+            return *this;
+        }
+        bool operator==(const iterator& o) const { return i == o.i; }
+        bool operator!=(const iterator& o) const { return i != o.i; }
+    };
+    iterator begin() { return {map.begin()}; }
+    iterator end() { return {map.end()}; }
+    iterator find(const K& k) { return {map.find(k)}; }
+    std::pair<iterator, bool> try_emplace(const K& k) {
+        const auto [i, fresh] = map.try_emplace(k);
+        return {iterator{i}, fresh};
+    }
+    void erase(iterator it) { map.erase(it.i); }
+    bool empty() const { return map.empty(); }
+};
+
+// ---- pool_closing's other holders of a pool: no live copies and no homes here
+struct LiveRange {
+    void* pool;
+};
+struct {
+    std::vector<LiveRange> v;
+} live;
+struct Home {
+    void* pool;
+    bool live;
+};
+struct {
+    std::map<uint64_t, Home> m;
+    void drop(uint64_t lo) { m.erase(lo); }
+} homes;
 
 // ---- the mirrors, as the source has them
 @mirrors@
@@ -303,6 +382,40 @@ int main(int argc, char** argv) {
     int64_t reads = 0, taken = 0, gpu_writes = 0, pointer_taken = 0;
     std::set<int> pointer_pools;   // (the pools a pointer table names: marked apart, whole)
     bool missed_made = false;
+    // (the nodes runs: pools the game makes over the first megabyte, reads at once and now and then, and frees 10 to 70
+    // submits later (one in eight 1 to 4 later, often before a present made its mirror), about 20,000, as its thousands.
+    // Each keeps its node of mirrors until it closes (pool_closing, at a present after mirrors_make): at once
+    // (RX_D3D12_KEEP_RETIRED=0: its node may still want a mirror), 600 submits later (the wait), or never (=1); or it is
+    // made again at its start before it closes (the same buffer: its first read wants a new mirror))
+    const bool nodes = run == "nodes" || run == "nodes-cap";
+    std::mt19937_64 rng2(2511202602);   // (their own draws: the four pools' model draws as the model run's)
+    struct Churn {
+        ID3D12Resource* buf;
+        int made, frees;    // (the submits it is made (again) at and freed at)
+        int closes = -1;    // (freed: the submit it closes from, or is made again at)
+    };
+    std::deque<ID3D12Resource> churn_bufs;   // (their buffers, never moved)
+    std::vector<Churn> churning, closing, coming_back;   // (the game has them; freed, to close; freed, to be made again)
+    int64_t churn_reads = 0, churn_taken = 0, forgot = 0, forgot_waiting = 0, refused_then_made = 0, freed_held = 0,
+            made_again = 0, unmirrored = 0;
+    std::set<const ID3D12Resource*> refused_seen;   // (pools seen refused for room, not made since)
+    // (each collection and present: the nodes its walks passed, against twice those with a mirror or wanting one)
+    struct {
+        int64_t calls = 0, steps = 0, over = 0, worst = 0, worst_bound = 0, most = 0;
+    } walks;
+    const auto walked = [&](auto&& f) {
+        int64_t held = 0, waiting = 0;
+        for (const auto& [pool, m] : mirrors.map) held += m.buf.get() != nullptr, waiting += !m.buf.get() && m.wanted && !m.failed;
+        walks.most = std::max<int64_t>(walks.most, (int64_t)mirrors.map.size());
+        const int64_t before = node_steps;
+        f();
+        const int64_t steps = node_steps - before, bound = 2 * (held + waiting) + 8;
+        walks.calls++, walks.steps += steps;
+        if (steps > bound) {
+            walks.over++;
+            if (steps > walks.worst) walks.worst = steps, walks.worst_bound = bound;
+        }
+    };
     if (run == "cap") {   // (the second pool mirrored first: the whole room, which the others get once it is given up)
         int64_t n = 0;
         mirror_read(&pools[1], pools[1].lo, pools[1].hi, pools[1].lo, pools[1].lo + 16, &n);
@@ -325,8 +438,45 @@ int main(int argc, char** argv) {
                           i);
                 }
         }
+        if (nodes) {
+            const auto life = [&] { return rng2() % 8 ? 10 + (int)(rng2() % 60) : 1 + (int)(rng2() % 4); };
+            for (int i = (int)(1 + rng2() % 12); i > 0; i--) {   // (pools made: each read at once, below)
+                ID3D12Resource& b = churn_bufs.emplace_back();
+                const uint64_t n = 4096 * (1 + rng2() % 16);
+                b.lo = (rng2() % ((0x100000 - n) >> 12)) << 12, b.hi = b.lo + n;
+                churning.push_back({&b, submit, submit + life()});
+                maps_gen++;
+            }
+            size_t kept = 0;
+            for (const Churn& c : coming_back) {   // (made again at its start: the same buffer)
+                if (c.closes > submit) {
+                    coming_back[kept++] = c;
+                    continue;
+                }
+                c.buf->freed = false, maps_gen++, made_again++;
+                churning.push_back({c.buf, submit, submit + life()});
+            }
+            coming_back.resize(kept);
+            kept = 0;
+            for (const Churn& c : churning) {   // (pools freed: each closes at once, 600 submits later or never, or comes back)
+                if (c.frees > submit) {
+                    churning[kept++] = c;
+                    continue;
+                }
+                c.buf->freed = true, c.buf->freed_at = submit, maps_gen++;
+                const int how = (int)(rng2() % 4);
+                if (how == 3) coming_back.push_back({c.buf, c.made, c.frees, submit + 1 + (int)(rng2() % 100)});
+                else if (how) closing.push_back({c.buf, c.made, c.frees, how == 1 ? submit : submit + 600});
+            }
+            churning.resize(kept);
+            for (int i = (int)(rng2() % 4); i > 0; i--) {   // (the CPU writing over them: collected at the submit's start)
+                const uint64_t lo = rng2() % (0x100000 - 300), hi = lo + 4 + rng2() % 296;
+                for (uint64_t a = lo; a < hi; a++) guest[a] = (uint8_t)rng2();
+                for (uint64_t p = lo >> 12; p <= (hi - 1) >> 12; p++) watched.insert((uint32_t)p);
+            }
+        }
         for (int i = (int)(rng() % 4); i > 0; i--) cpu_write(true);
-        memory_collect_written();   // (the submit's start)
+        walked([] { memory_collect_written(); });   // (the submit's start)
         open_list.mirrors = rng() % 5 != 0;
         open_list.pointer_marks = run == "audit-pointer" || rng() % 3 != 0;   // (the audit's: kept, so only it looks there)
         for (int op = (int)(rng() % 24); op > 0; op--) {
@@ -383,6 +533,21 @@ int main(int argc, char** argv) {
                 check(!std::memcmp(r->bytes.data() + (lo - pools[w].lo), guest.data() + lo, hi - lo),
                       "a read took a mirror that differs from its pool", (long long)lo, (long long)(hi - lo));
         }
+        for (const Churn& c : churning) {   // (the pools made since that the game has: a new one read, the others now and then)
+            if (c.made != submit && rng2() % 3) continue;
+            const uint64_t lo = c.buf->lo + rng2() % (c.buf->hi - c.buf->lo - 64), hi = lo + 4 + rng2() % 60;
+            int64_t n = 0;
+            ID3D12Resource* r = mirror_read(c.buf, c.buf->lo, c.buf->hi, lo, hi, &n);
+            churn_reads++;
+            if (r == c.buf) continue;
+            churn_taken++;
+            last_read[r] = dev.signaled + 1;
+            check(n == 1 && open_list.mirrors, "a read of a pool made since took a mirror uncounted, or in a list that takes none",
+                  (long long)lo);
+            check(r->bytes.size() == c.buf->hi - c.buf->lo && !std::memcmp(r->bytes.data() + (lo - c.buf->lo), guest.data() + lo,
+                                                                          hi - lo),
+                  "a read of a pool made since took a mirror that differs from its pool", (long long)lo, (long long)(hi - lo));
+        }
         if (rng() % 3 == 0) cpu_write(true);   // (written after the collection: collected at the next submit)
         if (run == "audit-miss" && submit == 1500 && !missed_made) {   // (a write the watch never saw)
             guest[quiet + 100] ^= 0x5A;
@@ -399,11 +564,34 @@ int main(int argc, char** argv) {
             }
         dev.signaled++;   // (the submit's list sent: the GPU passes it 64 submits later, after the 8 presents a freed
         fence.done = dev.signaled > 64 ? dev.signaled - 64 : 0;   // pool's mirror may wait to be given up)
-        if (submit % 5 == 4) mirrors_make();   // (a present)
+        if (submit % 5 != 4) continue;
+        walked([] { mirrors_make(); });   // (a present: the mirrors, then the pools due closed, d3d_memory.cpp pools_present)
+        size_t kept = 0;
+        for (const Churn& c : closing) {
+            const auto it = mirrors.find(c.buf);
+            const bool had = it != mirrors.end(), waiting = had && !it->second.buf.get() && it->second.wanted && !it->second.failed;
+            if (c.closes > submit || !pool_closing(c.buf)) {   // (not yet, or its mirror not given up yet)
+                closing[kept++] = c;
+                continue;
+            }
+            c.buf->closed = true, forgot += had, forgot_waiting += waiting;
+        }
+        closing.resize(kept);
+        if (run == "nodes")   // (no cap: each pool the game has, read since it was made (again), has its mirror now)
+            for (const Churn& c : churning)
+                if (const auto it = mirrors.find(c.buf); it == mirrors.end() || !it->second.buf.get()) unmirrored++;
+        for (const auto& [pool, m] : mirrors.map) {   // (a pool refused for room, made once there is room)
+            if (m.buf.get())   // (and a pool the game freed: its mirror given up at the first give-up since, none made after)
+                refused_then_made += (int64_t)refused_seen.erase(pool), freed_held += pool->freed && submit - pool->freed_at > 45;
+            else if (m.refused) refused_seen.insert(pool);
+        }
     }
-    int64_t made = 0;
-    for (const auto& [pool, m] : mirrors)
-        if (m.buf.get()) made += (int64_t)(m.hi - m.lo);
+    int64_t made = 0, held_all = 0;   // (the bytes of the four pools' mirrors, of all mirrors)
+    for (const auto& [pool, m] : mirrors.map)
+        if (m.buf.get()) held_all += (int64_t)(m.hi - m.lo);
+    for (ID3D12Resource& p : pools)
+        if (const auto it = mirrors.find(&p); it != mirrors.end() && it->second.buf.get())
+            made += (int64_t)(it->second.hi - it->second.lo);
     const auto logs = [&](const char* text) {
         int64_t n = 0;
         for (const std::string& l : logged) n += l.find(text) != std::string::npos;
@@ -414,11 +602,11 @@ int main(int argc, char** argv) {
     if (!fake.heaps || run == "off") {   // (off: RX_D3D12_MIRRORS=0)
         check(taken == 0 && made == 0, "mirrors made with no GPU upload heaps, or switched off", (long long)taken,
               (long long)made);
-    } else if (run == "cap") {   // (RX_D3D12_MIRROR_MB=1)
-        check(made <= (1 << 20), "more mirrors held than RX_D3D12_MIRROR_MB lets", (long long)made);
+    } else if (run == "cap" || run == "nodes-cap") {   // (RX_D3D12_MIRROR_MB=1, =8)
+        check(held_all <= (run == "cap" ? 1 << 20 : 8 << 20), "more mirrors held than RX_D3D12_MIRROR_MB lets", (long long)held_all);
         check(taken > 1000, "too few reads took a mirror under the cap", (long long)taken);
         const auto it = mirrors.find(&pools[3]);
-        check(it == mirrors.end() || !it->second.buf.get(), "a pool larger than the cap mirrored");
+        check(run != "cap" || it == mirrors.end() || !it->second.buf.get(), "a pool larger than the cap mirrored");
     } else {
         // (audit-pointer: the lists all keep the pointer tables' marks, so the reads over those two pools stay in place)
         check(taken > (run == "audit-pointer" ? 5000 : 10000), "too few reads took a mirror", (long long)taken,
@@ -428,7 +616,7 @@ int main(int argc, char** argv) {
             check(pointer_taken > 100, "too few reads over a pointer table's pool took a mirror in lists that leave those marks out",
                   (long long)pointer_taken);
     }
-    if (run == "audit-clean")
+    if (run == "audit-clean" || run == "nodes")
         check(misses == 0 && by_gpu == 0, "the audit found a missed write or a changed mirror in a run with none", (long long)misses,
               (long long)by_gpu);
     if (run == "audit-miss")
@@ -444,10 +632,34 @@ int main(int argc, char** argv) {
     check(gpu_writes > 1000, "too few GPU writes", (long long)gpu_writes);
     if (fake.heaps && run != "off") check(releases >= 1, "no mirror given up", (long long)releases);
     check(early == 0, "a mirror given up released while the GPU may still read it", (long long)early);
+    check(walks.over == 0, "a walk over the mirrors passed the nodes of pools with no mirror and none wanted: the nodes one call's "
+          "walks passed, and twice those held or waiting then (+8)", (long long)walks.worst, (long long)walks.worst_bound);
+    check(touched == 0, "a walk over the mirrors reached the node of a pool that closed (forgotten)", (long long)touched);
+    check(freed_held == 0, "a mirror held for a pool the game freed more than 9 presents before: kept past the give-up, or "
+          "made after it", (long long)freed_held);
+    if (nodes) {
+        check(unmirrored == 0, "a pool read since it was made (again) has no mirror after a present with room", (long long)unmirrored);
+        check(made_again > 2000, "too few pools made again over the same buffer", (long long)made_again);
+        check(walks.most > 3000, "too few nodes of pools the game freed: the run shows nothing", (long long)walks.most);
+        check(forgot > 5000, "too few nodes forgotten as their pools closed", (long long)forgot);
+        check(churn_taken > (run == "nodes" ? 100000 : 10000), "too few reads of the pools made since took a mirror",
+              (long long)churn_taken, (long long)churn_reads);
+        if (run == "nodes-cap") {   // (what the cap adds: nodes that wait, some forgotten meanwhile)
+            check(forgot_waiting > 1000, "too few nodes forgotten while they waited for a mirror: the run shows nothing",
+                  (long long)forgot_waiting);
+            check(refused_then_made > 1000, "too few pools refused for room made once there was room", (long long)refused_then_made);
+        }
+    }
     if (bad) return 1;
     std::printf("ok: %lld reads, %lld from mirrors (%lld over a pointer table's pool), %lld GPU writes, %lld bytes of mirrors\n",
                 (long long)reads, (long long)taken, (long long)pointer_taken,
                 (long long)gpu_writes, (long long)made);
+    if (nodes)
+        std::printf("ok: %zu pools made since (%lld made again), %lld reads of them (%lld from mirrors), %lld nodes at most, %lld "
+                    "forgotten (%lld waiting), %lld refused then made; %lld walks passed %lld nodes\n",
+                    churn_bufs.size(), (long long)made_again, (long long)churn_reads, (long long)churn_taken, (long long)walks.most,
+                    (long long)forgot, (long long)forgot_waiting, (long long)refused_then_made, (long long)walks.calls,
+                    (long long)walks.steps);
     return 0;
 }
 """
@@ -464,6 +676,8 @@ RUNS = [   # (GPU upload heaps, the run, the environment)
     (1, "audit-miss", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
     (1, "audit-gpu", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
     (1, "audit-pointer", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+    (1, "nodes", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_AUDIT": "1"}),
+    (1, "nodes-cap", {"RX_D3D12_MIRRORS": "1", "RX_D3D12_MIRROR_MB": "8"}),
 ]
 
 BROKEN = [
@@ -607,7 +821,12 @@ def main():
                                  "uint64_t pointer_mark(uint64_t lo, uint64_t hi) {", "uint64_t store_mark(uint64_t lo, uint64_t hi) {",
                                  "uint64_t back_mark(uint64_t lo, uint64_t hi) {",
                                  "bool gpu_wrote(uint64_t lo, uint64_t hi) {", "ID3D12Resource* mirror_read(",
-                                 "void mirrors_collected(uint32_t before) {", "void mirrors_audit() {", "void mirrors_make() {"))
+                                 "void mirror_forget(", "void mirrors_collected(uint32_t before) {", "void mirrors_audit() {",
+                                 "void mirrors_make() {", "bool pool_closing(ID3D12Resource* buf) {"))
+    # (the map's walks counted and its nodes kept: the harness's NodeMap)
+    mirrors = mirrors.replace("std::unordered_map<ID3D12Resource*, Mirror>", "NodeMap<ID3D12Resource*, Mirror>")
+    if "NodeMap<ID3D12Resource*, Mirror> mirrors;" not in mirrors:
+        failed.append("the mirrors' map is no longer std::unordered_map<ID3D12Resource*, Mirror> mirrors: update the test")
     cuts = {
         "env": block(device, "bool env_on(const char* name) {") + "\n" + block(device, "int env_int(const char* name, int otherwise) {"),
         "tracking": between(memory, "constexpr uint64_t kPageShift = 12", "}  // namespace"),
