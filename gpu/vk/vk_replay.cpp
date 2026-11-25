@@ -6200,7 +6200,8 @@ struct PresentProbe {
     std::atomic<bool> off{false};   // (closed, or a submit of its refused: no present probed nor copy stamped from then on)
     bool stopping = false;          // (mu: closed; the reader writes the lines queued and ends)
     std::atomic<int64_t> drain_until{0};   // (closed: the steady clock's ns past which the reader waits for nothing)
-    std::thread* reader = nullptr;  // (mu: never deleted, so a reader still running as the process ends is never destroyed joinable)
+    std::thread* reader = nullptr;  // (mu: deleted only once joined, at the close: a reader still running as the process ends
+                                    // is never destroyed joinable)
     uint64_t written = 0, unwritten = 0;   // (the reader's: lines written, and given up, their fences not seen)
     VkFence copy_fence = VK_NULL_HANDLE;   // (present_image_mu: the presented image's copy, while present_out runs)
     int game = -1;      // (present_image_mu: present_commit's frame, while present_out runs: ProbeLine's)
@@ -6508,6 +6509,11 @@ void probe_close() {
                             (std::chrono::steady_clock::now() + std::chrono::milliseconds(500)).time_since_epoch()).count();
     probe.cv.notify_all();
     reader->join();
+    {
+        std::lock_guard lk(probe.mu);
+        probe.reader = nullptr;   // (joined: deleted. probe_ready makes none after the close, stopping set above)
+    }
+    delete reader;
     logf("vk: present probe: closed: %llu lines written, %llu not (their fences not seen in time); %llu copies without their "
          "timestamp (no query free), %llu queries set aside (their copy not seen run)", (unsigned long long)probe.written,
          (unsigned long long)probe.unwritten, (unsigned long long)probe.copies_unstamped.load(),
