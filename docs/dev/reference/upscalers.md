@@ -322,12 +322,15 @@ fails with 0xbad00004.
 
 **Reflex's frame limit.** While DLSS-G makes frames, Streamline's Reflex holds the frames shown, the made ones with the
 game's, to `refresh - refresh² / 3600` (`frame_limit_us`, from the display's refresh): 116 fps at 120 Hz, 138 at 144,
-224 at 240, as NVIDIA's driver caps them under G-SYNC. It is set whatever V-Sync and VRR are: the renderer cannot tell a
-G-SYNC or FreeSync display from one that is not (`vk_reflex.cpp` `fifo_min_interval_us`), and every pacing measure here
-was made with it. The game's frames are that
-divided by the multiplier: at 2x, 58 fps at 120 Hz, 29.5 at 60 Hz; under the game's 60 fps cap from about 124 Hz down at
-2x, and at 165 Hz at 3x (52 fps). The measures here are at 120 Hz and 2x; other refreshes were not measured, and neither
-was a run without the limit, which a screen without VRR may not need.
+224 at 240, as NVIDIA's driver caps them under G-SYNC with V-Sync. It is set with V-Sync On and Auto, and none with the
+menu's V-Sync Off (`menu_vsync() == 2`), as the driver sets none without V-Sync: the renderer cannot tell a G-SYNC or
+FreeSync display from one that is not (`vk_reflex.cpp` `fifo_min_interval_us`), so the menu decides, not VRR. The
+game's frames are that divided by the multiplier: at 2x, 58 fps at 120 Hz, 29.5 at 60 Hz; under the game's 60 fps cap
+from about 124 Hz down at 2x, and at 165 Hz at 3x (52 fps). Measured at 2x on a 48-240 Hz VRR display: at 240 Hz the
+limit never binds; at 60 Hz with V-Sync On or Auto it keeps the game frames 27 ms from present to screen, where main's
+FIFO queue reaches 133 ms; with V-Sync Off it held the game at 29.5 fps where main renders 60, hence none there. Auto
+under Streamline is mailbox, not FIFO (`fg_fifo` needs `swapchain_dlssg()`, which is NGX's DLSS-G), so the limit keys on
+the menu rather than the present mode. A fixed-refresh screen was not measured.
 
 **The exit.** `mkwvk_close_asked` calls `dlssg_shutdown` whenever Streamline's loader is the renderer's: no call let in
 any more, a Reflex sleep under way waited for, the present lock and the queue's taken and kept, the device idle, DLSS-G

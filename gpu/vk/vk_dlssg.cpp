@@ -304,10 +304,13 @@ sl::FrameToken* token() {
 /// Reflex's frame limit while DLSS-G makes frames: the frames shown held below the display's refresh, as NVIDIA's driver caps
 /// them with G-SYNC (refresh - refresh^2 / 3600: 116 at 120 Hz, 138 at 144, 224 at 240), so the output stays inside the
 /// variable refresh range. Streamline's limit is on what is presented, the made frames with the game's, so it is the
-/// output's interval, not the game's. 0 (none) when DLSS-G is off or the refresh is not known
+/// output's interval, not the game's. 0 (none) when DLSS-G is off, the refresh is not known, or the menu's V-Sync is Off:
+/// NVIDIA's driver sets that cap only with V-Sync, and V-Sync Off is asked for more frames and less latency (at 60 Hz and
+/// 2x the limit held the game at 29.5 fps, where main renders 60). Auto keeps it: at 60 Hz it is what kept the latency
+/// at 27 ms, where main's FIFO queue reached 133 ms
 uint32_t frame_limit_us(bool on) {
     const double hz = display_refresh_mhz() / 1000.0;
-    if (!on || hz < 30) return 0;
+    if (!on || hz < 30 || menu_vsync() == 2) return 0;
     const double out = hz - hz * hz / 3600.0;
     return (uint32_t)(1000000.0 / out + 0.5);
 }
