@@ -651,6 +651,7 @@ void dlssg_backbuffer(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t f
 }
 
 void dlssg_before_present(bool game_frame) {
+    const bool engine = !game_frame || temporal_wanted();   // (the engines' answers, read before s.mu is taken)
     State& s = st();
     std::lock_guard lk(s.mu);
     if (!runs(s)) return;
@@ -663,6 +664,15 @@ void dlssg_before_present(bool game_frame) {
     else if (game_frame) s.missing++;
     const uint32_t want = (uint32_t)dlssg_rules::frames(rows_now(s), s.frames_max.load(std::memory_order_relaxed));
     const bool menu = menu_is_open();
+    // (the rows ask DLSS FG for frames from a temporal Upscaler whose engine does not run here: its runtime or DLL missing,
+    // NGX's answer, FSR 3.1 off the chain. DLSS-G would have no inputs for the session; given up, the renderer's own frame
+    // generation makes them, as without Streamline. On a game frame with the menu closed: under it the row may be changing)
+    if (want && game_frame && !menu && !engine) {
+        if (s.mode != sl::DLSSGMode::eOff) (void)set_dlssg(s, sl::DLSSGMode::eOff, s.frames);
+        s.mode = sl::DLSSGMode::eOff;
+        apply_reflex(false, s.frames);   // (Reflex's frame limit off: the renderer's own Reflex takes over)
+        return give_up(s, "the Upscaler row's engine does not run here, so DLSS-G has nothing to make frames from", 0);
+    }
     const char* why_off = !want ? "the Frame generation rows do not ask for it" : menu ? "the Insert menu is open"
                           : !game_frame ? "no game frame" : s.missing > 60 ? "no inputs for 60 frames" : nullptr;
     const bool was_on = s.mode == sl::DLSSGMode::eOn;

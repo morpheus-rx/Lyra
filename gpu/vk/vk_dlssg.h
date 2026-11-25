@@ -20,8 +20,9 @@ PFN_vkGetInstanceProcAddr dlssg_load();
 /// and the window's close shuts it down (dlssg_shutdown)
 bool dlssg_loaded();
 /// And it makes DLSS FG's frames: Reflex goes through it, and the renderer's own frame generation and Reflex are off for
-/// the run. False from the start, or once Streamline gave up on this GPU (dlssg_device): the renderer then runs as
-/// without it, over Streamline's loader
+/// the run. False from the start, or once Streamline gave up: on this GPU (dlssg_device, dlssg_device_made), or when the
+/// Upscaler row's engine does not run here (dlssg_before_present). The renderer then runs as without it, over Streamline's
+/// loader
 bool dlssg_active();
 /// Before the instance is made: Longshot's layer under Streamline (vk_dlssg_layer.h) for the instance's layers, its name;
 /// null without Streamline, with RX_VK_DLSSG_LAYER=0, or when the loader does not list it
@@ -67,7 +68,9 @@ bool dlssg_toggles();
 /// asked again at each swapchain, as the screen, or its EDID with its VRR turned off in its menu, can change
 void dlssg_swapchain_made();
 /// Right before a present (vk_replay.cpp present_image): frame generation on for a game frame that gave its inputs, off
-/// otherwise (the Insert menu open, the start-up screen, no inputs for a while, the rows no longer asking)
+/// otherwise (the Insert menu open, the start-up screen, no inputs for a while, the rows no longer asking). A game frame
+/// with the menu closed while the rows ask DLSS FG and the Upscaler's engine does not run (vk_temporal.h temporal_wanted):
+/// Streamline gives up for the run
 void dlssg_before_present(bool game_frame);
 
 /// The window is closing, before the host ends the process (vk_main.cpp mkwvk_close_asked: the window's close, Quit and the
