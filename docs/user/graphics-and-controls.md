@@ -248,7 +248,9 @@ helper asks you to.
   newer, the default where it runs: up to 6x on an RTX 50, 2x on an RTX 40), **FSR 3.1 FG** (AMD's, on any GPU, the
   default elsewhere) or **Built-in FG**. In a Windows game built with NVIDIA Streamline, DLSS FG's frames at a fixed
   multiplier are made and shown through it, at a more even interval; NVIDIA's loader has to be there before the game
-  opens its window, so turning them on or off asks for a restart. **Frame pacing** (Debug tab) shows those frames at an even interval: less
+  opens its window, so turning them on or off asks for a restart. The frames shown are then held just under the
+  screen's refresh, as NVIDIA's driver holds them with G-SYNC (116 FPS at 120 Hz), so at 2x on a 120 Hz screen the game
+  renders 58 FPS, not 60, and on a 60 Hz screen 29.5. **Frame pacing** (Debug tab) shows those frames at an even interval: less
   stutter, up to a frame of delay. **Present queue** (Debug tab) can make them more even with V-Sync Off on some cards,
   but lost the GPU on others: if the game then crashes before you reach the menu, put `RX_VK_PRESENT_QUEUE=0` in
   `longshot_env.txt`, turn the row off and remove the line.
