@@ -768,6 +768,14 @@ BROKEN = [
      "retired_give_back::mode(false, false, true, false)", "with RX_D3D12_KEEP_RETIRED=1"),
     ("a pool made again at its start within what is opened there not mapped again", "wait", "memory",
      "            pages_map(*at, p.lo, p.hi);\n", "", "reads 0 through the page table"),
+    ("a pool opened left out of the counts inplace_covers reads", "wait", "memory", "    cover.add(raw->lo, raw->hi, 1);\n", "",
+     "pages under a pool opened in place not kept from being decommitted"),
+    ("a pool closed left in the counts inplace_covers reads", "wait", "memory", "            cover.add(o->lo, o->hi, -1);\n", "",
+     "pages under no pool opened in place kept from being decommitted"),
+    ("the last 64 KB of the pages freed not looked at", "wait", "memory", "e = ((hi - 1) >> 16) + 1", "e = hi >> 16",
+     "pages under a pool opened in place not kept from being decommitted"),
+    ("a GB with no counts ending the look", "wait", "memory", "                c |= 0x3FFF;   // (none in this GB: the next)",
+     "                return false;", "pages under a pool opened in place not kept from being decommitted"),
 ]
 
 # (name, the environment, pools made)

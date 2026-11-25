@@ -266,6 +266,35 @@ bool dev13_tried = false;
 constexpr uint64_t kOpenAlign = 64 * 1024;
 uint64_t opening_lo = 0, opening_hi = 0;   // (opened_mu) the pool open_pool opens now, from before its commit to its entry in opened
 
+/// (opened_mu) How many of opened_all cover each 64 KB of guest memory (theirs start and end on 64 KB: kOpenAlign), a GB's
+/// counts made as a pool first reaches it. inplace_covers, asked on the game's threads at each of the game's frees, reads those
+/// of the pages freed, however many are opened: it walked opened_all, which keeps the retired pools until they close (with
+/// RX_D3D12_KEEP_RETIRED=1 all the session's)
+struct Cover {
+    std::vector<std::unique_ptr<int32_t[]>> gb;   // (by guest address >> 30: its 16,384 counts, or none yet)
+    void add(uint64_t lo, uint64_t hi, int32_t by) {
+        for (uint64_t c = lo >> 16; c < hi >> 16; c++) {
+            const uint64_t g = c >> 14;
+            if (g >= gb.size()) gb.resize(g + 1);
+            if (!gb[g]) gb[g] = std::make_unique<int32_t[]>(1u << 14);
+            gb[g][c & 0x3FFF] += by;
+        }
+    }
+    /// Whether one covers part of [lo, hi) (hi > lo)
+    bool any(uint64_t lo, uint64_t hi) const {
+        for (uint64_t c = lo >> 16, e = ((hi - 1) >> 16) + 1; c < e; c++) {
+            const uint64_t g = c >> 14;
+            if (g >= gb.size()) return false;
+            if (!gb[g])
+                c |= 0x3FFF;   // (none in this GB: the next)
+            else if (gb[g][c & 0x3FFF])
+                return true;
+        }
+        return false;
+    }
+};
+Cover cover;
+
 /// Whether retired pools are kept for the session, closed at once, or closed after the wait (gpu/vk/retired_give_back.h): the
 /// wait on every card, as the Vulkan back end's on Windows AMD and Intel (its NVIDIA's at once is not measured here).
 /// RX_D3D12_KEEP_RETIRED=1 keeps them, as before; =0 closes them once the GPU passed them, without the wait
@@ -489,6 +518,7 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
     pages_map(*o, lo, hi);
     std::unique_lock lk(opened_mu);
     Opened* raw = o.get();
+    cover.add(raw->lo, raw->hi, 1);
     opened_all.push_back(std::move(o));
     opened_set(lo, raw);
     return raw;
@@ -640,6 +670,7 @@ void pool_spans(std::vector<VaSpan>& out) {
 }
 
 bool inplace_covers(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return false;   // (empty: covers nothing, as vk_memory.cpp's memory_guest_imported; the host asks none)
     std::shared_lock lk(opened_mu);
     if (lo < opening_hi && opening_lo < hi) {   // (a pool being opened: its pages stay committed from before open_pool commits them)
         static std::atomic<int> told{0};
@@ -648,9 +679,7 @@ bool inplace_covers(uint64_t lo, uint64_t hi) {
                  (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)opening_lo, (unsigned long long)opening_hi);
         return true;
     }
-    for (const auto& o : opened_all)
-        if (lo < o->hi && o->lo < hi) return true;
-    return false;
+    return cover.any(lo, hi);
 }
 
 namespace {
@@ -682,6 +711,7 @@ void pools_close(retired_give_back::Mode mode) {
             std::unique_lock lk(opened_mu);
             const auto it = std::find_if(opened_all.begin(), opened_all.end(),
                                          [o](const std::unique_ptr<Opened>& p) { return p.get() == o; });
+            cover.add(o->lo, o->hi, -1);
             gone.push_back(std::move(*it));
             opened_all.erase(it);
             continue;
