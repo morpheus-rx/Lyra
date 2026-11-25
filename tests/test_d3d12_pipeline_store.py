@@ -1019,7 +1019,8 @@ def wiring(fails, bodies, draw, store, internal, present):
                 fails.append("pipe_key (%s) does not key %s.%s (d3d12.h): a pipeline that differs only there would take "
                              "another's blob; key it, or say in NOT_KEYED why not" % (cut, name, member))
     # The workers' jobs make their pipelines with make_pipeline and count those from the store apart
-    for marker, kind, create in (("Pipe* graphics_pipeline(", "kWorkPipeline", "CreateGraphicsPipelineState"),
+    # (graphics_pipeline_keyed: the pipeline graphics_pipeline asks for, made when its memo has none)
+    for marker, kind, create in (("Pipe* graphics_pipeline_keyed(", "kWorkPipeline", "CreateGraphicsPipelineState"),
                                  ("std::unique_ptr<Pipe> compute_pipe_make(", "kWorkCompute", "CreateComputePipelineState")):
         cut = block(draw, marker, DRAW)
         for want in ("make_pipeline(d, pe->pso, &stored)", "work_add(stored ? kWorkStored : %s, ns)" % kind):
@@ -1028,7 +1029,7 @@ def wiring(fails, bodies, draw, store, internal, present):
         if create in cut:
             fails.append("%s's job calls %s itself, not through make_pipeline" % (marker.split("(")[0].split()[-1], create))
     # The store's graphics pipelines made again (Intel's GPUs draw slower with the blob's), put in place with no list open
-    if "if (stored && SUCCEEDED(hr)) remake_later(pe, d, pkey);" not in block(draw, "Pipe* graphics_pipeline(", DRAW):
+    if "if (stored && SUCCEEDED(hr)) remake_later(pe, d, pkey);" not in block(draw, "Pipe* graphics_pipeline_keyed(", DRAW):
         fails.append("graphics_pipeline's job does not make the store's pipelines again (remake_later)")
     if "remake_later" in block(draw, "std::unique_ptr<Pipe> compute_pipe_make(", DRAW):
         fails.append("compute_pipe_make's job makes the store's compute pipelines again: they run as fast from the blob")

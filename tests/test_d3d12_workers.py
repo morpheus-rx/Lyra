@@ -890,7 +890,8 @@ def wiring(fails):
                              % (marker.split("(")[0].split()[-1], read))
     # the pipelines: made on the workers, with nothing of the draw's by reference; a dispatch's ahead of the rest
     make_marker = "std::unique_ptr<Pipe> compute_pipe_make(const Stage& st, ID3D12RootSignature* root, uint64_t key, bool urgent) {"
-    for marker in ("Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,", make_marker):
+    # (graphics_pipeline_keyed makes the pipeline graphics_pipeline asks for, its memo's miss)
+    for marker in ("Pipe* graphics_pipeline_keyed(const std::vector<Stage>& sv, uint64_t pkey,", make_marker):
         body = block(draw_src, marker)
         if "job_push([pe, d, " not in body or "job_push([&" in body:
             fails.append("%s: made on a worker from copies (no capture by reference)" % marker.split("(")[0])
@@ -900,7 +901,7 @@ def wiring(fails):
         fails.append("stage_pipeline: pushed urgent when asked, and says when it started the pipeline")
     if "return stage_pipeline(p.stages[0], p.key, true, fresh);" not in block(draw_src, "Pipe* compute_pipeline(const Program& p, bool* fresh) {"):
         fails.append("compute_pipeline: a dispatch's pipeline ahead of the jobs queued")
-    if "d.InputLayout = {pe->e, il.n};" not in block(draw_src, "Pipe* graphics_pipeline(const Program& p,"):
+    if "d.InputLayout = {pe->e, il.n};" not in block(draw_src, "Pipe* graphics_pipeline_keyed(const std::vector<Stage>& sv,"):
         fails.append("graphics_pipeline: the input elements the worker reads are the pipeline's own copy")
     rule = block(draw_src, "bool may_leave_out(const DrawTargets& g, const Program& p) {")
     if 'env_int("RX_D3D12_PIPE_SKIP", 1) == 0' not in rule:

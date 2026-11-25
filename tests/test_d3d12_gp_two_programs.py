@@ -24,11 +24,13 @@ And how the parts are wired, from the sources:
     stage's always); any failure gives S up for the program (search_failed), logged; a native half's stages as 3;
   - draw_one and dispatch_one: push_block's answer before the commands; with gp_two, a program whose S was given up is left
     out, S's pipeline made, waited for or left out as T's is, and set; the push block set after the pipeline;
-  - mesh_one: the batch rule's search with modes 3 and 4 (its bit with 3 alone); with gp_two a program whose S was given
-    up joins no batch and is left out where it must search, S's pipelines are asked for where it must search or may
-    join a batch, made or left out as T's are (mesh_pipes_ready), kept by a member, set where it is drawn on its own;
-  - mesh_batch_emit: one member that searches makes them all search, each on S's pipelines where it has them, waited
-    for, before anything is recorded; mesh_native_one: with gp_two a draw that must search is the fallback's;
+  - mesh_one: a member keeps the clean live copies its push block saw (the batch rule is mesh_batch_emit's); with gp_two
+    a program whose S was given up joins no batch and is left out where it must search, S's pipelines are asked for
+    where it must search or may join a batch, made or left out as T's are (mesh_pipes_ready), kept by a member, set where
+    it is drawn on its own;
+  - mesh_batch_emit: a member searches when a clean copy it bound is written by the time the batch is recorded (modes 3
+    and 4), and one member that searches makes them all search, each on S's pipelines where it has them, waited for,
+    before anything is recorded; mesh_native_one: with gp_two a draw that must search is the fallback's;
   - graphics_pipeline keyed and made from S's stages when asked; pipelines_early starts S's compute pipeline and a mesh
     program's S task and mesh stages';
   - the program cache keeps search, mesh_cs_search and search_failed.
@@ -347,9 +349,7 @@ def wiring(fails):
     mesh = block(draw_src, "static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {")
     if "const bool batchable = batch_most && !writes && !(gp_two(*p) && p->search_failed);" not in mesh:
         fails.append("mesh_one: with gp_two a program whose S was given up joins no batch")
-    order(mesh, ["bool search = push_block(*p, tg.width, tg.height, push);",
-                 "if (gp_decides() && batchable && !search && !gp_rule.clean.empty() && list_switches().gp_draws == 0) {",
-                 "search = true;", "if (gp_per_draw(*p)) gp_push_search(push);", "if (gp_two(*p) && (search || batchable)) {",
+    order(mesh, ["bool search = push_block(*p, tg.width, tg.height, push);", "if (gp_two(*p) && (search || batchable)) {",
                  'if (search && p->search_failed) return left(st_no_program, "its search does not translate");',
                  "sc[k] = scpipe[k] = stage_pipeline(p->mesh_cs_search[k], p->key, false, &sfresh[k]);",
                  "spipe = graphics_pipeline(*p, fx, no_inputs, tg.rtv, tg.nrt, tg.dsv, tg.samples, true);",
@@ -358,22 +358,24 @@ def wiring(fails):
                  'return left_pending("its search\'s pipelines are being made", kWorkLeftMesh);',
                  'return left(st_no_pipeline, "no pipeline for its search");', "if (batchable) {",
                  "x.search = search, x.spipe = spipe, x.scpipe[0] = scpipe[0], x.scpipe[1] = scpipe[1];",
-                 "if (mesh_batch_join(x, batch_most, batch_payload_need)) {",
+                 "x.clean = gp_rule.clean;", "if (mesh_batch_join(x, batch_most, batch_payload_need)) {",
                  "if (search && (spipe || scpipe[0] || scpipe[1])) {", "if (spipe) pso = spipe->pso.get();",
                  "if (scpipe[k]) cs[k] = scpipe[k]->pso.get();", "st_gp_searching++;", "ID3D12GraphicsCommandList* l = cmd();",
                  "set_pso(l, cs[0]);", "set_pso(l, pso);"],
-          fails, "mesh_one: its push block and the batch rule, then S's pipelines where it must search or may join a batch, "
-                 "made as T's, kept by a member, set where it is drawn on its own")
+          fails, "mesh_one: its push block, then S's pipelines where it must search or may join a batch, made as T's, kept "
+                 "by a member with its clean copies, set where it is drawn on its own")
     emit = block(draw_src, "void mesh_batch_emit() {")
-    order(emit, ["if (gp_decides()) {", "for (const MeshMember& x : ms) search |= x.search;", "if (search)",
+    order(emit, ["if (gp_decides()) {", "for (MeshMember& x : ms) {", "if (!x.search && list_switches().gp_draws == 0)",
+                 "for (const auto& [lo, hi] : x.clean)", "if (const LiveRange* r = live.holding(lo, hi); r && r->dirty) {",
+                 "x.search = true, gp_rule.searched++, gp_rule.by[kGpBatch]++;", "search |= x.search;", "if (search)",
                  "if (gp_per_draw(*x.p)) gp_push_search(x.push);",
                  "if (!gp_two(*x.p) || (!x.spipe && !x.scpipe[0] && !x.scpipe[1])) continue;",
                  "if (x.spipe) pipe_wait(*x.spipe);", "if (x.spipe && x.spipe->pso) x.pso = x.spipe->pso.get();",
                  "if (x.scpipe[k]) pipe_wait(*x.scpipe[k]);",
                  "if (x.scpipe[k] && x.scpipe[k]->pso) x.cs[k] = x.scpipe[k]->pso.get();", "st_gp_searching++;",
                  "// 1. each header"],
-          fails, "mesh_batch_emit: one member that searches makes them all search, each on S's pipelines, before anything "
-                 "is recorded")
+          fails, "mesh_batch_emit: a member whose clean copy is written searches, and one member that searches makes them "
+                 "all search, each on S's pipelines, before anything is recorded")
     native = block(draw_src, "int mesh_native_one(")
     order(native, ["if (!taken) return left(", "if (push_block(p, tg.width, tg.height, push) && gp_two(p)) return 0;",
                    "l = cmd();", "set_pso(l, pso);"],
@@ -381,8 +383,11 @@ def wiring(fails):
     for what, text in (("draw_one", draw), ("dispatch_one", disp), ("mesh_one", mesh), ("mesh_native_one", native)):
         if text.count("push_block(") != 1:
             fails.append("%s: one push block a draw" % what)
-    pipe = block(draw_src, "Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,")
+    # (graphics_pipeline picks the stages and asks its memo; graphics_pipeline_keyed keys and makes the pipeline of them)
+    pipe = (block(draw_src, "Pipe* graphics_pipeline(const Program& p, const Fixed& fx, const InputLayout& il,") +
+            block(draw_src, "Pipe* graphics_pipeline_keyed(const std::vector<Stage>& sv, uint64_t pkey,"))
     for made in ("const std::vector<Stage>& sv = search && !p.search.empty() ? p.search : p.stages;",
+                 "graphics_pipeline_keyed(sv, p.key, ",
                  "uint64_t key = hash_of(&sv, ", "d.VS = {sv[0].dxil.data(), sv[0].dxil.size()};",
                  "if (sv.size() > 1) d.PS = {sv[1].dxil.data(), sv[1].dxil.size()};"):
         if made not in pipe:
