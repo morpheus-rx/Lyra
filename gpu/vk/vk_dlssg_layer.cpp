@@ -276,6 +276,13 @@ void law_calibrated(VkSwapchainKHR sc, int64_t ts, int64_t q) {
     std::lock_guard lk(l.mu);
     if (sc == l.sc) l.reader.calibrated(ts, q);
 }
+/// With the Dev's mu held: the reader's swapchain asks its times in another domain. What the reader took in the old one
+/// is gone, its calibration first: the slope runs from the first point it was given
+void law_domain(VkSwapchainKHR sc) {
+    Law& l = law();
+    std::lock_guard lk(l.mu);
+    if (sc == l.sc) l.reader.reset();
+}
 /// Another swapchain for the reader (null: none)
 void law_swapchain(VkSwapchainKHR sc) {
     Law& l = law();
@@ -392,9 +399,17 @@ void read_back(Dev& d, VkSwapchainKHR h, Swapchain& s) {
                  (unsigned long long)g.presentId, (unsigned long long)g.targetTime, domain_name(g.timeDomain),
                  (unsigned long long)g.timeDomainId, (unsigned)g.reportComplete, (unsigned long long)at[0],
                  (unsigned long long)at[1], (unsigned long long)at[2], (unsigned long long)at[3], (long long)now);
-            law_time(h, n, at[2], g.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR);
+            // (a present asked before the domain changed comes back in the old one, which the reader is not calibrated for.
+            // A time in QPC needs no calibration: taken whatever the swapchain asks in now)
+            const bool in_qpc = g.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+            if (in_qpc || (g.timeDomain == s.domain && g.timeDomainId == s.domain_id)) law_time(h, n, at[2], in_qpc);
         }
-        if (p.timeDomainsCounter != s.domains_counter) read_domains(d, h, s);
+        if (p.timeDomainsCounter != s.domains_counter) {
+            const VkTimeDomainKHR was = s.domain;
+            const uint64_t was_id = s.domain_id;
+            read_domains(d, h, s);
+            if (s.domain != was || s.domain_id != was_id) law_domain(h), s.last_calibration = 0;   // (calibrated at once)
+        }
         if (r != VK_INCOMPLETE) return;
     }
 }

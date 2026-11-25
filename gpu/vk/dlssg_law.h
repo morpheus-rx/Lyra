@@ -120,7 +120,8 @@ struct Reader {
     std::deque<int64_t> asked;      // (the last minute's asks)
     std::vector<Event> events;      // (the layer takes them)
 
-    /// Another swapchain, or none: what was read is gone; the asks' bounds stay, a quiet spell too
+    /// Another swapchain, or none, or the same one asking in another time domain: what was read is gone, the calibration
+    /// with it; the asks' bounds stay, a quiet spell too
     void reset() {
         batches.clear(), pauses.clear(), values.clear();
         cal_first = false, n_pts = pts_head = 0;

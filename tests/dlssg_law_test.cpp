@@ -44,7 +44,8 @@ struct Sim {
     std::vector<Event> log;
     std::vector<int64_t> asks, holds;
 
-    int64_t to_domain(int64_t q) const { return (q - 123456789) * 100 + 5000000000000ll; }
+    int64_t domain_from = 5000000000000ll;   // (the domain's time at the counter's 123456789)
+    int64_t to_domain(int64_t q) const { return (q - 123456789) * 100 + domain_from; }
 
     /// One game frame: its batch, x_ms after the batch before's first call on the screen; the frame `step` after the last
     void frame(double x_ms, int64_t step = kFrame) {
@@ -336,6 +337,29 @@ static void time_domain() {
     CHECK(one.to_counter(777, true, q) && q == 777);
 }
 
+static void another_domain() {
+    // (the swapchain's time domain changes while it lives: nanoseconds from another origin. The layer starts the reader again
+    // and calibrates it at once (vk_dlssg_layer.cpp read_back), and the law is read as before. A reader left with the old
+    // domain's first calibration draws its slope from one domain to the other, and reads the law in no half second after)
+    for (const bool starts_again : {true, false}) {
+        Sim s;
+        s.r.hz = kHz;
+        s.domain = true;
+        s.run(15, l1);
+        CHECK(s.log.back().reading);
+        s.domain_from = 77000000000ll;
+        s.back_n = 0;   // (a time asked in the old domain is not given to the reader)
+        if (starts_again) s.r.reset();
+        s.r.calibrated(s.to_domain(s.t), s.t);
+        const size_t before = s.log.size();
+        s.run(15, l1);
+        int even = 0;
+        for (size_t i = before; i < s.log.size(); i++) even += s.log[i].kind == 'r' && s.log[i].state == '1';
+        if (starts_again) CHECK(even >= 28 && s.log.back().reading && s.asks.empty());
+        else CHECK(even <= 1 && !s.log.back().reading);   // (one: the half second that ended as the domain changed)
+    }
+}
+
 static void batches() {
     // (a batch's second present is the one right after its first, within 2 ms; another present is not taken for it)
     Reader r;
@@ -369,6 +393,7 @@ int main() {
     static_assert(kBatch == 2 && kRun >= 2 && kReadable <= kReadableOf && kAsksInARow <= kAsksAMinute);
     percentiles();
     batches();
+    another_domain();
     even_law();
     uneven_law();
     the_game_image();
