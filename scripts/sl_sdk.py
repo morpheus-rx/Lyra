@@ -1,5 +1,5 @@
-"""NVIDIA Streamline's SDK files for a local Windows build with NVIDIA DLSS Frame Generation (LONGSHOT_SL_SDK,
-gpu/vk/vk_dlssg.cpp).
+"""NVIDIA Streamline's SDK files for a Windows build with NVIDIA DLSS Frame Generation through Streamline (LONGSHOT_SL_SDK,
+gpu/vk/vk_dlssg.cpp): scripts/fetch.py streamline, and nx2/make_game.py --fetch-sl-sdk, which loads this file as a module.
 
 NVIDIA's files are not part of Longshot and are never committed or bundled: Streamline is under its own license (the SDK's
 license.txt), DLSS Frame Generation's runtime under the NVIDIA RTX SDKs license (nvngx_dlss.license.txt) and Reflex's under
@@ -12,8 +12,8 @@ SHA-256, and takes out of it, each file checked against its own SHA-256, into <s
 The zip (276 MB) is deleted once its files are out, and a run that finds every file there and right downloads nothing.
 For the Windows game only (a Linux PC can fetch it for a build with RX_TARGET=windows): Streamline has no Linux runtime.
 
-Usage:  python -I scripts/sl_sdk.py [--accept-nvidia-license] [--game <game folder>] [--build-only] [<sdk folder>]
-  <sdk folder>: default work/sl-sdk
+Usage:  python -I scripts/fetch.py streamline [--accept-nvidia-license] [--game <game folder>] [--build-only] [<sdk folder>]
+  <sdk folder>: default sdk/sl in the development folder (`dev.py paths sdk`); work/sl-sdk when this file is run itself
   --game: the runtime copied beside the game's longshot.exe too (<game folder>/bin when it has one, else the folder itself;
           nx2/make_game.py does the same for the folder it builds when LONGSHOT_SL_SDK is set)
   --build-only: only what the build reads, not the runtime (a compile check)
@@ -204,8 +204,9 @@ def accepted(flag, ask=input, interactive=None):
         return False
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+def main(argv=None, default=None):
+    """default: the SDK folder when none is given (scripts/fetch.py streamline: the development folder's sdk/sl)"""
+    p = argparse.ArgumentParser(prog="fetch.py streamline" if default else None, description=__doc__.split("\n")[0])
     p.add_argument("sdk", nargs="?")
     p.add_argument("--game", help="a game folder: the runtime beside its longshot.exe")
     p.add_argument("--accept-nvidia-license", action="store_true")
@@ -213,7 +214,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.build_only and a.game:
         p.error("--build-only fetches no runtime for --game")
-    sdk = os.path.abspath(a.sdk or os.path.join(ROOT, "work", "sl-sdk"))
+    sdk = os.path.abspath(a.sdk or default or os.path.join(ROOT, "work", "sl-sdk"))
     print(NOTICE, flush=True)
     if not accepted(a.accept_nvidia_license):
         print("sl-sdk: NVIDIA's licenses were not accepted (--accept-nvidia-license, or yes when asked): nothing downloaded",

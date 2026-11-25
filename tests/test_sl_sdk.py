@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
@@ -187,6 +188,43 @@ class LicenseTests(unittest.TestCase):
                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
             self.assertEqual(sl_sdk.main(["x"]), 2)
         self.assertIn("not accepted", err.getvalue())
+
+
+class FolderTests(unittest.TestCase):
+    """Where the SDK goes: the folder named, else the caller's default (scripts/fetch.py streamline: the development
+    folder's sdk/sl), else work/sl-sdk in the checkout"""
+
+    def run_main(self, argv, **kw):
+        got = []
+        with mock.patch.object(sl_sdk, "fetch", side_effect=lambda sdk, **k: got.append((sdk, k.get("runtime")))), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            self.assertEqual(sl_sdk.main(["--accept-nvidia-license"] + argv, **kw), 0)
+        return got, out.getvalue()
+
+    def test_the_folder_named_first(self):
+        with tempfile.TemporaryDirectory(prefix="longshot-sl-sdk-") as tmp:
+            named, default = os.path.join(tmp, "named"), os.path.join(tmp, "default")
+            self.assertEqual(self.run_main([named], default=default)[0], [(os.path.abspath(named), True)])
+            got, out = self.run_main([], default=default)
+            self.assertEqual(got, [(os.path.abspath(default), True)])
+            self.assertIn("LONGSHOT_SL_SDK=%s" % os.path.abspath(default), out)
+            self.assertEqual(self.run_main(["--build-only"], default=default)[0], [(os.path.abspath(default), False)])
+        own = os.path.abspath(os.path.join(sl_sdk.ROOT, "work", "sl-sdk"))
+        self.assertEqual(self.run_main([])[0], [(own, True)])
+
+    def test_fetch_py_streamline_hands_over_with_the_development_folder(self):
+        spec = importlib.util.spec_from_file_location("fetch_under_test", ROOT / "scripts" / "fetch.py")
+        fetch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fetch)
+        seen = []
+        fake = SimpleNamespace(main=lambda argv, default=None: seen.append((argv, default)) or 0)
+        fake_spec = SimpleNamespace(loader=SimpleNamespace(exec_module=lambda m: None))
+        with mock.patch.object(importlib.util, "module_from_spec", return_value=fake), \
+                mock.patch.object(importlib.util, "spec_from_file_location", return_value=fake_spec) as located, \
+                mock.patch.object(fetch, "dev_sdk", side_effect=lambda name: "dev/sdk/" + name):
+            self.assertEqual(fetch.main(["streamline", "--build-only"]), 0)
+        self.assertEqual(Path(located.call_args[0][1]), ROOT / "scripts" / "sl_sdk.py")
+        self.assertEqual(seen, [(["--build-only"], "dev/sdk/sl")])
 
 
 if __name__ == "__main__":
