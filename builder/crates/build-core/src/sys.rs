@@ -383,9 +383,55 @@ mod imp {
         (values, subkeys)
     }
 
-    pub(super) fn tree_resident(_pid: u32) -> Option<u64> {
-        // (not told: the gate then counts a running job's whole need as still to come, the careful side)
-        None
+    pub(super) fn tree_resident(pid: u32) -> Option<u64> {
+        // (the working sets of the process and every process under it, as Linux's statm and children: llvm-mingw's
+        // clang++.exe is a small driver whose compiler is a child. Without it the gate counted a running job's whole
+        // need on top of the free memory, which already lacks what the job holds, and learnt no peak)
+        // (the process list kept 100 ms: the gate asks for every running job at each decision)
+        type Pairs = Option<(std::time::Instant, Vec<(u32, u32)>)>; // (when it was read; each pid and its parent's)
+        static LIST: std::sync::Mutex<Pairs> = std::sync::Mutex::new(None);
+        let all = {
+            let mut list = LIST.lock().unwrap_or_else(|p| p.into_inner());
+            if !list.as_ref().is_some_and(|(at, _)| at.elapsed() < std::time::Duration::from_millis(100)) {
+                let pairs = processes().into_iter().map(|(p, parent, _)| (p, parent)).collect();
+                *list = Some((std::time::Instant::now(), pairs));
+            }
+            list.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
+        };
+        let mut bytes = working_set(pid)?;
+        // (each pid counted once: a parent's pid can be a reused one)
+        let mut seen = vec![pid];
+        let mut next = 0;
+        while next < seen.len() && seen.len() < 64 {
+            let p = seen[next];
+            next += 1;
+            for &(child, parent) in &all {
+                if parent == p && !seen.contains(&child) {
+                    bytes += working_set(child).unwrap_or(0);
+                    seen.push(child);
+                }
+            }
+        }
+        Some(bytes)
+    }
+
+    fn working_set(pid: u32) -> Option<u64> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        // SAFETY: a plain call; the handle is checked and closed below.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            return None;
+        }
+        // SAFETY: a zeroed PROCESS_MEMORY_COUNTERS is a valid one; its size is set as the call requires.
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        // SAFETY: `c` is owned here with its size set; the handle is open.
+        let ok = unsafe { GetProcessMemoryInfo(h, &mut c, c.cb) } != 0;
+        // SAFETY: the handle opened above, closed once.
+        unsafe { CloseHandle(h) };
+        ok.then_some(c.WorkingSetSize as u64)
     }
 
     pub(super) fn lower_priority() -> bool {

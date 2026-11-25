@@ -735,8 +735,9 @@ A vendor DLL in the game folder that is not the pinned one (the player's own, ne
   keeps its own peak (an estimate from the unit's size and its largest function) and `LONGSHOT_MEM_RESERVE_GB` (1.5)
   free. With `LONGSHOT_MEM_LIMIT_GB` the needs of those running and its own must fit in that instead, whatever is free.
 - Some always run: up to 4 on Windows (half the threads on smaller CPUs), which pages rather than fails; one on Linux.
-- **What a running compiler holds** is the resident memory of the compiler and all its descendants. A compiler that
-  has ended counts 0, and so does a counter that can't be read.
+- **What a running compiler holds** is the resident memory of the compiler and all its descendants (on Windows their
+  working sets: llvm-mingw's `clang++.exe` is a small driver whose compiler is its child). A compiler that has ended
+  counts 0, and so does a counter that can't be read.
 - The free memory is read again every second, so a program opened during a build makes later compiles wait.
 - **One gate for the build**: the shader preparation that runs beside the compile on a first build (9.5 GB, or
   `LONGSHOT_MEM_LIMIT_GB` when that is less) waits in the same gate until it fits beside the compilers running, or none
