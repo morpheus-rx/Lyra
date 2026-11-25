@@ -328,6 +328,10 @@ void apply_reflex(bool on, uint32_t frames) {
             logf("vk: Streamline Reflex: %s, the frames shown held to %.1f fps (%.1f of the game's with DLSS Frame Generation %ux)",
                  want == 2 ? "on + boost" : "on", 1e6 / limit, 1e6 / limit / (frames + 1), frames + 1);
         else logf("vk: Streamline Reflex: %s, no frame limit", want == 2 ? "on + boost" : "on");
+    } else {   // (not kept as set: asked again at the next sleep)
+        static bool told;
+        if (!told) told = true, logf("vk: Streamline Reflex: its options were refused (%d): asked again at each frame", (int)r);
+        return;
     }
     s.reflex_mode = want, s.limit_us = limit;
 }
