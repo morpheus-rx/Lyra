@@ -832,6 +832,14 @@ bool window_edid(bool& hdmi, std::string& name, std::vector<uint8_t>& edid, cons
     return false;
 }
 
+/// A screen's VRR range as the log says it: "48-240 Hz", or "40 Hz up to the video mode's" with VRRmax 0
+std::string vrr_range(const edid_vrr::Range& v) {
+    char b[64];
+    if (v.max_hz) snprintf(b, sizeof b, "%d-%d Hz", v.min_hz, v.max_hz);
+    else snprintf(b, sizeof b, "%d Hz up to the video mode's", v.min_hz);
+    return b;
+}
+
 }  // namespace
 
 bool dlssg_toggles() { return pace().toggle > 0; }   // (from the screen: never 0)
@@ -854,10 +862,10 @@ void dlssg_swapchain_made() {
         snprintf(said, sizeof said, "the default: %s on HDMI, its EDID gives no HDMI VRR range (VRR off in the screen's menu?)",
                  name.c_str());
     } else if (!(us = dlssg_pace::toggle_for_floor(v.min_hz))) {
-        snprintf(said, sizeof said, "the default: %s on HDMI, VRR %d-%d Hz, a floor outside %d to %d Hz, the rule's", name.c_str(),
-                 v.min_hz, v.max_hz, dlssg_pace::kFloorLowHz, dlssg_pace::kFloorHighHz);
+        snprintf(said, sizeof said, "the default: %s on HDMI, VRR %s, a floor outside %d to %d Hz, the rule's", name.c_str(),
+                 vrr_range(v).c_str(), dlssg_pace::kFloorLowHz, dlssg_pace::kFloorHighHz);
     } else {
-        snprintf(said, sizeof said, "from %s's VRR floor (HDMI, %d-%d Hz in its EDID)", name.c_str(), v.min_hz, v.max_hz);
+        snprintf(said, sizeof said, "from %s's VRR floor (HDMI, %s in its EDID)", name.c_str(), vrr_range(v).c_str());
     }
     if (!us) us = dlssg_pace::kToggleUs;
     p.toggle = us * 1000;

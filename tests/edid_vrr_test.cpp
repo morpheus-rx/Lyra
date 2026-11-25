@@ -57,10 +57,17 @@ static void edids() {
     Edid fast(40, 255);
     fast.hdmi_forum(40, 360);
     CHECK(fast.range().min_hz == 40 && fast.range().max_hz == 360);
-    // (a VRRmax not above VRRmin: none)
+    // (a VRRmax not 0 and not above VRRmin: none)
     Edid odd(48, 240);
     odd.hdmi_forum(48, 48);
     CHECK(odd.range().min_hz == 0);
+    Edid below(48, 240);
+    below.hdmi_forum(48, 40);
+    CHECK(below.range().min_hz == 0);
+    // (VRRmax 0: the floor, the top left to the video mode)
+    Edid open(40, 144);
+    open.hdmi_forum(40, 0);
+    CHECK(open.range().min_hz == 40 && open.range().max_hz == 0);
     // (the base block alone, and a block cut short: none, nothing read past the end)
     CHECK(edid_vrr::hdmi_forum(on.e.data(), 128).min_hz == 0);
     CHECK(edid_vrr::hdmi_forum(on.e.data(), 200).min_hz == 0);
