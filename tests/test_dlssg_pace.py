@@ -113,6 +113,15 @@ def check_source():
     # is given once, while it is fresh
     need("cfg->numFramesPerBatch == dlssg_law::kBatch" in block(layer, "void law_present("), "the layer feeds the reader batches of any size")
     need("l.reader.toggle = dlssg_toggles()" in block(layer, "void law_swapchain("), "the layer's reader asks whatever RX_VK_DLSSG_TOGGLE says")
+    # a swapchain whose time domain changes: the reader's calibration is the old domain's, so it starts again, is calibrated
+    # at once, and takes no time that is not in the domain asked now (but one in QPC, which needs no calibration)
+    back = block(layer, "void read_back(")
+    need("void law_domain(" in layer and "l.reader.reset();" in block(layer, "void law_domain("),
+         "the layer has nothing that starts the reader again when its swapchain's time domain changes")
+    need(re.search(r"read_domains\(d, h, s\);\s*if \(s\.domain != was \|\| s\.domain_id != was_id\) law_domain\(h\), s\.last_calibration = 0;", back),
+         "read_back: a change of the time domain keeps the reader's calibration, the old domain's")
+    need(re.search(r"if \(in_qpc \|\| \(g\.timeDomain == s\.domain && g\.timeDomainId == s\.domain_id\)\)\s*law_time\(", back),
+         "read_back: the reader is given a time of another domain than the one it is calibrated for")
     wanted = block(layer, "bool dlssg_layer_toggle_wanted() {")
     need("g_want.exchange(0)" in wanted and "l.reader.ask_dropped();" in wanted, "dlssg_layer_toggle_wanted: an ask is given twice, or an old one counted")
 
