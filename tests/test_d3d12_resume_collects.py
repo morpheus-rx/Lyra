@@ -191,7 +191,7 @@ void begin() {
     signal_left = holding = false, held.clear(), registered.clear(), signals_left = signals_caught = 0;
     for (auto& n : forced_by) n = 0;
     kept_open = signal_side = -1;
-    host_stub.version = 36;
+    host_stub.ab_value = ab_stub;
     last_values.clear();
 }
 
@@ -237,7 +237,7 @@ template <class Then>
 void left_then(const char* how, Then then, bool caught, int side = 1) {
     begin();
     signal_side = side;                       // (-1: the A/B answers the normal value, the default)
-    if (side == -2) host_stub.version = 35;   // (a host with no A/B: the environment's value, the default)
+    if (side == -2) host_stub.ab_value = nullptr;   // (a host with no A/B: the environment's value, the default)
     Recording frame;
     frame.add(kBefore);
     frame.wait(kEvent, 1);

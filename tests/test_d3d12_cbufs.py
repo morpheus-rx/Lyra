@@ -135,7 +135,7 @@ bool env_on(const char* name) {
     return (!strcmp(name, "RX_D3D12_WHOLE_CBUFS") && mode == "whole") || (!strcmp(name, "RX_D3D12_NO_BANK_CACHE") && mode == "nocache");
 }
 int env_int(const char*, int otherwise) { return otherwise; }   // (the run's other switches unset: RX_D3D12_MIRRORS' default)
-// The host (gpu/vk/vk_api.h): of version 0, no A/B, but in "flip", where its ab_value (HOS_AB, interface 36) answers
+// The host (gpu/vk/vk_api.h): without ab_value, no A/B, but in "flip", where its ab_value (HOS_AB) answers
 // RX_D3D12_WHOLE_CBUFS with 1 and 0 by turns: a value a list as list_switches asks, each list asked once
 MkwVkHost host_table{};
 const MkwVkHost* host = &host_table;
@@ -666,7 +666,7 @@ void run() {
 
 /// "flip": the random run, its lists taking turns at each value of RX_D3D12_WHOLE_CBUFS (HOS_AB); each list asked once
 void flip_run() {
-    host_table.version = 36, host_table.ab_value = flip_ab_value;
+    host_table.ab_value = flip_ab_value;
     dedup_random();
     EXPECT(flip_twice == 0 && flip_lists.size() > 50 && flip_draws[0] > 500 && flip_draws[1] > 500,
            "RX_D3D12_WHOLE_CBUFS asked again within %%d lists of %%zu; %%d draws as far as read, %%d whole", flip_twice,

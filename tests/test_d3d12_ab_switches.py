@@ -1,6 +1,6 @@
 """The Direct3D 12 back end's switches HOS_AB may flip within a run (gpu/d3d12/d3d_draw.cpp list_switches):
 RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM and RX_D3D12_MIRRORS, asked of the host's A/B
-(MkwVkHost.ab_value, interface 36, host/hos_ab.c) once a command list (and after them the marks' switches,
+(MkwVkHost.ab_value, host/hos_ab.c) once a command list (and after them the marks' switches,
 RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE, RX_D3D12_GP_TABLE_DRAWS, RX_D3D12_MEMOS and RX_D3D12_NO_FADD_DISPATCH, their normal values only: what they do is
 tests/test_d3d12_mirrors.py's, test_d3d12_keep_live.py's, test_d3d12_gp_table_rule.py's and test_d3d12_memos.py's; the last, a diagnosis, leaves dispatches with float adds out); send_if_long, which sends the open list by the count the list was given; and the upload
 rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, ring_upload, rings_flushed and the Ring).
@@ -8,7 +8,7 @@ rings RX_D3D12_UPLOAD_VRAM chooses between (upload_vram_wanted, upload_take, rin
 Those are cut out of the source, with the real env_on and env_int (gpu/d3d12/d3d_device.cpp), over the real MkwVkHost (gpu/vk/vk_api.h),
 a stand-in host whose A/B side the fixture sets and a GPU that finishes a list when it is waited for. Each run is a process
 with an environment of its own (the switches' values are read once). It checks:
-  - with no A/B host (one older than version 36, or without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
+  - with no A/B host (one without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
     unset and 0 for a count below 1, RX_D3D12_MIRRORS on unless 0, and the host never asked;
   - with one, the host asked for each switch once a list (flushes), with the environment's value as the normal one (side 0
     and the warm-up answer it; RX_D3D12_KEEP_LIVE on and RX_D3D12_SEND_IDLE 12 when unset with the recorder on, its
@@ -19,7 +19,8 @@ with an environment of its own (the switches' values are read once). It checks:
   - a list's draws take the ring in VRAM when the list's RX_D3D12_UPLOAD_VRAM is on and the ring was made (the card has GPU
     upload heaps), else the one in system memory, the pointer and the address at one offset of it; a texture's copy
     (ring_upload) always takes the one in system memory; each ring goes round three times over lists that end.
-Then broken variants must fail: the host asked at every read, an older host asked, another normal value handed to the host,
+Then broken variants must fail: the host asked at every read, a host without ab_value asked, another normal value handed to the
+host,
 a negative count from the host kept, send_if_long reading the environment once, RX_D3D12_UPLOAD_VRAM or RX_D3D12_MIRRORS
 from the environment only or with another switch's normal value, RX_D3D12_MIRRORS off unless set, no ring in VRAM for HOS_AB, the ring in VRAM never taken or taken where none was
 made, a draw's address in the other ring, a texture's copy in the list's ring, the ring in VRAM never freed, and a send that
@@ -219,19 +220,19 @@ void rings_round(bool vram, const char* what) {
 
 using namespace d3d;
 
-// argv: the host's version; 1 when it has ab_value; the environment's RX_D3D12_WHOLE_CBUFS (0 or 1), RX_D3D12_SEND_EVERY and
+// argv: 1 when the host has ab_value; the environment's RX_D3D12_WHOLE_CBUFS (0 or 1), RX_D3D12_SEND_EVERY and
 // RX_D3D12_UPLOAD_VRAM (0 or 1) as the run reads them; 1 when the card has GPU upload heaps; 1 when setup is to make the ring
 // in VRAM; the environment's RX_D3D12_MIRRORS (0 or 1); RX_D3D12_RECORDER as the environment has it (0 or 1)
 int main(int argc, char** argv) {
-    if (argc < 10) return 2;
-    host_table.version = (uint32_t)atoi(argv[1]);
-    host_table.ab_value = atoi(argv[2]) ? host_ab_value : nullptr;
-    const bool live = host_table.version >= 36 && atoi(argv[2]);
-    const bool env_whole = atoi(argv[3]) != 0;
-    const int env_every = atoi(argv[4]);
-    const bool env_vram = atoi(argv[5]) != 0, heap = atoi(argv[6]) != 0, wanted = atoi(argv[7]) != 0;
-    const bool env_mirrors = atoi(argv[8]) != 0;
-    const bool recorder = atoi(argv[9]) != 0;   // (RX_D3D12_RECORDER as the environment has it: on unless 0)
+    if (argc < 9) return 2;
+    host_table.version = MKWVK_API_VERSION;   // (d3d_api.cpp takes a host of its own version only)
+    host_table.ab_value = atoi(argv[1]) ? host_ab_value : nullptr;
+    const bool live = host_table.ab_value != nullptr;
+    const bool env_whole = atoi(argv[2]) != 0;
+    const int env_every = atoi(argv[3]);
+    const bool env_vram = atoi(argv[4]) != 0, heap = atoi(argv[5]) != 0, wanted = atoi(argv[6]) != 0;
+    const bool env_mirrors = atoi(argv[7]) != 0;
+    const bool recorder = atoi(argv[8]) != 0;   // (RX_D3D12_RECORDER as the environment has it: on unless 0)
     const auto sw = [](bool whole, int every, bool vram, bool mirrors) {
         const ListSwitches& w = list_switches();
         return w.whole_cbufs == whole && w.send_every == every && w.upload_vram == vram && w.mirrors == mirrors;
@@ -258,8 +259,7 @@ int main(int argc, char** argv) {
                   asked[11].name == "RX_D3D12_NO_FADD_DISPATCH" && asked[11].normal == 0,
               "the host asked %%zu times, not for each switch with the environment's value as the normal one", asked.size());
     else
-        CHECK(asked.empty(), "a host of version %%u, ab_value %%s, asked %%zu times", host_table.version,
-              host_table.ab_value ? "set" : "none", asked.size());
+        CHECK(asked.empty(), "a host without ab_value asked %%zu times", asked.size());
     for (int i = 0; i < 10; i++) list_switches();
     CHECK(asked.size() == (live ? 12u : 0u), "the host asked again within the list: %%zu times", asked.size());
     // (side 1 within the list: nothing changes until the next)
@@ -308,36 +308,37 @@ int main(int argc, char** argv) {
 }
 """
 
-# (the runs: the environment, the host's version and whether it has ab_value, the values the run must read from them,
+# (the runs: the environment, whether the host has ab_value, the values the run must read from them,
 # whether the card has GPU upload heaps, whether setup is to make the ring in VRAM, and the RX_D3D12_MIRRORS the run must read)
 RUNS = [
-    ({}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 36, 1, 1, 64, 0, 1, 0, 1),
-    ({"RX_D3D12_SEND_EVERY": "0"}, 36, 1, 0, 0, 0, 1, 0, 1),
-    ({"RX_D3D12_RECORDER": "0"}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 36, 1, 0, 0, 0, 1, 0, 1),
-    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 35, 1, 1, 32, 0, 1, 0, 1),
-    ({"RX_D3D12_SEND_EVERY": "100"}, 36, 0, 0, 100, 0, 1, 0, 1),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 1, 1, 1),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 1, 0, 256, 1, 0, 1, 1),
-    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 1),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 36, 1, 0, 256, 0, 1, 1, 1),
-    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 33, 1, 0, 256, 0, 1, 1, 1),
-    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"RX_D3D12_MIRRORS": "1"}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"RX_D3D12_MIRRORS": "1", "RX_D3D12_UPLOAD_VRAM": "1"}, 36, 0, 0, 256, 1, 1, 1, 1),
-    ({"RX_D3D12_MIRRORS": "0"}, 35, 1, 0, 256, 0, 1, 0, 0),
-    ({"RX_D3D12_MIRRORS": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
-    ({"RX_D3D12_MIRRORS": ""}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"HOS_AB": "RX_D3D12_MIRRORS=0,3,240"}, 36, 1, 0, 256, 0, 1, 0, 1),
-    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240", "RX_D3D12_MIRRORS": "0"}, 36, 1, 0, 256, 0, 1, 0, 0),
+    ({}, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "64"}, 1, 1, 64, 0, 1, 0, 1),
+    ({"RX_D3D12_SEND_EVERY": "0"}, 1, 0, 0, 0, 1, 0, 1),
+    ({"RX_D3D12_RECORDER": "0"}, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "0", "RX_D3D12_SEND_EVERY": "-5"}, 1, 0, 0, 0, 1, 0, 1),
+    ({"RX_D3D12_WHOLE_CBUFS": "1", "RX_D3D12_SEND_EVERY": "32"}, 0, 1, 32, 0, 1, 0, 1),
+    ({"RX_D3D12_SEND_EVERY": "100"}, 0, 0, 100, 0, 1, 0, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 1, 0, 256, 1, 1, 1, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 1, 0, 256, 1, 0, 1, 1),
+    ({"RX_D3D12_UPLOAD_VRAM": "1"}, 0, 0, 256, 1, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 1, 0, 256, 0, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_UPLOAD_VRAM=1,3,240"}, 0, 0, 256, 0, 1, 1, 1),
+    ({"HOS_AB": "RX_D3D12_WHOLE_CBUFS=1,3,240", "RX_D3D12_UPLOAD_VRAM": "0"}, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_MIRRORS": "1"}, 1, 0, 256, 0, 1, 0, 1),
+    ({"RX_D3D12_MIRRORS": "1", "RX_D3D12_UPLOAD_VRAM": "1"}, 0, 0, 256, 1, 1, 1, 1),
+    ({"RX_D3D12_MIRRORS": "0"}, 0, 0, 256, 0, 1, 0, 0),
+    ({"RX_D3D12_MIRRORS": "0"}, 1, 0, 256, 0, 1, 0, 0),
+    ({"RX_D3D12_MIRRORS": ""}, 1, 0, 256, 0, 1, 0, 1),
+    ({"HOS_AB": "RX_D3D12_MIRRORS=0,3,240"}, 1, 0, 256, 0, 1, 0, 1),
+    ({"HOS_AB": "RX_D3D12_MIRRORS=1,3,240", "RX_D3D12_MIRRORS": "0"}, 1, 0, 256, 0, 1, 0, 0),
 ]
 
 WANTED_AB = '(ab && !strncmp(ab, "RX_D3D12_UPLOAD_VRAM=", 21))'
 TAKE_VRAM = "const bool vram = upload_vram.size && list_switches().upload_vram;"
 BROKEN = [
     ("the host asked at every read", "list_switches", "if (w.list != flushes) {", "if (true) {"),
-    ("an older host asked", "list_switches", "host->version >= 36 && host->ab_value", "host->ab_value"),
+    ("a host without ab_value asked", "list_switches", "const bool ab = host && host->ab_value;",
+     "const bool ab = host != nullptr;"),
     ("another normal value handed to the host", "list_switches", 'host->ab_value("RX_D3D12_SEND_EVERY", every)',
      'host->ab_value("RX_D3D12_SEND_EVERY", 128)'),
     ("a negative count from the host kept", "list_switches", 'std::max(0, host->ab_value("RX_D3D12_SEND_EVERY", every))',
@@ -387,15 +388,15 @@ def check(cxx, folder, cuts, name):
     if rc:
         return ["it does not build:\n" + out[:3000]]
     problems = []
-    for env, version, has_ab, whole, every, vram, heap, wanted, mirrors in RUNS:
+    for env, has_ab, whole, every, vram, heap, wanted, mirrors in RUNS:
         recorder = 0 if env.get("RX_D3D12_RECORDER") == "0" else 1
         e = {k: v for k, v in os.environ.items() if not k.startswith("RX_D3D12_") and k != "HOS_AB"}
         e.update(env)
-        rc, out = run([str(exe), str(version), str(has_ab), str(whole), str(every), str(vram), str(heap), str(wanted),
+        rc, out = run([str(exe), str(has_ab), str(whole), str(every), str(vram), str(heap), str(wanted),
                        str(mirrors), str(recorder)], env=e)
         if rc:
-            problems.append("%s, a host of version %d%s, %s: %s" % (
-                env or "no switches set", version, "" if has_ab else " without ab_value",
+            problems.append("%s, a host%s, %s: %s" % (
+                env or "no switches set", "" if has_ab else " without ab_value",
                 "GPU upload heaps" if heap else "no GPU upload heap", out[:600]))
     return problems
 

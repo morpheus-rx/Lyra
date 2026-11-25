@@ -16,10 +16,10 @@ before each present, on a stand-in host whose clock and A/B answers it sets. It 
     decodes) in none;
   - the game's frame as the FPS counter's Breakdown split it (fps_last_frame at the present), each part in its column as
     it is; the game's main thread's CPU, blocked and virtual-core times (MkwVkHost.main_thread_times), what they grew by
-    since the last present, never the sums, and 0 from a host older than version 27, which is not asked;
+    since the last present, never the sums, and 0 from a host without main_thread_times, which is not asked;
   - ab_side the host's answer for the frame from the last present to this one (MkwVkHost.ab_frame asked with the two
-    presents on the host's clock), at_ns the present on the host's clock; -1, and ab_frame never asked, from a host older
-    than version 34 or one without ab_frame;
+    presents on the host's clock), at_ns the present on the host's clock; -1, and ab_frame never asked, from a host
+    without ab_frame;
   - the replay's runs' detail (work_ran's RunDetail, a stand-in here for the system's calls): replay_runs the runs measured,
     replay_cpu_ms the share of each run's time the thread ran (its cycles over the time stamp counter's) times the run's
     time, none for a run without the counter's, replay_slow_ms the time of the runs begun on a slower core,
@@ -30,9 +30,9 @@ before each present, on a stand-in host whose clock and A/B answers it sets. It 
     of quiet uploads and ring waits is not), settled and in_run_stats (each side's frames and mean as made up), and with
     perf.py ab's read_frames (each frame's time and side as written).
 Then broken variants must fail: the sums written instead of their differences, the frame's start not given to ab_frame, the
-host's version not checked, the compute pipelines left out of pipelines_ms, work_add's or work_add_n's count not summed,
+ab_frame asked of a host without it, the compute pipelines left out of pipelines_ms, work_add's or work_add_n's count not summed,
 the replay's runs not summed, the sums reset with work_report's window, the main thread's sums written instead of their
-differences, its times asked of a host older than version 27, the Breakdown's parts in each other's columns, the draws'
+differences, its times asked of a host without main_thread_times, the Breakdown's parts in each other's columns, the draws'
 sum written instead of what it grew by, the
 lists' sending time and the slots' waits in each other's columns, the present's wait for the lock and its time under it in
 each other's columns, the runs' count written instead of what it grew by, the runs' cycles written as their CPU time, every
@@ -144,13 +144,14 @@ static const std::vector<Step> steps = {
 %(steps)s
 };
 
-// argv[1]: the trace's path, - for none (the switch off); argv[2]: the host's version; argv[3]: 1 when it has ab_frame
+// argv[1]: the trace's path, - for none (the switch off); argv[2]: 1 when the host has main_thread_times; argv[3]: 1
+// when it has ab_frame
 int main(int argc, char** argv) {
     if (argc < 4) return 2;
-    host_table.version = (uint32_t)atoi(argv[2]);
+    host_table.version = MKWVK_API_VERSION;   // (d3d_api.cpp takes a host of its own version only)
     host_table.now_ns = host_now;
     host_table.ab_frame = atoi(argv[3]) ? host_ab_frame : nullptr;
-    host_table.main_thread_times = host_main_thread_times;   // (set whatever the version: a version check keeps it unasked)
+    host_table.main_thread_times = atoi(argv[2]) ? host_main_thread_times : nullptr;
     FrameTrace trace;
     if (strcmp(argv[1], "-") != 0) {
         trace.f = fopen(argv[1], "w");
@@ -364,11 +365,10 @@ def check(cxx, folder, cuts, steps, name):
     if rc:
         return ["it does not build:\n" + out[:3000]]
     ats = [s["at"] for s in steps]
-    for what, version, has_ab, sides in (("a host of version 36", 36, 1, True), ("a host of version 33", 33, 1, False),
-                                          ("a host without ab_frame", 36, 0, False), ("a host of version 26", 26, 1, False)):
-        mains = version >= 27
-        path = folder / ("%s-%d-%d.csv" % (name, version, has_ab))
-        rc, out = run([str(exe), str(path), str(version), str(has_ab)])
+    for what, mains, has_ab, sides in (("a host with both", 1, 1, True), ("a host without ab_frame", 1, 0, False),
+                                        ("a host without main_thread_times", 0, 1, True)):
+        path = folder / ("%s-%d-%d.csv" % (name, mains, has_ab))
+        rc, out = run([str(exe), str(path), str(mains), str(has_ab)])
         if rc:
             problems.append("%s: the fixture stopped (%d): %s" % (what, rc, out[:400]))
             continue
@@ -377,7 +377,7 @@ def check(cxx, folder, cuts, steps, name):
         if asked != want_asked:
             problems.append("%s: ab_frame asked %s..., not %s..." % (what, asked[:3], want_asked[:3]))
         if "main %d" % (len(steps) if mains else 0) not in out.splitlines():
-            problems.append("%s: the main thread's times not asked once a present, or asked of a host before version 27: %s"
+            problems.append("%s: the main thread's times not asked once a present, or asked of a host without them: %s"
                             % (what, [ln for ln in out.splitlines() if ln.startswith("main ")]))
         if "now_ns %d" % len(steps) not in out.splitlines():
             problems.append("%s: the host's clock not asked once a present: %s" % (what, out.splitlines()[:1]))
@@ -387,7 +387,7 @@ def check(cxx, folder, cuts, steps, name):
         rows = compare(path, want, problems, what)
         if sides and not problems:
             readers(rows, path, want, problems)
-    rc, out = run([str(exe), "-", "36", "1"])
+    rc, out = run([str(exe), "-", "1", "1"])
     if rc or "now_ns 0" not in out.splitlines() or "ab_frame" in out:
         problems.append("with no file, the host was asked: %s" % out[:200])
     return problems
@@ -397,7 +397,8 @@ BROKEN = [
     ("the sums written instead of their differences", "trace", "last_ns = now_ns, last_at = at, last = t;",
      "last_ns = now_ns, last_at = at;"),
     ("the frame's start not given to ab_frame", "trace", "host->ab_frame(last_at, at)", "host->ab_frame(0, at)"),
-    ("the host's version not checked", "trace", "host->version >= 34 && host->ab_frame ?", "host->ab_frame ?"),
+    ("ab_frame asked of a host without it", "trace", "host->ab_frame ? host->ab_frame(last_at, at) : -1",
+     "host->ab_frame(last_at, at)"),
     ("the compute pipelines left out of pipelines_ms", "trace", "ms(kWorkPipeline) + ms(kWorkCompute)", "ms(kWorkPipeline)"),
     ("work_add's count not summed", "replay", "work_sums.ns[kind] += ns, work_sums.n[kind]++,", "work_sums.ns[kind] += ns,"),
     ("work_add_n's count not summed", "replay", "work_sums.n[kind] += n, ", ""),
@@ -406,8 +407,8 @@ BROKEN = [
      "    work = WorkWindow{};\n    work_sums = WorkTotals{};\n"),
     ("the main thread's sums written instead of their differences", "trace", "        std::memcpy(last_mt, mt, sizeof mt);\n",
      "\n"),
-    ("the main thread's times asked of a host older than version 27", "trace",
-     "host->version >= 27 && host->main_thread_times", "host->main_thread_times"),
+    ("the main thread's times asked of a host without them", "trace",
+     "if (host->main_thread_times) host->main_thread_times(mt);", "host->main_thread_times(mt);"),
     ("the Breakdown's parts in each other's columns", "trace", "ff.part[fs::kGame], ff.part[fs::kRender]",
      "ff.part[fs::kRender], ff.part[fs::kGame]"),
     ("the draws' sum written instead of what it grew by", "trace", "        last_draws = draws, last_dispatches = dispatches;\n",

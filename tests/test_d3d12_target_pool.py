@@ -15,7 +15,7 @@ twice, none left over), the host's table and the presents counted (no game, no G
     60th (59: kept);
   - RX_D3D12_TARGET_POOL_MB=0, side 1 of HOS_AB=RX_D3D12_TARGET_POOL_MB=0, or a lost device: nothing kept, nothing taken, the
     resource let go with its target; the pool emptied at the next take while off; on again, it keeps them again;
-  - a host older than version 36 is not asked for the A/B's value.
+  - a host without ab_value is not asked for the A/B's value.
 Broken variants (the format not compared, the flags not compared, the oldest taken, no aging, no most at a put, the states not
 carried, the reference left in the target as well) must fail.
 And read from the source: target_for asks the pool before it makes a resource, makes none for a pooled one, keeps a new one's
@@ -269,10 +269,10 @@ void off_mode() {   // (RX_D3D12_TARGET_POOL_MB=0)
 int main(int argc, char** argv) {
     using namespace d3d;
     const std::string mode = argc > 1 ? argv[1] : "main";
-    if (mode == "old") the_host.version = 35;
+    if (mode == "noab") the_host.ab_value = nullptr;
     if (mode == "off") off_mode();
     else main_mode(mode == "main");
-    if (mode == "old") CHECK(ab_asked == 0);
+    if (mode == "noab") CHECK(ab_asked == 0);
     pool.clear();
     CHECK(live_resources == 0 && bad_releases == 0);
     printf("target pool %s: %s\n", mode.c_str(), failures ? "FAILED" : "all passed");
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
 }
 """
 
-MODES = (("main", {"RX_D3D12_TARGET_POOL_MB": "3"}), ("old", {"RX_D3D12_TARGET_POOL_MB": "3"}),
+MODES = (("main", {"RX_D3D12_TARGET_POOL_MB": "3"}), ("noab", {"RX_D3D12_TARGET_POOL_MB": "3"}),
          ("off", {"RX_D3D12_TARGET_POOL_MB": "0"}))
 
 # (what, the text, what it becomes: each must make the program fail)

@@ -20,7 +20,7 @@ Built here with stand-ins for the menu's answers (MENU_LAYOUT_ONLY: vk_menu.h's 
 are vk_menu.h's own) and run, no game and no Vulkan:
 - DIFFERENT's answers whatever the rows say (HDR on and its native output chosen, Upscaler DLAA);
 - answers through the menu: the debug tools' action, the HUD's placement by its id, Sprint's Toggle by the host's binding
-  (renderer interface 40 and up, none before);
+  (none without a host);
 - HOS_OPT_NATIVE_ZSTD 0 until d3d_api.cpp tells it the GPU (options_gpu), then 2 on an Intel integrated GPU, 1 elsewhere;
 - option_set, setting and setting_set reach the menu's own (menu_option_set, menu_setting, menu_setting_set);
 - the log's summary: the Resolution row's share or Auto, the Shadow resolution;
@@ -127,11 +127,11 @@ int main(int argc, char** argv) {
     MkwVkHost h{};
     h.binding = binding;
     mkwvk::host = &h;
-    for (int version : {39, 40, 41})
-        for (int b : {0, 1}) {
-            h.version = version, bound = b;
-            printf("sprint %d %d %d\n", version, b, d3d::options_answer(HOS_OPT_SPRINT_TOGGLE));
-        }
+    h.version = MKWVK_API_VERSION;   // (d3d_api.cpp takes a host of its own version only)
+    for (int b : {0, 1}) {
+        bound = b;
+        printf("sprint %d %d\n", b, d3d::options_answer(HOS_OPT_SPRINT_TOGGLE));
+    }
     mkwvk::host = nullptr;
     printf("sprint none %d\n", d3d::options_answer(HOS_OPT_SPRINT_TOGGLE));
     const int before = d3d::options_answer(HOS_OPT_NATIVE_ZSTD);
@@ -355,9 +355,8 @@ def behaviour(exe, fails):
     if got.get("auto2") != 1:
         fails.append("option 2 with Resolution Auto: %s, not 1 (the game's dynamic resolution)" % got.get("auto2"))
     sprint = [line for line in out if line.startswith("sprint ")]
-    if sprint != ["sprint 39 0 0", "sprint 39 1 0", "sprint 40 0 0", "sprint 40 1 1", "sprint 41 0 0", "sprint 41 1 1",
-                  "sprint none 0"]:
-        fails.append("Sprint's Toggle by the host's binding (interface 40 and up), none before or without a host: %s" % sprint)
+    if sprint != ["sprint 0 0", "sprint 1 1", "sprint none 0"]:
+        fails.append("Sprint's Toggle by the host's binding, none without a host: %s" % sprint)
     if "zstd 0 2 1" not in out:
         fails.append("HOS_OPT_NATIVE_ZSTD before the GPU is told, on an Intel integrated GPU, on another: %s, not zstd 0 2 1" %
                      [line for line in out if line.startswith("zstd")])

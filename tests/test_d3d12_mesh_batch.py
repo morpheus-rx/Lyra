@@ -40,7 +40,7 @@ so that a draw's vertex count is the one its own mesh stage counted from what it
     before it asks for the list;
   - the counts: batches, members, why each ended, the draws drawn on their own for a stage that writes memory or targets in
     other states; with RX_D3D12_SERIAL=1 none batched, with no records past slot 2 the draw drawn on its own, from a host
-    older than interface 36 the environment's count;
+    without ab_value the environment's count;
   - with RX_D3D12_GP_TABLE=4 (the gp4 run: members search at random, programs with S's pipelines for their draw, their
     task and mesh stages, both or neither): in a batch with a member that searches, every member's draw and stages run
     with S's pipelines where it has them, the members that do not search themselves too, T's where it has none; in a
@@ -1782,8 +1782,8 @@ int main(int argc, char** argv) {
     slot_limit = mode == "slots" ? 3 : 16;
     if (split_on != (mode != "nosplit") || serial_on != (mode == "serial") || (env_mode && env_int("RX_D3D12_MESH_BATCH", 0) != 6))
         fail("the %s run with another environment", mode_name);
-    host_table.version = env_mode ? 35 : 36;   // (35: no ab_value asked, the environment's count)
-    host_table.ab_value = ab_value;
+    host_table.version = MKWVK_API_VERSION;   // (d3d_api.cpp takes a host of its own version only)
+    host_table.ab_value = env_mode ? nullptr : ab_value;   // (env: no ab_value asked, the environment's count)
     init();
     if (mode == "model") scenarios();
     stream(next_event + 6000);

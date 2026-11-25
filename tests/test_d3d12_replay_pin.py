@@ -11,7 +11,7 @@ game, no GPU):
     nothing; set, side 1 of HOS_AB=RX_D3D12_REPLAY_PIN=0 or no reserved core (none, or a host without reserved_cpus)
     leaves them alone too; a pin made on one side of the A/B is put back on the other;
   - a pin the system refused (processors outside the process's) puts nothing back;
-  - a host older than version 36 is not asked for the A/B's value.
+  - a host without ab_value is not asked for the A/B's value.
 Broken variants (the nested pin pinning again, no putting back, the switch not read, the pin on unless set, putting back
 after a refused pin, the processors put back kept for the next pin) must fail.
 And read from the sources: run() (every queue's replay: a submit, a CPU signal's replay on the watcher, a present's or a
@@ -129,8 +129,8 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "main";
     if (mode == "none") reserved = 0;
     if (mode == "nohost") the_host.reserved_cpus = nullptr;
-    if (mode == "old") the_host.version = 35;
-    if (mode == "main" || mode == "old") {
+    if (mode == "noab") the_host.ab_value = nullptr;
+    if (mode == "main" || mode == "noab") {
         {   // (a pin, a pin inside it: moved once, put back at the outermost one's end)
             ReplayPin outer;
             CHECK(thread_mask == 0xc00 && affinity_calls == 1);
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
         }
         CHECK(thread_mask == 0x3ff && affinity_calls == 12);
         CHECK(count(logged, "d3d12: the replay runs on logical processors 0xc00 while it replays") == 1);
-        if (mode == "old") CHECK(ab_asked == 0);
+        if (mode == "noab") CHECK(ab_asked == 0);
     }
     if (mode == "main") {
         CHECK(ab_asked == 6);   // (once at each outermost pin)
@@ -200,7 +200,7 @@ BROKEN = [
     ("the processors put back kept for the next pin", "unpin", ", pin_prev = 0;", ";"),
 ]
 
-MODES = ("main", "none", "nohost", "old", "off", "unset")   # (the switch 1 in the first four)
+MODES = ("main", "none", "nohost", "noab", "off", "unset")   # (the switch 1 in the first four)
 
 
 def in_order(text, marks, where):

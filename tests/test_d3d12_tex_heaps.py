@@ -29,7 +29,7 @@ placement and copy as D3D12 would, and against the ranges and resources the GPU 
     values, now and then a placement refused or no list: after each, used is the textures' and dying ranges' bytes and adds
     up to the heap with the free ranges, which never touch; no texture's or dying range is free; each texture's resource is
     where its books say; no resource is released while a list the GPU has not finished uses it;
-  - RX_D3D12_TEX_HEAPS: on unless =0; side 1 of HOS_AB=RX_D3D12_TEX_HEAPS=0 off; a host older than version 36 not asked.
+  - RX_D3D12_TEX_HEAPS: on unless =0; side 1 of HOS_AB=RX_D3D12_TEX_HEAPS=0 off; a host without ab_value not asked.
 Broken variants (no join either side, a range back at once or a value early, the alignment not kept, used not counted, no
 spare kept, a new heap each time, a refused placement keeping its range, 4 KB taken where refused, more than 8 MB placed,
 not zeroed asked again of a runtime that refused it; a new texture in the heap being emptied, that heap kept being emptied
@@ -839,7 +839,7 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "main";
     dev.dev.p = new ID3D12Device;
     dev.fence.p = new ID3D12Fence;
-    if (mode == "old") the_host.version = 35;
+    if (mode == "noab") the_host.ab_value = nullptr;
     if (mode == "main") {
         CHECK(tex_heaps_on());
         side = 1;
@@ -859,7 +859,7 @@ int main(int argc, char** argv) {
         stuck();
     } else if (mode == "off") {   // (RX_D3D12_TEX_HEAPS=0)
         CHECK(!tex_heaps_on());
-    } else if (mode == "old") {   // (a host before version 36: not asked)
+    } else if (mode == "noab") {   // (a host without ab_value: not asked)
         CHECK(tex_heaps_on() && ab_asked == 0);
     } else if (mode == "oldrt") {
         old_runtime_mode();
@@ -873,7 +873,7 @@ int main(int argc, char** argv) {
 }
 """
 
-MODES = (("main", {}), ("compact", {}), ("limits", {}), ("stuck", {}), ("off", {"RX_D3D12_TEX_HEAPS": "0"}), ("old", {}),
+MODES = (("main", {}), ("compact", {}), ("limits", {}), ("stuck", {}), ("off", {"RX_D3D12_TEX_HEAPS": "0"}), ("noab", {}),
          ("oldrt", {}))
 
 # (what, the cut it is in, the text, what it becomes: each must make the program fail)
