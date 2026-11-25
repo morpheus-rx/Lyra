@@ -332,7 +332,13 @@ was a run without the limit, which a screen without VRR may not need.
 **The exit.** `mkwvk_close_asked` calls `dlssg_shutdown` whenever Streamline's loader is the renderer's: no call let in
 any more, a Reflex sleep under way waited for, the present lock and the queue's taken and kept, the device idle, DLSS-G
 off, `slShutdown`. Each wait is 2 s at most; past it Streamline is left as it is. Left to the process's end, the plugin
-tears down in its DLL detach after its threads are gone, an access violation at every exit.
+tears down in its DLL detach after its threads are gone, an access violation at every exit. A fatal end cannot wait
+for that shutdown (it comes from any thread, perhaps under those locks): the renderer's (`replay_fatal`: a lost
+device, a C++ exception out of the renderer) writes its FATAL line and the log out, then, when Streamline's loader is
+the renderer's, writes the performance summary's last (the renderer's `atexit` writes it at the detach) and ends the
+process before the DLLs' detach, with its exit code 3. Left to the detach, the game showed an access violation in the
+plugin's teardown after the FATAL line, logged as a crash, and a crash's exit code in place of 3. The host's own FATAL
+and its out-of-memory stop still end through the detach.
 
 #### The driver's two metering laws
 

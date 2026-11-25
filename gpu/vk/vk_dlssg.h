@@ -83,7 +83,7 @@ void dlssg_before_present(bool game_frame);
 /// at most: past that Streamline is left as it is and the exit goes on. Both locks stay held until the process ends, so
 /// nothing reaches Streamline's hooks after it shut down. Once. True when Streamline's loader is the renderer's: the close
 /// is this one's then (dev.closing set here), in place of vk_main.cpp's retire of the swapchain; false, and nothing done,
-/// without it
+/// without it. Not a fatal end's: vk_replay.cpp replay_fatal ends the process before the DLLs' detach instead
 bool dlssg_shutdown();
 
 } // namespace mkwvk

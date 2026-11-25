@@ -2201,13 +2201,7 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
     cxx_escape::g_hooks.out_of_memory = [](const char* what) {
         if (host && host->out_of_memory) host->out_of_memory(what);   // (does not return)
     };
-    cxx_escape::g_hooks.fatal = [](const char* why) {   // (as vk_replay.cpp's replay_fatal: the crash window reads its "vk: FATAL:")
-        logf("vk: FATAL: %s", why);
-        if (host && host->log_flush) host->log_flush();
-        std::fprintf(stderr, "vk: FATAL: %s\n", why);
-        std::fflush(stderr);
-        std::_Exit(3);
-    };
+    cxx_escape::g_hooks.fatal = fatal_end;   // (vk_replay.cpp's replay_fatal: the crash window reads its "vk: FATAL:")
     if (!load_global()) {
 #ifdef _WIN32
         logf("vk: load_global failed (Vulkan loader library or vkCreateInstance missing)");

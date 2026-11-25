@@ -2416,13 +2416,24 @@ void early_split(VkCommandBuffer& cmd) {
 }
 
 /// The replay cannot go on: logged, the host's queued log written out (as hos_fatal does: a device lost's report is many
-/// lines, and the queue went with the process), written to stderr and the process ended (exit code 3)
+/// lines, and the queue went with the process), written to stderr and the process ended (exit code 3). Under NVIDIA
+/// Streamline's loader (vk_dlssg.h dlssg_loaded) ended before the DLLs' detach: there its DLSS-G plugin tears its frame
+/// generation down with its threads gone, and in the game an access violation was logged as a crash after the FATAL
+/// line and the process ended with a crash's exit code (dlssg_shutdown, the window's close, takes locks and waits: not
+/// for a fatal end, from any thread). The detach also ran this DLL's atexit, the performance summary's last
+/// (perf_report.cpp at_exit): written here first
 [[noreturn]] void replay_fatal(const char* why) {
     // The host's crash/freeze records read this prefix (host/hos_report_prefixes.h); keep it stable.
     logf("vk: FATAL: %s", why);
     if (host && host->log_flush) host->log_flush();
     std::fprintf(stderr, "vk: FATAL: %s\n", why);
     std::fflush(stderr);
+#ifdef _WIN32
+    if (dlssg_loaded()) {
+        perf_report_final(-1);
+        TerminateProcess(GetCurrentProcess(), 3);
+    }
+#endif
     std::_Exit(3);
 }
 /// A command buffer of the submission from h (its start, or where it stopped at a wait), recorded on this thread.
@@ -4549,6 +4560,8 @@ uint64_t vk_retirement_value() {
                                                 "longshot_env.txt turns that off; please report your GPU and driver" : "");
     replay_fatal(lost);
 }
+
+void fatal_end(const char* why) { replay_fatal(why); }
 
 /// (longshot) A GPU hang the driver never reports as a lost device. RTX 4070 Ti, NVIDIA 595.99.02, Linux, Hyrule Castle: the
 /// kernel's Xid 109 (CTX SWITCH TIMEOUT) ended the game's GPU context, the timeline stopped 4 short of what was sent, and
