@@ -81,6 +81,7 @@ bool antilag_available() { return false; }
 int temporal_mode() { return 0; }
 bool temporal_off() { return false; }
 FgMaker framegen_maker() { return static_cast<FgMaker>(0); }
+int framegen_running() { return opts.framegen; }   // (no device: the row waits for no restart, so its value is what runs)
 namespace bug_report {
 State state() { return kIdle; }
 std::string shown() { return {}; }

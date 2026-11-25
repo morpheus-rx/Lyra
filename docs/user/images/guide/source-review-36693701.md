@@ -2,7 +2,7 @@
 
 Retain `settings-graphics.png` after reviewing the seven recorded sources that the Debug tab's Game queue priority row and
 the Frame generation row's restart changed since the review at `3a0339ab`. The PNG, its dimensions and SHA-256, its
-caption, capture date, version, `captured_source`, `fixture_files` and capture conditions are unchanged.
+caption, capture date, version, `captured_source` and capture conditions are unchanged.
 
 `python -I -B scripts/check_guide_screenshots.py --review-sources` flagged these inputs:
 
@@ -17,6 +17,12 @@ caption, capture date, version, `captured_source`, `fixture_files` and capture c
 
 The pictured Graphics rows, their values, defaults, help and order, the top tab strip and the keyboard footer remain what
 the image and the guide show. No fresh rendering, pixel comparison, game run, live GPU check or new capture is claimed.
+
+The fixture changed with them: `scripts/screenshots/menu.cpp` stands in for `framegen_running`, which the menu and its
+Frame generation module now call where they read the setting before. The stand-in gives the row's value (no device, so
+the row waits for no restart): the fixture draws what it drew, and `fixture_files` records the file's new hash. The
+fixture was not linked on the Windows PC this was written on: the capture needs Linux with SDL2 and libpng
+(`scripts/screenshots/check_menu_capture.py` is its check).
 
 The review revision in `manifest.json` (`sha256:36693701...`) is the SHA-256 of the sorted `<path> <sha256>` lines
 (UTF-8, final newline) for all 137 entries in `reviewed_source.files`.
