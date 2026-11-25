@@ -29,7 +29,11 @@ before any look). The draws open the pools as they do (pools_open_all, and inpla
   - pool_closing is asked only then too, and pool_closed only once the GPU passed the list open when pool_closing let it go;
   - a page view's slot is taken again only after a null view was written in it, no entry pointing at it then, and once the
     GPU passed the list open when it was written (a list in flight may hold the old view in a GPU cache line);
-  - each pool the game has is kept from being decommitted (inplace_covers), and a closed pool's pages no longer are;
+  - each pool the game has is kept from being decommitted (inplace_covers), and a closed pool's pages no longer are; 64 frees
+    a present, 1 to 32 pages anywhere (every 8th from below the pools' window, where none is, into it), are kept exactly
+    where a buffer not released is; and inplace_covers, which the host asks on the game's threads at each free, walks at
+    most 4 of the pools opened in a call (it walked them all, the retired ones too: before the fix up to 1,703 in a call
+    with the wait, all 4,768 held with RX_D3D12_KEEP_RETIRED=1);
   - a pool made again at the start of one not closed yet, no larger, opens no heap (it is taken back); any other opens one;
   - the views come free: past 8,192 openings slots are taken again, and the pools held stay near those in use and those freed
     in the last 30 s.
@@ -311,6 +315,41 @@ std::vector<uint64_t> pages_shadow;     // (the table as the CPU wrote it)
 // ---- gpu/d3d12/d3d_draw.cpp, cut
 %(draw)s
 
+// ---- opened_all, the pools opened in place (the retired ones too), as a std::vector whose iterators count the pools they pass
+int64_t opened_steps = 0;
+template <class T>
+struct CountedVec {
+    std::vector<T> v;
+    struct iterator {
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = T;
+        using difference_type = std::ptrdiff_t;
+        using pointer = T*;
+        using reference = T&;
+        typename std::vector<T>::iterator i;
+        T& operator*() const { return *i; }
+        T* operator->() const { return &*i; }
+        iterator& operator++() {
+            opened_steps++;
+            ++i;
+            return *this;
+        }
+        iterator operator++(int) {
+            iterator was = *this;
+            ++*this;
+            return was;
+        }
+        bool operator==(const iterator& o) const { return i == o.i; }
+        bool operator!=(const iterator& o) const { return i != o.i; }
+    };
+    iterator begin() { return {v.begin()}; }
+    iterator end() { return {v.end()}; }
+    void push_back(T&& x) { v.push_back(std::move(x)); }
+    void erase(iterator it) { v.erase(it.i); }
+    size_t size() const { return v.size(); }
+    bool empty() const { return v.empty(); }
+};
+
 // ---- gpu/d3d12/d3d_memory.cpp, cut
 %(pool)s;
 %(pools)s
@@ -348,6 +387,7 @@ static int pools_wanted = 30000;
 static bool kept = false, at_once = false, pressure = false;
 static int64_t released_n = 0, early_n = 0, nulls_n = 0, reuses_n = 0, holds_n = 0, pages_checked = 0, no_draw_n = 0;
 static std::vector<ID3D12Resource*> released_now;
+static int64_t covers_asked = 0, covers_most = 0;   // (inplace_covers: its calls, the most pools opened one call walked)
 
 constexpr uint64_t kBase = mkwvk::kPageWindows[0].base, kSpacing = 256ull << 10, kRoom = 0x3F000;
 constexpr int kSpots = 4096;
@@ -482,6 +522,14 @@ static void mark_used(ID3D12Resource* b) {
     b->used_ms = now_ms(), b->used_value = dev.signaled + 1;
     b->closing = b->closed = false;   // (taken back: closing again later is asked again)
     b->asked = 0;
+}
+
+/// inplace_covers, its walk over the pools opened counted
+static bool covers(uint64_t lo, uint64_t hi) {
+    const int64_t before = opened_steps;
+    const bool r = inplace_covers(lo, hi);
+    covers_asked++, covers_most = std::max(covers_most, opened_steps - before);
+    return r;
 }
 
 /// Each page of every pool the game has, through the page table
@@ -639,21 +687,35 @@ int main() {
         if (draws) {
             check_pools("after the present");
             for (const Spot& s : spots)
-                if (s.hi && !inplace_covers(s.lo, s.hi))
+                if (s.hi && !covers(s.lo, s.hi))
                     fail("a pool the game has is not kept from being decommitted (inplace_covers)", "pool %#llx",
                          (unsigned long long)s.lo);
         }
         for (const ID3D12Resource* b : released_now) {
             bool under = false;
             for (const ID3D12Resource* o : alive) under = under || (o->lo < b->hi && b->lo < o->hi);
-            if (!under && inplace_covers(b->lo, b->hi))
+            if (!under && covers(b->lo, b->hi))
                 fail("a closed pool's pages are still kept from being decommitted (inplace_covers)", "pool %#llx",
                      (unsigned long long)b->pool_lo);
         }
         for (const ID3D12Resource* b : alive)
             if (b->closing && points_into(b, b->lo, b->hi))
                 fail("the page table still points into a pool closing", "pool %#llx", (unsigned long long)b->pool_lo);
+        for (int i = 0; i < 64; i++) {   // (the game's frees, 1 to 32 pages anywhere, every 8th from up to 1 MB below the window the
+                                         // pools are in, where none is, into it: kept where a buffer not released is, only there)
+            const uint64_t lo = i % 8 ? kBase + (rnd(kSpots * kSpacing >> 12) << 12) : kBase - ((1 + rnd(16)) << 16);
+            const uint64_t hi = (i % 8 ? lo : kBase) + ((1 + rnd(32)) << 12);
+            bool under = false;
+            for (const ID3D12Resource* b : alive) under = under || (b->lo < hi && lo < b->hi);
+            if (covers(lo, hi) != under)
+                fail(under ? "pages under a pool opened in place not kept from being decommitted (inplace_covers)" :
+                             "pages under no pool opened in place kept from being decommitted (inplace_covers)",
+                     "%#llx-%#llx", (unsigned long long)lo, (unsigned long long)hi);
+        }
     }
+    if (covers_most > 4)
+        fail("inplace_covers walks the pools opened, the retired ones too: its cost on the game's threads grows with them",
+             "%lld pools walked in one call (%lld calls)", (long long)covers_most, (long long)covers_asked);
     const int64_t held = (int64_t)alive.size();
     if (kept) {
         if (nulls_n) fail("a page view given back with RX_D3D12_KEEP_RETIRED=1, which keeps the pools", "%lld", (long long)nulls_n);
@@ -733,6 +795,10 @@ def cuts():
             parts.append(block(draw, marker))
     region = between(memory, "// ---------------------------------------------------------------- the pools opened in place",
                      "void ub_update(")
+    declared = "std::vector<std::unique_ptr<Opened>> opened_all;"   # (its walks counted: CountedVec, the harness's)
+    if region.count(declared) != 1:
+        raise SystemExit("FAIL: gpu/d3d12/d3d_memory.cpp has no %r once: update the test" % declared)
+    region = region.replace(declared, "CountedVec<std::unique_ptr<Opened>> opened_all;")
     if "void pools_present(" not in region:   # (before the fix: nothing at a present)
         region += "\nvoid pools_present(int64_t) {}\n"
     return {
