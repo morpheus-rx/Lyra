@@ -1119,7 +1119,7 @@
       },
       "fixture_files": {
         "scripts/screenshots/capture_menu.py": "8b031d1c1980fb8570900bd233ed17d6f82f6d6da6b7e2a919ca21f80201d02b",
-        "scripts/screenshots/menu.cpp": "7843961e9bfd8dda4c8d0f8846174cdc81a2a13f118bb70fa9629a02f32f5281"
+        "scripts/screenshots/menu.cpp": "7ef55680f949012627393dcedce9c74b0e15f4add2025fcb49be4ba91cd74742"
       },
       "capture": {
         "platform": "Linux x86_64, game-free SDL2 software renderer",
