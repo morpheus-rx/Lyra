@@ -852,7 +852,7 @@ std::string vrr_range(const edid_vrr::Range& v) {
 bool dlssg_toggles() { return pace().toggle > 0; }   // (from the screen: never 0)
 
 void dlssg_swapchain_made() {
-    if (!dlssg_loaded()) return;
+    if (!dlssg_active()) return;   // (given up: nothing is held, and the log says nothing of a hold)
     Pace& p = pace();
     if (!p.from_screen) return;
     bool hdmi = false;
