@@ -303,7 +303,7 @@ whole run.
 |---|---|---|---|
 | Not started | no | no | NGX's DLSS-G and the renderer's own frame generation, as without Streamline |
 | Running | yes | yes | Streamline's DLSS-G and Reflex. `framegen_now()` is 0, `framegen_on()`, `fsr3fi::frames_wanted()` and `vk_reflex.cpp`'s own Reflex are off, NGX's DLSS-G is not asked, every present is made on the render thread (`present_thread_on`) |
-| Gave up | yes | no | Streamline said no for the GPU the renderer chose (`dlssg_device`) or its plugins did not load (`dlssg_device_made`): the renderer as without it, over Streamline's loader, which passes every call on |
+| Gave up | yes | no | Streamline said no for the GPU the renderer chose (`dlssg_device`), its plugins did not load (`dlssg_device_made`), or the rows ask DLSS FG while the Upscaler row's engine does not run here (`temporal_wanted()` false on a game frame with the Insert menu closed, `dlssg_before_present`: its runtime or DLL missing, NGX's answer). The renderer as without it, over Streamline's loader, which passes every call on; but every present stays on the render thread for the run (`present_thread_on` is settled once, on `dlssg_loaded()`) |
 
 **A restart.** A change of the rows that brings Streamline in, or takes its frames away (Auto, Built-in FG or FSR 3.1
 FG while it runs: no other frames can be made beside it), applies at the next start. The Frame generation by row
@@ -312,11 +312,19 @@ changes. Frame generation Off needs none.
 
 **Each frame.** `dlssg_sleep` after a present (the next frame's token, Reflex's sleep, the simulation-start marker);
 `dlssg_inputs` from the temporal chain once its engine drew (depth and motion tagged, the camera's constants);
-`dlssg_hold` before a game frame's present; `dlssg_before_present`, which turns DLSS-G on for a game frame with inputs
-and off for the Insert menu, the window's own presents, 60 game frames without inputs, or rows that no longer ask. The
+`dlssg_hold` before a game frame's present, after its acquire and its copy's submit (with Threaded rendering Off the
+present is the game's own thread's, and nothing is held: no hold, no toggle); `dlssg_before_present`, which turns DLSS-G
+on for a game frame with inputs and off for the Insert menu, the window's own presents, 60 game frames without inputs,
+or rows that no longer ask, and gives up when the Upscaler row's engine does not run. The
 other latency markers come from `vk_reflex.cpp`'s hooks. NGX starts once in a process, and under Streamline that start
 is `sl.common`'s: `dlssg_load` gives Streamline the folders `vk_dlss.cpp` names for DLSS's runtime, or DLSS itself
 fails with 0xbad00004.
+
+**Reflex's frame limit.** While DLSS-G makes frames, Streamline's Reflex holds the frames shown, the made ones with the
+game's, to `refresh - refresh² / 3600` (`frame_limit_us`, from the display's refresh): 116 fps at 120 Hz, 138 at 144,
+224 at 240, as NVIDIA's driver caps them under G-SYNC. It is set whatever V-Sync and VRR are. The game's frames are that
+divided by the multiplier: at 2x, 58 fps at 120 Hz, 29.5 at 60 Hz; under the game's 60 fps cap from about 124 Hz down at
+2x, and at 165 Hz at 3x (52 fps). The measures here are at 120 Hz and 2x; other refreshes were not measured.
 
 **The exit.** `mkwvk_close_asked` calls `dlssg_shutdown` whenever Streamline's loader is the renderer's: no call let in
 any more, a Reflex sleep under way waited for, the present lock and the queue's taken and kept, the device idle, DLSS-G
