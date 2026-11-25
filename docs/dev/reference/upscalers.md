@@ -322,9 +322,12 @@ fails with 0xbad00004.
 
 **Reflex's frame limit.** While DLSS-G makes frames, Streamline's Reflex holds the frames shown, the made ones with the
 game's, to `refresh - refresh² / 3600` (`frame_limit_us`, from the display's refresh): 116 fps at 120 Hz, 138 at 144,
-224 at 240, as NVIDIA's driver caps them under G-SYNC. It is set whatever V-Sync and VRR are. The game's frames are that
+224 at 240, as NVIDIA's driver caps them under G-SYNC. It is set whatever V-Sync and VRR are: the renderer cannot tell a
+G-SYNC or FreeSync display from one that is not (`vk_reflex.cpp` `fifo_min_interval_us`), and every pacing measure here
+was made with it. The game's frames are that
 divided by the multiplier: at 2x, 58 fps at 120 Hz, 29.5 at 60 Hz; under the game's 60 fps cap from about 124 Hz down at
-2x, and at 165 Hz at 3x (52 fps). The measures here are at 120 Hz and 2x; other refreshes were not measured.
+2x, and at 165 Hz at 3x (52 fps). The measures here are at 120 Hz and 2x; other refreshes were not measured, and neither
+was a run without the limit, which a screen without VRR may not need.
 
 **The exit.** `mkwvk_close_asked` calls `dlssg_shutdown` whenever Streamline's loader is the renderer's: no call let in
 any more, a Reflex sleep under way waited for, the present lock and the queue's taken and kept, the device idle, DLSS-G
@@ -371,7 +374,14 @@ Pitfalls:
 
 - Only a 48 Hz floor was measured. The rule is used for floors of 40 to 52 Hz (20.4 to 26.2 ms) and 22 ms elsewhere,
   on DisplayPort (its ranges are not read), and where the EDID is not read; `RX_VK_DLSSG_TOGGLE=<us>` sets the hold
-  by hand.
+  by hand. By the rule, 22 ms is too short for a floor under 40 Hz (1 / 30 Hz is 33 ms): whether it changes the law
+  there is not known either way, and the reader's bounds cap what holds that change nothing cost (three, then quiet
+  for 30 s, doubled each time).
+- The floor is read when a swapchain is made, not when the window moves: a window dragged to another screen with no
+  new swapchain keeps the first screen's hold until one is made (a resize, a mode change).
+- The default comes from the screen and is still no `hw` rule of [device policy](architecture.md#device-policy): its
+  facts are the GPU's and the PC's, learned once before the device is made, and the screen is the window's, which
+  changes during a run. It is read where the refresh is (`display_refresh_mhz`), at the swapchain.
 - The laws were seen at the driver's default settings; with other settings the driver may keep L1, and the toggle
   then never fires.
 
