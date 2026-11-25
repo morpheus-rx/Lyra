@@ -4,7 +4,7 @@ page_view_free; RX_D3D12_KEEP_RETIRED; docs/d3d12.md section 5).
 
 Each pool opened in place takes a raw view per 512 MB at a page view slot of its own (page_view), and guest memory's page
 table points each of its pages into it; there are kPoolViewsMax (8,192) slots. Pools were never closed, so in a long session
-the slots ran out: in a 21-minute run of 40 teleports between Castle Town's market and Kokiri Forest (2026-11-25, B580)
+the slots ran out: in a 21-minute run of 40 teleports between Castle Town's market and Hyrule Field (2026-11-25, B580)
 33,644 pools were held, all 8,192 views were taken by present ~25,800, and a pool opened after that had none: a pointer into
 it read 0 ("the page table has no view left for pool ..."). The pools held also made each opening slower (0.45 to 6.31 ms),
 the market's loads longer (3.2 to 11.2 s) and the system memory DXGI counts larger (8.5 to 28.5 GB). And a pool made again at
