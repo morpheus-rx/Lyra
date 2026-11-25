@@ -20,7 +20,7 @@ which writes the probe's file and prints it; the file's rows are then read here:
 - reuse: 200 presents, each line read before the next copy: every copy has its timestamp (a query read is free again).
 - close: the game closes right after its last presents (the window's close, then the process ends as the game's does,
   no stdio flushed): the file holds its # line, its columns' names and every row, the lines still queued written; the
-  log's closing line counts them.
+  log's closing line counts them; the reader's thread object is deleted once joined.
 - stuck: a line whose fence never signals, queued at the close: the close still ends, the others written, the log
   counting the one not written.
 - stuck_taken: a line whose fence never signals, already taken by the reader when the window closes: the close is not
@@ -297,6 +297,7 @@ bool idle() {
 void finish(const char* path, bool game_end = false) {
     if (game_end) {
 @@CLOSE@@
+        std::printf("READER %d\n", probe.reader ? 1 : 0);   // (its thread object still held after the close)
     } else {
 @@FINISH@@
     }
@@ -621,6 +622,9 @@ def main():
                             "file flushed and closed; exit %d" % (len(rows), sorted(sets), code))
         if len(closed) != 1 or "5 lines written, 0 not" not in closed[0]:
             failures.append("close: the log's closing line is %s, expected one saying 5 lines written, 0 not" % (closed or "none"))
+        if "READER 0" not in out:
+            failures.append("close: the reader's thread object is still held after the window's close (%s), expected "
+                            "it deleted once joined" % ([line for line in out if line.startswith("READER")] or "no line"))
 
         code, out, rows, logs, table = run(exe, tmp, "stuck")
         sets = by_set(table)
