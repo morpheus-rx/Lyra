@@ -433,25 +433,27 @@ Opened* open_pool(uint64_t lo, uint64_t hi) {
         return back;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    auto o = std::make_unique<Opened>();
-    o->lo = lo & ~(kOpenAlign - 1);
-    o->hi = (hi + kOpenAlign - 1) & ~(kOpenAlign - 1);
-    uint8_t* p = host->guest_base() + o->lo;   // (below 1 TB a pool's GPU address is its guest address)
-    const char* why = nullptr;
-    HRESULT hr = S_OK;
+    const uint64_t olo = lo & ~(kOpenAlign - 1), ohi = (hi + kOpenAlign - 1) & ~(kOpenAlign - 1);
     // (covered from here, before its pages are committed: the host zeroes the pages of it the game frees from now on rather than
     // decommitting them, inplace_covers. The game frees pages beside its pools as they are made, the 64 KB rounding's among them;
     // one decommitted after commit_reserved and before the heap took it was a hole in the heap, and a page fault in a draw later)
-    {
-        std::unique_lock lk(opened_mu);
-        opening_lo = o->lo, opening_hi = o->hi;
-    }
     struct Opening {
+        Opening(uint64_t a, uint64_t b) {
+            std::unique_lock lk(opened_mu);
+            opening_lo = a, opening_hi = b;
+        }
         ~Opening() {
             std::unique_lock lk(opened_mu);
             opening_lo = 0, opening_hi = 0;
         }
-    } opening;
+    } opening(olo, ohi);
+    // (o after the opening: its heap, if one opens, goes first on every way out, while the opening still covers its pages. A heap
+    // opened in place holds them, and the host's MEM_DECOMMIT of those the game frees is refused under it)
+    auto o = std::make_unique<Opened>();
+    o->lo = olo, o->hi = ohi;
+    uint8_t* p = host->guest_base() + o->lo;   // (below 1 TB a pool's GPU address is its guest address)
+    const char* why = nullptr;
+    HRESULT hr = S_OK;
     if (!host->guest_base() || o->hi > host->guest_size()) why = "it is not in the guest window";
     for (int attempt = 0; !why; attempt++) {
         if (!commit_reserved(p, o->hi - o->lo)) {
