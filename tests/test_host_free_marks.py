@@ -13,10 +13,16 @@ it calls, and svc UnmapPhysicalMemory's case cut out of host/hos_svc.c. For each
 
 - imported: every page of the range reads zero, every one of them is marked, none outside it is, and each mark was made
   after its page's bytes were written (a mark the capture takes before the bytes land is a write nobody hears of);
-- not imported: the pages go back to the system, nothing is written and nothing is marked.
+- not imported: the pages go back to the system, nothing is written and nothing is marked;
+- not imported, and the system refuses to take them back (MEM_DECOMMIT: FreeMemoryPages on Windows, svc
+  UnmapPhysicalMemory everywhere): zeroed in place and marked, as imported pages. A Direct3D 12 heap opened in place
+  holds its pages and MEM_DECOMMIT under it is refused (docs/d3d12.md section 5); the renderer's answer came before the
+  heap was opened, or while a closing one was not released yet. The refusal went unseen, and the pages kept the game's
+  bytes where it reads zeros when it takes them again.
 
 On Windows the freed region's pages took DiscardVirtualMemory with no look at the imports; the same fixture, built
-there, shows them zeroed and marked like Linux's.
+there, shows them zeroed and marked like Linux's. VirtualFree is a stand-in in both fixtures that takes the pages back
+or refuses them.
 
 python -I -B tests/test_host_free_marks.py [--cc gcc]
 """
@@ -152,6 +158,19 @@ int hos_vcore_away(void) { cores_away++; return 1; }
 void hos_vcore_back(void) { cores_away--; }
 const char hos_main_build_id[] = "test";
 uint32_t hos_output_size(int height) { return height ? 720 : 1280; }
+#if defined(_WIN32)
+/* (Windows: FreeMemoryPages' MEM_DECOMMIT, which takes the pages back or refuses them; windows.h first, so that hos_mem.c's
+   own include of it declares nothing again and only its call is the stand-in's) */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static int decommits, decommit_answer = 1;
+static int test_virtual_free(void *p, size_t n, unsigned long how) {
+    (void)p, (void)n;
+    if (how == MEM_DECOMMIT) decommits++;
+    return decommit_answer;
+}
+#define VirtualFree(p, n, how) test_virtual_free((p), (n), (how))
+#endif
 #include "hos_mem.c"
 int main(void) {
     Ctx c = {{0}};
@@ -178,6 +197,23 @@ int main(void) {
 #if !defined(_WIN32)
     CHECK(discards == 1);
     CHECK(bytes_are(a, n, 0xAB));         /* (the stand-in discards nothing: the host wrote no byte itself) */
+#else
+    CHECK(decommits == 1);
+    CHECK(bytes_are(a, n, 0xAB));         /* (the stand-in takes nothing back: the host wrote no byte itself) */
+
+    /* not imported, and the decommit refused (a Direct3D 12 heap opened in place holds the pages): zeroed in place and
+       marked, as imported pages; before, the game's bytes stayed where it reads zeros when it takes the pages again */
+    stale(a, n);
+    imported_answer = 0, decommits = 0, decommit_answer = 0;
+    c.x[0] = a, c.x[1] = n;
+    imp__ZN2nn2os15FreeMemoryPagesEmm(&c);
+    decommit_answer = 1;
+    CHECK(c.x[0] == 0);
+    CHECK(decommits == 1);
+    CHECK(bytes_are(a, n, 0));
+    CHECK(marked_in(a, n) == 8);
+    CHECK(marked_in_all() == 8);
+    CHECK(!marked_before_write);
 #endif
 
     /* a freed address region (hos_region_free, discard_pages), imported: the same on every system. Windows discarded
@@ -219,7 +255,8 @@ SVC_FIXTURE = r'''
 typedef size_t SIZE_T;
 #define MEM_DECOMMIT 0x4000
 #define R_OK 0
-static int decommits, page_change_active, block_page_change;
+static int decommits, decommit_answer = 1, page_change_active, block_page_change;
+void hos_log(const char *fmt, ...) { (void)fmt; }
 static int hos_output_page_change_begin(uint64_t a, uint64_t n) {
     (void)a, (void)n;
     if (page_change_active) abort();
@@ -234,7 +271,7 @@ static void hos_output_page_change_end(void) {
 static int VirtualFree(void *p, SIZE_T n, int how) {
     (void)p, (void)n, (void)how;
     decommits++;
-    return 1;
+    return decommit_answer;
 }
 static void svc(Ctx *c, int number) {
     switch (number) {
@@ -266,6 +303,22 @@ int main(void) {
     CHECK(bytes_are(a, n, 0xAB));
     CHECK(marked_in_all() == 0);
 
+    /* not imported, and the decommit refused: zeroed in place and marked, as imported pages */
+    stale(a, n);
+    imported_answer = 0, decommit_answer = 0;
+    c.x[0] = a, c.x[1] = n;
+    svc(&c, 0x2D);
+    decommit_answer = 1;
+    CHECK(c.x[0] == R_OK);
+    CHECK(decommits == 2);
+    CHECK(bytes_are(a, n, 0));
+    CHECK(marked_in(a, n) == 4);
+    CHECK(marked_in_all() == 4);
+    CHECK(!marked_before_write);
+    CHECK(!page_change_active);
+
+    stale(a, n);
+    decommits = 1;
     CHECK(!page_change_active);
     block_page_change = 1;
     c.x[0] = a, c.x[1] = n;
