@@ -436,33 +436,63 @@ int main(int argc, char** argv) {
     constexpr uint64_t alias_root = resource_start + 0x70000;
     commit(alias_root, 0x10000);
     const auto density_address = late_child + fields[near_density].offset;
-    for (bool rescan : {true, false}) {
+    enum class AliasTest { after_rescan, known_alias, partial_scan, reused_address, area_change };
+    for (const auto scenario : {AliasTest::after_rescan, AliasTest::known_alias,
+                               AliasTest::partial_scan, AliasTest::reused_address, AliasTest::area_change}) {
+        const bool partial = scenario == AliasTest::partial_scan || scenario == AliasTest::area_change;
         targets.clear();
         discovered.clear();
         written.clear();
+        put(late_child + 8, uint64_t{0});
         child_data(late_child, 0.5f);
         palette_data(late_root, late_child, 0);
         palette_data(alias_root, late_child, 0);
         capture_root(late_root);
-        capture_root(alias_root);
+        if (!partial) capture_root(alias_root);
         finish_scan(8'000'000'000);
         selected_preset = custom_preset;
         profiles[ground][near_density] = 200;
         apply();
         assert(get<float>(density_address) == 1.0f);
 
+        const int64_t scan_tick = scenario == AliasTest::area_change ? 12'000'000'000 : 9'000'000'000;
+        if (partial) {
+            config_dirty = false;
+            tick(scan_tick);
+            std::erase_if(targets, [](const Target& target) { return target.root == alias_root; });
+            discovered.clear();
+            capture_root(alias_root);
+            scan_cursor = resource_start + 0x80000;
+            scan_at = 0;
+        }
         put(late_root + 0x40, uint64_t{0});
-        if (rescan) {
+        if (scenario == AliasTest::after_rescan) {
             capture_root(alias_root);
             finish_scan(8'500'000'000);
             apply();
             check(get<float>(density_address) == 1.0f, "a surviving palette must not compound the density override");
         }
+        if (scenario == AliasTest::reused_address) {
+            child_data(late_child, 0.75f);
+            put(late_child + 8, uint64_t{1});
+            capture_root(alias_root);
+            finish_scan(8'500'000'000);
+        }
+        if (scenario == AliasTest::area_change) {
+            test_area = "HyruleField_Child";
+            tick(scan_tick + 250'000'000);
+            capture_root(alias_root);
+            finish_scan(scan_tick + 500'000'000);
+            apply();
+            check(get<float>(density_address) == 1.0f, "restarting a scan on area change must not compound the override");
+        }
         selected_preset = games_preset;
-        apply();
-        check(get<float>(density_address) == 0.5f, rescan
-              ? "Game's must restore the original after rediscovering a shared layer"
-              : "Game's must restore the original through an already-known live alias");
+        if (scenario == AliasTest::partial_scan) tick(scan_tick + 250'000'000);
+        else apply();
+        if (scenario == AliasTest::reused_address)
+            check(get<float>(density_address) == 0.75f, "an alias must not restore into a replacement at the same address");
+        else
+            check(get<float>(density_address) == 0.5f, "Game's must restore the original through a surviving palette");
     }
 
     profiles = global_profiles = Profiles{defaults, defaults};
@@ -475,24 +505,35 @@ int main(int argc, char** argv) {
     // A directory at the destination forces replacement to fail even when the fixture runs as root.
     assert(std::filesystem::create_directory(config_path()));
     clock_ns = 10'000'000'000;
+    const auto render_tick = [] { tick(clock_ns + 60'000'000'000); };
     use_global = 0;
     global_changed();
     clock_ns += 250'000'000;
-    tick(clock_ns);
+    render_tick();
     check(save_errors == 1 && save_failed && config_dirty, "a failed save must leave the changed settings pending");
     clock_ns += 1'000'000;
-    tick(clock_ns);
+    render_tick();
     check(save_errors == 1, "a failed save must not be retried on the next render tick");
     assert(std::filesystem::remove(config_path()));
     use_global = 1;
     global_changed();
     clock_ns += 300'000'000;
-    tick(clock_ns);
+    render_tick();
+    flush_config();
     check(!std::filesystem::exists(config_path()), "another edit must not cancel the save retry backoff");
     clock_ns += 2'000'000'000;
-    tick(clock_ns);
+    render_tick();
     check(!config_dirty && !save_failed && std::filesystem::is_regular_file(config_path()),
           "the pending settings must save after the retry deadline when the path is writable again");
+
+    assert(std::filesystem::remove(config_path()));
+    profiles[ground][near_density] = 175;
+    load_config(true);
+    check(config_dirty && !config_authoritative && selected_preset == custom_preset,
+          "legacy values must be kept until their dedicated file is written");
+    flush_config();
+    check(!config_dirty && config_authoritative && std::filesystem::is_regular_file(config_path()),
+          "successful migration must make the dedicated file authoritative");
 
 #ifdef _WIN32
     assert(VirtualFree(memory, 0, MEM_RELEASE));

@@ -4274,6 +4274,7 @@ void menu_init() {
         const char* hearts = getenv("HOS_OOT_PROTECT_HEARTS");
         protect_hearts.store(hearts && !strcmp(hearts, "1"));
     }
+    bool has_legacy_fog_rows = false;
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
         char line[4096]; // Endpoint IDs are opaque and must not be cut into multiple settings.
         bool has_resolution = false;
@@ -4296,6 +4297,7 @@ void menu_init() {
             has_options |= strcmp(line, "compile_shaders") != 0;
             for (Row& r : rows) {
                 if (!r.value || r.value == &opts.game_lang || (r.setting && r.setting->unsaved) || strcmp(line, ini_key(r))) continue;
+                has_legacy_fog_rows |= !strncmp(line, "fog_", 4);
                 const int v = atoi(eq + 1);
                 *r.value = r.value == &opts.output_res ? parse_output(eq + 1) : std::min(std::max(v, r.lo), r.hi);
             }
@@ -4377,7 +4379,7 @@ void menu_init() {
     toggle_set(HOS_KEY_SPRINT, opts.sprint_toggle != 0);   // (the host's as loaded: the default with no line)
     first_start = !has_options;
     sim_turf_settings_init();
-    fog_settings_init();
+    fog_settings_init(has_legacy_fog_rows);
     menu_colour_vision_changed(opts.colour_vision);
     menu_sync_hud_placement();
     sync_transition_autosave();
@@ -4438,7 +4440,7 @@ void menu_init() {
     outputs_sync();   // (the Aspect ratio follows the size read)
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
     // Once the dedicated file is safely written, remove the old fog rows from the shared file.
-    if (has_options && fog_settings_authoritative()) save();
+    if (has_legacy_fog_rows && fog_settings_authoritative()) save();
 }
 
 /// (longshot) The Quality preset "Auto (this PC)", once the card is chosen (vk_main.cpp pick_device): the profile auto_settings.h
@@ -5110,7 +5112,7 @@ void menu_tick() {
     game_lang_tick();
     outputs_follow_screen();
     sim_turf_settings_tick(prof_now());
-    fog_settings_tick(prof_now());
+    if (fog_settings_tick(prof_now())) save();
     if (const uint64_t size = output_preview_take_rebuilt_size())
         menu_output_rebuilt((uint32_t)(size >> 32), (uint32_t)size);
     if (output_preview_target.w) {
@@ -5829,7 +5831,7 @@ void menu_tick() {
                 drag_state.cancel();
             }
             sim_turf_settings_flush();
-            fog_settings_flush();
+            if (fog_settings_flush()) save();
             hover_tab = -1, mouse_read = false;
             pending = nullptr;
             edit_end(false);   // (longshot: a text field being edited, its text as it was)

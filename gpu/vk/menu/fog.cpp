@@ -85,16 +85,22 @@ std::string fog_absorption_text(int value) {
 } // namespace
 
 #ifndef MENU_LAYOUT_ONLY
-void fog_settings_init() { fog_settings::load_config(); fog_settings::flush_config(); }
+void fog_settings_init(bool has_legacy_rows) { fog_settings::load_config(has_legacy_rows); fog_settings::flush_config(); }
 bool fog_settings_authoritative() { return fog_settings::config_authoritative; }
-void fog_settings_tick(int64_t now) {
+bool fog_settings_tick(int64_t now) {
+    const bool was_authoritative = fog_settings::config_authoritative;
     if (fog_settings::tick(now)) menu_redraw();
+    return !was_authoritative && fog_settings::config_authoritative;
 }
-void fog_settings_flush() { fog_settings::flush_config(); }
+bool fog_settings_flush() {
+    const bool was_authoritative = fog_settings::config_authoritative;
+    fog_settings::flush_config();
+    return !was_authoritative && fog_settings::config_authoritative;
+}
 #else
-void fog_settings_init() {}
-void fog_settings_tick(int64_t) {}
-void fog_settings_flush() {}
+void fog_settings_init(bool) {}
+bool fog_settings_tick(int64_t) { return false; }
+bool fog_settings_flush() { return false; }
 bool fog_settings_authoritative() { return false; }
 #endif
 

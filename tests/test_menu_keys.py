@@ -444,6 +444,7 @@ static int reload() {
     opts = Options{};
     mic_want.clear();
     bool has_options = false;
+    [[maybe_unused]] bool has_legacy_fog_rows = false;
     [[maybe_unused]] bool has_memory_budget = false;
     [[maybe_unused]] bool has_output = false;   // (menu_init's: an output_res= line read)
     // LOAD_OPTIONS

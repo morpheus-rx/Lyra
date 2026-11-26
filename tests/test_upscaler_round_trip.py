@@ -175,6 +175,7 @@ void restart() {
     auto_tuning = {};
     // The hardware stand-ins (auto_choice and auto_fp) describe the same PC after a restart.
     bool has_options = false, has_output = false, has_memory_budget = false;
+    [[maybe_unused]] bool has_legacy_fog_rows = false;
     /* LOAD */
     CHECK(has_options && !has_output && has_memory_budget);
 }

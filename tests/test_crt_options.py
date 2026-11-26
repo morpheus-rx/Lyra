@@ -204,6 +204,7 @@ bool load_options() {
     opts = Options{};
     mic_want.clear();
     bool has_options = false, has_output = false, has_vram_budget = false, has_memory_budget = false;
+    [[maybe_unused]] bool has_legacy_fog_rows = false;
 /* LOAD_OPTIONS */
     (void)has_output;
     (void)has_vram_budget;

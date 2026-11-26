@@ -84,6 +84,8 @@ bool config_dirty = false;
 bool save_failed = false;
 bool config_authoritative = false;
 int64_t dirty_at = 0;
+int64_t retry_save_at = 0;
+constexpr int64_t save_retry_delay = 1'000'000'000;
 
 // The fixture changes a target after a field read to prove the immediate identity checks below reject it. The real
 // game can still change it after that final check; closing that interval needs synchronization with resource lifetime.
@@ -157,12 +159,16 @@ bool read_profiles(std::istream& in, Profiles& saved) {
     return true;
 }
 
-void mark_dirty() {
-    config_dirty = true;
-    dirty_at = host && host->now_ns ? host->now_ns() : 0;
+int64_t config_now() {
+    return host && host->now_ns ? host->now_ns() : 0;
 }
 
-void load_config() {
+void mark_dirty() {
+    config_dirty = true;
+    dirty_at = config_now();
+}
+
+void load_config(bool has_legacy_rows = false) {
     const auto migrated = profiles;
     global_profiles = migrated;
     const auto path = config_path();
@@ -170,6 +176,8 @@ void load_config() {
     std::string key;
     int version = 0;
     const bool valid = in >> key >> version && key == "version" && version == 1;
+    // With no legacy rows, there is no shared state to retain, even before the first edit.
+    config_authoritative = valid || !has_legacy_rows;
     if (valid) {
         while (in >> key) {
             if (key == "master") {
@@ -197,25 +205,27 @@ void load_config() {
                 std::getline(in, key);
             }
         }
-    } else if (migrated != Profiles{defaults, defaults} && selected_preset == games_preset) {
-        // Before presets and per-area storage, these rows were one global Custom profile in longshot_options.ini.
-        selected_preset = custom_preset;
-        use_global = 1;
+    } else if (has_legacy_rows) {
+        if (migrated != Profiles{defaults, defaults} && selected_preset == games_preset) {
+            // Before presets and per-area storage, these rows were one global Custom profile.
+            selected_preset = custom_preset;
+            use_global = 1;
+        }
+        // Establish the dedicated file before dropping legacy rows from the shared options file.
         mark_dirty();
     }
     bool normalized = normalize_profiles(global_profiles);
     for (auto& [name, saved] : area_profiles) normalized |= normalize_profiles(saved);
     if (normalized) mark_dirty();
     profiles = use_global ? global_profiles : Profiles{defaults, defaults};
-    // Establish the dedicated file before dropping legacy rows from the shared options file.
-    mark_dirty();
 }
 
-void flush_config() {
-    if (!config_dirty) return;
+void flush_config(int64_t now = config_now()) {
+    if (!config_dirty || now < retry_save_at) return;
     const auto path = config_path();
     if (path.empty()) {
         save_failed = true;
+        retry_save_at = now + save_retry_delay;
         return;
     }
     auto temp = path;
@@ -248,8 +258,10 @@ void flush_config() {
     if (moved) {
         config_dirty = false;
         config_authoritative = true;
+        retry_save_at = 0;
         return;
     }
+    retry_save_at = now + save_retry_delay;
 #ifdef _WIN32
     logf("fog: could not save settings (Windows error %u)", error);
 #else
@@ -283,6 +295,7 @@ struct Target {
 };
 
 std::vector<Target> targets, discovered;
+std::unordered_set<uint64_t> shared_children;
 uint64_t scan_cursor = 0;
 int64_t scan_at = 0;
 
@@ -313,15 +326,13 @@ void finish_scan(int64_t now) {
     for (const auto& target : targets)
         if (target.matches() && std::ranges::find(discovered, target) == discovered.end()) discovered.push_back(target);
 
-    std::unordered_set<uint64_t> ground_children, shared, seen;
+    // Keep each live palette link as evidence of the child's lifetime, even if the child is edited only once.
+    std::unordered_set<uint64_t> ground_children;
+    shared_children.clear();
     for (const auto& target : discovered)
         if (target.kind == TargetKind::ground) ground_children.insert(target.child);
     for (const auto& target : discovered)
-        if (target.kind == TargetKind::sky && ground_children.contains(target.child)) shared.insert(target.child);
-    std::erase_if(discovered, [&](const Target& target) {
-        return target.kind != TargetKind::palette &&
-               (shared.contains(target.child) || !seen.insert(target.child).second);
-    });
+        if (target.kind == TargetKind::sky && ground_children.contains(target.child)) shared_children.insert(target.child);
     targets.swap(discovered);
     discovered.clear();
     scan_cursor = 0;
@@ -446,11 +457,21 @@ bool write_value(uint64_t address, uint8_t width, uint32_t value) {
     return width == 4 ? write(address, value) : write(address, static_cast<uint8_t>(value));
 }
 
+bool has_live_reference(const Target& target) {
+    if (target.matches()) return true;
+    if (!target.child) return false;
+    // A different live palette can still identify the same child allocation after the first link is gone.
+    const auto same_live_child = [&](const Target& candidate) {
+        return candidate.child == target.child && candidate.child_header == target.child_header && candidate.matches();
+    };
+    return std::ranges::any_of(targets, same_live_child) || std::ranges::any_of(discovered, same_live_child);
+}
+
 uint32_t loaded(uint64_t address, uint32_t current) {
     const auto saved = written.find(address);
     if (saved == written.end()) return current;
     const auto& change = saved->second;
-    if (!change.target.matches()) return current;
+    if (!has_live_reference(change.target)) return current;
     if (change.presence)
         return ((change.applied ^ current) & 1) ? current : (current & ~1u) | (change.original & 1);
     return change.applied == current ? change.original : current;
@@ -544,6 +565,7 @@ Edits plan() {
     Edits edits;
     const auto active = active_profiles();
     if (!master && active[ground] == defaults && active[sky] == defaults) return edits;
+    std::unordered_set<uint64_t> edited_children;
     for (const auto& target : targets) {
         if (!target.matches()) continue;
         if (target.kind == TargetKind::palette) {
@@ -556,7 +578,7 @@ Edits plan() {
             }
             continue;
         }
-        if (master) continue;
+        if (master || shared_children.contains(target.child) || !edited_children.insert(target.child).second) continue;
         const size_t layer = target.kind == TargetKind::ground ? ground : sky;
         const auto& profile = active[layer];
         for (size_t field = 0; field < field_count; ++field) {
@@ -596,10 +618,10 @@ void apply() {
             const auto& [address, saved] = entry;
             if (saved.presence != presence || edits.contains(address)) return false;
             uint32_t value = 0;
-            if (!saved.target.matches() || !read_value(address, saved.width, value)) return true;
+            if (!has_live_reference(saved.target) || !read_value(address, saved.width, value)) return true;
             // Close the read/write window once more: the game may have freed or reused the resource after the read.
             before_write_revalidate(address);
-            if (!saved.target.matches()) return true;
+            if (!has_live_reference(saved.target)) return true;
             if (presence) return !(value & 1) || write_value(address, 1, (value & ~1u) | (saved.original & 1));
             return value != saved.applied || write_value(address, saved.width, saved.original);
         });
@@ -686,8 +708,14 @@ void request_scan(int64_t now) {
 bool tick(int64_t now) {
     static int64_t next_sample = 0;
     static bool was_overridden = false;
-    if (config_dirty && (!dirty_at || now - dirty_at >= 250'000'000)) flush_config();
+    if (config_dirty) {
+        // The renderer's scan clock can have a different epoch from the host's settings clock.
+        const auto save_now = config_now();
+        if (!dirty_at || save_now - dirty_at >= 250'000'000) flush_config(save_now);
+    }
     bool changed = normalize_profiles();
+    bool restart_scan = false;
+    bool stop_scan = false;
     if (changed) apply_requested = true;
     if (now >= next_sample) {
         next_sample = now + 250'000'000;
@@ -702,24 +730,29 @@ bool tick(int64_t now) {
             apply_requested = true;
         }
         const bool wanted = overrides();
-        if (wanted && (!was_overridden || changed)) request_scan(now);
+        restart_scan = wanted && (!was_overridden || changed);
         if (!wanted && was_overridden) {
             scan_cursor = scan_at = 0;
-            discovered.clear();
+            stop_scan = true;
             apply_requested = true;
         }
         was_overridden = wanted;
     }
-    if (overrides() && !scan_cursor && scan_at && now >= scan_at) {
-        discovered.clear();
-        scan_cursor = resource_start;
-        scan_at = 0;
+    if (!restart_scan) {
+        if (overrides() && !scan_cursor && scan_at && now >= scan_at) {
+            discovered.clear();
+            scan_cursor = resource_start;
+            scan_at = 0;
+        }
+        if (scan_cursor) scan_step(now);
     }
-    if (scan_cursor) scan_step(now);
     if (apply_requested) {
         apply();
         apply_requested = false;
     }
+    // Use any surviving owner found by a partial scan before discarding it on stop or area change.
+    if (restart_scan) request_scan(now);
+    else if (stop_scan) discovered.clear();
     return changed;
 }
 
