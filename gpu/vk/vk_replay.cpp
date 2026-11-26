@@ -5183,11 +5183,18 @@ void frame_info(int64_t* replayed, int64_t* draws, int* width, int* height) {
 }
 
 uint64_t present_value = 0;   // (the present job's value, handed out as it came; 0: the next one)
-// (longshot) The present job's times for DLSS Frame Generation through Streamline (vk_dlssg.cpp dlssg_hold): when the
-// game's thread presented the frame (bh_now's clock; 0: not known), and how long that thread then waited for the renderer.
-// Set with present_value before each do_present, on its thread; present_image_with_trial takes them for that present
+// (longshot) The present job's times: when the game's thread presented the frame (bh_now's clock; 0: not known), and how
+// long that thread then waited for the renderer. Set before each do_present, on its thread, which takes them once: for
+// frame generation's timeline (framegen_record) and, through present_shown_at below, for the hold of DLSS Frame
+// Generation through Streamline (vk_dlssg.cpp dlssg_hold)
 int64_t present_game_at = 0;  // (the present job's game_at, frame generation's timeline; 0: not known)
 int64_t present_game_wait = 0;  // (its game_wait: how long the game's thread was held in that present)
+// (longshot) The present do_present makes on this thread, for the hold in present_image_with_trial: its job's time and
+// wait as do_present took them; 0 outside do_present, so a present made anywhere else (present_image) is never held
+thread_local int64_t present_shown_at = 0, present_shown_wait = 0;
+struct PresentShownScope {   // (do_present's: present_shown_* cleared on each of its returns)
+    ~PresentShownScope() { present_shown_at = present_shown_wait = 0; }
+};
 struct PendingShot {
     bool on = false;
     uint64_t value = 0;
@@ -5431,6 +5438,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
     OutputTrialSource trial;
     trial.native_generation = native_generation;
     trial.generation = output_trial_generation.load(std::memory_order_acquire);
+    const PresentShownScope shown_scope;   // (present_shown_*: this present's alone)
 #ifdef TRACY_ENABLE
     HT_SCOPE("do_present");
 #endif
@@ -5471,6 +5479,8 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         present_game_at = 0;
         const int64_t game_wait = present_game_wait;
         present_game_wait = 0;
+        present_shown_at = game_at;
+        present_shown_wait = game_wait;
         rec_value_now = value;
         ub_first_of_recording = ub_updates.size();
         Recording& r = begin_recording(value);
@@ -6729,12 +6739,12 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     }
     // (longshot) DLSS Frame Generation through Streamline (vk_dlssg.cpp): a game frame's present held to an even time after
     // the game's own, its copy submitted first and the queue's lock let go meanwhile (present_image_mu stays held, which
-    // dlssg_shutdown takes before the queue's); then frame generation on for this present or not
-    if (dlssg_active() && src && present_game_at) {
-        const int64_t game_at = present_game_at;
-        present_game_at = 0;   // (this present's only)
+    // dlssg_shutdown takes before the queue's); then frame generation on for this present or not. The time is do_present's
+    // (present_shown_at), and only on the render thread: without Threaded rendering the present is the game's own thread's,
+    // which the hold would put to sleep
+    if (async_on() && dlssg_active() && src && present_shown_at) {
         qk.unlock();
-        dlssg_hold(game_at, present_game_wait);
+        dlssg_hold(present_shown_at, present_shown_wait);
         qk.lock();
     }
     dlssg_before_present(src != VK_NULL_HANDLE);
