@@ -605,7 +605,19 @@ HLE(_ZN2nn2os15FreeMemoryPagesEmm) {
         extern int rx_guest_imported(uint64_t lo, uint64_t hi);
         if (hi > lo && rx_guest_imported(lo, hi)) hos_guest_fill(lo, 0, hi - lo);
 #if defined(_WIN32)
-        else if (hi > lo) VirtualFree(GP(lo), (SIZE_T)(hi - lo), MEM_DECOMMIT);
+        /* (refused: a Direct3D 12 heap opened in place holds the pages, and MEM_DECOMMIT under it is refused, docs/d3d12.md
+           section 5; the renderer answered before it was opened, or while a closing one was not released yet. Left so, the
+           pages kept the game's bytes where it reads zeros when it takes them again: zeroed in place and marked written, as
+           imported pages) */
+        else if (hi > lo && !VirtualFree(GP(lo), (SIZE_T)(hi - lo), MEM_DECOMMIT)) {
+            static int told;
+            if (told < 16) {
+                told++;
+                hos_log("mem: FreeMemoryPages(%#llx, %#llx): the system kept the pages (error %lu): zeroed in place",
+                        (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long)GetLastError());
+            }
+            hos_guest_fill(lo, 0, hi - lo);
+        }
 #else
         else if (hi > lo) {   /* (linux: kept mapped, the pages read as zero; MADV_REMOVE on the memfd window) */
             extern int hos_posix_guest_discard(void *p, size_t n);
