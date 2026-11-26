@@ -2,9 +2,9 @@
 or NVIDIA's SDK: Reflex's frame limit for the frames shown; the stubs of a build without Streamline; what is checked before
 sl.interposer.dll is loaded; the places the renderer hands over to Streamline (its loader, Longshot's layer under it, its
 Reflex, the frame chain's inputs, the present and its hold) and stands its own frame generation, NGX's and its Reflex aside;
-the Frame generation by row's restart; the folders NGX is told of through Streamline; and, run with a stand-in SDK whose
-Reflex sleep blocks, the exit (Streamline shut down when the window closes) and Streamline giving up when the Upscaler's
-engine does not run. When it starts, the pacing and the law reader:
+the Frame generation by row's restart; the folders NGX is told of through Streamline; what the log says of the NVIDIA app's
+DLSS override; and, run with a stand-in SDK whose Reflex sleep blocks, the exit (Streamline shut down when the window
+closes) and Streamline giving up when the Upscaler's engine does not run. When it starts, the pacing and the law reader:
 tests/test_dlssg_pace.py.
 
 python -I -B tests/test_dlssg.py [--cxx g++]
@@ -44,6 +44,41 @@ def ordered(text, *markers, what):
     if -1 in at or at != sorted(at):
         raise SystemExit("%s (%s)" % (what, " before ".join(markers)))
 
+
+# sl_log, Streamline's log callback (vk_dlssg.cpp), with a stand-in sl::LogType and logf, handed Streamline's lines of a
+# run with the NVIDIA app's DLSS override on (shortened):
+#   kept:      Streamline looks for NVIDIA's version of its plugins, does not find one, and keeps its own;
+#   searching: only the search, its outcome not known yet (or a run whose plugins all came from NVIDIA).
+# Each line the game logs is printed
+SL_LOG_FIXTURE = r"""
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+namespace sl { enum class LogType : unsigned { eInfo, eWarn, eError }; }
+void logf(const char* fmt, ...) {
+    char b[4096];
+    va_list a;
+    va_start(a, fmt);
+    std::vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    std::printf("%s\n", b);
+}
+/* SL_LOG */
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const char* search = "[info] OTA override DRS key is set, searching for override OTA'd plugins...\n";
+    const char* none = "[info] Not all override plugins available, OTA'd plugins will not be loaded\n";
+    sl_log(sl::LogType::eInfo, search);
+    if (mode == "kept") {
+        sl_log(sl::LogType::eWarn, "[warn] Could not find version matching for plugin: dlss_g\n");
+        sl_log(sl::LogType::eInfo, none);
+    }
+    sl_log(sl::LogType::eInfo, search);   /* (Streamline searches again when it loads again) */
+    if (mode == "kept") sl_log(sl::LogType::eInfo, none);
+    return 0;
+}
+"""
 
 FIXTURE = r"""
 #include <cstdint>
@@ -668,6 +703,33 @@ def main():
         cpp.write_text(FIXTURE.replace("/* FRAME_LIMIT */", block(sl, "uint32_t frame_limit_us(bool on) {")), encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
+
+        # the NVIDIA app's DLSS override: said once, as what it changes, NGX's side (DLSS's and DLSS-G's models from NVIDIA's
+        # folder, with the presets the app sets); of Streamline's plugins, only what Streamline decided, once it has: kept
+        # beside longshot.exe when it found no NVIDIA version of one. Streamline's warnings still go to the log
+        cpp = Path(tmp) / "sl_log.cpp"
+        exe = Path(tmp) / "sl_log"
+        cpp.write_text(SL_LOG_FIXTURE.replace("/* SL_LOG */", block(sl, "void sl_log(sl::LogType type, const char* msg) {")),
+                       encoding="utf-8")
+        subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
+        said = {mode: subprocess.run([str(exe), mode], check=True, capture_output=True, text=True).stdout.splitlines()
+                for mode in ("searching", "kept")}
+        need(not any("plugins" in s for s in said["searching"]),
+             "sl_log: Streamline's plugins are said to change before Streamline found NVIDIA's: %s" % said["searching"])
+        for mode, lines in said.items():
+            told = [s for s in lines if "DLSS override is on" in s]
+            need(len(told) == 1, "sl_log (%s): the NVIDIA app's DLSS override is said %d times, not once" % (mode, len(told)))
+            for fact in ("NGX", "NGX\\models", "preset", "nvngx_dlss.dll", "nvngx_dlssg.dll"):
+                need(fact in told[0], "sl_log (%s): the override's line does not say what NGX takes (%s): %s" % (mode, fact, told[0]))
+        kept = [s for s in said["kept"] if "plugins" in s]
+        need(len(kept) == 1 and "keeps" in kept[0] and "beside longshot.exe" in kept[0],
+             "sl_log: Streamline keeping its own plugins is not said once: %s" % said["kept"])
+        need(any(s.startswith("vk: Streamline warning: ") and "Could not find version matching" in s for s in said["kept"]),
+             "sl_log: Streamline's warning is not passed on")
+        need(len(said["kept"]) == 3 and len(said["searching"]) == 1,
+             "sl_log: Streamline's other info lines are logged: %s" % said)
+        print("PASS: the NVIDIA app's DLSS override is said once, as NGX's models and presets; Streamline's plugins only "
+              "once it kept its own")
 
         # the exit, with vk_dlssg.cpp's own code and a stand-in Streamline (SHUTDOWN_FIXTURE)
         enums = re.search(r"enum DlssgMarker \{[^}]*\};", header).group(0)
