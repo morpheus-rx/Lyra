@@ -47,15 +47,16 @@ int main() {
         s.dlss_fg_forced = true;
         CHECK(starts(s));
     }
-    // (the Upscaler row: the game's own (0) and Off (6) give DLSS-G no depth and motion, the others do; a switch that
-    // chooses a temporal Upscaler for the run counts as one)
+    // (the Upscaler row: DLSS (1) and DLAA (2) alone. With FSR 3.1, FSR 4 or XeSS, NGX's DLSS-G or the renderer's own frame
+    // generation makes the frames, as without Streamline: started with FSR 4, which does not run on an NVIDIA GPU, Streamline
+    // gave up, and its DLSS-G plugin still presented every frame through a swapchain of its own for the whole run)
     for (int up = 0; up <= 8; up++) {
         Start s = asking();
         s.upscaler = up;
-        CHECK(temporal(s) == (up != 0 && up != 6));
-        CHECK(starts(s) == temporal(s));
-        s.upscaler_forced = true;
-        CHECK(starts(s));
+        const bool dlss = up == 1 || up == 2;
+        CHECK(starts(s) == dlss);
+        CHECK(restart_needed(NOT_STARTED, true, s) == dlss);   // (offered only where it would start)
+        CHECK(restart_needed(RUNNING, true, s) == !dlss);      // (the Upscaler changed while it runs: off at the restart)
     }
 
     // ---- the made frames a set ----
