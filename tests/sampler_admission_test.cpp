@@ -351,9 +351,11 @@ void run(const std::string& test) {
         arm_owner_commit = true; assert(!get()); assert(live.empty() && destroyed == 1 && allocation_faults == 1);
         assert(!get() && creates == 1); frame_no++; valid(get()); assert(creates == 2); return;
     }
-    if (test == "concurrent") {
+    if (test == "concurrent") {   // (the game submits from several threads, one replay at a time: each sampler under
+        // replay_mu, as run_submit and the benchmark take it. The book has no lock of its own; each thread keeps its tables)
         std::vector<std::thread> workers;
-        for (int i = 0; i < 4; i++) workers.emplace_back([] { for (int j = 0; j < 50; j++) assert(get()); });
+        for (int i = 0; i < 4; i++)
+            workers.emplace_back([] { for (int j = 0; j < 50; j++) { std::lock_guard g(replay_mu); assert(get()); } });
         for (auto& worker : workers) worker.join();
         assert(creates == 1 && live.size() == 1); return;
     }
