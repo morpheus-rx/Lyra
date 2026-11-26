@@ -230,6 +230,15 @@ void take_shown_samples(double& sum_ms, int64_t& count) { sum_ms = 0, count = 0;
 bool dlss_built() { return false; }
 void dlss_probe() {}
 DlssWhy dlss_why() { return DLSS_NOT_BUILT; }
+// (DLSS 5, NVIDIA's neural rendering after the upscaler: the Vulkan back end's (vk_dlss.cpp), none here, as its build without
+// NGX says: not offered, so its rows (menu/dlss5.cpp) stay hidden, and never active, so the FPS counter shows none of its lines)
+bool dlss_nr_offered() { return false; }
+bool dlss_nr_model_offered() { return false; }
+DlssNrStatus dlss_nr_status() { return NR_WAITING; }
+dlss_nr::Issue dlss_nr_issue() { return dlss_nr::Issue::not_built; }
+void dlss_nr_retry() {}
+void dlss_nr_publish(const DlssNrControls&) {}
+dlss_nr::MetricsView dlss_nr_metrics() { return {}; }
 bool dlss_fg_forced() { return false; }
 // (the Frame generation row's top, framegen_capped's: XeSS-FG's most made frames + 1 here, its place on the Vulkan back end
 // DLSS FG's; 3 until XeSS-FG says, RX_D3D12_XEFG's own top. The row's FSR 3.1 line needs a 0 here, and FSR 3.1 FG is not)
