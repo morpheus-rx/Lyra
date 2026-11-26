@@ -11,9 +11,9 @@ with an environment of its own (the switches' values are read once). It checks:
   - with no A/B host (one without ab_value) the environment's values, RX_D3D12_SEND_EVERY 256 when
     unset and 0 for a count below 1, RX_D3D12_MIRRORS on unless 0, and the host never asked;
   - with one, the host asked for each switch once a list (flushes), with the environment's value as the normal one (side 0
-    and the warm-up answer it; RX_D3D12_KEEP_LIVE on and RX_D3D12_SEND_IDLE 12 when unset with the recorder on, its
-    default, and both off with RX_D3D12_RECORDER=0); a side flipped within a list changes nothing until the next list; a
-    count below 0 from the host taken as 0;
+    and the warm-up answer it; RX_D3D12_KEEP_LIVE off unless set, the recorder on or off; RX_D3D12_SEND_IDLE 12 when
+    unset with the recorder on, its default, and off with RX_D3D12_RECORDER=0); a side flipped within a list changes
+    nothing until the next list; a count below 0 from the host taken as 0;
   - send_if_long: the open list sent after the list's count of draws (none by count at 0), by the host's count on side 1;
   - setup makes the ring in VRAM (upload_vram_wanted) when RX_D3D12_UPLOAD_VRAM is on or HOS_AB flips it, else not;
   - a list's draws take the ring in VRAM when the list's RX_D3D12_UPLOAD_VRAM is on and the ring was made (the card has GPU
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
                   asked[4].name == "RX_D3D12_POINTER_MARKS" && asked[4].normal == 0 &&
                   asked[5].name == "RX_D3D12_STORE_MARKS" && asked[5].normal == 1 &&
                   asked[6].name == "RX_D3D12_BACK_MARKS" && asked[6].normal == 1 &&
-                  asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == (recorder ? 1 : 0) &&
+                  asked[7].name == "RX_D3D12_KEEP_LIVE" && asked[7].normal == 0 &&
                   asked[8].name == "RX_D3D12_SEND_IDLE" && asked[8].normal == (recorder ? 12 : 0) &&
                   asked[9].name == "RX_D3D12_GP_TABLE_DRAWS" && asked[9].normal == 0 &&
                   asked[10].name == "RX_D3D12_MEMOS" && asked[10].normal == 63 &&
@@ -363,9 +363,9 @@ BROKEN = [
     ("a draw's address in the other ring", "upload_take", "*va = (vram ? upload_vram_va : upload_va) + at;",
      "*va = upload_va + at;"),
     ("RX_D3D12_SEND_IDLE off with the recorder on", "list_switches", 'env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0)',
-     'env_int("RX_D3D12_SEND_IDLE", 0)'),
-    ("RX_D3D12_KEEP_LIVE on with the recorder off", "list_switches", 'env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0)',
-     'env_int("RX_D3D12_KEEP_LIVE", 1)'),
+     'env_int("RX_D3D12_SEND_IDLE", recorder ? 0 : 12)'),
+    ("RX_D3D12_KEEP_LIVE on unless set, with the recorder on", "list_switches", 'env_int("RX_D3D12_KEEP_LIVE", 0)',
+     'env_int("RX_D3D12_KEEP_LIVE", recorder ? 1 : 0)'),
     ("a texture's copy in the list's ring", "ring_upload", "const uint64_t at = upload.alloc(n, align);",
      "const uint64_t at = (upload_vram.size && list_switches().upload_vram ? upload_vram : upload).alloc(n, align);"),
     ("the ring in VRAM never freed", "rings_flushed", "    upload_vram.flushed(value);\n", ""),
