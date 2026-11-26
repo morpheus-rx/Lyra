@@ -508,12 +508,11 @@ int main(int argc, char** argv) {
     const auto render_tick = [] { tick(clock_ns + 60'000'000'000); };
     use_global = 0;
     global_changed();
+    flush_config();
+    check(save_errors == 1 && save_failed && config_dirty, "a failed save must leave the changed settings pending");
     clock_ns += 250'000'000;
     render_tick();
-    check(save_errors == 1 && save_failed && config_dirty, "a failed save must leave the changed settings pending");
-    clock_ns += 1'000'000;
-    render_tick();
-    check(save_errors == 1, "a failed save must not be retried on the next render tick");
+    check(save_errors == 1, "a forced-save failure must back off even when the render clock has a different epoch");
     assert(std::filesystem::remove(config_path()));
     use_global = 1;
     global_changed();
