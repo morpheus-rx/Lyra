@@ -711,7 +711,6 @@ void pools_close(retired_give_back::Mode mode) {
             std::unique_lock lk(opened_mu);
             const auto it = std::find_if(opened_all.begin(), opened_all.end(),
                                          [o](const std::unique_ptr<Opened>& p) { return p.get() == o; });
-            cover.add(o->lo, o->hi, -1);
             gone.push_back(std::move(*it));
             opened_all.erase(it);
             continue;
@@ -727,7 +726,15 @@ void pools_close(retired_give_back::Mode mode) {
         retired[kept++] = o;
     }
     retired.resize(kept);
-    gone.clear();   // (released out of opened_mu: each buffer, then its heap)
+    // (released out of opened_mu: each buffer, then its heap; and only then are their pages left out of the counts inplace_covers
+    // reads. A heap opened in place holds its pages: the host's MEM_DECOMMIT of those the game frees is refused under it, and they
+    // kept the game's bytes where it reads zeros when it takes them again. Still counted, they are zeroed instead)
+    for (const std::unique_ptr<Opened>& g : gone) g->buf.reset(), g->heap.reset();
+    if (!gone.empty()) {
+        std::unique_lock lk(opened_mu);
+        for (const std::unique_ptr<Opened>& g : gone) cover.add(g->lo, g->hi, -1);
+    }
+    gone.clear();
 }
 
 }  // namespace
