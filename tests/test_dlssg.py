@@ -12,8 +12,12 @@ python -I -B tests/test_dlssg.py [--cxx g++]
 import argparse
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
+from srccut import between  # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -102,6 +106,8 @@ SHUTDOWN_FIXTURE = r"""
 #include <thread>
 #include <vector>
 #include "dlssg_rules.h"
+#include "upscaler_rows.h"
+#include "xess_rules.h"
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using HMODULE = void*;
 namespace fx {
@@ -216,8 +222,32 @@ struct { int framegen = 0, framegen_by = 0, dlss = 0, reflex = 0; } opts;
 bool menu_open = false, engine_runs = true;
 bool menu_is_open() { return menu_open; }
 void menu_note_frame(bool, int) {}
-bool temporal_wanted() { return engine_runs; }
+// (the temporal chain's engines on an NVIDIA RTX GPU: DLSS and DLAA while engine_runs, AMD FSR 3.1 and Intel XeSS, not FSR 4.
+// vk_temporal.cpp's temporal_mode and vk_fsr3.cpp's choice of FSR 3.1 are their own, cut below)
+namespace upscaler_rows = ::mkwvk::upscaler_rows;
+namespace ur = upscaler_rows;
+namespace xess_rules = ::mkwvk::xess_rules;
+enum DlssWhy { DLSS_OK, DLSS_NO_RUNTIME };
+enum FsrWhy { FSR_OK, FSR_NO_MODEL };
+enum XessWhy { XESS_OK };
+DlssWhy dlss_why() { return engine_runs ? DLSS_OK : DLSS_NO_RUNTIME; }
+FsrWhy fsr4_why() { return FSR_NO_MODEL; }
+XessWhy xess_why() { return XESS_OK; }
+namespace fsr3 {
+bool supported() { return true; }
+}  // namespace fsr3
+int env_switch(const char* name) {
+    const char* e = getenv(name);
+    return e && *e ? atoi(e) : -1;
+}
+int dlssg_upscaler(int row);
+bool fsr3_chosen();
+bool fsr3_on_chain();
+bool fsr3_wanted();
+/* TEMPORAL */
+/* FSR3 */
 /* STATE */
+/* LOADED */
 int limits_off = 0;   // (Reflex's frame limit taken off)
 void apply_reflex(bool on, uint32_t) { limits_off += !on; }
 /* CUT */
@@ -390,8 +420,39 @@ int main(int argc, char** argv) {
         CHECK(!s.active && size() == after);
         std::printf("PASS: with the Upscaler's engine not running, Streamline gives up on a game frame (DLSS-G off, Reflex's "
                     "limit off), not under the menu\n");
+    } else if (mode == "upscaler_change") {
+        /* Streamline started with DLAA (the rows as saved: 2x by DLSS FG) and making DLSS FG's frames; then the Upscaler row
+           changed in the game. Streamline starts with DLSS or DLAA alone (dlssg_rules.h): another Upscaler waits for the
+           restart, and DLSS goes on until then. With FSR 4 it ran at once: no engine on this GPU, Streamline gave up and its
+           DLSS-G plugin still presented every frame */
+        s.start.framegen = 2, s.start.framegen_by = 0, s.start.upscaler = ur::DLAA;
+        opts.framegen = 2, opts.framegen_by = 0, opts.dlss = ur::DLAA;
+        s.frames_max = 1, s.inputs_frame = 0;
+        for (int i = 0; i < 3; i++) dlssg_before_present(true);
+        CHECK(s.active && s.mode == sl::DLSSGMode::eOn && temporal_mode() == ur::DLAA);
+        opts.dlss = ur::DLSS;   /* DLSS: Streamline starts with it too, at once */
+        dlssg_before_present(true);
+        CHECK(temporal_mode() == ur::DLSS && s.active && s.mode == sl::DLSSGMode::eOn);
+        for (int to : {ur::FSR4, ur::FSR3, ur::FSR4_AA, ur::XESS, ur::XESS_AA, ur::GAME, ur::OFF}) {
+            opts.dlss = to;
+            dlssg_before_present(true);   /* a game frame, the menu closed */
+            CHECK(temporal_mode() == ur::DLSS && temporal_wanted() && !temporal_off() && !fsr3_chosen() && !fsr3_wanted());
+            CHECK(s.active && s.mode == sl::DLSSGMode::eOn && s.frames == 1);   /* DLSS-G on, at 2x */
+        }
+        opts.dlss = ur::DLAA;   /* back to DLAA: at once */
+        CHECK(temporal_mode() == ur::DLAA);
+        /* without Streamline's loader every change runs at once, as before */
+        s.loaded = false, s.active = false;
+        opts.dlss = ur::XESS;
+        CHECK(temporal_mode() == ur::XESS);
+        opts.dlss = ur::FSR3;
+        CHECK(fsr3_chosen() && temporal_mode() == ur::FSR3);
+        opts.dlss = ur::OFF;
+        CHECK(temporal_off());
+        std::printf("PASS: under Streamline an Upscaler other than DLSS or DLAA waits for the restart, DLSS and DLSS-G going on; "
+                    "DLSS to DLAA, and without Streamline any change, at once\n");
     } else {
-        CHECK(!"a mode: order, stuck_present, stuck_sleep, gave_up, not_loaded or no_engine");
+        CHECK(!"a mode: order, stuck_present, stuck_sleep, gave_up, not_loaded, no_engine or upscaler_change");
     }
 }
 """
@@ -591,13 +652,21 @@ def main():
                                                "sl::Result set_dlssg(State& s, sl::DLSSGMode mode, uint32_t frames) {",
                                                "void dlssg_marker(DlssgMarker m) {", "void dlssg_sleep() {",
                                                "bool dlssg_shutdown() {", "void dlssg_before_present(bool game_frame) {"))
+        # (the Upscaler row as the renderer reads it: vk_temporal.cpp's temporal_mode and its neighbours, vk_fsr3.cpp's choice
+        # of FSR 3.1, and what vk_dlssg.cpp says of Streamline's loader and its frames)
+        chain = between(temporal, "namespace {\nint env_dlss()", "bool temporal_full_scale()")
+        fsr3 = read("vk_fsr3.cpp")
+        fsr3_cut = "\n".join(block(fsr3, m) for m in ("bool fsr3_chosen() {", "bool fsr3_on_chain() {", "bool fsr3_wanted() {"))
+        loaded = "\n".join((block(sl, "bool dlssg_loaded() {"), block(sl, "bool dlssg_active() {"),
+                            between(sl, "int dlssg_frames_most() {", "int dlssg_restart_needed() {")))
         cpp = Path(tmp) / "shutdown.cpp"
         exe = Path(tmp) / "shutdown"
-        cpp.write_text(SHUTDOWN_FIXTURE.replace("/* HEADER_ENUMS */", enums).replace("/* STATE */", state)
+        cpp.write_text(SHUTDOWN_FIXTURE.replace("/* HEADER_ENUMS */", enums).replace("/* TEMPORAL */", chain)
+                       .replace("/* FSR3 */", fsr3_cut).replace("/* STATE */", state).replace("/* LOADED */", loaded)
                        .replace("/* CUT */", cut), encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread", "-I", str(VK), str(cpp), "-o", str(exe)],
                        check=True)
-        for mode in ("order", "stuck_present", "stuck_sleep", "gave_up", "not_loaded", "no_engine"):
+        for mode in ("order", "stuck_present", "stuck_sleep", "gave_up", "not_loaded", "no_engine", "upscaler_change"):
             subprocess.run([str(exe), mode], check=True, timeout=60)
 
 
