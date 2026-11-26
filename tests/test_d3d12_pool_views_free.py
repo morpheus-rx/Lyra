@@ -34,6 +34,9 @@ before any look). The draws open the pools as they do (pools_open_all, and inpla
     where a buffer not released is; and inplace_covers, which the host asks on the game's threads at each free, walks at
     most 4 of the pools opened in a call (it walked them all, the retired ones too: before the fix up to 1,703 in a call
     with the wait, all 4,768 held with RX_D3D12_KEEP_RETIRED=1);
+  - a closed pool's pages stay kept from being decommitted until its heap is released: a heap opened in place holds its pages,
+    the host's MEM_DECOMMIT of those the game frees is refused under it (docs/d3d12.md section 5), and they kept the game's
+    bytes where it reads zeros when it takes them again (before the fix: the counts went first, the heap a moment after);
   - a pool made again at the start of one not closed yet, no larger, opens no heap (it is taken back); any other opens one;
   - the views come free: past 8,192 openings slots are taken again, and the pools held stay near those in use and those freed
     in the last 30 s.
@@ -486,6 +489,11 @@ void on_release(ID3D12Heap* h) {
     if (h->released) fail("a heap released twice", "heap %#llx", (unsigned long long)h->lo);
     h->released = true;
     if (h->placed && !h->placed->released) fail("a heap released before the buffer placed in it", "heap %#llx", (unsigned long long)h->lo);
+    // (a closed pool's heap holds its pages until here: the host's MEM_DECOMMIT of those the game frees is refused under it, and
+    // they would keep the game's bytes where it reads zeros when it takes the pages again. So they stay covered until now)
+    if (h->placed && h->placed->closed && !inplace_covers(h->lo, h->hi))
+        fail("a closed pool's pages left to the host's decommit before its heap is released (inplace_covers)", "heap %#llx",
+             (unsigned long long)h->lo);
 }
 
 namespace d3d {
@@ -770,8 +778,12 @@ BROKEN = [
      "            pages_map(*at, p.lo, p.hi);\n", "", "reads 0 through the page table"),
     ("a pool opened left out of the counts inplace_covers reads", "wait", "memory", "    cover.add(raw->lo, raw->hi, 1);\n", "",
      "pages under a pool opened in place not kept from being decommitted"),
-    ("a pool closed left in the counts inplace_covers reads", "wait", "memory", "            cover.add(o->lo, o->hi, -1);\n", "",
+    ("a pool closed left in the counts inplace_covers reads", "wait", "memory",
+     "        for (const std::unique_ptr<Opened>& g : gone) cover.add(g->lo, g->hi, -1);\n", "",
      "pages under no pool opened in place kept from being decommitted"),
+    ("a closed pool's pages left out of the counts before its heap is released", "wait", "memory",
+     "    for (const std::unique_ptr<Opened>& g : gone) g->buf.reset(), g->heap.reset();\n", "",
+     "before its heap is released"),
     ("the last 64 KB of the pages freed not looked at", "wait", "memory", "e = ((hi - 1) >> 16) + 1", "e = hi >> 16",
      "pages under a pool opened in place not kept from being decommitted"),
     ("a GB with no counts ending the look", "wait", "memory", "                c |= 0x3FFF;   // (none in this GB: the next)",
