@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 #include "vk_api.h"
 
@@ -23,7 +24,7 @@ static uint8_t* memory;
 static int64_t clock_ns;
 static std::string test_area = "KokiriForest_Adult";
 static std::string test_options_file;
-static unsigned writes, saves;
+static unsigned writes, saves, save_errors;
 
 static uint8_t* mock_base() { return memory; }
 static uint64_t mock_size() { return 0x8000000000ull; }
@@ -36,7 +37,9 @@ static const char* mock_perf(char* out, int size, int64_t[5], float[5], int* has
 static void mock_written(const void*, uint64_t) { writes++; }
 static MkwVkHost mock;
 const MkwVkHost* host = &mock;
-void logf(const char*, ...) {}
+void logf(const char* format, ...) {
+    if (std::string_view(format).starts_with("fog: could not save settings")) ++save_errors;
+}
 void menu_redraw() {}
 void menu_save_options() { saves++; }
 std::string options_path() { return test_options_file; }
@@ -421,10 +424,81 @@ int main(int argc, char** argv) {
         assert((profiles == Profiles{defaults, defaults}));
     }
 
+    int regressions = 0;
+    const auto check = [&](bool pass, const char* message) {
+        if (pass) return;
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        ++regressions;
+    };
+
+    // Two palettes can keep the same Ground layer alive over a transition. Losing the first link
+    // changes which palette identifies the same child, and must not change the child's original.
+    constexpr uint64_t alias_root = resource_start + 0x70000;
+    commit(alias_root, 0x10000);
+    const auto density_address = late_child + fields[near_density].offset;
+    for (bool rescan : {true, false}) {
+        targets.clear();
+        discovered.clear();
+        written.clear();
+        child_data(late_child, 0.5f);
+        palette_data(late_root, late_child, 0);
+        palette_data(alias_root, late_child, 0);
+        capture_root(late_root);
+        capture_root(alias_root);
+        finish_scan(8'000'000'000);
+        selected_preset = custom_preset;
+        profiles[ground][near_density] = 200;
+        apply();
+        assert(get<float>(density_address) == 1.0f);
+
+        put(late_root + 0x40, uint64_t{0});
+        if (rescan) {
+            capture_root(alias_root);
+            finish_scan(8'500'000'000);
+            apply();
+            check(get<float>(density_address) == 1.0f, "a surviving palette must not compound the density override");
+        }
+        selected_preset = games_preset;
+        apply();
+        check(get<float>(density_address) == 0.5f, rescan
+              ? "Game's must restore the original after rediscovering a shared layer"
+              : "Game's must restore the original through an already-known live alias");
+    }
+
+    profiles = global_profiles = Profiles{defaults, defaults};
+    config_dirty = config_authoritative = false;
+    load_config();
+    flush_config();
+    check(!std::filesystem::exists(config_path()), "starting with the defaults must not create a fog settings file");
+    std::filesystem::remove(config_path());
+
+    // A directory at the destination forces replacement to fail even when the fixture runs as root.
+    assert(std::filesystem::create_directory(config_path()));
+    clock_ns = 10'000'000'000;
+    use_global = 0;
+    global_changed();
+    clock_ns += 250'000'000;
+    tick(clock_ns);
+    check(save_errors == 1 && save_failed && config_dirty, "a failed save must leave the changed settings pending");
+    clock_ns += 1'000'000;
+    tick(clock_ns);
+    check(save_errors == 1, "a failed save must not be retried on the next render tick");
+    assert(std::filesystem::remove(config_path()));
+    use_global = 1;
+    global_changed();
+    clock_ns += 300'000'000;
+    tick(clock_ns);
+    check(!std::filesystem::exists(config_path()), "another edit must not cancel the save retry backoff");
+    clock_ns += 2'000'000'000;
+    tick(clock_ns);
+    check(!config_dirty && !save_failed && std::filesystem::is_regular_file(config_path()),
+          "the pending settings must save after the retry deadline when the path is writable again");
+
 #ifdef _WIN32
     assert(VirtualFree(memory, 0, MEM_RELEASE));
 #else
     assert(munmap(memory, mock_size()) == 0);
 #endif
+    if (regressions) return 1;
     std::puts("PASS: fog master, Ground/Sky overrides, restoration and stale targets");
 }
