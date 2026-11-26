@@ -492,6 +492,106 @@ int main(int argc, char** argv) {
 }
 """
 
+# The hold's time, from vk_replay.cpp's own lines: the present job's writes on the render thread (case JOB_PRESENT), the
+# game's thread's in present_tagged without Threaded rendering, what do_present declares and takes, and the hold in
+# present_image_with_trial; Streamline on, dlssg_hold counted. Prints, for a present job of the render thread (time 1000,
+# wait 250), then one of the game's thread, then a present made outside do_present: the holds so far and the last one's
+# time and wait
+HOLD_FIXTURE = r"""
+#include <cstdint>
+#include <cstdio>
+#include <thread>
+typedef struct VkImage_T* VkImage;
+static VkImage const image = reinterpret_cast<VkImage>(uintptr_t(1));
+static bool async = true, streamline = true;
+[[maybe_unused]] static bool async_on() { return async; }
+[[maybe_unused]] static bool dlssg_active() { return streamline; }
+void present_image_with_trial(VkImage src);
+static int holds = 0, elsewhere = -1;
+static long long held_at = -1, held_wait = -1;
+static void dlssg_hold(int64_t game_at, int64_t game_wait) {
+    holds++, held_at = game_at, held_wait = game_wait;
+    if (elsewhere < 0) {   /* another thread presents during this one's do_present (in vk_replay.cpp after the hold, which
+                              keeps present_image_mu): not with this one's time */
+        elsewhere = 0;
+        std::thread([] { const int before = holds; present_image_with_trial(image); elsewhere = holds - before; }).join();
+    }
+}
+struct QueueLock { void lock() {} void unlock() {} };
+int64_t present_game_at = 0;
+int64_t present_game_wait = 0;
+/* DECLS */
+static long long recorded = 0;   // (stands in for framegen_record's reads)
+void present_image_with_trial([[maybe_unused]] VkImage src) {
+    QueueLock qk;
+/* HOLD */
+}
+void do_present(VkImage src) {
+/* SCOPE */
+    {
+/* TAKE */
+        recorded += game_at + game_wait;
+    }
+    present_image_with_trial(src);
+}
+struct Job { int64_t game_at = 0, game_wait = 0; };
+void render_thread_present(const Job& j, VkImage src = image) {
+/* RENDER_WRITE */
+    do_present(src);
+}
+void game_thread_present(int64_t game_at) {
+    (void)game_at;
+/* GAME_WRITE */
+    do_present(image);
+}
+int main() {
+    async = true;
+    render_thread_present(Job{1000, 250});
+    std::printf("render %d %lld %lld\n", holds, held_at, held_wait);
+    std::printf("elsewhere %d\n", elsewhere);
+    async = false;
+    game_thread_present(2000);
+    std::printf("game %d\n", holds);
+    async = true;
+    present_image_with_trial(image);
+    std::printf("outside %d\n", holds);
+    render_thread_present(Job{3000, 10}, nullptr);
+    std::printf("nothing %d\n", holds);
+    streamline = false;
+    render_thread_present(Job{4000, 20});
+    std::printf("off %d\n", holds);
+    std::printf("clock %lld\n", recorded);
+}
+"""
+
+
+def line_at(text, marker):
+    """The whole line text has marker on, without its line break"""
+    at = text.index(marker)
+    start = text.rindex("\n", 0, at) + 1
+    return text[start:text.index("\n", at)]
+
+
+def hold_fixture(replay):
+    """HOLD_FIXTURE with vk_replay.cpp's lines in it, cut by markers the merge of #2184 and #2456 has too"""
+    after = replay.index("\n", replay.index("\nint64_t present_game_wait = 0;") + 1) + 1
+    decls = replay[after:replay.index("struct PendingShot {", after)]
+    do = block(replay, "void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation = 0) {")
+    after = do.index("\n", do.index("trial.generation = output_trial_generation.load(std::memory_order_acquire);")) + 1
+    scope = do[after:do.index("#ifdef TRACY_ENABLE", after)]
+    take = do[do.rindex("\n", 0, do.index("const int64_t game_at = present_game_at;")) + 1:
+              do.rindex("\n", 0, do.index("rec_value_now = value;")) + 1]
+    image = block(replay[replay.index("void present_image(VkImage src"):], "void present_image_with_trial(")
+    after = image.index("\n    }\n", image.index("present_defer_into->swapchain_generation = dev.swapchain_generation;")) + 7
+    hold = image[after:image.index("    dlssg_before_present(src != VK_NULL_HANDLE);", after)]
+    job = replay[replay.index("case JOB_PRESENT:"):replay.index("case JOB_TEXTURE_RELEASED:")]
+    render = "\n".join(line_at(job, m) for m in ("present_game_at = j.game_at;", "present_game_wait = j.game_wait;"))
+    sync = block(block(replay, "void present_tagged(const nvn_tex* t, const int crop[4], uint64_t generation) {"),
+                 "if (!async_on()) {")
+    game = "\n".join(l for l in sync.splitlines() if "present_game_" in l)
+    return (HOLD_FIXTURE.replace("/* DECLS */", decls).replace("/* SCOPE */", scope).replace("/* TAKE */", take)
+            .replace("/* HOLD */", hold).replace("/* RENDER_WRITE */", render).replace("/* GAME_WRITE */", game))
+
 
 def need(cond, why):
     if not cond:
@@ -606,11 +706,39 @@ def main():
     # which present_out makes (present ahead, #1702: present_image ends in it, or present_commit later for a deferred one);
     # every present on the render thread while Streamline's loader is the renderer's
     replay = read("vk_replay.cpp")
+    # its time: the present job's, as do_present took it (present_game_at is frame generation's too, #2184, and do_present
+    # takes it once); without Threaded rendering (RX_VK_ASYNC=0) the present is the game's own thread's: no hold there, which
+    # would put the game's thread to sleep for the hold and the game under 60 fps (and its wait for the renderer is not
+    # known there); and nothing held for a present made outside do_present
+    with tempfile.TemporaryDirectory(prefix="dlssg-hold-") as tmp:
+        cpp, exe = Path(tmp) / "hold.cpp", Path(tmp) / "hold"
+        cpp.write_text(hold_fixture(replay), encoding="utf-8")
+        subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread", str(cpp), "-o", str(exe)], check=True)
+        said = dict(l.split(" ", 1) for l in subprocess.run([str(exe)], check=True, capture_output=True,
+                                                            text=True).stdout.splitlines())
+    need(said["render"] != "0 -1 -1",
+         "present_image_with_trial: a game frame's present under Streamline is never held: do_present took the present "
+         "job's time (present_game_at) before the hold reads it")
+    need(said["elsewhere"] == "0", "present_image_with_trial: a present made on another thread during another's do_present "
+         "is held too, with that one's time (present_shown_at is not this thread's alone)")
+    need(said["render"] == "1 1000 250",
+         "present_image_with_trial: the hold is not given the present job's time and wait once (holds, time, wait: %s)"
+         % said["render"])
+    need(said["game"] == "1", "present_image_with_trial: without Threaded rendering a game frame's present is held on the "
+         "game's own thread")
+    need(said["outside"] == "1", "present_image_with_trial: a present made outside do_present (present_image) is held, "
+         "with the time of the present before it")
+    need(said["nothing"] == "1", "present_image_with_trial: a present without the game's picture is held")
+    need(said["off"] == "1", "present_image_with_trial: a present is held with Streamline's frame generation off")
+    # frame generation's clock (#2184) reads each present's time, the game's own thread's too: 1000 + 250, 2000,
+    # 3000 + 10 and 4000 + 20
+    need(said["clock"] == "10280", "do_present: frame generation's clock does not read every present job's time and "
+         "wait, or without Threaded rendering present_tagged's own (read %s of 10280)" % said["clock"])
     image = block(replay[replay.index("void present_image(VkImage src"):], "void present_image_with_trial(")
-    held = "if (dlssg_active() && src && present_game_at) {"
-    ordered(image, "if (present_defer_into) {", held,
+    ordered(image, "if (present_defer_into) {", "dlssg_hold(",
             what="present_image: a deferred present is held too (it is not shown yet)")
-    ordered(image[image.index(held):], "present_game_at = 0;", "qk.unlock();", "dlssg_hold(game_at, present_game_wait);", "qk.lock();",
+    held = image.rindex("\n    if (", 0, image.index("dlssg_hold("))
+    ordered(image[held:], "qk.unlock();", "dlssg_hold(present_shown_at, present_shown_wait);", "qk.lock();",
             "dlssg_before_present(src != VK_NULL_HANDLE);", "present_out(index, qk, trial, preview_path);",
             what="present_image: Streamline is not told about each present in its place, or the hold keeps the queue's lock")
     # (present_commit is the display threads' alone, vk_framegen.cpp's and present_thread_on's, and neither runs while
