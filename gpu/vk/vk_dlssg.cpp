@@ -262,12 +262,18 @@ void sl_log(sl::LogType type, const char* msg) {
     std::string m(msg ? msg : "");
     while (!m.empty() && (m.back() == '\n' || m.back() == '\r')) m.pop_back();
     if (type == sl::LogType::eInfo) {   // (Streamline's own sl.log has those, but for one)
-        // (the NVIDIA app's DLSS override: Streamline then loads NVIDIA's own plugins from its downloads, over the ones beside
-        // longshot.exe, whatever Preferences asks. The plugins it kept are sl.log's "is an OTA override" lines)
-        static std::atomic<bool> told{false};
+        // (the NVIDIA app's DLSS override: NGX takes DLSS's and DLSS-G's models from NVIDIA's folder, with the presets the
+        // app sets. Streamline then looks for NVIDIA's version of each of its plugins, and loads them only when it finds
+        // all of them; when it does not, it says so and keeps the ones beside longshot.exe. sl.log says which)
+        static std::atomic<bool> told{false}, kept{false};
         if (m.find("OTA override DRS key is set") != std::string::npos && !told.exchange(true)) {
-            logf("vk: Streamline: the NVIDIA app's DLSS override is on: Streamline uses NVIDIA's own plugins from "
-                 "C:\\ProgramData\\NVIDIA\\NGX\\models where it has them, not the ones beside longshot.exe (sl.log lists them)");
+            logf("vk: Streamline: the NVIDIA app's DLSS override is on: NGX takes DLSS's and DLSS-G's models from "
+                 "C:\\ProgramData\\NVIDIA\\NGX\\models where it has them, with the presets the app sets, over Longshot's "
+                 "nvngx_dlss.dll and nvngx_dlssg.dll (sl.log's NGX lines say which)");
+        }
+        if (m.find("Not all override plugins available") != std::string::npos && !kept.exchange(true)) {
+            logf("vk: Streamline: NVIDIA's override of its plugins is not complete on this PC: Streamline keeps the "
+                 "plugins beside longshot.exe");
         }
         return;
     }
@@ -398,8 +404,9 @@ PFN_vkGetInstanceProcAddr dlssg_load() {
     }
     static const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
     // (the plugins: the first of these folders that has any, beside longshot.exe; none downloaded over the air is asked for,
-    // though the NVIDIA app's DLSS override has Streamline take NVIDIA's own anyway (sl_log). The others are where DLSS's
-    // runtime is: sl.common hands NGX every folder here, and NGX's first start is Streamline's (dlss_runtime_folders))
+    // though the NVIDIA app's DLSS override has Streamline look for NVIDIA's version of each all the same (sl_log). The
+    // others are where DLSS's runtime is: sl.common hands NGX every folder here, and NGX's first start is Streamline's
+    // (dlss_runtime_folders))
     s.paths = {s.dir};
     for (const std::wstring& f : dlss_runtime_folders(s.game_dir)) s.paths.push_back(f);
     s.path_list.clear();

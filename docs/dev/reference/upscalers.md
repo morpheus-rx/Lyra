@@ -433,8 +433,11 @@ Pitfalls:
   rate it can still read and ask (at 90 fps the made image's band takes some values): the game lets the ask go
   (`k,...,0` in the layer's CSV), and the log says nothing. It says `one present held 22.0 ms` where a present is held
   (32 times at most).
-- The NVIDIA app's DLSS override makes Streamline load NVIDIA's own plugins over the ones beside `longshot.exe`; the
-  log says so once.
+- The NVIDIA app's DLSS override changes NGX's side: NGX takes DLSS's and DLSS-G's models from
+  `C:\ProgramData\NVIDIA\NGX\models` where it has them, with the presets the app sets, over Longshot's
+  `nvngx_dlss.dll` and `nvngx_dlssg.dll`. The log says so once. Streamline then looks for NVIDIA's version of each of
+  its plugins, and loads them only when it finds all of them. When it does not, the log says once that it keeps the
+  ones beside `longshot.exe`; `sl.log` says which it looked for.
 - `sl.log` in the game folder is Streamline's own log; its warnings and errors go to `longshot_log.txt` too.
 - `RX_VK_DLSSG_LAYER_CSV=<file>` writes every present the layer sees and every half second the reader read, for
   measurements (its header comment lists the lines).
