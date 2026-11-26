@@ -143,6 +143,7 @@ static int parse(const char* text) {
     snprintf(line, sizeof line, "%s", text);
     char* eq = strchr(line, '=');
     *eq = 0;
+    [[maybe_unused]] bool has_legacy_fog_rows = false;
     ''' + loop + r'''
     return opts.stick_dead_zone;
 }

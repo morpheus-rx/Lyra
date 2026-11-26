@@ -111,6 +111,7 @@ void load(const char* text) {   // (one line of longshot_options.ini, through th
     std::snprintf(line, sizeof line, "%s", text);
     char* eq = std::strchr(line, '=');
     *eq = 0;
+    [[maybe_unused]] bool has_legacy_fog_rows = false;
 /* LOOP */
 }
 int failures = 0;
