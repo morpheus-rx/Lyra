@@ -14,7 +14,8 @@ struct Start {
     bool dlss_fg_off = false;      // RX_VK_DLSS=0 or RX_VK_DLSS_FG=0: no DLSS Frame Generation in this run
     bool framegen_off = false;     // RX_VK_FRAMEGEN=0: no frame generation in this run
     bool dlss_fg_forced = false;   // RX_VK_DLSS_FG=1: DLSS FG whatever the Frame generation by row says
-    bool upscaler_forced = false;  // RX_VK_DLSS, RX_VK_FSR4, RX_VK_XESS or RX_VK_FSR choose a temporal Upscaler for the run
+    int upscaler_switch = -1;      // the Upscaler a switch chooses for the run over the row, -1 none (vk_temporal.cpp
+                                   // temporal_mode's order: RX_VK_FSR=1, then RX_VK_DLSS, RX_VK_FSR4, RX_VK_XESS)
     int framegen = 0;              // the Frame generation row: 0 Off, 1 Auto, 2 to 8 a fixed multiplier
     int framegen_by = 0;           // the Frame generation by row: 0 DLSS FG, 1 Built-in FG, 2 FSR 3.1 FG
     int upscaler = 0;              // the Upscaler row (upscaler_rows.h): 0 the game's own, 6 Off, the others temporal
@@ -25,16 +26,29 @@ inline bool possible(const Start& s) {
     return s.built && !s.killed && !s.prepare_only && !s.dlss_fg_off && !s.framegen_off;
 }
 
-/// Whether the Upscaler row names a temporal Upscaler: DLSS-G makes its frames from one's depth and motion, and without
-/// one the renderer's own frame generation makes them, as without Streamline. The row alone, not whether its engine runs
-/// on this GPU: that is not known before Vulkan
-inline bool temporal(const Start& s) { return s.upscaler_forced || (s.upscaler != 0 && s.upscaler != 6); }
+/// The Upscaler of the run: a switch's, else the row's (upscaler_rows.h values)
+inline int upscaler(const Start& s) { return s.upscaler_switch >= 0 ? s.upscaler_switch : s.upscaler; }
+
+/// Whether the Upscaler names a temporal Upscaler: DLSS-G makes its frames from one's depth and motion, and without one the
+/// renderer's own frame generation makes them, as without Streamline. The row alone, not whether its engine runs on this
+/// GPU: that is not known before Vulkan
+inline bool temporal(const Start& s) { return upscaler(s) != 0 && upscaler(s) != 6; }
+
+/// The Upscalers Streamline is started with (upscaler_rows.h): NVIDIA DLSS (1) and DLAA (2). With another one NGX's DLSS-G
+/// makes DLSS FG's frames, as without Streamline: started with FSR 4, which does not run on an NVIDIA GPU, Streamline gave
+/// up, and its DLSS-G plugin still presented every frame through a swapchain of its own for the whole run
+constexpr int kStreamlineUpscalers[] = {1, 2};
+inline bool streamline_upscaler(const Start& s) {
+    for (int u : kStreamlineUpscalers)
+        if (u == upscaler(s)) return true;
+    return false;
+}
 
 /// Whether the rows ask DLSS FG for frames: a fixed multiplier (Auto's frames are never DLSS FG's), made by DLSS FG
 inline bool asked(const Start& s) { return s.framegen >= 2 && (s.dlss_fg_forced || s.framegen_by == 0) && temporal(s); }
 
 /// Whether Streamline is started before Vulkan is loaded
-inline bool starts(const Start& s) { return possible(s) && asked(s); }
+inline bool starts(const Start& s) { return possible(s) && asked(s) && streamline_upscaler(s); }
 
 /// The made frames a set under Streamline: the row's multiplier less the game's own frame, at most what DLSS FG makes on
 /// this GPU (most: 1 on an RTX 40, more on an RTX 50); 0 when the rows do not ask DLSS FG

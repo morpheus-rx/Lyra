@@ -85,10 +85,16 @@ def check_source():
          "+ %d microseconds" % (22000 - 1000000 // 48) in rows.get("RX_VK_DLSSG_TOGGLE", ""),
          "gpu/vk/switches.def: RX_VK_DLSSG_TOGGLE's row does not say dlssg_pace.h's rule from the screen's floor")
 
-    # the Upscaler row's values the start reads: the game's own and Off are the two that are not temporal
+    # the Upscaler row's values the start reads: the game's own and Off are the two that are not temporal, DLSS and DLAA the
+    # two Streamline starts with; run_switches gives a switch's Upscaler by the same values
     up = (VK / "upscaler_rows.h").read_text(encoding="utf-8")
-    need(re.search(r"enum \{ GAME = 0,.*\bOFF = 6,", up), "upscaler_rows.h: the game's own upscaler and Off are no longer 0 and 6")
-    need("s.upscaler != 0 && s.upscaler != 6" in rules, "dlssg_rules.h temporal(): not every Upscaler but the game's own (0) and Off (6)")
+    need("enum { GAME = 0, DLSS = 1, DLAA = 2, FSR3 = 3, FSR4 = 4, FSR4_AA = 5, OFF = 6, XESS = 7, XESS_AA = 8," in up,
+         "upscaler_rows.h: the Upscaler row's values are no longer those dlssg_rules.h and vk_dlssg.cpp's run_switches use")
+    need("upscaler(s) != 0 && upscaler(s) != 6" in rules, "dlssg_rules.h temporal(): not every Upscaler but the game's own (0) and Off (6)")
+    need("constexpr int kStreamlineUpscalers[] = {1, 2};" in rules, "dlssg_rules.h: Streamline starts with another Upscaler than DLSS and DLAA")
+    need('s.upscaler_switch = env_switch("RX_VK_FSR") > 0 ? 3 : dlss > 0 ? (dlss >= 2 ? 2 : 1) : fsr4 > 0 ? (fsr4 >= 2 ? 5 : 4)' in
+         block(dlssg, "void run_switches(dlssg_rules::Start& s) {"),
+         "vk_dlssg.cpp run_switches: a switch's Upscaler not in vk_temporal.cpp temporal_mode's order (RX_VK_FSR=1, then RX_VK_DLSS, RX_VK_FSR4)")
     # the rows as saved are read under the keys the menu saves them by
     saved = block(dlssg, "void saved_rows(dlssg_rules::Start& s) {")
     keys = (ROOT / "tests" / "test_menu_ini_keys.py").read_text(encoding="utf-8")

@@ -200,8 +200,10 @@ void run_switches(dlssg_rules::Start& s) {
     s.dlss_fg_off = env_switch("RX_VK_DLSS") == 0 || env_switch("RX_VK_DLSS_FG") == 0;
     s.framegen_off = getenv("RX_VK_FRAMEGEN") && atoi(getenv("RX_VK_FRAMEGEN")) == 0;
     s.dlss_fg_forced = env_switch("RX_VK_DLSS_FG") > 0;
-    s.upscaler_forced = env_switch("RX_VK_DLSS") > 0 || env_switch("RX_VK_FSR4") > 0 || env_switch("RX_VK_XESS") > 0 ||
-                        env_switch("RX_VK_FSR") > 0;
+    // (temporal_mode's order: RX_VK_FSR=1's FSR 3.1 over the others, then DLSS / DLAA, FSR 4 / its AA, XeSS / its AA)
+    const int dlss = env_switch("RX_VK_DLSS"), fsr4 = env_switch("RX_VK_FSR4"), xess = env_switch("RX_VK_XESS");
+    s.upscaler_switch = env_switch("RX_VK_FSR") > 0 ? 3 : dlss > 0 ? (dlss >= 2 ? 2 : 1) : fsr4 > 0 ? (fsr4 >= 2 ? 5 : 4)
+                      : xess > 0 ? (xess >= 2 ? 8 : 7) : -1;
 }
 
 /// The rows as they are now, with the run's switches

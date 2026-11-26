@@ -54,9 +54,16 @@ int main() {
         Start s = asking();
         s.upscaler = up;
         const bool dlss = up == 1 || up == 2;
+        CHECK(temporal(s) == (up != 0 && up != 6));   // (what DLSS-G is asked for while it runs, frames())
         CHECK(starts(s) == dlss);
         CHECK(restart_needed(NOT_STARTED, true, s) == dlss);   // (offered only where it would start)
         CHECK(restart_needed(RUNNING, true, s) == !dlss);      // (the Upscaler changed while it runs: off at the restart)
+        // (a switch that chooses the run's Upscaler goes over the row: RX_VK_DLSS=1 or 2 starts it, RX_VK_FSR=1, RX_VK_FSR4 or
+        // RX_VK_XESS does not)
+        for (int sw = 0; sw <= 8; sw++) {
+            s.upscaler_switch = sw;
+            CHECK(starts(s) == (sw == 1 || sw == 2));
+        }
     }
 
     // ---- the made frames a set ----
