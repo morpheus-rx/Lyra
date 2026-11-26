@@ -4767,7 +4767,7 @@ void menu_option_set(int id, int value) {
 bool bridge_row(int i) { return rows[i].value && !rows[i].heading && rows[i].cheat < 0 && (row_shown(i) || rows[i].value == &opts.resolution); }
 void bridge_fill(int i, MkwVkSetting* out) {
     static const char* const tabs[] = {"graphics", "audio", "gameplay", "controls", "nfc", "mods", "debug", "motion",
-                                       "audio", "gameplay", "debug", "graphics", "graphics", "controls"};
+                                       "audio", "gameplay", "debug", "graphics", "graphics", "graphics", "controls"};
     static_assert(sizeof tabs / sizeof tabs[0] == TAB_PAGE + 1, "a name for each MenuTab");
     const Row& r = rows[i];
     row_sync(r);
