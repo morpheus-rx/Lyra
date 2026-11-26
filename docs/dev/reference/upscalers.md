@@ -294,9 +294,11 @@ for it: the Frame generation rows choose it.
 `dlssg_load` runs before Vulkan is loaded (`load_global`) and decides from the rows as saved in `longshot_options.ini`
 ([`dlssg_rules.h`](../../../gpu/vk/dlssg_rules.h)): Frame generation Fixed, Frame generation by DLSS FG and the Upscaler
 DLSS or DLAA (`kStreamlineUpscalers`; `RX_VK_DLSS`, `RX_VK_FSR4`, `RX_VK_XESS` and `RX_VK_FSR` over the row, in
-`temporal_mode`'s order): with another Upscaler NGX's DLSS-G makes the frames. Started with FSR 4 on an NVIDIA GPU,
-Streamline gave up, and its DLSS-G plugin still presented every frame through a swapchain of its own: the present call
-took 0.9 ms instead of 0.09, and the frames reached the screen less evenly and about 3 ms later. `RX_VK_DLSSG=0`,
+`temporal_mode`'s order). With another Upscaler the frames are made as without Streamline: NGX's DLSS-G where that
+Upscaler's engine runs, else the renderer's own frame generation. FSR 3.1 and XeSS, which run on an NVIDIA GPU, so do
+without Streamline's pacing: a choice, to extend `kStreamlineUpscalers` if one of them should have it. Started with FSR 4
+on an NVIDIA GPU, Streamline gave up, and its DLSS-G plugin still presented every frame through a swapchain of
+its own: the present call took 0.9 ms instead of 0.09, and the frames reached the screen less evenly and about 3 ms later. `RX_VK_DLSSG=0`,
 `RX_VK_DLSS=0`, `RX_VK_DLSS_FG=0`, `RX_VK_FRAMEGEN=0` and `--prepare-shaders` each keep it off. Then, in order:
 Streamline's files beside `longshot.exe`, an NVIDIA adapter (DXGI), NVIDIA's signature on `sl.interposer.dll`, `slInit`, and `slIsFeatureSupported` for DLSS-G. Any no leaves the run exactly as a build
 without Streamline. When it started, `sl.interposer.dll`'s `vkGetInstanceProcAddr` is the renderer's loader for the

@@ -34,9 +34,10 @@ inline int upscaler(const Start& s) { return s.upscaler_switch >= 0 ? s.upscaler
 /// GPU: that is not known before Vulkan
 inline bool temporal(const Start& s) { return upscaler(s) != 0 && upscaler(s) != 6; }
 
-/// The Upscalers Streamline is started with (upscaler_rows.h): NVIDIA DLSS (1) and DLAA (2). With another one NGX's DLSS-G
-/// makes DLSS FG's frames, as without Streamline: started with FSR 4, which does not run on an NVIDIA GPU, Streamline gave
-/// up, and its DLSS-G plugin still presented every frame through a swapchain of its own for the whole run
+/// The Upscalers Streamline is started with (upscaler_rows.h): NVIDIA DLSS (1) and DLAA (2). With another one the frames are
+/// made as without Streamline: NGX's DLSS-G where that Upscaler's engine runs, else the renderer's own frame generation.
+/// Started with FSR 4, which does not run on an NVIDIA GPU, Streamline gave up, and its DLSS-G plugin still presented every
+/// frame through a swapchain of its own for the whole run
 constexpr int kStreamlineUpscalers[] = {1, 2};
 inline bool streamline_upscaler(const Start& s) {
     for (int u : kStreamlineUpscalers)
