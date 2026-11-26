@@ -58,11 +58,15 @@ int main() {
         CHECK(starts(s) == dlss);
         CHECK(restart_needed(NOT_STARTED, true, s) == dlss);   // (offered only where it would start)
         CHECK(restart_needed(RUNNING, true, s) == !dlss);      // (the Upscaler changed while it runs: off at the restart)
+        // (changed in the game while Streamline's loader is the renderer's: another than DLSS or DLAA waits for the restart,
+        // DLSS going on until then, vk_dlssg.h dlssg_upscaler)
+        CHECK(upscaler_waits(asking(), up) == !dlss);
         // (a switch that chooses the run's Upscaler goes over the row: RX_VK_DLSS=1 or 2 starts it, RX_VK_FSR=1, RX_VK_FSR4 or
-        // RX_VK_XESS does not)
+        // RX_VK_XESS does not. Started by RX_VK_DLSS, the row's value runs only where no switch goes over it: nothing waits)
         for (int sw = 0; sw <= 8; sw++) {
             s.upscaler_switch = sw;
             CHECK(starts(s) == (sw == 1 || sw == 2));
+            if (sw == 1 || sw == 2) CHECK(!upscaler_waits(s, (up + 3) % 9));
         }
     }
 

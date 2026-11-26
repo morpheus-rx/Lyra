@@ -5883,7 +5883,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
 
 bool output_preview_request(uint32_t width, uint32_t height) {
     std::lock_guard settings(menu_mu);
-    if (opts.hdr || opts.reflex || opts.dlss || framegen_on()) return false;
+    if (opts.hdr || opts.reflex || temporal_row() || framegen_on()) return false;
     if (!host->output_preview_request || !output_preview_path.load(std::memory_order_acquire)) return false;
     std::lock_guard lk(output_trial_mu);
     if (output_trial.request.generation || TrialClock::now() < output_preview_queued_until) return false;
@@ -6410,7 +6410,7 @@ void present_image_with_trial(VkImage src, uint32_t sw, uint32_t sh, const int c
     {
         std::lock_guard lk(menu_mu);
         preview_path = async_on() && dev.swapchain && dev.present_wait && dev.swap_mode == VK_PRESENT_MODE_FIFO_KHR &&
-                       !dev.hdr && !opts.hdr && !opts.reflex && !opts.dlss && !framegen_on() && !present_defer_into;
+                       !dev.hdr && !opts.hdr && !opts.reflex && !temporal_row() && !framegen_on() && !present_defer_into;
         output_preview_path.store(preview_path, std::memory_order_release);
         {
             std::unique_ptr<OutputTrialBacking> released;

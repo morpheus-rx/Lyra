@@ -489,7 +489,8 @@ def main():
                 need(defined(part, name), "%s: %s is not in %s part" % (file, name, what))
     for stub in ("PFN_vkGetInstanceProcAddr dlssg_load() { return nullptr; }", "bool dlssg_loaded() { return false; }",
                  "bool dlssg_active() { return false; }", "const char* dlssg_instance_layer() { return nullptr; }",
-                 "int dlssg_restart_needed() { return 0; }", "bool dlssg_toggles() { return false; }"):
+                 "int dlssg_restart_needed() { return 0; }", "bool dlssg_toggles() { return false; }",
+                 "int dlssg_upscaler(int row) { return row; }"):
         need(stub in stubs, "vk_dlssg.cpp: a build without Streamline does not say it is not there (%s)" % stub)
     for stub in ("const char* dlssg_layer_prepare() { return nullptr; }", "bool dlssg_layer_toggle_wanted() { return false; }"):
         need(stub in layer_stubs, "vk_dlssg_layer.cpp: a build without Streamline has a layer (%s)" % stub)
@@ -612,6 +613,31 @@ def main():
     need("dlssg_rules::restart_needed(run, could, rows_now(s))" in needed, "dlssg_restart_needed: not dlssg_rules.h's rule")
     for name in ("vk_menu.cpp", "vk_menu.h"):
         need("dlssg" not in read(name), "%s: a row or an option of Streamline's own (the Frame generation rows choose it)" % name)
+
+    # the Upscaler row under Streamline (upscaler_change above): a change that waits for the restart is said by the row's own
+    # restart value (After restart, Restart needed), and the row shows and steps from the value chosen, not from what runs
+    up_row = re.search(r'\.row\(\{\.key = "dlss",.*?\}, menu::after', read("menu/upscaler.cpp"), re.S)
+    need(up_row and ".restart = true," in up_row.group(0) and
+         ".restart_value = MENU_HOOK([](int) { return upscaler_waits() ? 1 : 0; })" in up_row.group(0),
+         "menu/upscaler.cpp: the Upscaler row does not say that a change under Streamline waits for the restart")
+    menu = read("vk_menu.cpp")
+    need("bool upscaler_waits() { return temporal_row() != opts.dlss; }" in menu and
+         "int upscaler_row() { return upscaler_waits() ? opts.dlss : upscaler(); }" in menu and
+         "if (r.value == &opts.dlss) v = ur::step_engine(upscaler_row(), dir, upscalers_available());" in menu,
+         "vk_menu.cpp: the Upscaler row steps from what runs while the value chosen waits for the restart")
+    need("ur::engine(upscaler_row())" in block(read("menu/upscaler.cpp"), "const char* tx_upscaler(int) {"),
+         "menu/upscaler.cpp: the Upscaler row shows what runs, not the value that waits for the restart")
+    need("now.upscaler = dlssg_upscaler(opts.dlss);" in block(sl, "dlssg_rules::Start rows_now(const State& s) {"),
+         "rows_now: the frames asked of DLSS-G and the Frame generation by row's restart read the Upscaler as set, not as it runs")
+    # (the renderer reads the Upscaler row as it runs, vk_temporal.h temporal_row: the menu, the options file, a preset and
+    # the pipeline list read and write the setting)
+    for path in sorted(VK.rglob("*.cpp")):
+        rel = path.relative_to(VK).as_posix()
+        if rel in ("vk_menu.cpp", "vk_temporal.cpp", "vk_dlssg.cpp") or rel.startswith("menu/"):
+            continue
+        need(not re.search(r"\bopts\.dlss\b(?!_)", path.read_text(encoding="utf-8")),
+             "%s reads the Upscaler row's setting: what runs is vk_temporal.h temporal_row" % rel)
+    need("int temporal_row() { return dlssg_upscaler(opts.dlss); }" in temporal, "vk_temporal.cpp: temporal_row is not Streamline's")
 
     # NGX starts once, with the folders of its first start, which is Streamline's: the folders vk_dlss.cpp names for DLSS's
     # runtime go to Streamline after the plugins' own (0xbad00004 with nvngx_dlss.dll only in the game folder's ngx)

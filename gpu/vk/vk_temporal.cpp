@@ -74,7 +74,7 @@
 #include "temporal_jitter.h"
 #include "upscaler_rows.h"
 #include "vk_dlss.h"
-#include "vk_dlssg.h"   // (NVIDIA DLSS Frame Generation: the chain's depth and motion are its inputs)
+#include "vk_dlssg.h"   // (NVIDIA DLSS Frame Generation: the chain's depth and motion are its inputs; the Upscaler row as it runs)
 #include "vk_draw.h"
 #include "fsr3_math.h"   // (longshot: FSR 3.1's depth constants from the projection)
 #include "vk_fsr3.h"   // (fsr3_wanted: AMD FSR 3.1 upscales with inputs of its own; fsr3_engine: on this chain)
@@ -121,9 +121,11 @@ bool temporal_env_chosen() {
     return env_xess() > 0 && xess_why() == XESS_OK;
 }
 
+int temporal_row() { return dlssg_upscaler(opts.dlss); }
+
 int temporal_mode() {
     const int dlss = env_dlss(), fsr4 = env_fsr4(), xess = env_xess();
-    int v = opts.dlss;
+    int v = temporal_row();
     if (dlss > 0) v = dlss >= 2 ? ur::DLAA : ur::DLSS;   // (2 and up: DLAA, as RX_VK_DLSS was clamped before)
     else if (fsr4 > 0) v = fsr4 >= 2 ? ur::FSR4_AA : ur::FSR4;
     else if (xess > 0) v = xess >= 2 ? ur::XESS_AA : ur::XESS;
@@ -141,7 +143,7 @@ int temporal_mode() {
     return v;
 }
 bool temporal_wanted() { return temporal_mode() != ur::GAME; }
-bool temporal_off() { return opts.dlss == ur::OFF && temporal_mode() == ur::GAME; }
+bool temporal_off() { return temporal_row() == ur::OFF && temporal_mode() == ur::GAME; }
 bool temporal_full_scale() { return ur::full_scale(temporal_mode()); }
 
 namespace {

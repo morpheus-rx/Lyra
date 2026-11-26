@@ -45,6 +45,15 @@ inline bool streamline_upscaler(const Start& s) {
     return false;
 }
 
+/// Whether the Upscaler row at row, the run's switches and other rows as at the start (s), waits for the restart while
+/// Streamline's loader is the renderer's: an Upscaler it is not started with. Until then DLSS goes on (vk_dlssg.h
+/// dlssg_upscaler); changed to FSR 4 at once, Streamline gave up and its DLSS-G plugin still presented every frame
+inline bool upscaler_waits(const Start& s, int row) {
+    Start now = s;
+    now.upscaler = row;
+    return !streamline_upscaler(now);
+}
+
 /// Whether the rows ask DLSS FG for frames: a fixed multiplier (Auto's frames are never DLSS FG's), made by DLSS FG
 inline bool asked(const Start& s) { return s.framegen >= 2 && (s.dlss_fg_forced || s.framegen_by == 0) && temporal(s); }
 

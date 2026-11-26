@@ -108,6 +108,7 @@ struct State {
     std::atomic<bool> loaded{false}, active{false};
     std::atomic<int> frames_max{0};   // (the frames DLSS-G makes at most; 0 until the device is made)
     std::atomic<int> making{0};       // (dlssg_making)
+    std::atomic<int> upscaler{0};     // (dlssg_upscaler: the Upscaler row as it runs while a change of it waits for the restart)
     bool tried = false;
     HMODULE module = nullptr;
     PFun_slInit* init = nullptr;
@@ -209,7 +210,7 @@ void run_switches(dlssg_rules::Start& s) {
 /// The rows as they are now, with the run's switches
 dlssg_rules::Start rows_now(const State& s) {
     dlssg_rules::Start now = s.start;
-    now.framegen = opts.framegen, now.framegen_by = opts.framegen_by, now.upscaler = opts.dlss;
+    now.framegen = opts.framegen, now.framegen_by = opts.framegen_by, now.upscaler = dlssg_upscaler(opts.dlss);   // (as it runs)
     return now;
 }
 
@@ -431,7 +432,7 @@ PFN_vkGetInstanceProcAddr dlssg_load() {
         s.shutdown();
         return nullptr;
     }
-    s.loaded.store(true), s.active.store(true), s.could = true;
+    s.upscaler.store(s.start.upscaler), s.loaded.store(true), s.active.store(true), s.could = true;
     logf("vk: Streamline started for DLSS Frame Generation (its loader in place of vulkan-1.dll)");
     return gipa;
 }
@@ -472,6 +473,14 @@ void dlssg_device_made() {
 
 int dlssg_frames_most() { return dlssg_active() ? st().frames_max.load(std::memory_order_relaxed) : 0; }
 int dlssg_making() { return dlssg_active() ? st().making.load(std::memory_order_relaxed) : 0; }
+
+int dlssg_upscaler(int row) {
+    State& s = st();
+    if (!s.loaded.load(std::memory_order_relaxed)) return row;
+    if (dlssg_rules::upscaler_waits(s.start, row)) return s.upscaler.load(std::memory_order_relaxed);   // (until the restart)
+    s.upscaler.store(row, std::memory_order_relaxed);
+    return row;
+}
 
 int dlssg_restart_needed() {
     if (!dev.device) return 0;
@@ -927,6 +936,7 @@ void dlssg_device(VkPhysicalDevice) {}
 void dlssg_device_made() {}
 int dlssg_frames_most() { return 0; }
 int dlssg_making() { return 0; }
+int dlssg_upscaler(int row) { return row; }
 int dlssg_restart_needed() { return 0; }
 bool dlssg_toggles() { return false; }
 void dlssg_swapchain_made() {}

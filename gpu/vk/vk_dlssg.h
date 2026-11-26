@@ -37,8 +37,13 @@ int dlssg_frames_most();
 /// Who makes the frames now, for the menu's lines and the FPS counter (vk_framegen.h FgMaker): 0 nobody, 1 DLSS-G, 2
 /// DLSS-G with nothing to make them from (the game's own menus, movies and loading screens: the game's frames alone)
 int dlssg_making();
-/// Whether the three rows (Frame generation, Frame generation by, Upscaler) as they are take a restart (dlssg_rules.h
-/// restart_needed): 1, else 0. 0 until the device is made, the value the rows start with
+/// The Upscaler row's value as the renderer runs it (vk_temporal.h temporal_row): row, or while Streamline's loader is the
+/// renderer's (given up or not), when Streamline is not started with row's Upscaler (dlssg_rules.h upscaler_waits: another
+/// than DLSS or DLAA), the last value it is started with that a reader saw: that change waits for the restart, the Upscaler
+/// row saying After restart, and DLSS goes on until then. Read on any thread
+int dlssg_upscaler(int row);
+/// Whether the Frame generation rows as they are, with the Upscaler as it runs (dlssg_upscaler), take a restart
+/// (dlssg_rules.h restart_needed): 1, else 0. 0 until the device is made, the value the rows start with
 int dlssg_restart_needed();
 
 /// Reflex through Streamline while it is active (vk_reflex.cpp's own Reflex is off then): the frame's latency markers and its
