@@ -169,8 +169,7 @@ int64_t now_ns() {
 // game frame time later, each at its refresh's time. The sets' frames are made once for the most a game frame may be
 // given (the refresh over 30 fps, 2 to 4). An unknown refresh counts as 60 Hz.
 int auto_cap() {
-    const int hz = (display_refresh_mhz() + 500) / 1000;
-    return std::clamp(hz > 0 ? (hz + 29) / 30 : 2, 2, 4);
+    return mkwvk::framegen_auto::target_cap(display_refresh_mhz(), 0);
 }
 int multiplier() {   // (the Insert menu's, as it runs: framegen_now; 1 Auto (its most); the game's frames alone at 0)
     const int framegen = framegen_now();
@@ -649,8 +648,8 @@ static bool present_ahead_wanted(bool pace, int shown, uint32_t spare) {
 // presents via pace_bad; framegen_record updates guard and publishes 5-second log counters via atomics)
 struct AutoGuardState {
     framegen_auto::AutoGuard auto_guard;
-    int64_t last_gpu_ns = 0;
-    bool was_auto = false;
+    int64_t last_gpu_ns = 0;   // replay thread only (framegen_record)
+    bool was_auto = false;     // replay thread only (framegen_record / framegen_idle)
     std::atomic<uint32_t> pace_bad{0};
     std::atomic<int> log_max_made{-1}, log_cap_made{-1}, log_target_fps{0};
     std::atomic<uint32_t> log_downs{0}, log_ups{0}, log_hitches{0};
