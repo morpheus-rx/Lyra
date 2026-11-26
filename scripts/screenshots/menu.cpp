@@ -84,6 +84,7 @@ bool reflex_available() { return false; }
 bool antilag_available() { return false; }
 int temporal_mode() { return 0; }
 bool temporal_off() { return false; }
+int temporal_row() { return opts.dlss; }   // (no Streamline: the Upscaler row runs as set, nothing waits for the restart)
 FgMaker framegen_maker() { return static_cast<FgMaker>(0); }
 namespace bug_report {
 State state() { return kIdle; }
