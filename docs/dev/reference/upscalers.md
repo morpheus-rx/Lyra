@@ -308,12 +308,17 @@ whole run.
 |---|---|---|---|
 | Not started | no | no | NGX's DLSS-G and the renderer's own frame generation, as without Streamline |
 | Running | yes | yes | Streamline's DLSS-G and Reflex. `framegen_now()` is 0, `framegen_on()`, `fsr3fi::frames_wanted()` and `vk_reflex.cpp`'s own Reflex are off, NGX's DLSS-G is not asked, every present is made on the render thread (`present_thread_on`) |
-| Gave up | yes | no | Streamline said no for the GPU the renderer chose (`dlssg_device`), its plugins did not load (`dlssg_device_made`), or the rows ask DLSS FG while the Upscaler row's engine does not run here (DLSS or DLAA without its runtime, or an Upscaler changed while it runs, until the restart) (`temporal_wanted()` false on a game frame with the Insert menu closed, `dlssg_before_present`: its runtime or DLL missing, NGX's answer). The renderer as without it, over Streamline's loader, which passes every call on; but every present stays on the render thread for the run (`present_thread_on` is settled once, on `dlssg_loaded()`) |
+| Gave up | yes | no | Streamline said no for the GPU the renderer chose (`dlssg_device`), its plugins did not load (`dlssg_device_made`), or the rows ask DLSS FG while the Upscaler row's engine does not run here (DLSS or DLAA without its runtime) (`temporal_wanted()` false on a game frame with the Insert menu closed, `dlssg_before_present`: its runtime or DLL missing, NGX's answer). The renderer as without it, over Streamline's loader, which passes every call on; but every present stays on the render thread for the run (`present_thread_on` is settled once, on `dlssg_loaded()`) |
 
 **A restart.** A change of the rows that brings Streamline in, or takes its frames away (Auto, Built-in FG or FSR 3.1
 FG while it runs: no other frames can be made beside it), applies at the next start. The Frame generation by row
 carries it (`dlssg_restart_needed` is its restart value), so closing the menu asks, and its line says what the restart
-changes. Frame generation Off needs none.
+changes. Frame generation Off needs none. Once Streamline's loader is the renderer's (Running or Gave up), the
+Upscaler row's change to another Upscaler than DLSS or DLAA waits for the restart too: DLSS goes on until then
+(`dlssg_upscaler`, which `temporal_row` asks in place of the row for `temporal_mode`, `temporal_off`, `fsr3_chosen`,
+the preview and the report), and the row says After restart (`upscaler_waits` is its restart value). Changed to FSR 4
+at once, Streamline gave up and its DLSS-G plugin still presented every frame. A change between DLSS and DLAA, or any
+change without Streamline, is at once.
 
 **Each frame.** `dlssg_sleep` after a present (the next frame's token, Reflex's sleep, the simulation-start marker);
 `dlssg_inputs` from the temporal chain once its engine drew (depth and motion tagged, the camera's constants);
