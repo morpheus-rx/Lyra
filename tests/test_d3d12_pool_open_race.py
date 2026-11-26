@@ -14,7 +14,11 @@ stand-in for OpenExistingHeapFromAddress1, which takes the pages as they are the
   - the game frees a page of the pool's rounding as it opens (its free asks inplace_covers then): no hole, the page zeroed;
   - a free the host checked before the open decommits a page during it: no hole in the heap kept;
   - a page decommitted at every open: no heap kept with a hole;
-  - a page freed in a pool once it is open is zeroed, and one outside every pool decommitted.
+  - a page freed in a pool once it is open is zeroed, and one outside every pool decommitted;
+  - no buffer can be placed in the heap opened: the heap is released while every page of it is still covered. A heap opened in
+    place holds its pages, and the host's MEM_DECOMMIT of those the game frees under it is refused (docs/d3d12.md section 5):
+    before the fix the opening's cover went first, as the function returned, and the heap a moment after, and a free the host
+    checked between had its decommit refused (the host then zeroes and marks the pages itself).
 It does not model threads: each free happens at one point of the open, as a free on another thread could.
 
     python -I -B tests/test_d3d12_pool_open_race.py [--cxx clang++]
@@ -96,6 +100,9 @@ void* VirtualAlloc(void* q, SIZE_T n, DWORD type, DWORD) {
     return q;
 }
 
+struct ID3D12Heap;
+void released(ID3D12Heap* h);   // (the checks': below)
+template <class T> void released(T*) {}
 template <class T> struct Ref {
     T* p = nullptr;
     Ref() = default;
@@ -106,11 +113,15 @@ template <class T> struct Ref {
     T* get() const { return p; }
     T* operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
-    void reset() { delete p, p = nullptr; }
+    void reset() {
+        if (p) released(p);
+        delete p, p = nullptr;
+    }
 };
 struct ID3D12Heap {
     int id;
-    bool hole;   // (made over a page that was not committed: the GPU faults where it reads it)
+    bool hole;         // (made over a page that was not committed: the GPU faults where it reads it)
+    uint64_t lo, hi;   // (its pages: offsets in the window)
 };
 struct D3D12_RANGE {
     SIZE_T Begin, End;
@@ -141,20 +152,25 @@ struct ID3D12Device13 {
     HRESULT OpenExistingHeapFromAddress1(const void* p, SIZE_T n, ID3D12Heap** out) {
         ++opens;
         if (on_open) on_open(opens);
-        auto* h = new ID3D12Heap{++heaps, false};
         const uint8_t* b = static_cast<const uint8_t*>(p);   // (the heap takes the pages as they are now)
+        auto* h = new ID3D12Heap{++heaps, false, (uint64_t)(b - window), (uint64_t)(b + n - window)};
         for (size_t i = (size_t)(b - window) / kPage; i < (size_t)(b + n - window) / kPage; i++)
             if (page_state[i] != MEM_COMMIT) h->hole = true;
         *out = h;
         return S_OK;
     }
 };
+static bool placed_fails;   // (no buffer can be placed in a heap: CreatePlacedResource refuses)
 struct ID3D12Device {
     HRESULT QueryInterface(ID3D12Device13** out) {
         *out = new ID3D12Device13;
         return S_OK;
     }
     HRESULT CreatePlacedResource(ID3D12Heap*, uint64_t, const D3D12_RESOURCE_DESC*, int, void*, ID3D12Resource** out) {
+        if (placed_fails) {
+            *out = nullptr;
+            return (HRESULT)-1;
+        }
         *out = new ID3D12Resource{0};
         return S_OK;
     }
@@ -202,6 +218,18 @@ static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL: " __VA_ARGS__); putchar('\n'); } } while (0)
 
 static int zeroed;
+static bool watch_releases;          // (while the cases run: not at the program's end, as the globals go)
+static int heaps_released, released_uncovered;
+/// A heap released: every page of it still covered then? (under it the host's MEM_DECOMMIT is refused: they must be zeroed instead)
+void released(ID3D12Heap* h) {
+    if (!watch_releases) return;
+    heaps_released++;
+    for (uint64_t a = h->lo; a < h->hi; a += 0x10000)   // (64 KB at a time, the cover's grain: inplace_covers says whether any is)
+        if (!inplace_covers(a, a + 0x10000 < h->hi ? a + 0x10000 : h->hi)) {
+            released_uncovered++;
+            break;
+        }
+}
 /// host/hos_mem.c FreeMemoryPages: pages a pool opened in place covers are zeroed, the rest decommitted
 static void game_frees(uint64_t lo, uint64_t hi) {
     if (inplace_covers(lo, hi)) {
@@ -220,6 +248,7 @@ static void start(uint64_t lo, uint64_t hi) {   // (a pool the game made: [lo, h
 }
 
 int main() {
+    watch_releases = true;
     {   // the game frees the page after the pool, in its 64 KB rounding, while the heap is opened: its free asks then
         start(0x20000, 0x2A000);
         on_open = [](int n) { if (n == 1) game_frees(0x2A000, 0x2B000); };
@@ -250,6 +279,18 @@ int main() {
         game_frees(0xC0000, 0xC1000);
         CHECK(page_state[0xC0] == MEM_RESERVE, "a page freed outside every pool is decommitted");
     }
+    {   // no buffer can be placed in the heap opened: the heap goes while its pages are still covered
+        start(0xD0000, 0xDA000);
+        placed_fails = true;
+        const int before = heaps_released;
+        const Opened* o = open_pool(0xD0000, 0xDA000);
+        placed_fails = false;
+        CHECK(!o, "a pool whose buffer could not be placed is not opened");
+        CHECK(heaps_released == before + 1, "its heap is released (%%d)", heaps_released - before);
+    }
+    CHECK(!released_uncovered, "a heap opened in place released after its pages were left to the host's decommit (inplace_covers): "
+          "%%d of %%d", released_uncovered, heaps_released);
+    watch_releases = false;
     if (!fails) printf("ok: a pool opened in place never takes a page the game frees as it opens\n");
     fflush(stdout);
     return fails ? 1 : 0;
@@ -296,11 +337,12 @@ def main():
                 "-I", str(ROOT / "gpu" / "vk"), str(folder / "pool_open_test.cpp"), "-o", str(exe)] + static):
             fails.append("open_pool and inplace_covers do not build")
         elif run([str(exe)]):
-            fails.append("a pool opened in place takes a page the game frees as it opens")
+            fails.append("a pool opened in place takes a page the game frees as it opens, or lets its pages go under its heap")
     for f in fails:
         print("FAIL: " + f)
     if not fails:
-        print("ok: pools opened in place are covered from before their pages commit, and never kept with a hole")
+        print("ok: pools opened in place are covered from before their pages commit until their heap is released, and never "
+              "kept with a hole")
     return 1 if fails else 0
 
 
