@@ -276,8 +276,10 @@ class InsideAJob(unittest.TestCase):
         self.ticket(start=21)
         self.assertIsNone(q.job_above(self.q, self.CHAIN))
         shutil.rmtree(self.q)
-        self.ticket(ns="pid:[1]" if procs.pidns() != "pid:[1]" else "pid:[2]")
-        self.assertIsNone(q.job_above(self.q, self.CHAIN))
+        # (this process in a made-up namespace: Windows has none, procs.pidns() is "" there and a ticket's can't be compared)
+        with mock.patch.object(procs, "pidns", return_value="pid:[4026531836]"):
+            self.ticket(ns="pid:[4026532001]")
+            self.assertIsNone(q.job_above(self.q, self.CHAIN))
 
     def test_a_waiting_ticket_is_not_a_job(self):
         self.ticket(name="waits", mode="timing", state="waiting")
@@ -466,11 +468,12 @@ class WindowsPlayersReal(unittest.TestCase):
             p.wait()
         shutil.rmtree(self.d, ignore_errors=True)
 
-    def start(self, job=None, args=("-n", "60", "127.0.0.1")):
+    def start(self, job=None, args=("-n", "60", "127.0.0.1"), exe=None):
+        """Without the LONGSHOT_JOB of a suite the queue runs (dev.py queue run), with job's when given"""
         env = {k: v for k, v in os.environ.items() if k != "LONGSHOT_JOB"}
         if job:
             env["LONGSHOT_JOB"] = job
-        p = subprocess.Popen([self.exe, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([exe or self.exe, *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.procs.append(p)
         return p.pid
 
@@ -488,12 +491,12 @@ class WindowsPlayersReal(unittest.TestCase):
     def test_a_build_outside_the_queue(self):
         # (a program named longshot-builder.exe: Windows' own ping under that name, which runs for a minute)
         exe = os.path.join(self.d, "longshot-builder.exe")
-        shutil.copyfile(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "PING.EXE"), exe)
-        p = subprocess.Popen([exe, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
-        self.procs.append(p)
+        shutil.copyfile(self.exe, exe)
+        build, jobs = self.start(exe=exe), self.start(job="b1", exe=exe)
         time.sleep(0.5)
-        self.assertIn(p.pid, q.heavy_procs(dict(q.DEFAULTS)))
-        self.assertNotIn(p.pid, q.heavy_procs(dict(q.DEFAULTS), procs.tree(os.getpid())))
+        self.assertIn(build, q.heavy_procs(dict(q.DEFAULTS)))
+        self.assertNotIn(build, q.heavy_procs(dict(q.DEFAULTS), procs.tree(os.getpid())))
+        self.assertNotIn(jobs, q.heavy_procs(dict(q.DEFAULTS)), "a job's build is the job's")
 
 
 @unittest.skipUnless(os.name == "nt", "Windows' job object")
