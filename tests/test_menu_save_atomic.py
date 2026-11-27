@@ -105,6 +105,7 @@ const char* ini_key(const Row& r) {
 int saved_value(int* v) { return *v; }
 int custom_index() { return 1; }
 bool env_holds(const int*) { return false; }
+bool fog_settings_authoritative() { return false; }   // (these cases use the shared options file without fog migration)
 Out player_custom_output{0, 0};
 Out output_at(int) { return {1280, 800}; }
 int aspect_started = 0, ultrawide_read = 1;
