@@ -39,6 +39,7 @@ export const TABS: readonly Panel[] = [
     { heading: "framegen", label: "Frame generation and latency" },
     "frame_generation",
     "frame_generation_multiplier",
+    "frame_generation_target",
     "frame_generation_by",
     "frame_rate_cap",
     "nvidia_reflex",

@@ -3,7 +3,7 @@
 #pragma once
 #include <stdint.h>
 
-#define LS_SETTINGS_LAYOUT 0x0e1f681e4d5c040aull   /* the fields' hash: a snapshot of another is refused */
+#define LS_SETTINGS_LAYOUT 0x5c4ee59f60fcf0e4ull   /* the fields' hash: a snapshot of another is refused */
 #define LS_SETTINGS_ID_BYTES 128
 
 /* The game's settings a native side reads, as the game holds them now: the renderer gets one at its start and at
@@ -82,6 +82,7 @@ typedef struct LsSettings {
     int32_t upscaling;                       /* upscaling (graphics: renderer) */
     int32_t frame_generation;                /* frame_generation (graphics: renderer) */
     int32_t frame_generation_multiplier;     /* frame_generation_multiplier (graphics: renderer) */
+    int32_t frame_generation_target;         /* frame_generation_target (graphics: renderer) */
     int32_t frame_generation_by;             /* frame_generation_by (graphics: renderer) */
     int32_t frame_rate_cap;                  /* frame_rate_cap (graphics: renderer, host) */
     int32_t nvidia_reflex;                   /* nvidia_reflex (graphics: renderer) */
@@ -182,6 +183,7 @@ typedef struct LsSettings {
     X(upscaling, "upscaling") \
     X(frame_generation, "frame_generation") \
     X(frame_generation_multiplier, "frame_generation_multiplier") \
+    X(frame_generation_target, "frame_generation_target") \
     X(frame_generation_by, "frame_generation_by") \
     X(frame_rate_cap, "frame_rate_cap") \
     X(nvidia_reflex, "nvidia_reflex") \

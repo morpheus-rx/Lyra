@@ -685,14 +685,19 @@ def main():
         if needle not in source:
             raise SystemExit(f"FAIL: vk_framegen.cpp missing {needle}")
     vk_menu = (ROOT / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
-    for needle in ("std::atomic<int> framegen_target_now", "int menu_framegen_target()",
-                   "framegen_target_now.store(opts.framegen_target"):
-        if needle not in vk_menu:
-            raise SystemExit(f"FAIL: gpu/vk/vk_menu.cpp missing {needle}")
+    if "sync_framegen_target();" not in vk_menu:
+        raise SystemExit("FAIL: gpu/vk/vk_menu.cpp missing sync_framegen_target();")
     menu_fg = (ROOT / "gpu" / "vk" / "menu" / "framegen.cpp").read_text(encoding="utf-8")
-    for needle in ('"frame_generation_target"', '"Visual FPS target"', "&opts.framegen_target", "opts.framegen == 1"):
+    for needle in ('"frame_generation_target"', '"Visual FPS target"', "&opts.framegen_target",
+                   "fgr::mode_of(opts.framegen) == fgr::MODE_AUTO",
+                   "std::atomic<int> framegen_target_now", "int menu_framegen_target()",
+                   "framegen_target_now.store(",
+                   "take_setting(opts.framegen_target, now.frame_generation_target"):
         if needle not in menu_fg:
             raise SystemExit(f"FAIL: gpu/vk/menu/framegen.cpp missing {needle}")
+    gfx_mod = (ROOT / "game" / "mods" / "graphics" / "mod.json").read_text(encoding="utf-8")
+    if '"id": "frame_generation_target"' not in gfx_mod:
+        raise SystemExit('FAIL: game/mods/graphics/mod.json missing "id": "frame_generation_target"')
 
 
 if __name__ == "__main__":
