@@ -36,6 +36,7 @@ The environment:
 import contextlib
 import hashlib
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -65,9 +66,15 @@ def say(text):
     common.say(WHO, text)
 
 
+# (an Arm PC: Linux on AArch64, whose game is built for its own processor (build-compile's toolchain.rs Arch))
+ARM64 = platform.machine().lower() in ("aarch64", "arm64")
+
+
 def system():
-    """tools.lock's name for this system"""
-    return "windows-x64" if common.WINDOWS else "linux-x64"
+    """tools.lock's name for this system: linux-arm64 on an Arm PC, which tools.lock has no tools for (yet)"""
+    if common.WINDOWS:
+        return "windows-x64"
+    return "linux-arm64" if ARM64 else "linux-x64"
 
 
 def own_dir():
@@ -150,13 +157,19 @@ def tool_dirs(tree=ROOT):
     """{tool: its folder}: this system's tools at their dest under the builder folder, tools/<name> (every line's, a rule
     `longshot-builder dev tools check` and build-driver's tools/lock.rs test keep)"""
     b = builder_dir(tree)
-    return {name: os.path.join(b, "tools", name) for name in TOOL_ENV[system()]}
+    return {name: os.path.join(b, "tools", name) for name in TOOL_ENV.get(system(), {})}
 
 
 def toolchain(tree=ROOT):
     """tree's tools.lock's tools for this system (this checkout's, or the tree `dev.py packs run --tree` builds with),
     installed once (`longshot-builder dev tools install`, by this checkout's own builder: downloaded on first use,
-    checked by size and SHA-256), as {variable: path}"""
+    checked by size and SHA-256), as {variable: path}. A system tools.lock has no tools for (linux-arm64) builds with
+    the PC's own: clang and lld on the PATH, the Vulkan, SPIR-V and VMA headers in /usr, FFmpeg by pkg-config and the
+    system's SDL2 (docs/dev/setup.md, Linux)"""
+    if system() not in TOOL_ENV:
+        common.say(WHO, "build tools: tools.lock has none for %s: this PC's own (clang on the PATH, /usr's headers, "
+                   "pkg-config's FFmpeg)" % system(), err=True)
+        return {"LONGSHOT_OWN_TOOLS": "1"}
     b = builder_dir(tree)
     with contextlib.redirect_stdout(sys.stderr):   # (on stderr: `env` prints the environment alone)
         exe = packs.builder(ROOT, os.path.join(own_dir(), "longshot-builder-tools" + (".exe" if common.WINDOWS else "")))
