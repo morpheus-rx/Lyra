@@ -18,6 +18,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <string>
 
@@ -60,6 +61,7 @@ MODULE_HINTS(hn_pace, 0,
              "frame at its own time.")
 #ifndef MENU_LAYOUT_ONLY
 int fg_last_fixed = 2; // (remembered fixed multiplier across Off/Auto/Fixed mode switches)
+std::atomic<int> framegen_target_now{0}; // (synchronized Visual FPS target snapshot for vk_framegen.cpp)
 /// Frame generation mode: Off, Auto, or Fixed
 const char* hn_framegen(int v, int variant) {
     if (variant > 0) return nullptr;
@@ -267,7 +269,8 @@ MENU_MODULE(framegen) {
               .preset_exempt = true,
               .shown = MENU_HOOK([] { return fgr::mode_of(opts.framegen) == fgr::MODE_AUTO; }),
               .text = MENU_HOOK([](int v) { return std::string(tx_framegen_target(v)); }),
-              .hint = MENU_HOOK(hn_framegen_target)})
+              .hint = MENU_HOOK(hn_framegen_target),
+              .on_change = MENU_HOOK([](int v) { framegen_target_now.store(std::clamp(v, 0, 4), std::memory_order_relaxed); })})
         .row({.key = "frame_generation_by",
               .label = "Frame generation by",
               .help = "Who makes the frames at 2x and up. NVIDIA DLSS Frame Generation needs a temporal Upscaler (DLSS, DLAA or FSR) for "
@@ -318,6 +321,8 @@ MENU_MODULE(framegen) {
 }
 
 #ifndef MENU_LAYOUT_ONLY
+int menu_framegen_target() { return framegen_target_now.load(std::memory_order_relaxed); }
+void sync_framegen_target() { framegen_target_now.store(std::clamp(opts.framegen_target, 0, 4), std::memory_order_relaxed); }
 // (#2434 f: Frame generation from the game's snapshot: Off, Auto, or Fixed at its own multiplier's line)
 MENU_SETTINGS(framegen, "frame_generation", "frame_generation_multiplier") {
     const int mode = std::clamp(now.frame_generation, 0, 2);

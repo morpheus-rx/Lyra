@@ -429,6 +429,43 @@ static void check_overload_guard() {
         }
         CHECK(g2.step_downs == 0);
     }
+
+    // 13. Sustained CPU-limited low native FPS (25 FPS / 40 ms game, 5 ms GPU on 120 Hz) does NOT throttle
+    {
+        fa::AutoGuard g;
+        for (int i = 0; i < 200; i++) {
+            auto d = g.step({40000000LL, 5000000LL, true, false, 3, p120, true});
+            CHECK(d.max_made == 3 && d.period_ns == p120);
+        }
+        CHECK(g.step_downs == 0);
+    }
+
+    // 14. After GPU overload drops max_made to 1 and 0, CPU-limited 40 ms / 5 ms GPU recovers cleanly 0 -> 1 -> 2 -> 3
+    {
+        fa::AutoGuard g;
+        // First drop 3 -> 2 -> 1 -> 0 via sustained GPU overload
+        for (int i = 0; i < 120; i++) {
+            g.step({52000000LL, 46000000LL, true, false, 3, p120, true});
+            if (g.max_made == 0) break;
+        }
+        CHECK(g.max_made == 0);
+        const uint32_t downs_at_zero = g.step_downs;
+        bool saw_one = false, saw_two = false;
+        for (int i = 0; i < 600; i++) {
+            auto d = g.step({40000000LL, 5000000LL, true, false, 3, p120, true});
+            if (d.max_made == 1) saw_one = true;
+            if (d.max_made == 2) saw_two = true;
+        }
+        CHECK(saw_one && saw_two);
+        CHECK(g.max_made == 3);
+        CHECK(g.step_downs == downs_at_zero);   // zero seesawing during recovery
+        // Holding CPU-limited low FPS at max_made == 3 stays stable
+        for (int i = 0; i < 200; i++) {
+            auto d = g.step({40000000LL, 5000000LL, true, false, 3, p120, true});
+            CHECK(d.max_made == 3 && d.period_ns == p120);
+        }
+        CHECK(g.step_downs == downs_at_zero);
+    }
 }
 
 int main() {
@@ -484,13 +521,18 @@ def main():
         if res.returncode != 0:
             sys.exit(res.returncode)
 
-    # Wiring checks in vk_framegen.cpp and menu/framegen.cpp
-    for needle in ('"RX_VK_FG_AUTO_GUARD"', "framegen_auto::target_period_ns", "framegen_auto::target_cap",
-                   "auto_guard.step(", "framegen_auto::clamp_auto_made",
+    # Wiring checks in vk_framegen.cpp, vk_menu.cpp, and menu/framegen.cpp
+    for needle in ('"RX_VK_FG_AUTO_GUARD"', "menu_framegen_target()", "framegen_auto::target_period_ns",
+                   "framegen_auto::target_cap", "auto_guard.step(", "framegen_auto::clamp_auto_made",
                    "if (guard_on && (dec.max_made <= 0 || dec.max_made < cap_made))",
                    "if (!on || opts.framegen != 1) fg_auto.was_auto = false;"):
         if needle not in source:
             raise SystemExit(f"FAIL: vk_framegen.cpp missing {needle}")
+    vk_menu = (ROOT / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
+    for needle in ("std::atomic<int> framegen_target_now", "int menu_framegen_target()",
+                   "framegen_target_now.store(opts.framegen_target"):
+        if needle not in vk_menu:
+            raise SystemExit(f"FAIL: gpu/vk/vk_menu.cpp missing {needle}")
     menu_fg = (ROOT / "gpu" / "vk" / "menu" / "framegen.cpp").read_text(encoding="utf-8")
     for needle in ('"frame_generation_target"', '"Visual FPS target"', "&opts.framegen_target", "opts.framegen == 1"):
         if needle not in menu_fg:

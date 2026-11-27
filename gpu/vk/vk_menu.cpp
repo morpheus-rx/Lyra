@@ -2730,6 +2730,7 @@ void menu_init() {
     // (the environment over the saved rows, for this run only: env_override, save. #2434 d: the game's layer, in its
     // snapshot, over the lines read above: the rows take the snapshot's values, and the renderer keeps no layer of its own)
     if (have_first) apply_first_snapshot();
+    sync_framegen_target();
     fsr4_set_model(opts.fsr4_model ? FSR4_MODEL_LITE : FSR4_MODEL_AUTO);
     outputs_sync();   // (the Aspect ratio follows the size read)
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)

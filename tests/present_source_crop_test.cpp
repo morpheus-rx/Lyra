@@ -17,6 +17,9 @@
 #include <vulkan/vulkan.h>
 #include "vk_present_rect.h"
 #include "mod_gfx.h"
+#if __has_include("framegen_auto.h")
+#include "framegen_auto.h"
+#endif
 using namespace mkwvk;
 using VmaAllocation = void*;
 constexpr int kMaxMult = 8;
@@ -93,6 +96,19 @@ bool ensure_size(VkCommandBuffer, uint32_t w, uint32_t h) {
 }
 int64_t now_ns() { return 1000000; }
 int display_refresh_mhz() { return 60000; }
+int menu_framegen_target() { return 0; }
+int64_t gpu_time_ns() { return 0; }
+bool auto_guard_enabled() { return true; }
+#if __has_include("framegen_auto.h")
+struct AutoGuardState {
+    framegen_auto::AutoGuard auto_guard;
+    int64_t last_gpu_ns = 0;
+    bool was_auto = false;
+    std::atomic<uint32_t> pace_bad{0};
+    std::atomic<int> log_max_made{-1}, log_cap_made{-1}, log_target_fps{0};
+    std::atomic<uint32_t> log_downs{0}, log_ups{0}, log_hitches{0};
+} fg_auto;
+#endif
 int auto_slots(int64_t, int64_t, int64_t, int64_t&, float*, int64_t*, int) { return 0; }
 void display_main() { std::abort(); } // Never started: isolated recorder sets thread_started.
 void full_barrier(VkCommandBuffer) {}

@@ -166,7 +166,8 @@ struct AutoGuard {
             if (max_made >= 2) {
                 const bool gpu_over =
                     gpu_ready && smooth_gpu_ns >= kGpuHeavyNs && smooth_gpu_ns * 100 >= smooth_game_ns * 72;
-                const bool fps_over = smooth_game_ns > kLowFpsMultiNs;
+                const bool fps_over =
+                    smooth_game_ns > kLowFpsMultiNs && (!gpu_ready || smooth_gpu_ns * 100 >= smooth_game_ns * 72);
                 const bool overloaded = in.pace_bad || gpu_over || fps_over;
                 if (overloaded) {
                     overload_score += 2;
@@ -208,14 +209,17 @@ struct AutoGuard {
             } else if (max_made < cap && cooldown == 0) {
                 bool headroom = false;
                 if (max_made == 0) {
-                    // Recovering from 0 -> 1 judges native frame rate alone: on uncapped GPU-bound play, GPU busy
-                    // ratio stays ~85-95% even at 0 made frames, so gating 0 -> 1 on GPU ratio would latch at 0.
-                    headroom = !in.pace_bad && smooth_game_ns <= kRecoverZeroNs;
+                    // Recovering from 0 -> 1 allows either recovered native FPS (on uncapped GPU-bound play, GPU busy
+                    // ratio stays ~85-95% even at 0 made frames, so gating 0 -> 1 on GPU ratio alone would latch at 0)
+                    // or ample GPU headroom under sustained CPU-limited low FPS.
+                    headroom = !in.pace_bad &&
+                               (smooth_game_ns <= kRecoverZeroNs ||
+                                (gpu_ready && smooth_gpu_ns <= kGpuHeadroomNs &&
+                                 smooth_gpu_ns * 100 <= smooth_game_ns * 55));
                 } else {
                     headroom = !in.pace_bad &&
                                (gpu_ready ? (smooth_gpu_ns <= kGpuHeadroomNs &&
-                                             smooth_gpu_ns * 100 <= smooth_game_ns * 55 &&
-                                             smooth_game_ns <= 35000000LL)
+                                             smooth_gpu_ns * 100 <= smooth_game_ns * 55)
                                           : (smooth_game_ns <= 22000000LL));
                 }
                 if (headroom) {

@@ -1627,7 +1627,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     set->by_time = false;   // (a reused set: only a fixed multiplier's below sets it)
     if (auto_rate) {   // (Auto: a frame for each of the display's refreshes or Visual FPS target, with overload guard)
         const int mhz = display_refresh_mhz();
-        const int target_choice = opts.framegen_target;
+        const int target_choice = menu_framegen_target();
         const int64_t base_period = framegen_auto::target_period_ns(mhz, target_choice);
         const int eff_cap = std::min({fg.mult, kMaxMult, framegen_auto::target_cap(mhz, target_choice)});
         const int cap_made = std::max(0, eff_cap - 1);
