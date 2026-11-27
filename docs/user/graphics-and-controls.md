@@ -92,6 +92,7 @@ elements retain their usual placement, including the width limit on very wide sc
 | | Sharpness | 0 to 100%, in steps of 10 | 0%; a quality preset sets it |
 | | Frame generation | Off, Auto (it shows who makes its frames: FSR 3.1 FG or Built-in FG), Fixed | Off |
 | | Frame generation multiplier | Stepped slider from 2x to 8x (shown while Frame generation is Fixed); with DLSS FG up to what NVIDIA's runtime makes on the GPU (6x on an RTX 50, 2x on an RTX 40) | 2x |
+| | Visual FPS target | Display Hz, 60, 72, 90, 120 (shown while Frame generation is Auto; caps the frame rate Auto aims for, never above the display's refresh; changes at once) | Display Hz |
 | | Frame generation by | Shown while Frame generation is on. DLSS FG (NVIDIA DLSS Frame Generation: RTX 40 and newer, with a temporal Upscaler), FSR 3.1 FG (AMD FSR 3.1's frame interpolation, from the scene's depth and motion: any GPU), Built-in FG. DLSS FG is offered only where it runs; elsewhere the row has FSR 3.1 FG and Built-in FG, and its line at FSR 3.1 FG says why not DLSS FG (the log has NVIDIA's answer). At DLSS FG, FSR 3.1 makes the frames DLSS FG does not (Frame generation's Auto). At DLSS FG, the game's own menus, movies and loading screens show only the game's own frames (they have no Upscaler picture to make frames from): the row's line and the FPS counter say DLSS FG paused. With an Upscaler that is not temporal, the built-in one makes the frames and the line says why. `RX_VK_DLSS_FG=1` fixes the row at DLSS FG for a run. Changes at once | DLSS FG where it runs, else FSR 3.1 FG (an options file's Auto from before is this default) |
 | | Game frame rate cap | 30, 60 (the console's), 90, 120, 144, 165, 240, Uncapped (changes at once) | 60 |
 | | NVIDIA Reflex | Off, On, On + Boost (shown only on NVIDIA GPUs with `VK_NV_low_latency2`) | Off |
@@ -248,6 +249,10 @@ helper asks you to.
   size and scaled down. For a size the menu doesn't offer, type it in **Custom output size** (`<width>x<height>`, each
   side a multiple of 8, from 640x360 up to 5120x2880's pixels, between 5:4 and 48:9); the menu says why it refuses one.
   For three 16:9 monitors, use `5760x1080` or `7680x1440` with a window that spans all three.
+- **Visual FPS target** (shown when **Frame generation** is **Auto**) caps the rate Auto aims for (**Display Hz**,
+  **60**, **72**, **90**, or **120**, never above the display's own refresh). Auto also steps its made-frame cap down
+  automatically if the GPU or display pacing becomes overloaded and skips interpolation across sudden single-frame
+  hitches (`RX_VK_FG_AUTO_GUARD=0` restores the unguarded behaviour).
 - **Frame generation by** chooses who makes the extra frames: **DLSS FG** (NVIDIA DLSS Frame Generation, RTX 40 and
   newer, the default where it runs: up to 6x on an RTX 50, 2x on an RTX 40), **FSR 3.1 FG** (AMD's, on any GPU, the
   default elsewhere) or **Built-in FG**. **Frame pacing** (Debug tab) shows those frames at an even interval: less

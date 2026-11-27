@@ -205,6 +205,13 @@
 {
 "page": "graphics",
 "kind": "choice",
+"key": "frame_generation_target",
+"label": "Visual FPS target",
+"opens": ""
+},
+{
+"page": "graphics",
+"kind": "choice",
 "key": "frame_generation_by",
 "label": "Frame generation by",
 "opens": ""

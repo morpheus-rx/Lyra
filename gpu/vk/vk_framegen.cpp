@@ -24,6 +24,7 @@
 #ifdef TRACY_ENABLE
 #include "../../host/hos_tracy.h"   // (LONGSHOT_TRACY: the profiler's zones; nothing in any other build)
 #endif
+#include "framegen_auto.h"   // (longshot: Auto Visual FPS target, overload guard, single-frame hitch suppression)
 #include "framegen_idle.h"   // (longshot: when its images are let go, framegen_idle)
 #include "vk_antilag.h"   // (AMD Anti-Lag 2: which game frame a set shows, antilag_frame / antilag_present_frame)
 #include "vk_dlss.h"   // (NVIDIA DLSS Frame Generation through NGX: dlss_fg_frames)
@@ -63,6 +64,7 @@
 
 namespace mkwvk {
 int display_refresh_mhz();   // (vk_main.cpp: the window's display, mHz; outside the unnamed namespace, where it is defined)
+int64_t gpu_time_ns();       // (vk_replay.cpp: the GPU's time in the timed recordings so far)
 extern std::atomic<uint32_t> present_kind;   // (vk_replay.cpp: the frame log's)
 extern std::mutex present_image_mu;   // (vk_replay.cpp: one present, or remake of the chain from it, at a time)
 namespace {
@@ -643,6 +645,25 @@ static bool present_ahead_wanted(bool pace, int shown, uint32_t spare) {
     return pace && shown >= 2 && spare >= (uint32_t)shown;
 }
 
+// (Auto overload guard + Visual FPS target state, framegen_auto.h: display_main reports bunched/severely late Auto
+// presents via pace_bad; framegen_record updates guard and publishes 5-second log counters via atomics)
+struct AutoGuardState {
+    framegen_auto::AutoGuard auto_guard;
+    int64_t last_gpu_ns = 0;
+    bool was_auto = false;
+    std::atomic<uint32_t> pace_bad{0};
+    std::atomic<int> log_max_made{-1}, log_cap_made{-1}, log_target_fps{0};
+    std::atomic<uint32_t> log_downs{0}, log_ups{0}, log_hitches{0};
+} fg_auto;
+
+bool auto_guard_enabled() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_FG_AUTO_GUARD");
+        return !(e && env_value_off(e));
+    }();
+    return on;
+}
+
 void display_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk display");
 #ifdef TRACY_ENABLE
@@ -730,6 +751,20 @@ void display_main() {
                      stat.by_time, stat.early, stat.waited, stat.slotted, stat.caught,
                      stat.ready ? stat.ready_ns / 1e6 / stat.ready : 0.0,
                      fg.late_ns.load(std::memory_order_relaxed) / 1e6);
+            const int cap_m = fg_auto.log_cap_made.exchange(-1, std::memory_order_acquire);
+            if (cap_m >= 0) {
+                const int cur_m = fg_auto.log_max_made.load(std::memory_order_relaxed);
+                const int tfps = fg_auto.log_target_fps.load(std::memory_order_relaxed);
+                const uint32_t downs = fg_auto.log_downs.exchange(0, std::memory_order_relaxed);
+                const uint32_t ups = fg_auto.log_ups.exchange(0, std::memory_order_relaxed);
+                const uint32_t hitches = fg_auto.log_hitches.exchange(0, std::memory_order_relaxed);
+                char target_buf[32];
+                if (tfps > 0) snprintf(target_buf, sizeof target_buf, "%d FPS", tfps);
+                else snprintf(target_buf, sizeof target_buf, "Display Hz");
+                logf("vk: frame interpolation: Auto target %s, cap %d/%d made frames/game frame (step-downs %u, step-ups %u, "
+                     "hitches capped %u; RX_VK_FG_AUTO_GUARD=%d)",
+                     target_buf, cur_m, cap_m, downs, ups, hitches, auto_guard_enabled() ? 1 : 0);
+            }
             memset(hist, 0, sizeof hist);
             stat = {0, 0, 0, j.at, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         }
@@ -894,10 +929,16 @@ void display_main() {
                             s.ahead ? s.pending[k].swapchain : VK_NULL_HANDLE, s.ahead ? s.pending[k].swapchain_generation : 0);   // (RX_VK_FG_LATENCY_LOG)
             menu_note_frame(!s.auto_timed && f == j.set->made);
             if (timed ? j.set->game[f] : f == j.set->made) stat.games++, stat.game_ns += t - j.at;   // (the set's game frame)
+            const int64_t bunch_ns = std::min<int64_t>(2000000LL, std::max<int64_t>(500000LL, s.step / 2));
             if (shown_at) {
                 const int64_t d = t - shown_at;
                 hist[d < 2000000 ? 0 : d < 7000000 ? 1 : d < 9000000 ? 2 : d < 12000000 ? 3 : d < 17000000 ? 4
                      : d < 25000000 ? 5 : 6]++;
+                if (s.auto_timed && auto_guard_enabled() &&
+                    (d < bunch_ns || (own > 0 && t - own > std::max<int64_t>(8000000LL, s.step))))
+                    fg_auto.pace_bad.fetch_add(1, std::memory_order_relaxed);
+            } else if (s.auto_timed && auto_guard_enabled() && own > 0 && t - own > std::max<int64_t>(8000000LL, s.step)) {
+                fg_auto.pace_bad.fetch_add(1, std::memory_order_relaxed);
             }
             shown_at = t;
             next_show = t + s.step;
@@ -970,6 +1011,7 @@ void framegen_idle(bool recorded) {
     using namespace framegen_idle_rule;
     static Counts counts;
     const bool on = framegen_on();
+    if (!on || opts.framegen != 1) fg_auto.was_auto = false;
     // (FSR's own images by this present's own use of them, not by `recorded`: a set the built-in or DLSS-G made leaves them unused)
     const bool fsr_used = std::exchange(fsr_given, false);
     const Release due = step(counts, {on, on && fsr3fi::frames_wanted(), recorded, fsr_used, fg.w != 0});
@@ -1583,16 +1625,49 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
     set->made = 0;
     set->shown = -1;
     set->by_time = false;   // (a reused set: only a fixed multiplier's below sets it)
-    if (auto_rate) {   // (Auto: a frame for each of the display's refreshes, at its own time)
+    if (auto_rate) {   // (Auto: a frame for each of the display's refreshes or Visual FPS target, with overload guard)
         const int mhz = display_refresh_mhz();
-        const int64_t period = (int64_t)(1e12 / (mhz > 0 ? mhz : 60000));
+        const int target_choice = opts.framegen_target;
+        const int64_t base_period = framegen_auto::target_period_ns(mhz, target_choice);
+        const int eff_cap = std::min({fg.mult, kMaxMult, framegen_auto::target_cap(mhz, target_choice)});
+        const int cap_made = std::max(0, eff_cap - 1);
+        const bool guard_on = auto_guard_enabled();
+        if (!fg_auto.was_auto) {
+            fg_auto.was_auto = true;
+            fg_auto.auto_guard.reset(cap_made);
+            fg_auto.last_gpu_ns = 0;
+            fg_auto.pace_bad.store(0, std::memory_order_relaxed);
+        }
+        const int64_t gpu_now = gpu_time_ns();
+        const int64_t gpu_delta = !gap && fg_auto.last_gpu_ns && gpu_now >= fg_auto.last_gpu_ns ? gpu_now - fg_auto.last_gpu_ns : 0;
+        fg_auto.last_gpu_ns = gpu_now;
+        const bool pace_bad = fg_auto.pace_bad.exchange(0, std::memory_order_relaxed) != 0;
         float t[kMaxMult];
         int64_t at[kMaxMult];
         int n;
         if (blend) {
-            n = auto_slots(before, now, period, fg.slot_next, t, at, std::min(fg.mult, kMaxMult));
+            const uint32_t d0 = fg_auto.auto_guard.step_downs, u0 = fg_auto.auto_guard.step_ups, h0 = fg_auto.auto_guard.hitches_capped;
+            const auto dec = fg_auto.auto_guard.step({now - before, gpu_delta, gpu_now > 0, pace_bad, cap_made,
+                                                      base_period, guard_on});
+            if (fg_auto.auto_guard.step_downs > d0) fg_auto.log_downs.fetch_add(fg_auto.auto_guard.step_downs - d0, std::memory_order_relaxed);
+            if (fg_auto.auto_guard.step_ups > u0) fg_auto.log_ups.fetch_add(fg_auto.auto_guard.step_ups - u0, std::memory_order_relaxed);
+            if (fg_auto.auto_guard.hitches_capped > h0) fg_auto.log_hitches.fetch_add(fg_auto.auto_guard.hitches_capped - h0, std::memory_order_relaxed);
+            fg_auto.log_max_made.store(guard_on ? fg_auto.auto_guard.max_made : cap_made, std::memory_order_relaxed);
+            fg_auto.log_target_fps.store(framegen_auto::target_fps_of(target_choice), std::memory_order_relaxed);
+            fg_auto.log_cap_made.store(cap_made, std::memory_order_release);
+            if (guard_on && (dec.max_made <= 0 || dec.max_made < cap_made)) {
+                if (dec.max_made <= 0) {
+                    n = framegen_auto::clamp_auto_made(0, 0, now, dec.period_ns, fg.slot_next, t, at);
+                } else {
+                    const int most = std::min({fg.mult, kMaxMult, dec.max_made + 1});
+                    n = auto_slots(before, now, dec.period_ns, fg.slot_next, t, at, most);
+                    n = framegen_auto::clamp_auto_made(n, dec.max_made, now, dec.period_ns, fg.slot_next, t, at);
+                }
+            } else {
+                n = auto_slots(before, now, base_period, fg.slot_next, t, at, eff_cap);
+            }
         } else {   // (nothing to blend from: the game's frame, and the timeline starts at it)
-            n = 1, t[0] = 1.0f, at[0] = now, fg.slot_next = now + period;
+            n = 1, t[0] = 1.0f, at[0] = now, fg.slot_next = now + base_period;
         }
         // (longshot) AMD FSR 3.1's frame interpolation where it is asked (vk_fsr3fi.h): each made frame at its refresh's
         // place, from the scene's depth and motion. Given every present, with none to make too, so the next set has its
@@ -1637,6 +1712,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
         fg.recorded_at = now;
         return true;
     }
+    fg_auto.was_auto = false;
     // (longshot) NVIDIA DLSS Frame Generation through NGX where it runs and the Frame generation by row asks for it (vk_dlss.cpp):
     // every made frame of the set, from the scene's own depth, motion and camera. A set it does not make goes on below as before
     // (asked every present: turned off, it lets its feature go)

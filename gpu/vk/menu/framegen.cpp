@@ -197,6 +197,15 @@ const char* hn_antilag(int v, int variant) {
     static const char* const t[] = {"The game as without it.", "The driver delays each frame's start for less latency."};
     return variant <= 0 ? t[v ? 1 : 0] : nullptr;
 }
+const char* tx_framegen_target(int v) {
+    static const char* const t[] = {"Display Hz", "60", "72", "90", "120"};
+    return t[std::clamp(v, 0, 4)];
+}
+const char* hn_framegen_target(int v, int variant) {
+    if (variant > 0) return nullptr;
+    if (v <= 0) return "Targets the display's refresh rate, stepping down automatically if the GPU is overloaded.";
+    return "Caps Auto frame generation to this rate (never above the display's refresh).";
+}
 #endif
 const char* tx_fps_cap(int v) {
     if (v == -1) return "30";
@@ -249,6 +258,16 @@ MENU_MODULE(framegen) {
               .slider_permille = MENU_HOOK([](int v) { return fgr::multiplier_permille(v, dlss_fg_most()); }),
               .slider_value = MENU_HOOK([](int p) { return fgr::multiplier_from_permille(p, dlss_fg_most()); }),
               .unit = "x"})
+        .row({.key = "frame_generation_target",
+              .label = "Visual FPS target",
+              .help = "Caps the frame rate Auto frame generation aims for. Display Hz targets the display's refresh rate; a lower "
+                      "target keeps GPU load and input delay down on high-refresh displays. Changes at once.",
+              .value = &opts.framegen_target,
+              .lo = 0, .hi = 4,
+              .preset_exempt = true,
+              .shown = MENU_HOOK([] { return fgr::mode_of(opts.framegen) == fgr::MODE_AUTO; }),
+              .text = MENU_HOOK([](int v) { return std::string(tx_framegen_target(v)); }),
+              .hint = MENU_HOOK(hn_framegen_target)})
         .row({.key = "frame_generation_by",
               .label = "Frame generation by",
               .help = "Who makes the frames at 2x and up. NVIDIA DLSS Frame Generation needs a temporal Upscaler (DLSS, DLAA or FSR) for "

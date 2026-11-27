@@ -62,6 +62,7 @@ FROZEN = {   # (a key: the value its row saves, as players' files hold them)
     "frame_generation": "&opts.framegen",
     "frame_generation_by": "&opts.framegen_by",
     "frame_generation_multiplier": "&fg_mult_ui",
+    "frame_generation_target": "&opts.framegen_target",
     "frame_pacing": "&opts.pace",
     "frame_rate_cap": "&opts.fps_cap",
     "fsr4_model": "&opts.fsr4_model",
