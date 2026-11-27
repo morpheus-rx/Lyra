@@ -395,7 +395,9 @@ bool import_dma_buf(uint64_t lo, uint64_t hi, Pool& p) {
         if (dmabuf_memfd >= 0)
             logf("vk: dma-bufs of at most %llu MB (udmabuf's limit %llu MB); larger pools %s", (unsigned long long)(piece >> 20),
                  (unsigned long long)(dmabuf_limit >> 20),
-                 dev.sparse_buffers ? "are several, in a sparse buffer" : "are host-pointer imports (no sparse binding)");
+                 dev.sparse_buffers         ? "are several, in a sparse buffer"
+                 : dev.external_memory_host ? "are host-pointer imports (no sparse binding)"
+                                            : "are not imported (no sparse binding, no host-pointer import)");
     }
     if (dmabuf_memfd < 0 || (lo & 4095) || (hi & 4095)) return false;
     if (hi - lo > piece && !dev.sparse_buffers) return false;
@@ -485,6 +487,12 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
         return true;
     }
 #endif
+    // (a driver with no host-pointer import: the dma-buf above was the only way in, memory_init)
+    if (!dev.external_memory_host) {
+        import_result = VK_ERROR_FEATURE_NOT_PRESENT;
+        import_remember_failure(lo, hi);
+        return false;
+    }
     // (the memory types this pointer can be imported as: asked for each pointer, the driver answers per pointer)
     VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     // (#859: each driver refusal leaves its VkResult in import_result, for pool_lookup's "not imported" line)
@@ -799,22 +807,57 @@ uint64_t memory_guest_pages() {
     return guest_pages_address;
 }
 
-bool memory_init() {
-    if (!dev.external_memory_host) {
-        logf("vk: no VK_EXT_external_memory_host: the guest memory cannot be imported (needed for now)");
+/// (Linux) The guest memory can go to the GPU as dma-bufs alone: the window a memfd's (hos_posix_guest_memfd),
+/// /dev/udmabuf to make them and the driver to import them (VK_EXT_external_memory_dma_buf), as import_dma_buf asks. Not
+/// NVIDIA's driver, which refuses them (import_dma_buf). A driver with no host-pointer import then needs nothing more:
+/// Borealis, Mesa's driver for Apple's GPUs under Asahi
+static bool dma_buf_route() {
+#ifdef __linux__
+    // (a --prepare-shaders run imports no guest memory: it has no window to import, and only compiles programs)
+    if (env_on("LONGSHOT_PREPARE_ONLY")) return dev.dma_buf_import && vkGetMemoryFdPropertiesKHR;
+    typedef int (*MemfdFn)(void);
+    const MemfdFn fn = env_on("RX_VK_NO_DMABUF") ? nullptr : (MemfdFn)dlsym(RTLD_DEFAULT, "hos_posix_guest_memfd");
+    if (!fn || fn() < 0 || !dev.dma_buf_import || !vkGetMemoryFdPropertiesKHR ||
+        dev.driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY)
         return false;
-    }
+    const int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+    if (u < 0) return false;
+    close(u);
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool memory_init() {
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
     VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
     VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
-    hp.pNext = &p11;
     p11.pNext = &p13;
-    p2.pNext = &hp;
+    // (the host-pointer properties only where the extension is: a struct of an extension the device lacks is invalid)
+    if (dev.external_memory_host) hp.pNext = &p11, p2.pNext = &hp;
+    else p2.pNext = &p11;
     vkGetPhysicalDeviceProperties2(dev.physical, &p2);
-    align = std::max<uint64_t>(hp.minImportedHostPointerAlignment, 4096);
     max_import_size = std::min(p11.maxMemoryAllocationSize, p13.maxBufferSize);
+    // (the pools at whole host pages at least: udmabuf takes only those, 16 KB on some Arm PCs; 4 KB on x86-64, as before)
+    uint64_t host_page = 4096;
+#ifdef __linux__
+    if (const long s = sysconf(_SC_PAGESIZE); s > 0) host_page = std::max<uint64_t>(host_page, (uint64_t)s);
+#endif
+    if (!dev.external_memory_host) {
+        if (!dma_buf_route()) {
+            logf("vk: no VK_EXT_external_memory_host and no dma-buf of the guest window: the guest memory cannot be "
+                 "imported (needed for now)");
+            return false;
+        }
+        align = host_page;
+        logf("vk: guest memory imported in place as dma-bufs alone (no VK_EXT_external_memory_host; alignment %llu)",
+             (unsigned long long)align);
+        return true;
+    }
+    align = std::max<uint64_t>(hp.minImportedHostPointerAlignment, host_page);
     logf("vk: guest memory imported in place (alignment %llu)", (unsigned long long)align);
     return true;
 }

@@ -359,6 +359,9 @@ inline Arena::~Arena() {
 inline void cpu_pause() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
     _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    // (ISB, not YIELD: most AArch64 cores, Apple's among them, run YIELD as a NOP; host/hos.h hos_cpu_relax)
+    __asm__ __volatile__("isb sy" ::: "memory");
 #endif
 }
 inline uint64_t now_ns() {
