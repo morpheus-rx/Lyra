@@ -710,13 +710,26 @@ static struct { uintptr_t base; size_t size; } regions[256];
 static pthread_mutex_t regions_mu = PTHREAD_MUTEX_INITIALIZER;
 /* guest pages given back so that they read as zero: MADV_REMOVE when the window is the memfd's (hos_main.c), as
    MADV_DONTNEED leaves a shared mapping's pages as they were; MADV_DONTNEED elsewhere */
+/* (the host's page: 4 KB on x86-64, 16 KB or 64 KB on some Arm PCs, where mprotect and madvise take only whole ones) */
+static uintptr_t host_page(void) {
+    static uintptr_t page;
+    if (!page) {
+        const long s = sysconf(_SC_PAGESIZE);
+        page = s > 0 ? (uintptr_t)s : 4096;
+    }
+    return page;
+}
 static int discard_pages(void *p, size_t n) {
     typedef int (*DiscardFn)(void *, size_t);
     static DiscardFn fn;
     static int looked;
     if (!looked) fn = (DiscardFn)dlsym(RTLD_DEFAULT, "hos_posix_guest_discard"), looked = 1;
     if (fn && (uintptr_t)p >= GUEST_LO && (uintptr_t)p + n <= GUEST_HI) return fn(p, n);
-    return madvise(p, n, MADV_DONTNEED);
+    /* (elsewhere: the whole host pages inside the range alone. Not zeroed in place at the ends as the guest's are: those
+       bytes may be in pages that are not writable (reserved, read-only), and nothing outside the guest window counts on
+       them reading as zero. On 4 KB pages the range is whole pages, as before) */
+    const uintptr_t page = host_page(), lo = ((uintptr_t)p + page - 1) & ~(page - 1), hi = ((uintptr_t)p + n) & ~(page - 1);
+    return hi > lo ? madvise((void *)lo, hi - lo, MADV_DONTNEED) : 0;
 }
 void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     const uintptr_t page = 4096;
@@ -728,7 +741,9 @@ void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     if (addr && (type & MEM_COMMIT) && !(type & MEM_RESERVE)) {
         /* (inside a reservation: made accessible; the guest window is accessible already) */
         if ((uintptr_t)addr >= GUEST_LO && (uintptr_t)addr + size <= GUEST_HI) return addr;
-        const uintptr_t lo = (uintptr_t)addr & ~(page - 1), hi = ((uintptr_t)addr + size + page - 1) & ~(page - 1);
+        /* (mprotect takes whole host pages: the ones the range touches) */
+        const uintptr_t hp = host_page(), lo = (uintptr_t)addr & ~(hp - 1),
+                        hi = ((uintptr_t)addr + size + hp - 1) & ~(hp - 1);
         if (mprotect((void *)lo, hi - lo, prot_of(protect))) { fail_errno(); return NULL; }
         return addr;
     }
@@ -766,7 +781,10 @@ BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
     return FALSE;
 }
 BOOL VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old) {
-    const uintptr_t lo = (uintptr_t)addr & ~(uintptr_t)4095, hi = ((uintptr_t)addr + size + 4095) & ~(uintptr_t)4095;
+    /* (whole host pages, the ones the range touches: on a 16 KB-page PC more than the 4 KB ones Windows would change, so
+       the RX_NVN_WATCH_* write watches (nvn_native.c) there also catch writes to the 4 KB pages beside the watched ones) */
+    const uintptr_t page = host_page(), lo = (uintptr_t)addr & ~(page - 1),
+                    hi = ((uintptr_t)addr + size + page - 1) & ~(page - 1);
     if (old) *old = PAGE_READWRITE;
     return mprotect((void *)lo, hi - lo, prot_of(protect)) == 0 ? TRUE : fail_errno();
 }
@@ -1230,6 +1248,41 @@ static LPTOP_LEVEL_EXCEPTION_FILTER unhandled;
 static struct sigaction previous[32];
 static pthread_mutex_t handlers_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#if defined(__aarch64__)
+/* (AArch64: CONTEXT keeps Win64's names, and what reads it reads the pc, the stack and the frame (the crash records'
+   backtraces, the handlers' ExceptionAddress); so those are the pc, sp and x29, its frame pointer, and nothing else is
+   taken: no handler that goes on changes a register, they make the access good and have it run again) */
+static void context_from(CONTEXT *c, const ucontext_t *uc) {
+    memset(c, 0, sizeof *c);
+    c->Rip = (DWORD64)uc->uc_mcontext.pc, c->Rsp = (DWORD64)uc->uc_mcontext.sp;
+    c->Rbp = (DWORD64)uc->uc_mcontext.regs[29], c->ContextFlags = CONTEXT_CONTROL;
+}
+static void context_to(ucontext_t *uc, const CONTEXT *c) {
+    uc->uc_mcontext.pc = (unsigned long long)c->Rip, uc->uc_mcontext.sp = (unsigned long long)c->Rsp;
+    uc->uc_mcontext.regs[29] = (unsigned long long)c->Rbp;
+}
+/* (a fault that was a write: the kernel's esr_context among the signal frame's records (asm/sigcontext.h, which
+   glibc's signal.h brings in), a data abort's WnR bit. No such record: a read) */
+static int fault_was_write(const ucontext_t *uc) {
+    enum { EC_DABT_LOW = 0x24, EC_DABT_CUR = 0x25 };   /* (ESR_ELx.EC: a data abort from EL0, from EL1) */
+    const uint8_t *p = (const uint8_t *)uc->uc_mcontext.__reserved, *end = p + sizeof uc->uc_mcontext.__reserved;
+    while (p + sizeof(struct _aarch64_ctx) <= end) {
+        struct _aarch64_ctx head;
+        memcpy(&head, p, sizeof head);
+        if (!head.magic || head.size < sizeof head || p + head.size > end) break;
+        if (head.magic == ESR_MAGIC && head.size >= sizeof(struct esr_context)) {
+            struct esr_context e;
+            memcpy(&e, p, sizeof e);
+            const uint64_t esr = e.esr;
+            const unsigned ec = (unsigned)(esr >> 26) & 0x3f;
+            return (ec == EC_DABT_LOW || ec == EC_DABT_CUR) && ((esr >> 6) & 1);
+        }
+        p += head.size;
+    }
+    return 0;
+}
+#else
+static int fault_was_write(const ucontext_t *uc) { return (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0; }
 static void context_from(CONTEXT *c, const ucontext_t *uc) {
     const greg_t *g = uc->uc_mcontext.gregs;
     c->Rax = (DWORD64)g[REG_RAX], c->Rcx = (DWORD64)g[REG_RCX], c->Rdx = (DWORD64)g[REG_RDX], c->Rbx = (DWORD64)g[REG_RBX];
@@ -1246,6 +1299,7 @@ static void context_to(ucontext_t *uc, const CONTEXT *c) {
     g[REG_R12] = (greg_t)c->R12, g[REG_R13] = (greg_t)c->R13, g[REG_R14] = (greg_t)c->R14, g[REG_R15] = (greg_t)c->R15;
     g[REG_RIP] = (greg_t)c->Rip;
 }
+#endif
 static void on_signal(int sig, siginfo_t *si, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     EXCEPTION_RECORD rec;
@@ -1258,7 +1312,7 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
     rec.ExceptionAddress = (void *)(uintptr_t)ctx.Rip;
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   /* (1: a write) */
+        rec.ExceptionInformation[0] = fault_was_write(uc) ? 1 : 0;   /* (1: a write) */
         rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
     }
     EXCEPTION_POINTERS ep = {&rec, &ctx};

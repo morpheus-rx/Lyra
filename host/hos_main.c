@@ -262,8 +262,24 @@ static int reserve_guest(void) {
    they read as zero again on either kind of mapping */
 int hos_guest_memfd = -1;
 int hos_posix_guest_memfd(void) { return hos_guest_memfd; }
+/* The guest frees at 4 KB, the console's page; a host page may be larger (16 KB on Apple's Arm chips under Asahi, 64 KB
+   on some Arm servers), where madvise refuses a range that does not start on one (EINVAL) and the freed pages kept their
+   bytes. So exactly the bytes asked for read as zero, as on the console: the whole host pages inside the range given
+   back, the parts of the host pages at either end zeroed in place (their other bytes are the guest's live memory) */
 int hos_posix_guest_discard(void *p, size_t n) {
-    return madvise(p, n, hos_guest_memfd >= 0 ? MADV_REMOVE : MADV_DONTNEED);
+    static uintptr_t page;
+    if (!page) {
+        const long s = sysconf(_SC_PAGESIZE);
+        page = s > 0 ? (uintptr_t)s : 4096;
+    }
+    const uintptr_t a = (uintptr_t)p, e = a + n, lo = (a + page - 1) & ~(page - 1), hi = e & ~(page - 1);
+    if (hi <= lo) {   /* (inside one host page, or across two with none whole) */
+        memset(p, 0, n);
+        return 0;
+    }
+    if (lo > a) memset(p, 0, lo - a);
+    if (e > hi) memset((void *)hi, 0, e - hi);
+    return madvise((void *)lo, hi - lo, hos_guest_memfd >= 0 ? MADV_REMOVE : MADV_DONTNEED);
 }
 #endif
 

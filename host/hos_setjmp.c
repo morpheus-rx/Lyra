@@ -161,6 +161,53 @@ __attribute__((naked, noreturn)) static void recomp_sj_longjmp(void **buf, int v
         "jmpq *72(%rcx)\n\t");
 }
 
+#elif defined(__aarch64__)
+/* (linux, AArch64) the AAPCS64's callee-saved registers: x19-x28 at 0-72, x29 (the frame) and x30 (the return address)
+   at 80-88, sp (as the caller had it: the call pushes nothing) at 96, the low halves of v8-v15 (d8-d15, all the vector
+   registers keep) at 104-160 and FPCR at 168; buf in x0 and the value in w1. Back to the caller with RET, not BR x30:
+   RET is no indirect branch to branch protection, so the setjmp's return address, which is no BTI landing pad, takes
+   it as any return does */
+__attribute__((naked, returns_twice)) int recomp_sj_setjmp(void **buf) {
+    __asm__ volatile(
+        "stp x19, x20, [x0, #0]\n\t"
+        "stp x21, x22, [x0, #16]\n\t"
+        "stp x23, x24, [x0, #32]\n\t"
+        "stp x25, x26, [x0, #48]\n\t"
+        "stp x27, x28, [x0, #64]\n\t"
+        "stp x29, x30, [x0, #80]\n\t"
+        "mov x16, sp\n\t"
+        "str x16, [x0, #96]\n\t"
+        "stp d8, d9, [x0, #104]\n\t"
+        "stp d10, d11, [x0, #120]\n\t"
+        "stp d12, d13, [x0, #136]\n\t"
+        "stp d14, d15, [x0, #152]\n\t"
+        "mrs x16, fpcr\n\t"
+        "str x16, [x0, #168]\n\t"
+        "mov w0, #0\n\t"
+        "ret\n\t");
+}
+
+__attribute__((naked, noreturn)) static void recomp_sj_longjmp(void **buf, int value) {
+    __asm__ volatile(
+        "ldp x19, x20, [x0, #0]\n\t"
+        "ldp x21, x22, [x0, #16]\n\t"
+        "ldp x23, x24, [x0, #32]\n\t"
+        "ldp x25, x26, [x0, #48]\n\t"
+        "ldp x27, x28, [x0, #64]\n\t"
+        "ldp x29, x30, [x0, #80]\n\t"
+        "ldr x16, [x0, #96]\n\t"
+        "mov sp, x16\n\t"
+        "ldp d8, d9, [x0, #104]\n\t"
+        "ldp d10, d11, [x0, #120]\n\t"
+        "ldp d12, d13, [x0, #136]\n\t"
+        "ldp d14, d15, [x0, #152]\n\t"
+        "ldr x16, [x0, #168]\n\t"
+        "msr fpcr, x16\n\t"
+        "cmp w1, #0\n\t"
+        "cinc w0, w1, eq\n\t"   /* (0 comes back as 1, as longjmp's does) */
+        "ret\n\t");
+}
+
 #else
 /* (linux) the System V ABI's: the buffer as above, its callee-saved registers only (rbx rbp r12-r15: rdi, rsi and the
    xmm registers are the caller's to keep there), buf in rdi and the value in esi */

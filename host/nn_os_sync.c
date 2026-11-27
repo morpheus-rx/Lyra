@@ -701,8 +701,7 @@ static void poke_multiwait(Obj *o) {
     if (wake) WakeAllConditionVariable(&mw_cv);
 }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__EMSCRIPTEN__)
-#include <emmintrin.h>
+#ifdef HOS_CPU_RELAX   /* (hos.h: a spin-wait pause on this processor) */
 /* HOS_SPIN_ALWAYS (gpu/vk/switches.def), read at the first spin: spin_adaptive is -1 until then. Threads spinning for
    the first time at once: one reads it under spin_adaptive_lock, the others wait there for its value; after that, one
    atomic load per spin */
@@ -747,7 +746,7 @@ static void spin_until_set(Obj *o, volatile int *flag) {
                 spin_end(o, misses, 1);
                 return;
             }
-            _mm_pause();
+            hos_cpu_relax();
         }
         if (hos_now_ns() >= end) {
             spin_end(o, misses, 0);
@@ -765,7 +764,7 @@ static void spin_until_free(Obj *o) {
                 spin_end(o, misses, 1);
                 return;
             }
-            _mm_pause();
+            hos_cpu_relax();
         }
         if (hos_now_ns() >= end) {
             spin_end(o, misses, 0);

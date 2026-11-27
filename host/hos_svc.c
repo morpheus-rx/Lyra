@@ -120,8 +120,7 @@ static void release_locked(uint64_t mutex) {
     hos_thread_wake(w.t);
 }
 
-#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__EMSCRIPTEN__)
-#include <emmintrin.h>
+#ifdef HOS_CPU_RELAX   /* (hos.h: a spin-wait pause on this processor) */
 static int spin_for_release(uint64_t mutex, uint32_t held) {
     const int64_t limit = hos_spin_ns();
     static int misses[256], tries[256];
@@ -135,7 +134,7 @@ static int spin_for_release(uint64_t mutex, uint32_t held) {
                 __atomic_store_n(&misses[slot], 0, __ATOMIC_RELAXED);
                 return 1;
             }
-            _mm_pause();
+            hos_cpu_relax();
         }
         if (hos_now_ns() >= end) {
             if (m < 4) __atomic_store_n(&misses[slot], m + 1, __ATOMIC_RELAXED);
