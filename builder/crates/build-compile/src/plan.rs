@@ -11,7 +11,7 @@
 
 use crate::options::{Level, Mode, Options, Pgo};
 use crate::packages;
-use crate::toolchain::Toolchain;
+use crate::toolchain::{Arch, Toolchain};
 use build_core::{Error, IoContext, Result};
 use std::path::{Path, PathBuf};
 
@@ -226,13 +226,15 @@ pub fn plan(i: &Inputs) -> Result<Plan> {
 
     // ---- the lift's output
     let base = [tc.target.clone(), tc.cpu.clone()].concat();
-    let ir_fl = ir_unit_flags(&base, st.ir_level);
+    let ir_fl = ir_unit_flags(&base, tc.arch, st.ir_level);
     let ir_hot_fl = relevel(&ir_fl, st.ir_level, st.hot_level);
     let ir_cold_fl = relevel(&ir_fl, st.ir_level, st.cold_level);
     // (the lift's C: against gen/rt alone, the lift's choices in its a64_config.h, none on the command line)
     let mut lift_fl = base.clone();
     lift_fl.push(inc(&l.rt));
-    lift_fl.extend(s(&["-Wno-everything", "-fno-strict-aliasing", "-mcx16", "-O1", "-g0", "-ffunction-sections"]));
+    lift_fl.extend(s(&["-Wno-everything", "-fno-strict-aliasing"]));
+    lift_fl.extend(s(tc.arch.atomics()));
+    lift_fl.extend(s(&["-O1", "-g0", "-ffunction-sections"]));
     let rt_fl = if st.a64_rt_o2 { relevel(&lift_fl, Level::O1, Level::O2) } else { lift_fl.clone() };
     p.notes.push(format!("the lift's runtime at {} (RX_A64_RT_O2=0: -O1)", if st.a64_rt_o2 { "-O2" } else { "-O1" }));
 
@@ -507,7 +509,8 @@ fn plan_host(
     }
     // (the lift's headers: a64.h with the lift's choices in a64_config.h, so the host is built as the IR was written)
     hf.extend([inc(host), inc(&l.rt)]);
-    hf.extend(s(&["-Wno-everything", "-O2", "-g0", "-mcx16"]));
+    hf.extend(s(&["-Wno-everything", "-O2", "-g0"]));
+    hf.extend(s(tc.arch.atomics()));
     if st.tracy {
         hf.extend(tracy_flags.iter().cloned());
         hf.push("-DTRACY_EXPORTS".into());
@@ -877,11 +880,14 @@ pub fn lifted_units(gen_dir: &Path) -> Result<Vec<(String, Listed)>> {
 /// - `-grow-region-complexity-budget=1000`: greedy register allocation's region growth. On a player's CPU without
 ///   AVX-512 (16 vector registers: most Intel desktops, AMD before Zen 4; `-march=x86-64-v3` too) one float-heavy
 ///   function took 23 minutes in the register allocator, the whole build waiting on it; 14 s capped.
-pub(crate) fn ir_unit_flags(base: &[String], level: Level) -> Vec<String> {
+pub(crate) fn ir_unit_flags(base: &[String], arch: Arch, level: Level) -> Vec<String> {
     let mut f = base.to_vec();
-    f.extend(s(&["-Wno-everything", "-mcx16", level.flag(), "-g0", "-ffunction-sections"]));
+    f.push("-Wno-everything".into());
+    f.extend(s(arch.atomics()));
+    f.extend(s(&[level.flag(), "-g0", "-ffunction-sections"]));
     f.extend(s(&["-mllvm", "-rotation-max-header-size=0", "-mllvm", "-capture-tracking-max-uses-to-explore=5000"]));
     f.extend(s(&["-mllvm", "-cgpp-huge-func=1000", "-mllvm", "-grow-region-complexity-budget=1000"]));
+    f.extend(s(arch.ir_units()));
     f
 }
 
@@ -893,12 +899,77 @@ mod tests {
     fn the_ir_units_cap_llvm_s_time_on_giant_functions() {
         // (without them, one unit took 150 s (CodeGenPrepare) and another 23 minutes (register allocation, on a CPU
         // without AVX-512): ir_unit_flags' docs)
-        let f = ir_unit_flags(&s(&["-march=x86-64-v3"]), Level::O1);
+        let f = ir_unit_flags(&s(&["-march=x86-64-v3"]), Arch::X86_64, Level::O1);
         for cap in ["-cgpp-huge-func=1000", "-grow-region-complexity-budget=1000"] {
             let at = f.iter().position(|x| x == cap).unwrap_or_else(|| panic!("{cap} in {f:?}"));
             assert_eq!(f[at - 1], "-mllvm", "{f:?}");
         }
         assert!(f.starts_with(&s(&["-march=x86-64-v3"])) && f.contains(&"-O1".to_string()));
+    }
+
+    /// An x86-64 unit's flags are main's, argument for argument (its objects' keys hold them: another order compiles
+    /// every player's game again); an AArch64 unit's are the same without `-mcx16`, which clang refuses there, and with
+    /// GlobalISel off at the end (Arch::ir_units), at every level the units are built at.
+    #[test]
+    fn mcx16_is_x86_64_s_alone_and_where_it_was() {
+        let x86 = ir_unit_flags(&[], Arch::X86_64, Level::O1);
+        assert_eq!(
+            x86,
+            s(&[
+                "-Wno-everything",
+                "-mcx16",
+                "-O1",
+                "-g0",
+                "-ffunction-sections",
+                "-mllvm",
+                "-rotation-max-header-size=0",
+                "-mllvm",
+                "-capture-tracking-max-uses-to-explore=5000",
+                "-mllvm",
+                "-cgpp-huge-func=1000",
+                "-mllvm",
+                "-grow-region-complexity-budget=1000",
+            ])
+        );
+        let arm = ir_unit_flags(&[], Arch::Aarch64, Level::O1);
+        assert!(!arm.contains(&"-mcx16".to_string()), "{arm:?}");
+        let mut want: Vec<String> = x86.into_iter().filter(|f| f != "-mcx16").collect();
+        want.push("-fno-global-isel".into());
+        assert_eq!(arm, want);
+        // (the cold units: -O0, where clang would select with GlobalISel; relevel keeps the flag)
+        let cold = relevel(&arm, Level::O1, Level::O0);
+        assert!(cold.contains(&"-O0".to_string()) && cold.ends_with(&s(&["-fno-global-isel"])), "{cold:?}");
+    }
+
+    /// The LLVM 22 AArch64 bug `-fno-global-isel` keeps the cold units clear of, on this PC's clang: a vector lane
+    /// truncated into an atomic store (a guest STLR of a NEON register's value) compiles at -O0 with the flags
+    /// [`ir_unit_flags`] gives an AArch64 unit. Without the flag that clang stopped in `lowerCopy` (exit 133). Only on an
+    /// AArch64 PC with clang (none: passed over only with LONGSHOT_NO_CLANG=1).
+    #[test]
+    fn an_atomic_store_of_a_vector_lane_compiles_at_o0_on_aarch64() {
+        if !cfg!(target_arch = "aarch64") {
+            return;
+        }
+        let Some(cc) = crate::toolchain::which("clang") else {
+            assert_eq!(std::env::var("LONGSHOT_NO_CLANG").as_deref(), Ok("1"), "no clang to compile with");
+            return;
+        };
+        let d = crate::testdir("plan-stlr-lane");
+        std::fs::write(
+            d.join("u.ll"),
+            "define void @f(<2 x i64> %v, ptr %p) {\n  %e = extractelement <2 x i64> %v, i32 0\n  \
+             %t = trunc i64 %e to i32\n  store atomic i32 %t, ptr %p seq_cst, align 4\n  ret void\n}\n",
+        )
+        .unwrap();
+        let out = crate::toolchain::clang(&cc)
+            .args(ir_unit_flags(&[], Arch::Aarch64, Level::O0))
+            .arg("-c")
+            .arg(d.join("u.ll"))
+            .arg("-o")
+            .arg(d.join("u.o"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

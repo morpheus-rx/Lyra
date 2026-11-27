@@ -223,7 +223,13 @@ mod prepare_tests {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
             f
         };
-        let lib = work.join("rust-target/x86_64-unknown-linux-gnu/game").join(rust::LIBRARY);
+        // (the Linux game's triple on this PC: x86-64's, or AArch64's on an Arm PC)
+        let triple = if toolchain::Arch::of(false) == toolchain::Arch::Aarch64 {
+            rust::Target::LinuxArm64.triple()
+        } else {
+            rust::Target::Linux.triple()
+        };
+        let lib = work.join("rust-target").join(triple).join("game").join(rust::LIBRARY);
         let cargo =
             script("cargo", &format!("mkdir -p '{}' && : > '{}'\n", lib.parent().unwrap().display(), lib.display()));
         let asked = d.join("asked.txt");
@@ -241,6 +247,7 @@ mod prepare_tests {
         o.settings = Settings::from_lookup(|n| (n == "LONGSHOT_CARGO").then(|| cargo_path.clone()));
         let tc = toolchain::Toolchain {
             windows: false,
+            arch: toolchain::Arch::of(false),
             mingw: None,
             cc,
             cxx: "clang++".into(),

@@ -101,7 +101,8 @@ fn clang() -> Option<String> {
 fn compiles(cc: &str, file: &Path, include: &Path) {
     let out = file.with_extension("o");
     let r = Command::new(cc)
-        .args(["-c", "-O1", "-Wall", "-Werror", "-Wno-unused-command-line-argument", "-Wno-override-module", "-mcx16"])
+        .args(["-c", "-O1", "-Wall", "-Werror", "-Wno-unused-command-line-argument", "-Wno-override-module"])
+        .args(if cfg!(target_arch = "x86_64") { &["-mcx16"][..] } else { &[] })
         .arg("-I")
         .arg(include)
         .arg(file)
@@ -421,7 +422,16 @@ fn a_host_store_on_the_gpu_bitmap_marks_when_its_last_page_is_the_gpu_s() {
     )
     .unwrap();
     let exe = d.join("m");
-    let r = Command::new(&cc).args(["-O1", "-mcx16", "-I"]).arg(&rt).arg(&c).arg("-o").arg(&exe).output().unwrap();
+    let r = Command::new(&cc)
+        .args(["-O1"])
+        .args(if cfg!(target_arch = "x86_64") { &["-mcx16"][..] } else { &[] })
+        .args(["-I"])
+        .arg(&rt)
+        .arg(&c)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(Command::new(&exe).status().unwrap().success(), "both pages marked, and only those");
     let _ = std::fs::remove_dir_all(&d);

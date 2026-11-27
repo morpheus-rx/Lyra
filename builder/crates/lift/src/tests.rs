@@ -162,7 +162,8 @@ fn compiles(text: &str) {
     let ll = dir.join("t.ll");
     std::fs::write(&ll, text).unwrap();
     let out = std::process::Command::new(clang)
-        .args(["-c", "-O2", "-Wno-override-module", "-mcx16"])
+        .args(["-c", "-O2", "-Wno-override-module"])
+        .args(if cfg!(target_arch = "x86_64") { &["-mcx16"][..] } else { &[] })
         .arg(&ll)
         .arg("-o")
         .arg(dir.join("t.o"))

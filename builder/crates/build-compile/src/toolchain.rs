@@ -36,11 +36,51 @@ pub fn clang(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
+/// The processor the game is built for. A Windows game is x86-64; a Linux game is built for this PC's own processor
+/// (no Linux build for another one), so on an Arm PC it is AArch64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    /// x86-64: every Windows game, and a Linux game built on an x86-64 PC.
+    X86_64,
+    /// AArch64: a Linux game built on an Arm PC.
+    Aarch64,
+}
+
+impl Arch {
+    /// The game's processor, for a Windows game (`windows`) or a Linux one built on this PC.
+    pub fn of(windows: bool) -> Arch {
+        if !windows && cfg!(target_arch = "aarch64") { Arch::Aarch64 } else { Arch::X86_64 }
+    }
+
+    /// What a unit that does 16-byte atomics needs on its command line: x86-64's CMPXCHG16B (`-mcx16`). AArch64 has
+    /// them in the base set (LDXP/STXP, CASP with LSE), and clang refuses `-mcx16` there.
+    pub fn atomics(self) -> &'static [&'static str] {
+        match self {
+            Arch::X86_64 => &["-mcx16"],
+            Arch::Aarch64 => &[],
+        }
+    }
+
+    /// What the lift's IR units add on this processor. AArch64: no GlobalISel, the instruction selector clang takes at
+    /// -O0 there (the cold units' level). LLVM 22's stops in the post-RA pseudo expansion (`lowerCopy`) on a vector lane
+    /// truncated into an atomic store, a guest STLR of a NEON register's value:
+    /// `store atomic i32 (trunc (extractelement <2 x i64> %v, 0)), ptr %p seq_cst` (one cold unit of the game, every
+    /// build). -O1 and above select with SelectionDAG anyway, as `-fno-global-isel` makes -O0 do.
+    pub fn ir_units(self) -> &'static [&'static str] {
+        match self {
+            Arch::X86_64 => &[],
+            Arch::Aarch64 => &["-fno-global-isel"],
+        }
+    }
+}
+
 /// The tools and the target.
 #[derive(Clone, Debug)]
 pub struct Toolchain {
     /// The game is built for Windows.
     pub windows: bool,
+    /// The processor it is built for.
+    pub arch: Arch,
     /// llvm-mingw's folder for a Windows game, if that is the route (else the MSVC target, Windows only).
     pub mingw: Option<PathBuf>,
     /// The C compiler.
@@ -215,10 +255,15 @@ impl Toolchain {
         } else {
             vec![]
         };
-        let (cpu, third_party_cpu, native_cpu) = cpu_flags(&cc, &target, s, log)?;
+        let arch = Arch::of(s.windows);
+        let (cpu, third_party_cpu, native_cpu) = match arch {
+            Arch::X86_64 => cpu_flags(&cc, &target, s, log)?,
+            Arch::Aarch64 => arm_cpu_flags(s, log),
+        };
         let nm = which("llvm-nm").or_else(|| which("nm"));
         Ok(Toolchain {
             windows: s.windows,
+            arch,
             mingw,
             cc,
             cxx,
@@ -343,9 +388,117 @@ fn cpu_flags(cc: &Path, target: &[String], s: &Settings, log: &dyn Fn(&str)) -> 
     Ok((cpu, third, name))
 }
 
+/// The Arm extensions the game may be built with: each is taken when `/proc/cpuinfo`'s `Features` has every one of the
+/// kernel's names beside it. Only extensions the lifted code or the host's own C can gain from, and each one clang 22
+/// and later take after `-march=armv8-a`.
+const ARM_EXTENSIONS: &[(&str, &[&str])] = &[
+    ("crc", &["crc32"]),
+    ("lse", &["atomics"]),
+    ("rdm", &["asimdrdm"]),
+    ("rcpc", &["lrcpc"]),
+    ("dotprod", &["asimddp"]),
+    ("fp16", &["fphp", "asimdhp"]),
+    ("fp16fml", &["fphp", "asimdhp", "asimdfhm"]),
+    ("i8mm", &["i8mm"]),
+    ("bf16", &["bf16"]),
+    ("aes", &["aes", "pmull"]),
+    ("sha2", &["sha1", "sha2"]),
+    ("sha3", &["sha3", "sha512"]),
+];
+
+/// The `-march` of an AArch64 game for a CPU whose `/proc/cpuinfo` is `cpuinfo`: Armv8-A and every extension of
+/// [`ARM_EXTENSIONS`] its first `Features` line names; Armv8-A alone when it names none.
+fn arm_march(cpuinfo: &str) -> String {
+    let feats: Vec<&str> = cpuinfo
+        .lines()
+        .find(|l| l.starts_with("Features"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, f)| f.split_whitespace().collect())
+        .unwrap_or_default();
+    let mut m = "armv8-a".to_string();
+    for (ext, needs) in ARM_EXTENSIONS {
+        if needs.iter().all(|n| feats.contains(n)) {
+            m.push('+');
+            m.push_str(ext);
+        }
+    }
+    m
+}
+
+/// The CPU flags of an AArch64 game, the game's and the third-party code's alike (no release ships prebuilt Arm
+/// objects to match). clang's `-march=native` is no use here: a CPU clang does not know yet (Apple's newest, on Asahi)
+/// comes back as a generic Armv8-A with two extensions. So the extensions are read from `/proc/cpuinfo`
+/// ([`arm_march`]); `RX_MARCH` chooses instead. No contraction, as on x86-64: AArch64's clang otherwise fuses a
+/// multiply and an add by default, which rounds once where the C rounds twice.
+fn arm_cpu_flags(s: &Settings, log: &dyn Fn(&str)) -> CpuFlags {
+    let march = match s.march.as_deref() {
+        Some(m) => {
+            log(&format!("the game is built for {m} (RX_MARCH)"));
+            m.to_string()
+        }
+        None => {
+            let m = arm_march(&std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default());
+            log(&format!("the game is built for this PC's CPU ({m})"));
+            m
+        }
+    };
+    let cpu = vec![format!("-march={march}"), "-ffp-contract=off".to_string()];
+    (cpu.clone(), cpu, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_arm_game_takes_the_extensions_the_cpu_has() {
+        let m5 = "processor\t: 0\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid \
+                  asimdrdm jscvt fcma lrcpc dcpop sha3 asimddp sha512 asimdfhm dit uscat ilrcpc flagm sb i8mm bf16\n\
+                  CPU part\t: 0x063\n";
+        assert_eq!(arm_march(m5), "armv8-a+crc+lse+rdm+rcpc+dotprod+fp16+fp16fml+i8mm+bf16+aes+sha2+sha3");
+        // (a Cortex-A53: Armv8.0 with CRC and the crypto extensions, no LSE)
+        let a53 = "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid\n";
+        assert_eq!(arm_march(a53), "armv8-a+crc+aes+sha2");
+        // (half of a pair is not enough: AES without PMULL)
+        assert_eq!(arm_march("Features\t: fp asimd aes\n"), "armv8-a");
+        assert_eq!(arm_march(""), "armv8-a", "no /proc/cpuinfo");
+    }
+
+    #[test]
+    fn only_x86_64_takes_mcx16() {
+        assert_eq!(Arch::X86_64.atomics(), ["-mcx16"]);
+        assert!(Arch::Aarch64.atomics().is_empty());
+        assert_eq!(Arch::of(true), Arch::X86_64, "a Windows game is x86-64 on any PC");
+        assert_eq!(Arch::of(false) == Arch::Aarch64, cfg!(target_arch = "aarch64"));
+    }
+
+    /// Every extension [`arm_march`] can name, together, is a `-march` this PC's clang takes for AArch64 (none:
+    /// passed over only with LONGSHOT_NO_CLANG=1).
+    #[test]
+    fn clang_takes_every_arm_extension() {
+        let Some(cc) = which("clang") else {
+            assert_eq!(std::env::var("LONGSHOT_NO_CLANG").as_deref(), Ok("1"), "no clang to ask");
+            return;
+        };
+        let mut all = "Features\t:".to_string();
+        for (_, needs) in ARM_EXTENSIONS {
+            for n in *needs {
+                all.push(' ');
+                all.push_str(n);
+            }
+        }
+        let march = arm_march(&all);
+        assert_eq!(march.matches('+').count(), ARM_EXTENSIONS.len());
+        let d = crate::testdir("toolchain-arm-march");
+        std::fs::write(d.join("m.c"), "int f(int x) { return x + 1; }\n").unwrap();
+        let out = clang(&cc)
+            .args(["--target=aarch64-linux-gnu", &format!("-march={march}"), "-ffp-contract=off", "-c", "-o"])
+            .arg(d.join("m.o"))
+            .arg(d.join("m.c"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{march}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 
     #[test]
     fn the_compiler_runs_without_the_variables_no_key_holds() {

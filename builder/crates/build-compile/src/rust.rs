@@ -25,6 +25,8 @@ pub const LIBRARY: &str = "liblongshot_rs.a";
 pub enum Target {
     /// Linux, x86-64 (glibc).
     Linux,
+    /// Linux, AArch64 (glibc): a game built on an Arm PC.
+    LinuxArm64,
     /// Windows through llvm-mingw, the toolchain the host's C uses.
     WindowsGnu,
     /// Windows through MSVC's link (a developer's build without llvm-mingw).
@@ -35,6 +37,7 @@ impl Target {
     /// The target of a game built with `tc`: llvm-mingw's Windows, MSVC's, or Linux.
     pub fn of(tc: &crate::toolchain::Toolchain) -> Target {
         match (tc.windows, tc.mingw.is_some()) {
+            (false, _) if tc.arch == crate::toolchain::Arch::Aarch64 => Target::LinuxArm64,
             (false, _) => Target::Linux,
             (true, true) => Target::WindowsGnu,
             (true, false) => Target::WindowsMsvc,
@@ -45,6 +48,7 @@ impl Target {
     pub fn triple(self) -> &'static str {
         match self {
             Target::Linux => "x86_64-unknown-linux-gnu",
+            Target::LinuxArm64 => "aarch64-unknown-linux-gnu",
             Target::WindowsGnu => "x86_64-pc-windows-gnullvm",
             Target::WindowsMsvc => "x86_64-pc-windows-msvc",
         }
@@ -54,6 +58,7 @@ impl Target {
     pub fn platform(self) -> &'static str {
         match self {
             Target::Linux => "linux-x64",
+            Target::LinuxArm64 => "linux-arm64",
             Target::WindowsGnu => "windows-x64",
             Target::WindowsMsvc => "windows-x64-msvc",
         }
@@ -70,7 +75,7 @@ impl Target {
     /// What Rust's standard library needs of the system, past what the host already links.
     pub fn system_libs(self) -> &'static [&'static str] {
         match self {
-            Target::Linux => &[],
+            Target::Linux | Target::LinuxArm64 => &[],
             Target::WindowsGnu | Target::WindowsMsvc => &["-lntdll", "-luserenv", "-lws2_32", "-lbcrypt"],
         }
     }

@@ -49,6 +49,7 @@ import argparse
 import collections
 import ctypes
 import os
+import platform
 import random
 import struct
 import subprocess
@@ -340,7 +341,9 @@ def build(a, tmp, word_list, seq_words):
                     "--seq", seq_in, "--count-checks"], check=True)
     so = os.path.join(tmp, "words.so")
     rt = os.path.join(ROOT, "tests", "lifter_semantics_rt.c")
-    subprocess.run([a.cxx, "-shared", "-fPIC", "-O1", "-mcx16", "-Wno-override-module", "-x", "ir", ll, "-x", "c", rt,
+    # (-mcx16, x86-64's CMPXCHG16B for the 128-bit atomics, as the build gives the units: clang refuses it elsewhere)
+    x86 = ["-mcx16"] if platform.machine().lower() in ("amd64", "x86_64") else []
+    subprocess.run([a.cxx, "-shared", "-fPIC", "-O1", *x86, "-Wno-override-module", "-x", "ir", ll, "-x", "c", rt,
                     "-o", so], check=True)
     return ctypes.CDLL(so)
 
