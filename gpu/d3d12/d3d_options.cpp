@@ -51,6 +51,7 @@ int options_answer(int id) {
     case 8: return opts.mouse_invert;
     case 9: return opts.rumble;
     case 11: return opts.stick_dead_zone;
+    case HOS_OPT_STICK_RANGE: return opts.stick_range;   // (Controls' Stick range: host/nn_hid.c hos_stick_range)
     case 16: return opts.invert_cam_x;
     case 17: return opts.invert_cam_y;
     case HOS_OPT_GYRO: return opts.gyro;
