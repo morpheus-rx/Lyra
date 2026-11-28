@@ -174,14 +174,6 @@ Ref<ID3D12Resource> home_buf;      // (a DEFAULT heap: the bounce's homes, HomeS
 Ref<ID3D12Resource> shadow_buf;    // (a DEFAULT heap as large: each home as its pool has it, at the same offset; back_diffs)
 uint64_t homes_bytes();            // (RX_D3D12_BOUNCE_HOMES, with the homes)
 void homes_made(uint64_t bytes);
-// (RX_D3D12_COPY_STRESS=1|2, a diagnosis) before each draw with a stage that reads global memory, 256 bytes of the upload ring
-// copied into a buffer of its own, in VRAM (1) or system memory (2): whether a copy between draws upsets the next draw's reads
-// through the descriptor heap
-Ref<ID3D12Resource> stress_buf;
-int copy_stress() {
-    static const int m = std::clamp(env_int("RX_D3D12_COPY_STRESS", 0), 0, 2);
-    return m;
-}
 Ref<ID3D12Resource> pages_buf;     // (guest memory's page table, in the GPU upload heap: the CPU writes its entries)
 uint64_t* pages_cpu = nullptr;
 uint64_t pool_views_used = 0;      // (made, of kPoolViewsMax: page_view)
@@ -280,7 +272,7 @@ int64_t st_colour_feedback = 0;   // (draws that sample a colour target at the l
 /// (replay_mu) The switches HOS_AB may flip within a run (host/hos_ab.c, asked through host->ab_value), read
 /// once a command list (flushes): RX_D3D12_WHOLE_CBUFS, RX_D3D12_SEND_EVERY, RX_D3D12_UPLOAD_VRAM, RX_D3D12_MIRRORS,
 /// RX_D3D12_POINTER_MARKS, RX_D3D12_STORE_MARKS, RX_D3D12_BACK_MARKS, RX_D3D12_KEEP_LIVE, RX_D3D12_SEND_IDLE,
-/// RX_D3D12_GP_TABLE_DRAWS, RX_D3D12_MEMOS and RX_D3D12_NO_FADD_DISPATCH. A list's draws all see one value, so
+/// RX_D3D12_GP_TABLE_DRAWS and RX_D3D12_MEMOS. A list's draws all see one value, so
 /// what it keeps for
 /// its later draws (BankCache, CbufCopy: nothing
 /// past the list) is made under one. The environment's values with no A/B, in its warm-up and on side 0, and from a host without
@@ -299,7 +291,6 @@ struct ListSwitches {
     int gp_draws = 0;            // (RX_D3D12_GP_TABLE_DRAWS, with RX_D3D12_GP_TABLE=3: 0 the rule, 1 every draw searches, 2 every
                                  // draw reads the table alone, push_block)
     int memos = 63;              // (RX_D3D12_MEMOS: memos_now)
-    bool no_fadd = false;        // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: dispatch_one leaves out a dispatch with float adds)
 };
 const ListSwitches& list_switches() {
     static const bool whole = env_on("RX_D3D12_WHOLE_CBUFS"), vram = env_on("RX_D3D12_UPLOAD_VRAM");
@@ -315,7 +306,6 @@ const ListSwitches& list_switches() {
     static const int idle = std::max(0, env_int("RX_D3D12_SEND_IDLE", recorder ? 12 : 0));
     static const int gp_draws = std::min(2, std::max(0, env_int("RX_D3D12_GP_TABLE_DRAWS", 0)));
     static const int memos = env_int("RX_D3D12_MEMOS", 63) & 63;
-    static const bool no_fadd = env_on("RX_D3D12_NO_FADD_DISPATCH");
     static ListSwitches w;
     if (w.list != flushes) {
         const bool ab = host && host->ab_value;
@@ -332,7 +322,6 @@ const ListSwitches& list_switches() {
         w.gp_draws = ab ? std::min(2, std::max(0, host->ab_value("RX_D3D12_GP_TABLE_DRAWS", gp_draws))) : gp_draws;
         w.memos = (ab ? host->ab_value("RX_D3D12_MEMOS", memos) : memos) & 63;
         memos_now.store(w.memos, std::memory_order_relaxed);
-        w.no_fadd = ab ? host->ab_value("RX_D3D12_NO_FADD_DISPATCH", no_fadd) != 0 : no_fadd;
     }
     return w;
 }
@@ -400,21 +389,6 @@ std::unordered_map<ID3D12Resource*, BufferUse> buffer_uses;
 /// after draw takes no transition
 constexpr D3D12_RESOURCE_STATES kGeometryRead = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
 
-/// (RX_D3D12_NO_BUFFER_BARRIERS=1, a diagnosis: a timing bound, not right) the buffers' state transitions are counted and their
-/// states kept as made, but none is recorded but those into or out of the indirect arguments' state (an indirect draw that read
-/// its counts early could hang the GPU): what the syncs and cache flushes of the ~570 a frame cost the GPU. Copies and the
-/// passes around them may read before the writes they follow
-bool no_buffer_barriers() {
-    static const bool on = [] {
-        const bool v = env_on("RX_D3D12_NO_BUFFER_BARRIERS");
-        if (v)
-            logf("d3d12: buffers' state transitions counted, not recorded but the indirect arguments' "
-                 "(RX_D3D12_NO_BUFFER_BARRIERS=1, a timing bound: copies may read before the writes they follow)");
-        return v;
-    }();
-    return on;
-}
-
 /// The transition r's use in state `to` takes on the open list, its state kept as made: false when it takes none (its state
 /// already, or its first use on the list, promoted from COMMON)
 bool buffer_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES to, D3D12_RESOURCE_BARRIER* out) {
@@ -427,8 +401,6 @@ bool buffer_transition(ID3D12Resource* r, D3D12_RESOURCE_STATES to, D3D12_RESOUR
     const bool geo_storage = (from == kGeometryRead && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
                              (from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS && to == kGeometryRead);
     count_barriers(geo_storage ? kBarrierGeoStorage : kBarrierBuffer, 1);
-    if (no_buffer_barriers() && from != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT && to != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-        return false;
     *out = D3D12_RESOURCE_BARRIER{};
     out->Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     out->Transition.pResource = r;
@@ -680,17 +652,6 @@ bool setup() {
             SUCCEEDED(dev.dev->CreateCommittedResource(&dp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                        IID_PPV_ARGS(home_buf.put()))))
             homes_made(bd.Width), name_object(home_buf.get(), "the bounce's homes");
-    }
-    if (const int m = copy_stress()) {   // (RX_D3D12_COPY_STRESS)
-        D3D12_HEAP_PROPERTIES sp{};
-        sp.Type = m == 1 ? D3D12_HEAP_TYPE_DEFAULT : D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC sd = rd;
-        sd.Width = 65536;
-        if (SUCCEEDED(dev.dev->CreateCommittedResource(&sp, D3D12_HEAP_FLAG_NONE, &sd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(stress_buf.put()))))
-            name_object(stress_buf.get(), "RX_D3D12_COPY_STRESS's buffer"),
-                logf("d3d12: RX_D3D12_COPY_STRESS: a copy into %s before each draw that reads global memory",
-                     m == 1 ? "VRAM" : "system memory");
     }
 
     rd.Width = 256;
@@ -5005,8 +4966,6 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     live_prepare(s, *p, 0, 0, false);
     bool global = false;
     for (const Stage& st : p->stages) global |= st.info.uses_global_memory;
-    if (stress_buf && global)   // (RX_D3D12_COPY_STRESS: where live_prepare's copies back go)
-        if (ID3D12GraphicsCommandList* c = cmd()) c->CopyBufferRegion(stress_buf.get(), 0, upload_buf.get(), 0, 256), list_copied();
     // (whether it samples the level of its depth target it tests against, or a colour target at the level it draws into:
     // texture_srv says)
     draw_depth = depth_read_only_on() ? tg.ds : nullptr, draw_depth_level = tg.ds_level, draw_depth_sampled = false;
@@ -5206,29 +5165,6 @@ bool draw(const State& s, const Attachment color[8], const Attachment& depth, co
 }
 
 namespace {
-/// (RX_D3D12_LOG_DISPATCH) a compute program's first dispatch: whether it runs, its grid, and what it binds
-void log_dispatch(const State& s, const char* what) {
-    static const bool on = env_on("RX_D3D12_LOG_DISPATCH");
-    static std::unordered_set<uint64_t> seen;
-    if (!on || seen.size() >= 200 || !seen.insert(s.prog.serial).second) return;
-    char line[2000];
-    int n = snprintf(line, sizeof line, "d3d12: dispatch of program %llu (%s): grid %ux%ux%u;", (unsigned long long)s.prog.serial,
-                     what, s.grid[0], s.grid[1], s.grid[2]);
-    const auto desc = [&](const char* kind, int slot, uint64_t h) {
-        nvn_tex t;
-        nvn_view v;
-        bool hv = false;
-        if (!h || !texture_of((int)(h & 0xFFFFF), &t, &v, &hv) || n >= (int)sizeof line - 120) return;
-        n += snprintf(line + n, sizeof line - n, " %s%d %#llx %ux%ux%u fmt %#x%s;", kind, slot, (unsigned long long)t.gpu,
-                      t.d.width, t.d.height, t.d.depth, (unsigned)t.d.format, hv && v.set_format ? " (view fmt)" : "");
-    };
-    for (int i = 0; i < 32; i++) desc("img", i, s.img[5][i]);
-    for (int i = 0; i < 32; i++) desc("tex", i, s.tex[5][i]);
-    for (int i = 0; i < 16 && n < (int)sizeof line - 64; i++)
-        if (s.ssbo[5][i].addr) n += snprintf(line + n, sizeof line - n, " ssbo%d %llu bytes;", i, (unsigned long long)s.ssbo[5][i].size);
-    logf("%s", line);
-}
-
 // ---------------------------------------------------------------- the upscale stand-in
 
 // (gpu/vk/vk_draw.cpp upscale_stub and movie_upscale) OoT's movie upscaler is a network of compute passes over storage buffer
@@ -5926,18 +5862,10 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     if (pipe && !compute_pipe_ready(*pipe, fresh, compute_wait))
         return left_pending("its pipeline is being made", kWorkLeftDispatch);
     ID3D12PipelineState* pso = pipe ? pipe->pso.get() : nullptr;
-    // (RX_D3D12_NO_FADD_DISPATCH=1, a diagnosis: a timing bound that draws wrong) a dispatch whose program adds floats to a
-    // storage buffer (Eden's uses_atomic_f32_add: a compare-exchange loop each, docs/d3d12.md section 3.4) is left out: what
-    // such dispatches cost the frame (list_switches: HOS_AB may flip it)
-    if (pso && list_switches().no_fadd &&
-        std::any_of(p->stages.begin(), p->stages.end(), [](const Stage& st) { return st.info.uses_atomic_f32_add; }))
-        return left(st_other, "its float adds (RX_D3D12_NO_FADD_DISPATCH=1)");
     if (!pso) {
-        log_dispatch(s, translated ? "no pipeline" : "not translated");
         if (upscale_stub(s)) return st_drawn++, st_stubbed++, left_why = "the upscale stand-in", true;
         return left(translated ? st_no_pipeline : st_no_program, translated ? "no pipeline" : "its program does not translate");
     }
-    log_dispatch(s, "runs");
     const uint32_t x = std::min(s.grid[0], 65535u), y = std::min(s.grid[1], 65535u), z = std::min(s.grid[2], 65535u);
     if (!indirect && (!x || !y || !z)) return left(st_other, "an empty grid");
     uint64_t arg_off = 0, arg_avail = 0;
@@ -6873,7 +6801,7 @@ std::function<void()> draw_log_after() {
     blocks_copied = false;
     return [args = std::move(args), writes = std::move(writes), cbufs = std::move(cbufs), blocks, blocks_at,
             labels = std::move(labels), probes = std::move(probes)] {
-        if (!probes.empty()) {   // (RX_D3D12_PROBE: each value's threads, range and commonest values; RX_D3D12_PROBE_OUT: all)
+        if (!probes.empty()) {   // (RX_D3D12_PROBE: each value's threads, range and commonest values)
             std::string w = "d3d12: the logged frame ran: RX_D3D12_PROBE's values, by thread:";
             for (size_t k = 0; k < probes.size(); k++) {
                 const Probe& pr = probes[k];
@@ -6920,9 +6848,6 @@ std::function<void()> draw_log_after() {
                 w += t, w += ";";
             }
             log_long(w);
-            if (const char* path = getenv("RX_D3D12_PROBE_OUT")) {
-                if (FILE* f = fopen(path, "wb")) fwrite(probe_seen_map, 4, probes.size() * kProbeThreads, f), fclose(f);
-            }
         }
         if (blocks) {   // (RX_D3D12_BLOCKS: the counts after the dispatch less those before it)
             const uint32_t* a = blocks_seen_map;
@@ -6948,8 +6873,7 @@ std::function<void()> draw_log_after() {
             char h[300];
             snprintf(h, sizeof h,
                      "d3d12: the logged frame ran: program %016llx's work up to %d: waves: %s; the threads that started each block of "
-                     "its entry point (label: threads; RX_D3D12_BLOCKS_NAN: value id: threads whose first NaN or infinity it "
-                     "was, 0: none), %zu of its %zu blocks started:",
+                     "its entry point (label: threads), %zu of its %zu blocks started:",
                      (unsigned long long)blocks_key(), blocks_at, widths.empty() ? "none counted" : widths.c_str(), started,
                      labels.size());
             log_long(std::string(h) + w);

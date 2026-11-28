@@ -3,7 +3,7 @@
 On the Intel Arc B580 (driver 32.0.101.9175, Windows build 29704) a draw recorded after a copy in the same command list faulted
 now and then, and the device was lost. In Zora's River it was lost in some runs 190 s into the walk route, each time in the
 same draw: the first after the bounce's copies back, at the start of the main pass. With a 256-byte copy before each draw
-with global memory (RX_D3D12_COPY_STRESS=2) it was lost in 12 runs of 12, each time in the first draw after such a copy. A
+with global memory (a diagnosis, taken out since) it was lost in 12 runs of 12, each time in the first draw after such a copy. A
 barrier after the copy, the targets bound again or the heaps set again did not help; the list sent after the copy did
 (docs/d3d12.md section 6).
 

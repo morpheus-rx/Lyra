@@ -485,19 +485,6 @@ struct Translation {
     Shader::IR::Program program;
 };
 
-/// (RX_D3D12_IR=<folder>) a stage's Eden IR, as it is emitted, written to <folder>/ir_<program key>_<stage>.txt
-void dump_ir(uint64_t key, const char* stage, const Shader::IR::Program& prog) {
-    static const char* dir = getenv("RX_D3D12_IR");
-    if (!dir || !*dir) return;
-    char path[600];
-    snprintf(path, sizeof path, "%s/ir_%016llx_%s.txt", dir, (unsigned long long)key, stage);
-    if (FILE* f = fopen(path, "w")) {
-        const std::string text = Shader::IR::DumpProgram(prog);
-        fwrite(text.data(), 1, text.size(), f);
-        fclose(f);
-    }
-}
-
 /// A part of a translation timed into its kind of work (work_report's line), however it ends
 struct WorkTimer {
     Work kind;
@@ -837,26 +824,6 @@ uint32_t dxil_vertex_inputs(const std::vector<uint8_t>& c) {
         if (e[1] < n && !strncmp((const char*)p + e[1], "TEXCOORD", n - e[1]) && e[3] == 0 && e[2] < 32) mask |= 1u << e[2];
     }
     return mask;
-}
-
-/// A signature (ISG1 / OSG1), for the log: "name index reg mask"
-std::string dxil_signature(const std::vector<uint8_t>& c, const char fourcc[4]) {
-    uint32_t n = 0;
-    const uint8_t* p = dxil_part(c, fourcc, &n);
-    if (!p || n < 8) return "-";
-    uint32_t count, first;
-    std::memcpy(&count, p, 4);
-    std::memcpy(&first, p + 4, 4);
-    std::string s;
-    for (uint32_t i = 0; i < count && first + 32 * (i + 1) <= n; i++) {
-        uint32_t e[8];
-        std::memcpy(e, p + first + 32 * i, 32);
-        char b[96];
-        snprintf(b, sizeof b, "%s%.24s%u@r%u/%x", s.empty() ? "" : " ", e[1] < n ? (const char*)p + e[1] : "?", e[2], e[5],
-                 e[6] & 0xFF);
-        s += b;
-    }
-    return s.empty() ? "(none)" : s;
 }
 
 void mesa_log(void* priv, const char* msg) {
@@ -1551,138 +1518,6 @@ bool unpack_patch(std::vector<uint32_t>& w, uint32_t locations, std::string& why
     return true;
 }
 
-/// RX_D3D12_BLOCKS_NAN (with RX_D3D12_BLOCKS): a fragment stage's NaN finder. Each instruction of the entry point that makes a
-/// 32-bit float (or a vector of them) is followed by a check: the first one in the thread's path to make a NaN or an infinity
-/// has its slot kept in a function variable, and at each return the thread adds 1 to that slot's word (base + 4 * slot), the
-/// word after the last slot for a thread that made none. labels: the instructions' result ids by slot, then 0 (none). False
-/// (why): a module this does not patch, left as it was
-bool nan_patch(std::vector<uint32_t>& w, uint64_t base, std::vector<uint32_t>& labels, std::string& why) {
-    enum : uint32_t {
-        OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypePointer = 32, OpConstant = 43,
-        OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59, OpLoad = 61, OpStore = 62, OpEntryPoint = 15, OpMemoryModel = 14,
-        OpCompositeExtract = 81, OpUConvert = 113, OpConvertUToPtr = 120, OpIAdd = 128, OpIsNan = 156, OpIsInf = 157,
-        OpLogicalOr = 166, OpLogicalAnd = 167, OpSelect = 169, OpIEqual = 170, OpShiftLeftLogical = 196, OpAtomicIAdd = 234,
-        OpPhi = 245, OpLabel = 248, OpReturn = 253, OpReturnValue = 254, OpLine = 8, OpNoLine = 317,
-        ScFunction = 7, ScPhysicalStorageBuffer = 5349, AmPhysicalStorageBuffer64 = 5348, MaAligned = 2,
-    };
-    if (w.size() < 5) return why = "no module", false;
-    uint32_t bound = w[3], t_uint = 0, t_ulong = 0, t_bool = 0, t_float = 0, t_ptr = 0, t_fn = 0, entry = 0, addressing = 0;
-    std::unordered_map<uint32_t, uint32_t> fvec;   // (float vector types: their sizes)
-    size_t functions = 0;
-    for (size_t i = 5; i < w.size();) {
-        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
-        const uint32_t* a = &w[i + 1];
-        if (op == OpMemoryModel && n >= 3) addressing = a[0];
-        else if (op == OpEntryPoint && n >= 3 && !entry) entry = a[1];
-        else if (op == OpTypeBool && n == 2) t_bool = a[0];
-        else if (op == OpTypeFloat && n >= 3 && a[1] == 32) t_float = a[0];
-        else if (op == OpTypeInt && n == 4 && a[1] == 32 && a[2] == 0) t_uint = a[0];
-        else if (op == OpTypeInt && n == 4 && a[1] == 64 && a[2] == 0) t_ulong = a[0];
-        else if (op == OpTypeVector && n == 4 && t_float && a[1] == t_float) fvec[a[0]] = a[2];
-        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScPhysicalStorageBuffer) t_ptr = a[0];
-        else if (op == OpTypePointer && n == 4 && t_uint && a[2] == t_uint && a[1] == ScFunction) t_fn = a[0];
-        else if (op == OpFunction && !functions) functions = i;
-        i += n;
-    }
-    if (addressing != AmPhysicalStorageBuffer64) return why = "not PhysicalStorageBuffer64 addressing", false;
-    if (!t_uint || !t_ulong || !t_float || !entry || !functions) return why = "no 32-bit float or unsigned type, or no entry", false;
-    auto inst = [](std::vector<uint32_t>& v, uint32_t op, std::initializer_list<uint32_t> args) {
-        v.push_back(((uint32_t)args.size() + 1) << 16 | op);
-        v.insert(v.end(), args.begin(), args.end());
-    };
-    std::vector<uint32_t> decls, body;
-    if (!t_bool) t_bool = bound++, inst(decls, OpTypeBool, {t_bool});
-    if (!t_ptr) t_ptr = bound++, inst(decls, 32, {t_ptr, ScPhysicalStorageBuffer, t_uint});
-    if (!t_fn) t_fn = bound++, inst(decls, 32, {t_fn, ScFunction, t_uint});
-    const uint32_t c_zero = bound++, c_one = bound++, c_two = bound++, c_unset = bound++, c_base = bound++;
-    inst(decls, OpConstant, {t_uint, c_zero, 0});
-    inst(decls, OpConstant, {t_uint, c_one, 1});
-    inst(decls, OpConstant, {t_uint, c_two, 2});
-    inst(decls, OpConstant, {t_uint, c_unset, 0xFFFFFFFFu});
-    inst(decls, OpConstant, {t_ulong, c_base, (uint32_t)base, (uint32_t)(base >> 32)});
-    const uint32_t first = bound++, c_none = bound++;
-    labels.clear();
-    auto check = [&](uint32_t type, uint32_t value) {   // (the value's slot kept if it is the thread's first bad one)
-        if (labels.size() + 1 >= kBlocksCounted) return;
-        uint32_t bad = 0;
-        const uint32_t comps = type == t_float ? 1 : fvec[type];
-        for (uint32_t c = 0; c < comps; c++) {
-            uint32_t v = value;
-            if (type != t_float) v = bound++, inst(body, OpCompositeExtract, {t_float, v, value, c});
-            const uint32_t isnan = bound++, isinf = bound++, either = bound++;
-            inst(body, OpIsNan, {t_bool, isnan, v});
-            inst(body, OpIsInf, {t_bool, isinf, v});
-            inst(body, OpLogicalOr, {t_bool, either, isnan, isinf});
-            if (bad) {
-                const uint32_t b = bound++;
-                inst(body, OpLogicalOr, {t_bool, b, bad, either});
-                bad = b;
-            } else {
-                bad = either;
-            }
-        }
-        const uint32_t c_slot = bound++, cur = bound++, unset = bound++, take = bound++, now = bound++;
-        inst(decls, OpConstant, {t_uint, c_slot, (uint32_t)labels.size()});
-        labels.push_back(value);
-        inst(body, OpLoad, {t_uint, cur, first});
-        inst(body, OpIEqual, {t_bool, unset, cur, c_unset});
-        inst(body, OpLogicalAnd, {t_bool, take, bad, unset});
-        inst(body, OpSelect, {t_uint, now, take, c_slot, cur});
-        inst(body, OpStore, {first, now});
-    };
-    std::vector<std::pair<uint32_t, uint32_t>> after_phis;
-    bool in_entry = false, first_block = false, block_open = false;
-    for (size_t i = functions; i < w.size();) {
-        const uint32_t n = w[i] >> 16, op = w[i] & 0xFFFF;
-        if (!n || i + n > w.size()) return why = "a malformed instruction", false;
-        const uint32_t* a = &w[i + 1];
-        if (op == OpFunction) in_entry = n >= 3 && w[i + 2] == entry, first_block = in_entry;
-        if (in_entry && block_open && op != OpPhi && op != OpLine && op != OpNoLine && !(first_block && op == OpVariable)) {
-            block_open = false;
-            if (first_block) {   // (the variable: the first block's, before its first other instruction; set to none)
-                first_block = false;
-                inst(body, OpVariable, {t_fn, first, ScFunction, c_unset});
-            }
-            for (const auto& [t, v] : after_phis) check(t, v);
-            after_phis.clear();
-        }
-        if (in_entry && (op == OpReturn || op == OpReturnValue)) {   // (the thread's slot counted; c_none made at the end)
-            const uint32_t f = bound++, none = bound++, slot = bound++, s64 = bound++, off = bound++, addr = bound++,
-                           ptr = bound++, old = bound++;
-            inst(body, OpLoad, {t_uint, f, first});
-            inst(body, OpIEqual, {t_bool, none, f, c_unset});
-            inst(body, OpSelect, {t_uint, slot, none, c_none, f});
-            inst(body, OpUConvert, {t_ulong, s64, slot});
-            inst(body, OpShiftLeftLogical, {t_ulong, off, s64, c_two});
-            inst(body, OpIAdd, {t_ulong, addr, c_base, off});
-            inst(body, OpConvertUToPtr, {t_ptr, ptr, addr});
-            inst(body, OpAtomicIAdd, {t_uint, old, ptr, c_one, c_zero, c_one});
-        }
-        body.insert(body.end(), w.begin() + i, w.begin() + i + n);
-        i += n;
-        if (op == OpFunctionEnd) in_entry = false;
-        if (!in_entry) continue;
-        if (op == OpLabel) {
-            block_open = true;
-            continue;
-        }
-        if (n < 3 || !(a[0] == t_float || fvec.count(a[0]))) continue;
-        if (op == OpPhi) after_phis.push_back({a[0], a[1]});
-        else if (op != OpVariable) check(a[0], a[1]);
-    }
-    if (labels.empty()) return why = "no float values in the entry point", false;
-    labels.push_back(0);   // (the none slot)
-    inst(decls, OpConstant, {t_uint, c_none, (uint32_t)labels.size() - 1});
-    std::vector<uint32_t> out(w.begin(), w.begin() + functions);
-    out.insert(out.end(), decls.begin(), decls.end());
-    out.insert(out.end(), body.begin(), body.end());
-    out[3] = bound;
-    w = std::move(out);
-    (void)MaAligned;
-    return true;
-}
-
 /// One stage's SPIR-V to a Stage: registers, DXIL
 thread_local uint64_t dump_key;   // (RX_D3D12_DUMP_SPV: the key of the program being translated, the draw log's "key")
 
@@ -1714,11 +1549,7 @@ bool finish_stage(std::vector<uint32_t> spirv, dxil_spirv_shader_stage stage, co
                 ids.push_back(id);
             }
         }
-        // (RX_D3D12_BLOCKS_NAN=1: the fragment stage's NaN finder instead, and no other stage patched)
-        static const bool nan_find = env_on("RX_D3D12_BLOCKS_NAN");
-        if (nan_find && stage != DXIL_SPIRV_SHADER_FRAGMENT) {
-        } else if (nan_find ? nan_patch(spirv, base, labels, not_why)
-                            : blocks_patch(spirv, base, probe_base(), index_id, ids, labels, probes, not_why)) {
+        if (blocks_patch(spirv, base, probe_base(), index_id, ids, labels, probes, not_why)) {
             std::string placed;
             for (const Probe& pr : probes) {
                 char t[40];
@@ -1835,12 +1666,6 @@ void translate_back(Program& p, Back& b) {
                 logf("d3d12: program %016llx's search (RX_D3D12_GP_TABLE=4) not made, its draws that must search left out: %s",
                      (unsigned long long)p.key, search_why.c_str());
         }
-        if (!p.compute && p.stages.size() > 1 && env_on("RX_D3D12_LOG_SIGS")) {
-            static std::atomic<int> told{0};
-            if (told++ < 200)
-                logf("d3d12: program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
-                     dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(p.stages[1].dxil, "ISG1").c_str());
-        }
         if (!p.prepared) st_translated++;
     } catch (const std::exception& e) {
         p.failed = true;
@@ -1897,7 +1722,6 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                 Env env_s{s, *csc, Shader::Stage::Compute};
                 ts = translate(env_s, false);
             }
-            dump_ir(p.key, "compute", t->program);
             Stage st;
             st.nvn_stage = 5;
             st.info = t->program.info;
@@ -1930,8 +1754,6 @@ void translate_into(Program& p, const State& s, const Code* vsc, const Code* fsc
                 fs_s = translate(env_s, true);
             }
             trim_outputs(vs->program, fs ? &fs->program : nullptr);
-            dump_ir(p.key, "vertex", vs->program);
-            if (fs) dump_ir(p.key, "fragment", fs->program);
             Shader::RuntimeInfo vrt{};
             Shader::RuntimeInfo frt{};
             if (!vs->program.info.stores[Shader::IR::Attribute::PointSize]) vrt.fixed_state_point_size = 1.0f;
@@ -2114,12 +1936,6 @@ void translate_mesh_back(Program& p, MeshBack& b) {
             if (!finish_stage(std::move(spirv), DXIL_SPIRV_SHADER_FRAGMENT, f.info, f, why))
                 throw std::runtime_error("fragment: " + why);
             finish_s(spirv_s, DXIL_SPIRV_SHADER_FRAGMENT, f, "fragment: ", found, 1, p.stages.size());
-            if (env_on("RX_D3D12_LOG_SIGS")) {
-                static std::atomic<int> told{0};
-                if (told++ < 200)
-                    logf("d3d12: mesh program %016llx: vertex out [%s], fragment in [%s]", (unsigned long long)p.key,
-                         dxil_signature(p.stages[0].dxil, "OSG1").c_str(), dxil_signature(f.dxil, "ISG1").c_str());
-            }
         }
         if (search_why.empty()) {   // (T's stage where S's code is T's: the made vertex stage's always)
             for (size_t i = 0; i < found_cs.size(); i++)
@@ -2187,7 +2003,6 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 env_s.set_mesh(regs, nullptr);
                 back->task_s = translate(env_s, true, true);
             }
-            dump_ir(p.key, "task", back->task->program);
             Shader::RuntimeInfo& rt = back->task_rt;
             rt.previous_stage_stores.mask.set();
             rt.mesh_fallback = true;
@@ -2209,7 +2024,6 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
             back->mesh_s = translate(menv_s, true, true);
         }
         const Shader::IR::Program& mesh_ir = back->mesh->program;
-        dump_ir(p.key, "mesh", mesh_ir);
         Shader::RuntimeInfo& mrt = back->mesh_rt;
         if (task_ir) mrt.previous_stage_stores = task_ir->info.stores;
         else mrt.previous_stage_stores.mask.set();
@@ -2236,7 +2050,6 @@ void translate_mesh_into(Program& p, const State& s, const Code* task, const Cod
                 Env fenv_s{s, *fsc, Shader::Stage::Fragment};
                 back->fs_s = translate(fenv_s, true);
             }
-            dump_ir(p.key, "fragment", back->fs->program);
         }
         Shader::IR::Program* fs_ir = back->fs ? &back->fs->program : nullptr;
         Shader::IR::Program* fs_ir_s = back->fs_s ? &back->fs_s->program : nullptr;   // (what is done to T's below, done to it)
@@ -2431,8 +2244,8 @@ uint64_t translator_stamp() {
 #else
     const Mesa& m = mesa();
     if (!m.convert) return 0;
-    // (switches that patch the translation or dump it as it is made: RX_D3D12_BLOCKS and its NaN finder, RX_D3D12_PROBE)
-    for (const char* e : {"RX_D3D12_BLOCKS", "RX_D3D12_PROBE", "RX_D3D12_IR", "RX_D3D12_DUMP_SPV", "RX_D3D12_DUMP_DXIL"})
+    // (switches that patch the translation or dump it as it is made)
+    for (const char* e : {"RX_D3D12_BLOCKS", "RX_D3D12_PROBE", "RX_D3D12_DUMP_SPV", "RX_D3D12_DUMP_DXIL"})
         if (const char* v = getenv(e); v && *v) return 0;
     translator_init();
     uint64_t h = 0xcbf29ce484222325ull;

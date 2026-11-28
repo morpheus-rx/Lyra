@@ -730,10 +730,6 @@ Target* target_for(const nvn_tex* t) {
     }
     x->used = ++use_count;
     x->upload_gen = memory_generation();   // (what the CPU writes into it from here on is taken while no draw wrote it)
-    static const bool log_new = env_on("RX_D3D12_LOG_TEXTURES");
-    if (log_new)
-        logf("d3d12: render target: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u levels, %u samples at %#llx", t->d.format,
-             (int)format, target, t->d.width, t->d.height, rd.DepthOrArraySize, x->levels, samples, (unsigned long long)t->gpu);
     // (in the map and counted once it is made: one that could not be leaves no address with none, and no bytes counted)
     n_targets++, target_bytes += x->bytes;
     auto& at = targets[t->gpu];
@@ -824,11 +820,6 @@ Attachment target_view(Target* t, const nvn_view* v) {
         view_rtv(t->res.get(), &rv, h);
     }
     t->views.emplace_back(key, h);
-    static const bool log_views = env_on("RX_D3D12_LOG_TEXTURES");
-    static int logged;
-    if (log_views && logged++ < 24)
-        logf("d3d12: render target view: DXGI %d of a DXGI %d target (%ux%u), level %u, layers %u+%u", (int)f, (int)t->format,
-             t->d.width, t->d.height, level, first, count);
     a.view = h, a.format = f;
     return a;
 }
@@ -1656,10 +1647,6 @@ Tex* tex_make(const nvn_tex* t, const SampleFormat& f, std::unique_ptr<Tex>& slo
     x->levels = levels;
     x->layers = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : layers;
     st_textures++;
-    static const bool log_new = env_on("RX_D3D12_LOG_TEXTURES");
-    if (log_new)
-        logf("d3d12: texture: NVN format %#x as DXGI %d, target %d, %ux%u x%u, %u levels%s at %#llx", t->d.format, (int)f.view,
-             target, w, h, rd.DepthOrArraySize, levels, nvn_tex_is_linear(&t->d) ? ", linear" : "", (unsigned long long)t->gpu);
     return x;
 }
 

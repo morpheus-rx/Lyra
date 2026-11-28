@@ -125,8 +125,7 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 - **The draw log:** `RX_D3D12_LOG_DRAWS=<present>` logs each draw and dispatch recorded after that present
   (`RX_D3D12_LOG_DRAWS_MAX`, 400): program, targets, state, what it binds, and why one is left out.
   `RX_D3D12_LOG_DRAWS_BUSY=N[:after]` takes the frame `after` presents (5) past the first that drew N: `1000:150` is a
-  gameplay frame at the save. `RX_D3D12_LOG_DISPATCH`, `RX_D3D12_LOG_SIGS` (each stage's inputs and outputs as the DXIL
-  has them) and `RX_D3D12_LOG_TEXTURES` log more.
+  gameplay frame at the save.
 - **Marks while playing:** with `RX_D3D12_MARK_KEY=1`, F9 in the game's window marks a spot to look at later: the next
   frame's picture goes to `logs/marks/mark<n>_present<p>.png` and its draws to the log (the draw log, 4000 of them unless
   `RX_D3D12_LOG_DRAWS_MAX` says), after the line `mark <n>`. `RX_D3D12_MARK_FILE=<path>`: that file appearing marks too,
@@ -142,13 +141,12 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
 
 ### 2.3 Inside a shader
 
-- **Dumps:** `RX_D3D12_IR` (Eden's IR), `RX_D3D12_DUMP_SPV` (the SPIR-V Mesa takes) and `RX_D3D12_DUMP_DXIL` (the DXIL
-  container the device takes), each to a folder, named by program key and stage.
+- **Dumps:** `RX_D3D12_DUMP_SPV` (the SPIR-V Mesa takes) and `RX_D3D12_DUMP_DXIL` (the DXIL container the device takes),
+  each to a folder, named by program key and stage.
 - **`RX_D3D12_BLOCKS=<program key>`:** the program counts the threads that start each block of its entry point; the log
-  gives the counts for the draw log's frame. With `RX_D3D12_BLOCKS_NAN=1` its fragment stage counts, by pixel, the first
-  value that is NaN or infinite: how lit surfaces drawn black were traced to normals read as zeros.
+  gives the counts for the draw log's frame.
 - **`RX_D3D12_PROBE=<index id>:<id>,...`:** that program also stores those values (SPIR-V ids from the dump) by thread;
-  the log gives each one's range and commonest values, `RX_D3D12_PROBE_OUT` writes them all.
+  the log gives each one's range and commonest values.
 
 ### 2.4 Switches for A/B runs
 
@@ -171,9 +169,8 @@ own (no workgroup's sum first); the program cache is made again when either chan
 Within one run, `HOS_AB` flips a switch every 3 s and the frame trace (§2.1) gives each frame's side, so both sides share
 the scene, its warm-up and the GPU's clocks ([developing](dev/developing.md#an-ab-within-one-run)). Of this back end's
 switches `RX_D3D12_WHOLE_CBUFS`, `RX_D3D12_SEND_EVERY`, `RX_D3D12_UPLOAD_VRAM`, `RX_D3D12_MIRRORS`, the marks'
-`RX_D3D12_POINTER_MARKS`, `RX_D3D12_STORE_MARKS` and `RX_D3D12_BACK_MARKS`, `RX_D3D12_KEEP_LIVE`, `RX_D3D12_SEND_IDLE` and
-`RX_D3D12_NO_FADD_DISPATCH` (a diagnosis that draws wrong: the dispatches with float adds to storage buffers left out, what
-they cost the frame) take part: each is
+`RX_D3D12_POINTER_MARKS`, `RX_D3D12_STORE_MARKS` and `RX_D3D12_BACK_MARKS`, `RX_D3D12_KEEP_LIVE` and `RX_D3D12_SEND_IDLE`
+take part: each is
 read once a command list (`list_switches`), so what a list keeps for its later draws is made under one value.
 `RX_D3D12_MIRROR_PAGES` too, read once a command list (`mirror_pages_on`), and `RX_D3D12_RECORDER` (`recorder_list_opens`:
 a list that turns it off settles it first).
@@ -213,7 +210,7 @@ to +5.0 %).
 - **Harmless at the save:** 1361 (a comparison function on a sampler that does not compare, ignored), 679 (a pixel stage
   writes a slot the pipeline binds no target to, discarded), 1477 (a depth target bound to a pipeline that uses no depth).
 - **What it found** (each fixed): 688, a root signature without `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`; 660 and 666, a pixel
-  stage reading an input its vertex stage does not write (`RX_D3D12_LOG_SIGS` shows both sides); 38, 646 and 232, a view
+  stage reading an input its vertex stage does not write; 38, 646 and 232, a view
   format missing from a castable target's list, then the device removed; 1350, legacy and enhanced barriers meeting
   outside COMMON.
 - **After a device removal** the layer raises exception 0x87D, which the game's crash handler logs as a crash: the

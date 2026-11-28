@@ -1,8 +1,8 @@
 """Every live RX_D3D12_ switch (an SW row in gpu/vk/switches.def, not a GONE one) is named in the Direct3D 12 docs.
 
 The switches are the game's environment variables (docs/d3d12-tools.md's opening): a row the docs never name is a
-switch no reader can find. A name counts where docs/d3d12.md or docs/d3d12-tools.md holds it whole: RX_D3D12_BLOCKS_NAN
-does not name RX_D3D12_BLOCKS. switches.def is read with tests/test_switch_table.py's two row shapes. The names the docs
+switch no reader can find. A name counts where docs/d3d12.md or docs/d3d12-tools.md holds it whole: RX_D3D12_LOG_DRAWS_MAX
+does not name RX_D3D12_LOG_DRAWS. switches.def is read with tests/test_switch_table.py's two row shapes. The names the docs
 hold that have no row, or only a GONE one, are printed as notes and fail nothing.
 
 Before the docs, the check runs its own reading on made-up text, so a match that has gone too loose fails here too.
