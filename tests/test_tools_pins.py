@@ -110,16 +110,16 @@ class RecipeTests(unittest.TestCase):
         headers = CPM[CPM.index("get_headers() {"):CPM.index("STAGE=")]
         self.assertLess(headers.index("tar -xzf"), headers.index('tree_is "$DEPS/cpm/$3/$2" "$4" "$3-$2.tar.gz"'))
         calls = re.findall(r'^get_headers \S+ "\$\w+" \S+(.*)$', CPM, re.M)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         for rest in calls:
             self.assertRegex(rest, r'^ "\$\w+_TREE"$')
 
     def test_every_pin_is_a_sha256(self):
         pins = dict(re.findall(r"^(\w+_TREE)=(\S+)$", PINS, re.M))
-        self.assertEqual(sorted(pins), ["DAV1D_TREE", "SPIRV_HEADERS_TREE", "VK_HEADERS_TREE", "VMA_TREE"])
+        self.assertEqual(sorted(pins), ["DAV1D_TREE", "DX_HEADERS_TREE", "SPIRV_HEADERS_TREE", "VK_HEADERS_TREE", "VMA_TREE"])
         for name, value in pins.items():
             self.assertRegex(value, r"^[0-9a-f]{64}$", name)
-        self.assertEqual(len(set(pins.values())), 4)
+        self.assertEqual(len(set(pins.values())), 5)
         for name, value in re.findall(r"^(\w+_SHA256)=(\S+)$", PINS, re.M):
             self.assertRegex(value, r"^[0-9a-f]{64}$", name)
 

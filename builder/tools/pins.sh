@@ -29,10 +29,13 @@ FFMPEG_LGPL_SHA256=246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189
 FFMPEG_LICENSE_SHA256=2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af
 DAV1D_COPYING_SHA256=dd92c3c2247c5651606fc23a5e2d6a1ebc5ace9a3e49cbde0e12f05ad1cb1ee5
 
-# ---- the Vulkan back end's headers: both systems' cpm ----
+# ---- the renderers' headers: both systems' cpm ----
 VK_HEADERS=v1.4.345
 SPIRV_HEADERS=vulkan-sdk-1.4.341.0
 VMA=v3.3.0
+# (Microsoft's D3D12 headers, for the Direct3D 12 back end, gpu/d3d12/build.py: newer than llvm-mingw's, which stop at
+# ID3D12Device9. MIT, as the others compiled into a renderer and never in the repository)
+DX_HEADERS=v1.620.2
 
 # (GitHub's and GitLab's tag archives (dav1d, the headers) are made on demand, and their bytes may change with the host's
 # compression: these are pinned by what they unpack to, lib.sh's tree_is. dav1d is linked into the game's executable, the
@@ -42,6 +45,7 @@ DAV1D_TREE=01ecdd01d24e9946c5ad67837390620bc943ef521c661cebebd1d7e4263d61ea
 VK_HEADERS_TREE=f420c9f8639ce3a078c8792624b292ae60858318c4741f609d8a087ddd958669
 SPIRV_HEADERS_TREE=d2eb655ad74ecf31e039866232142199476ffac691a8e3cfeba90993c2de5209
 VMA_TREE=ab0e5e18a0b0ba7303d0df7d3f5610e5dc99f045f8006c2404cb0e49d242d322
+DX_HEADERS_TREE=9956852afaa8ee973fe0140d678f9bd9de78873f77cc4a59cc258dbbc1c4f7bc
 
 # ---- windows-x64 ----
 LLVM_MINGW_VER=20261104

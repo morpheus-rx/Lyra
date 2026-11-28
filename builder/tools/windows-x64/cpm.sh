@@ -1,6 +1,6 @@
 # shellcheck shell=bash disable=SC2034   # (PACK and VERSION: make.sh reads them)
 # windows-x64/cpm (builder/tools/make.sh): the CPM cache longshot-builder reads (build-compile's packages.rs) for the
-# Windows game: linux-x64/cpm's Vulkan, SPIR-V and VMA headers (the same for both systems), dav1d (windows-x64/dav1d.sh)
+# Windows game: linux-x64/cpm's Vulkan, SPIR-V, VMA and D3D12 headers (the same for both systems), dav1d (windows-x64/dav1d.sh)
 # and FFmpeg's libavcodec, libswscale, libswresample and libavutil, static and LGPL, VP8 and VP9 (AV1 is dav1d's,
 # host/dav1d_av1.c), cross-built with llvm-mingw's Linux build for the GNU ABI the game links with: lib*.a, no MSVC
 # runtime asked for. dav1d's and FFmpeg's objects carry no time stamps, so the same pins give the same archive.
@@ -58,4 +58,4 @@ fetch "https://raw.githubusercontent.com/FFmpeg/FFmpeg/n$FFMPEG_VER/LICENSE.md" 
 cp "$DL/ffmpeg-$FFMPEG_VER-COPYING.LGPLv2.1" "$F/FFmpeg-COPYING.LGPLv2.1"
 cp "$DL/ffmpeg-$FFMPEG_VER-LICENSE.md" "$F/FFmpeg-LICENSE.md"
 PACK=$C
-VERSION=ffmpeg-$FFMPEG_VER-dav1d-$DAV1D_VER-vk-$VK_HEADERS-mingw
+VERSION=ffmpeg-$FFMPEG_VER-dav1d-$DAV1D_VER-vk-$VK_HEADERS-dx-$DX_HEADERS-mingw

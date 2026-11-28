@@ -17,8 +17,8 @@
 #   linux-x64/ffmpeg       FFmpeg's libavcodec, libswscale, libswresample, libavutil, static and LGPL, with dav1d for OoT's
 #                          AV1 movies (VP8 / VP9 too), linked into the game
 #   linux-x64/sdl2         libSDL2-2.0.so.0: the window, sound and controllers, placed beside the game
-#   linux-x64/cpm          Vulkan-Headers, SPIRV-Headers and VulkanMemoryAllocator, in the CPM cache layout
-#                          longshot-builder reads (their include/ folders and licenses)
+#   linux-x64/cpm          Vulkan-Headers, SPIRV-Headers, VulkanMemoryAllocator and DirectX-Headers, in the CPM cache
+#                          layout longshot-builder reads (their include/ folders and licenses)
 #   windows-x64/llvm-mingw llvm-mingw's Windows release (UCRT, x86-64 host), trimmed to what a build for x86-64 uses
 #   windows-x64/cpm        linux-x64's headers, dav1d (windows-x64/dav1d.sh) and FFmpeg, cross-built with llvm-mingw's
 #                          Linux build for the GNU ABI the game links with
