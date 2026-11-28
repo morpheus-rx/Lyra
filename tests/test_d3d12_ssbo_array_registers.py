@@ -150,7 +150,7 @@ def main():
     p.add_argument("-v", "--verbose", action="store_true", help="each broken variant's first failure")
     args = p.parse_args()
     cuts = {
-        "mode": block(EMIT.read_text(encoding="utf-8"), "[[nodiscard]] inline bool StorageArrayMode(bool hlsl_mesh, const Info& info) {"),
+        "mode": block(EMIT.read_text(encoding="utf-8"), "[[nodiscard]] inline bool StorageArrayMode(const Info& info) {"),
         "regs": block(SHADER.read_text(encoding="utf-8"),
                       "void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st) {"),
     }

@@ -26,94 +26,7 @@ bool StageSupportsSubgroups(EmitContext& ctx) {
     return ctx.profile.SupportsSubgroupStage(ctx.stage);
 }
 
-// (longshot) Profile::hlsl_mesh: the warp in the workgroup. A task or mesh workgroup of 32 threads at most is the guest's
-// warp, and the GPU may run it as waves of 16 (the B580 runs every mesh stage of OoT's that way: docs/d3d12.md section 7),
-// where a wave's own ballots, lane ids and shuffles see half the warp. Here a thread's lane is its index in the workgroup,
-// a ballot is ORed into a word of workgroup memory and a shuffle's values exchanged in 32 words, a barrier between the
-// writes and the reads. Every thread must reach each barrier, in the same order: the operations are taken at the entry
-// point's top level only, before any return (EmitContext::cf_depth, cf_early_exit), else the translation fails and the
-// draw keeps the compute fallback. The ballots take the words of a ring of 3 in turn, each zeroed by every thread once the
-// ballot after it was read (the ballot before it, its last reader, is behind that barrier); the shuffles take the halves
-// of a ring of 2 (the reads of the half before are behind the next shuffle's barrier)
-bool InWorkgroup(EmitContext& ctx) {
-    if (ctx.warp_unsupported) {
-        throw NotImplementedException("a warp operation in a task or mesh workgroup other than one row of 32 threads at most "
-                                      "(Profile::hlsl_mesh)");
-    }
-    return ctx.warp_in_workgroup;
-}
-
-Id WgLane(EmitContext& ctx) {
-    return ctx.OpCompositeExtract(ctx.U32[1], ctx.OpLoad(ctx.U32[3], ctx.local_invocation_id), 0U);
-}
-
-void WgBarrier(EmitContext& ctx) {
-    ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
-                         ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
-                         ctx.Const(static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                                    spv::MemorySemanticsMask::WorkgroupMemory)));
-}
-
-void WgUniform(EmitContext& ctx) {
-    if (ctx.cf_depth != 0 || ctx.cf_early_exit) {
-        throw NotImplementedException("a warp operation in divergent control flow (Profile::hlsl_mesh's warp in the "
-                                      "workgroup takes them at the entry point's top level only)");
-    }
-}
-
-/// The warp's lanes, as a mask
-u32 WgFull(EmitContext& ctx) {
-    return ctx.warp_threads >= 32 ? ~0U : (1U << ctx.warp_threads) - 1U;
-}
-
-Id WgBallot(EmitContext& ctx, Id pred) {
-    WgUniform(ctx);
-    const Id pointer{ctx.TypePointer(spv::StorageClass::Workgroup, ctx.U32[1])};
-    const auto slot = [&](u32 index) { return ctx.OpAccessChain(pointer, ctx.warp_slots, ctx.Const(index % 3U)); };
-    const u32 k{ctx.warp_ballots++};
-    if (k == 0) {   // (workgroup memory starts undefined: the first two words zeroed)
-        ctx.OpStore(slot(0), ctx.u32_zero_value);
-        ctx.OpStore(slot(1), ctx.u32_zero_value);
-        WgBarrier(ctx);
-    }
-    const Id bit{ctx.OpSelect(ctx.U32[1], pred, ctx.OpShiftLeftLogical(ctx.U32[1], ctx.Const(1U), WgLane(ctx)),
-                              ctx.u32_zero_value)};
-    ctx.OpAtomicOr(ctx.U32[1], slot(k), ctx.Const(static_cast<u32>(spv::Scope::Workgroup)), ctx.u32_zero_value, bit);
-    WgBarrier(ctx);
-    const Id result{ctx.OpLoad(ctx.U32[1], slot(k))};
-    ctx.OpStore(slot(k + 2), ctx.u32_zero_value);   // (the next ballot but one's word)
-    return result;
-}
-
-Id WgExchange(EmitContext& ctx, Id value, Id src_lane) {
-    WgUniform(ctx);
-    const Id pointer{ctx.TypePointer(spv::StorageClass::Workgroup, ctx.U32[1])};
-    const Id base{ctx.Const((ctx.warp_exchanges++ % 2U) * 32U)};
-    ctx.OpStore(ctx.OpAccessChain(pointer, ctx.warp_exchange, ctx.OpIAdd(ctx.U32[1], WgLane(ctx), base)), value);
-    WgBarrier(ctx);
-    const Id from{ctx.OpUMin(ctx.U32[1], src_lane, ctx.Const(ctx.warp_threads - 1U))};   // (a lane past the threads: the last)
-    return ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(pointer, ctx.warp_exchange, ctx.OpIAdd(ctx.U32[1], from, base)));
-}
-
-/// The lanes below (lt), at or below (le), at (eq), above (gt), at or above (ge) the thread's
-Id WgMask(EmitContext& ctx, char kind) {
-    const Id lane{WgLane(ctx)};
-    const Id eq{ctx.OpShiftLeftLogical(ctx.U32[1], ctx.Const(1U), lane)};
-    const Id lt{ctx.OpISub(ctx.U32[1], eq, ctx.Const(1U))};
-    const Id le{ctx.OpISub(ctx.U32[1], ctx.OpShiftLeftLogical(ctx.U32[1], eq, ctx.Const(1U)), ctx.Const(1U))};
-    switch (kind) {
-    case 'e': return eq;
-    case 'l': return lt;
-    case 'L': return le;
-    case 'g': return ctx.OpNot(ctx.U32[1], le);
-    default: return ctx.OpNot(ctx.U32[1], lt);
-    }
-}
-
 Id GetThreadId(EmitContext& ctx) {
-    if (ctx.warp_in_workgroup) {
-        return WgLane(ctx);
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.u32_zero_value;
     }
@@ -400,9 +313,6 @@ void WarpPrologue(EmitContext& ctx) {
 }
 
 Id EmitLaneId(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgLane(ctx);
-    }
     const auto subgroup = [&] {
         const Id id{GetThreadId(ctx)};
         if (!ctx.profile.warp_size_potentially_larger_than_guest) {
@@ -417,9 +327,6 @@ Id EmitLaneId(EmitContext& ctx) {
 }
 
 Id EmitVoteAll(EmitContext& ctx, Id pred) {
-    if (InWorkgroup(ctx)) {
-        return ctx.OpIEqual(ctx.U1, WgBallot(ctx, pred), ctx.Const(WgFull(ctx)));
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return pred;
     }
@@ -442,9 +349,6 @@ Id EmitVoteAll(EmitContext& ctx, Id pred) {
 }
 
 Id EmitVoteAny(EmitContext& ctx, Id pred) {
-    if (InWorkgroup(ctx)) {
-        return ctx.OpINotEqual(ctx.U1, WgBallot(ctx, pred), ctx.u32_zero_value);
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return pred;
     }
@@ -467,11 +371,6 @@ Id EmitVoteAny(EmitContext& ctx, Id pred) {
 }
 
 Id EmitVoteEqual(EmitContext& ctx, Id pred) {
-    if (InWorkgroup(ctx)) {
-        const Id ballot{WgBallot(ctx, pred)};
-        return ctx.OpLogicalOr(ctx.U1, ctx.OpIEqual(ctx.U1, ballot, ctx.u32_zero_value),
-                               ctx.OpIEqual(ctx.U1, ballot, ctx.Const(WgFull(ctx))));
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.true_value;
     }
@@ -499,9 +398,6 @@ Id EmitVoteEqual(EmitContext& ctx, Id pred) {
 }
 
 Id EmitSubgroupBallot(EmitContext& ctx, Id pred) {
-    if (InWorkgroup(ctx)) {
-        return WgBallot(ctx, pred);
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.OpSelect(ctx.U32[1], pred, ctx.Const(1u), ctx.u32_zero_value);
     }
@@ -519,9 +415,6 @@ Id EmitSubgroupBallot(EmitContext& ctx, Id pred) {
 }
 
 Id EmitSubgroupEqMask(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgMask(ctx, 'e');
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.Const(1u);
     }
@@ -532,9 +425,6 @@ Id EmitSubgroupEqMask(EmitContext& ctx) {
 }
 
 Id EmitSubgroupLtMask(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgMask(ctx, 'l');
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.u32_zero_value;
     }
@@ -545,9 +435,6 @@ Id EmitSubgroupLtMask(EmitContext& ctx) {
 }
 
 Id EmitSubgroupLeMask(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgMask(ctx, 'L');
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.Const(1u);
     }
@@ -558,9 +445,6 @@ Id EmitSubgroupLeMask(EmitContext& ctx) {
 }
 
 Id EmitSubgroupGtMask(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgMask(ctx, 'g');
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.u32_zero_value;
     }
@@ -571,9 +455,6 @@ Id EmitSubgroupGtMask(EmitContext& ctx) {
 }
 
 Id EmitSubgroupGeMask(EmitContext& ctx) {
-    if (InWorkgroup(ctx)) {
-        return WgMask(ctx, 'G');
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return ctx.Const(1u);
     }
@@ -595,9 +476,6 @@ Id EmitShuffleIndex(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id cla
     const Id in_range{ctx.OpSLessThanEqual(ctx.U1, src_thread_id, max_thread_id)};
 
     SetInBoundsFlag(inst, in_range);
-    if (InWorkgroup(ctx)) {
-        return ctx.OpSelect(ctx.U32[1], in_range, WgExchange(ctx, value, src_thread_id), value);
-    }
     if (!StageSupportsSubgroups(ctx)) {
         return value;
     }
@@ -628,7 +506,7 @@ Id EmitShuffleIndex(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id cla
 
 Id EmitShuffleUp(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clamp,
                  Id segmentation_mask) {
-    if (!ctx.warp_in_workgroup && !StageSupportsSubgroups(ctx)) {
+    if (!StageSupportsSubgroups(ctx)) {
         SetInBoundsFlag(inst, ctx.false_value);
         return value;
     }
@@ -639,9 +517,6 @@ Id EmitShuffleUp(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clamp,
     const Id in_range{ctx.OpSGreaterThanEqual(ctx.U1, src_thread_id, max_thread_id)};
 
     SetInBoundsFlag(inst, in_range);
-    if (InWorkgroup(ctx)) {
-        return ctx.OpSelect(ctx.U32[1], in_range, WgExchange(ctx, value, src_thread_id), value);
-    }
     const auto subgroup = [&] {
         return ShuffleRelative(ctx, value, delta, src_thread_id, spv::Op::OpGroupNonUniformShuffleUp);
     };
@@ -656,7 +531,7 @@ Id EmitShuffleUp(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clamp,
 
 Id EmitShuffleDown(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clamp,
                    Id segmentation_mask) {
-    if (!ctx.warp_in_workgroup && !StageSupportsSubgroups(ctx)) {
+    if (!StageSupportsSubgroups(ctx)) {
         SetInBoundsFlag(inst, ctx.false_value);
         return value;
     }
@@ -667,9 +542,6 @@ Id EmitShuffleDown(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clam
     const Id in_range{ctx.OpSLessThanEqual(ctx.U1, src_thread_id, max_thread_id)};
 
     SetInBoundsFlag(inst, in_range);
-    if (InWorkgroup(ctx)) {
-        return ctx.OpSelect(ctx.U32[1], in_range, WgExchange(ctx, value, src_thread_id), value);
-    }
     const auto subgroup = [&] {
         return ShuffleRelative(ctx, value, delta, src_thread_id, spv::Op::OpGroupNonUniformShuffleDown);
     };
@@ -684,7 +556,7 @@ Id EmitShuffleDown(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clam
 
 Id EmitShuffleButterfly(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id clamp,
                         Id segmentation_mask) {
-    if (!ctx.warp_in_workgroup && !StageSupportsSubgroups(ctx)) {
+    if (!StageSupportsSubgroups(ctx)) {
         SetInBoundsFlag(inst, ctx.false_value);
         return value;
     }
@@ -697,9 +569,6 @@ Id EmitShuffleButterfly(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id
     SetInBoundsFlag(inst, in_range);
     // (longshot) through the broadcasts where shuffles are broken (UseShuffleFallback: AMD's fragment stages, Lichii #273),
     // as the absolute and relative shuffles are; #273 left SHFL.BFLY native, and some of Kokiri Forest's plants use it
-    if (InWorkgroup(ctx)) {
-        return ctx.OpSelect(ctx.U32[1], in_range, WgExchange(ctx, value, src_thread_id), value);
-    }
     const auto subgroup = [&] {
         return UseShuffleFallback(ctx)
                    ? ShuffleAbsolute(ctx, value, HostThreadId(ctx, src_thread_id), true)
@@ -715,9 +584,6 @@ Id EmitShuffleButterfly(EmitContext& ctx, IR::Inst* inst, Id value, Id index, Id
 }
 
 Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id lane) {
-    if (ctx.warp_in_workgroup || ctx.warp_unsupported) {
-        throw NotImplementedException("a quad broadcast in a task or mesh stage (Profile::hlsl_mesh)");
-    }
     if (ctx.profile.support_quad_shuffles) {
         return ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, lane);
     }
@@ -729,9 +595,6 @@ Id EmitQuadBroadcast(EmitContext& ctx, Id value, Id lane) {
 }
 
 Id EmitQuadSwap(EmitContext& ctx, Id value, Id direction) {
-    if (ctx.warp_in_workgroup || ctx.warp_unsupported) {
-        throw NotImplementedException("a quad swap in a task or mesh stage (Profile::hlsl_mesh)");
-    }
     if (ctx.profile.support_quad_shuffles) {
         const Id result{
             ctx.OpGroupNonUniformQuadBroadcast(ctx.U32[1], SubgroupScope(ctx), value, direction)};
@@ -1555,9 +1418,6 @@ void EmitMatrixMulAddF16Fused(EmitContext& ctx, IR::Inst* inst) {
 // lane's fragment registers hold its elements in the console's order (two f16 a word); they go to and come
 // from the device's elements in its own order (mma_layout.h, measured by vk_coopmat.cpp).
 Id EmitMatrixMulAddF16(EmitContext& ctx, Id a, Id b, Id c) {
-    if (ctx.warp_in_workgroup || ctx.warp_unsupported) {
-        throw NotImplementedException("a warp matrix multiply in a task or mesh stage (Profile::hlsl_mesh)");
-    }
     if (ctx.wmma16_function.value != 0) return ctx.OpFunctionCall(ctx.U32[2], ctx.wmma16_function, a, b, c);
     if (ctx.software_matrix_function.value != 0)
         return ctx.OpFunctionCall(ctx.U32[2], ctx.software_matrix_function, a, b, c);

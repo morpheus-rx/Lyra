@@ -24,7 +24,6 @@
 namespace Shader::Backend::SPIRV {
 namespace {
 void Barrier(EmitContext& ctx) {
-    ctx.HlslGroupBarrier("the stage's own barrier (its prologue's or epilogue's)");   // (longshot: an epilogue after a return)
     if (ctx.mesh_attributes_global) {   // (longshot: the attribute region in device memory, its writes seen across the workgroup too)
         ctx.OpControlBarrier(ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
                              ctx.Const(static_cast<u32>(spv::Scope::Workgroup)),
@@ -68,10 +67,6 @@ Id PayloadWord(EmitContext& ctx, Id index) {
         return BufferWordAt(ctx, PushU64(ctx, ctx.mesh_fallback_payload_member_index),
                             ctx.OpIAdd(ctx.U32[1], first,
                                        Clamped(ctx, index, ctx.mesh_info.payload_words)));
-    }
-    if (ctx.mesh_payload_struct) {   // (longshot, Profile::hlsl_mesh: the words are the struct's member 0)
-        return ctx.OpAccessChain(ctx.mesh_payload_u32, ctx.mesh_payload, ctx.u32_zero_value,
-                                 Clamped(ctx, index, ctx.mesh_info.payload_words));
     }
     return ctx.OpAccessChain(ctx.mesh_payload_u32, ctx.mesh_payload,
                              Clamped(ctx, index, ctx.mesh_info.payload_words));
@@ -672,9 +667,6 @@ Id EmitIsbeRead(EmitContext& ctx, Id address) {
             const Id gpu_first{LoadWord(ctx, BufferWordAt(ctx, base, ctx.Const(1U)))};
             const Id first{ctx.OpSelect(ctx.U32[1], indirect, gpu_first, PushU32(ctx, ctx.mesh_first_member_index))};
             return ctx.OpIAdd(ctx.U32[1], workgroup, first);
-        }
-        if (ctx.profile.hlsl_mesh && ctx.wants_mesh_first && Sirit::ValidId(ctx.rescaling_push_constants)) {
-            return ctx.OpIAdd(ctx.U32[1], workgroup, PushU32(ctx, ctx.mesh_first_member_index));   // (longshot: pushed)
         }
         if (ctx.wants_mesh_first && Sirit::ValidId(ctx.rescaling_push_constants)) {
             // (longshot) + the draw's first workgroup: NVN draws [first, first + count). Without it every draw began at 0: the

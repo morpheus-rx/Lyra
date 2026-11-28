@@ -691,7 +691,7 @@ void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st) {
     // (DefineSsbos: one binding a descriptor, a table's too. Under emit_spirv.h StorageArrayMode the singles, all before the
     // tables, are one array at the first one's binding: single j is that array's register + j, rebind having given the array
     // as many in a row)
-    const bool arrayed = Shader::Backend::SPIRV::StorageArrayMode(false, info);
+    const bool arrayed = Shader::Backend::SPIRV::StorageArrayMode(info);
     const uint32_t first = b;
     for (const auto& d : info.storage_buffers_descriptors) {
         const bool element = arrayed && d.count == 1 && reg(first) != Stage::kNoReg;

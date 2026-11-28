@@ -30,13 +30,7 @@ void SetSignFlag(EmitContext& ctx, IR::Inst* inst, Id result) {
 
 Id EmitIAdd32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
     Id result{};
-    if (IR::Inst* const carry{inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp)};
-        carry && ctx.profile.hlsl_mesh) {
-        // (longshot) HLSL has no add with carry (SPIRV-Cross writes GLSL's uaddCarry): the sum below an operand
-        result = ctx.OpIAdd(ctx.U32[1], a, b);
-        carry->SetDefinition(ctx.OpULessThan(ctx.U1, result, a));
-        carry->Invalidate();
-    } else if (carry) {
+    if (IR::Inst* const carry{inst->GetAssociatedPseudoOperation(IR::Opcode::GetCarryFromOp)}) {
         const Id carry_type{ctx.TypeStruct(ctx.U32[1], ctx.U32[1])};
         const Id carry_result{ctx.OpIAddCarry(carry_type, a, b)};
         result = ctx.OpCompositeExtract(ctx.U32[1], carry_result, 0U);

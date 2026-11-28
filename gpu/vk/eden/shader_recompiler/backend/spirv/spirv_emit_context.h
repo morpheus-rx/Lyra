@@ -467,22 +467,6 @@ public:
     std::array<Id, 2> mesh_outputs_marker{};
     bool mesh_zero_outputs_marker{};   ///< (longshot) OpStore(zero, zero): OpSetMeshOutputsEXT 0 0 where a branch has no target
     std::array<Id, 4> mesh_tasks_marker{};
-    bool mesh_payload_struct{};   ///< (longshot, Profile::hlsl_mesh) the payload is a struct of its words: access chains add 0
-
-    // (longshot) Profile::hlsl_mesh: a task or mesh workgroup of 32 threads at most is the guest's warp, which the GPU may run
-    // as waves of 16 (the B580's mesh stages). Its votes, ballots and shuffles go through workgroup memory (emit_spirv_warp.cpp)
-    bool warp_in_workgroup{};
-    bool warp_unsupported{};   ///< (hlsl_mesh's task or mesh stage that cannot: a warp operation fails the translation)
-    u32 warp_threads{};        ///< (the workgroup's threads: the warp's lanes)
-    Id warp_slots{};           ///< (3 words: the ballots' ring)
-    Id warp_exchange{};        ///< (2 x 32 words: the shuffles' ring)
-    u32 warp_ballots{};        ///< (ballots emitted so far: each takes word warp_ballots % 3)
-    u32 warp_exchanges{};      ///< (shuffles emitted so far: each takes half warp_exchanges % 2)
-    // (longshot) the syntax list's nesting where an instruction is emitted (If and Loop open, EndIf and Repeat close), and
-    // whether a return was emitted inside it: the warp in the workgroup takes operations at the top level before one only
-    u32 cf_depth{};
-    bool cf_early_exit{};
-
     /// (longshot) profile.group_f32_adds in a stage that has it (DefineGroupF32Adds): a slot of workgroup memory for each
     /// float add in the code (StorageAtomicAddF32, in the syntax list's order), keys[j] the word index + 1 its first add
     /// claimed (0: none yet) and sums[j] the bits of the workgroup's sum. An add to another word than its slot's takes the
@@ -504,12 +488,6 @@ public:
     void EmitGroupF32Return(bool last);
     void EmitGroupF32End();
 
-    /// (longshot) Profile::hlsl_mesh: a group barrier (`what`) in a task or mesh stage is emitted where every thread reaches
-    /// it, at the entry point's top level before any return, else NotImplementedException (the compute fallback draws the
-    /// program). The GPU may run the workgroup as waves of 16 (the B580): a barrier one wave does not reach holds the other,
-    /// or meets it at another barrier, and the draw hangs the GPU
-    void HlslGroupBarrier(const char* what) const;
-
     // (longshot) a GPU without VK_EXT_mesh_shader: Task and Mesh are compute shaders. Their stage buffer outputs go to
     // the payload, map and record buffers, pushed as device addresses; a generated vertex stage reads the records.
     bool mesh_fallback{};
@@ -522,10 +500,6 @@ public:
     Id MeshFallbackWord(Id address);
     /// (longshot, mma_layout.h mesh_fallback_shared_warp) a pointer to one of the shared warp's counters past the records
     Id MeshFallbackWarpCounter(u32 counter);
-    /// (longshot) a constant buffer's words through its u32x4 view, where it has no u32x2 and u32 views (no aliasing)
-    [[nodiscard]] bool HasCbufWords(u32 cbuf) const;
-    Id CbufU32x2(u32 cbuf, Id index);
-    Id CbufU32(u32 cbuf, Id word);
 
     Id load_const_func_u8{};
     Id load_const_func_u16{};

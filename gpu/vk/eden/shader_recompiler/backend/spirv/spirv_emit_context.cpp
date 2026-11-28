@@ -748,12 +748,6 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
         mesh_first_member_pointer = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
         DefineRescalingInputPushConstant();
     }
-    if (profile.hlsl_mesh && stage == Stage::Task) {
-        // (longshot) the draw's first task workgroup, a word of the push block (the D3D12 back end's native mesh: an indirect
-        // draw's set from its arguments by the command signature); EmitIsbeRead adds it to the workgroup index
-        wants_mesh_first = true;
-        DefineRescalingInputPushConstant();
-    }
     if (runtime_info.mesh_fallback && (stage == Stage::Task || stage == Stage::Mesh)) {
         mesh_fallback = true;
         wants_mesh_fallback = true;
@@ -782,25 +776,6 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
         DefineRescalingInputPushConstant();
     }
     DefineMesh(program);
-    if (profile.hlsl_mesh && (stage == Stage::Task || stage == Stage::Mesh)) {
-        // (longshot) the warp in the workgroup (emit_spirv_warp.cpp): a workgroup of one row of 32 threads at most, the
-        // guest's warp; its lanes are the threads' indices in it
-        const auto& size{program.workgroup_size};
-        warp_threads = size[0] * size[1] * size[2];
-        warp_in_workgroup = size[1] == 1 && size[2] == 1 && size[0] >= 1 && size[0] <= 32;
-        warp_unsupported = !warp_in_workgroup;
-        const Info& warp_info{program.info};
-        if (warp_in_workgroup && (warp_info.uses_subgroup_vote || warp_info.uses_subgroup_mask ||
-                                  warp_info.uses_subgroup_shuffles || warp_info.uses_subgroup_invocation_id)) {
-            if (!Sirit::ValidId(local_invocation_id)) {
-                local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);
-            }
-            warp_slots = DefineVariable(*this, TypeArray(U32[1], Const(3U)), std::nullopt, spv::StorageClass::Workgroup);
-            Name(warp_slots, "warp_ballots");
-            warp_exchange = DefineVariable(*this, TypeArray(U32[1], Const(64U)), std::nullopt, spv::StorageClass::Workgroup);
-            Name(warp_exchange, "warp_exchange");
-        }
-    }
     DefineLocalMemory(program);
     DefineSharedMemory(program);
     DefineSharedMemoryFunctions(program);
@@ -1017,16 +992,6 @@ void EmitContext::EmitGroupF32End() {
     OpBranch(end_block);
     AddLabel(end_block);
     OpReturn();
-}
-
-void EmitContext::HlslGroupBarrier(const char* what) const {
-    if (!profile.hlsl_mesh || (stage != Stage::Task && stage != Stage::Mesh)) {
-        return;
-    }
-    if (cf_depth != 0 || cf_early_exit) {
-        throw NotImplementedException("{} in divergent control flow or after an early return (Profile::hlsl_mesh: a wave of "
-                                      "the workgroup that does not reach it hangs the others)", what);
-    }
 }
 
 Id EmitContext::Def(const IR::Value& value) {
@@ -1445,13 +1410,6 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     if (!info.uses_int8 && !info.uses_int16) {
         return;
     }
-    // (longshot, Profile::hlsl_mesh) the helper is the bound storage buffers' 8- and 16-bit stores' (WriteStorageByCasLoop)
-    // alone: a program whose narrow accesses are all global (OoT's mesh stages' LoadGlobalS16) never calls it, and the
-    // capability its pointer parameter needs is one SPIRV-Cross refuses in HLSL
-    if (profile.hlsl_mesh && False(info.used_storage_buffer_types & (IR::Type::U8 | IR::Type::U16))) {
-        return;
-    }
-
     AddCapability(spv::Capability::VariablePointersStorageBuffer);
 
     const Id ptr_type{TypePointer(spv::StorageClass::StorageBuffer, U32[1])};
@@ -1511,27 +1469,6 @@ constexpr unsigned long long kGuestPagesBytes2 = 16ull << 30;
 // virtual page, written where a storage buffer there is bound (vk_memory.cpp memory_table_cover))
 constexpr unsigned long long kGuestPagesBase3 = 0x10000000000ull;
 constexpr unsigned long long kGuestPagesBytes3 = 4ull << 30;
-
-// (longshot) A constant buffer's u32x2 at `index` (8-byte units) and its u32 at `word`, through its u32x4 view: where
-// descriptors do not alias (Profile::hlsl_mesh's route: HLSL has one view a constant buffer) the global memory functions
-// read the storage buffers' addresses and sizes this way; where they alias, through the u32x2 and u32 views as before
-bool EmitContext::HasCbufWords(u32 cbuf) const {
-    return Sirit::ValidId(cbufs[cbuf].U32x2) || Sirit::ValidId(cbufs[cbuf].U32x4);
-}
-
-Id EmitContext::CbufU32x2(u32 cbuf, Id index) {
-    const Id vec{OpLoad(U32[4], OpAccessChain(uniform_types.U32x4, cbufs[cbuf].U32x4, u32_zero_value,
-                                              OpShiftRightLogical(U32[1], index, Const(1U))))};
-    const Id first{OpShiftLeftLogical(U32[1], OpBitwiseAnd(U32[1], index, Const(1U)), Const(1U))};
-    return OpCompositeConstruct(U32[2], OpVectorExtractDynamic(U32[1], vec, first),
-                                OpVectorExtractDynamic(U32[1], vec, OpIAdd(U32[1], first, Const(1U))));
-}
-
-Id EmitContext::CbufU32(u32 cbuf, Id word) {
-    const Id vec{OpLoad(U32[4], OpAccessChain(uniform_types.U32x4, cbufs[cbuf].U32x4, u32_zero_value,
-                                              OpShiftRightLogical(U32[1], word, Const(2U))))};
-    return OpVectorExtractDynamic(U32[1], vec, OpBitwiseAnd(U32[1], word, Const(3U)));
-}
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {
@@ -1730,14 +1667,12 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             for (size_t index = 0; index < num_buffers; ++index) {
                 const auto& ssbo{info.storage_buffers_descriptors[index]};
                 if (index == miss_index || ssbo.count != 1 || ssbo.cbuf_index == 0 || ssbo.cbuf_offset % 8 != 0 ||
-                    !Sirit::ValidId(ssbos[index].*ssbo_member) || !HasCbufWords(ssbo.cbuf_index)) {
+                    !Sirit::ValidId(ssbos[index].*ssbo_member) || !Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2)) {
                     continue;
                 }
                 candidate[index] = true;
-                const Id words{Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2)
-                                   ? OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, zero,
-                                                                  Const(ssbo.cbuf_offset / 8)))
-                                   : CbufU32x2(ssbo.cbuf_index, Const(ssbo.cbuf_offset / 8))};
+                const Id words{OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, zero,
+                                                            Const(ssbo.cbuf_offset / 8)))};
                 bases[index] = OpBitwiseAnd(U64, OpBitcast(U64, words), Constant(U64, align_mask));
                 const Id elements{OpArrayLength(U32[1], SsboStruct(index, ssbo_member), 0U)};
                 const Id bound_end{
@@ -1779,7 +1714,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 continue;
             }
             const auto& searched_ssbo{info.storage_buffers_descriptors[index]};
-            if (!Sirit::ValidId(cbufs[searched_ssbo.cbuf_index].U32x2) && !HasCbufWords(searched_ssbo.cbuf_index)) {
+            if (!Sirit::ValidId(cbufs[searched_ssbo.cbuf_index].U32x2)) {
                 continue;
             }
             searched.push_back(index);
@@ -1788,20 +1723,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             const auto& ssbo{info.storage_buffers_descriptors[index]};
             const Id ssbo_addr_cbuf_offset{Const(ssbo.cbuf_offset / 8)};
             const Id ssbo_size_cbuf_offset{Const(ssbo.cbuf_offset / 4 + 2)};
-            const bool views{Sirit::ValidId(cbufs[ssbo.cbuf_index].U32x2)};   // (else through the u32x4 view: CbufU32x2)
-            const Id ssbo_addr_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, zero,
-                                                             ssbo_addr_cbuf_offset)
-                                             : Id{}};
-            const Id ssbo_size_pointer{views ? OpAccessChain(uniform_types.U32, cbufs[ssbo.cbuf_index].U32, zero,
-                                                             ssbo_size_cbuf_offset)
-                                             : Id{}};
+            const Id ssbo_addr_pointer{OpAccessChain(
+                uniform_types.U32x2, cbufs[ssbo.cbuf_index].U32x2, zero, ssbo_addr_cbuf_offset)};
+            const Id ssbo_size_pointer{OpAccessChain(uniform_types.U32, cbufs[ssbo.cbuf_index].U32,
+                                                     zero, ssbo_size_cbuf_offset)};
 
             const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
-            const Id unaligned_addr{OpBitcast(U64, views ? OpLoad(U32[2], ssbo_addr_pointer)
-                                                         : CbufU32x2(ssbo.cbuf_index, ssbo_addr_cbuf_offset))};
+            const Id unaligned_addr{OpBitcast(U64, OpLoad(U32[2], ssbo_addr_pointer))};
             const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
-            const Id ssbo_size{OpUConvert(U64, views ? OpLoad(U32[1], ssbo_size_pointer)
-                                                     : CbufU32(ssbo.cbuf_index, ssbo_size_cbuf_offset))};
+            const Id ssbo_size{OpUConvert(U64, OpLoad(U32[1], ssbo_size_pointer))};
             Id ssbo_end{OpIAdd(U64, unaligned_addr, ssbo_size)};
             // (EvilOOT) no further than what is bound: a buffer the back end could not bind is a null descriptor (length 0), and an
             // address in its range read 0 through it instead of going on to the page table (OoT's ambient light probes: 0, the
@@ -1847,7 +1777,6 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             }
             const u32 bank{head.cbuf_index};
             const u32 count{static_cast<u32>(end - at)};
-            const bool views{Sirit::ValidId(cbufs[bank].U32x2)};   // (else through the u32x4 view: CbufU32x2)
             std::vector<Id> words;
             for (size_t n = at; n < end; ++n) {
                 words.push_back(Const(static_cast<u32>(searched[n] << 16 | info.storage_buffers_descriptors[searched[n]].cbuf_offset / 8)));
@@ -1880,14 +1809,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             // cbuf_offset / 4 + 2 that search_single reads, cbuf_offset being a multiple of 8)
             const Id size_word_index{OpIAdd(U32[1], word, Const(1U))};
             const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
-            const Id unaligned_addr{OpBitcast(
-                U64, views ? OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, word)) : CbufU32x2(bank, word))};
+            const Id unaligned_addr{
+                OpBitcast(U64, OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, word)))};
             const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
             const Id size_word{OpCompositeExtract(
-                U32[1],
-                views ? OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, size_word_index))
-                      : CbufU32x2(bank, size_word_index),
-                0U)};
+                U32[1], OpLoad(U32[2], OpAccessChain(uniform_types.U32x2, cbufs[bank].U32x2, zero, size_word_index)), 0U)};
             Id ssbo_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size_word))};
             if (const Id struct_pointer{struct_pointer_of(ssbo_member)}; Sirit::ValidId(struct_pointer)) {   // (as search_single)
                 const Id elements{OpArrayLength(U32[1], OpAccessChain(struct_pointer, array_id, index), 0U)};
@@ -1913,10 +1839,9 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         }
         for (const GlobalTableVars& table : ssbo_tables) {   // (longshot: Info::global_tables)
             const Id table_id{table.vars.*ssbo_member};
-            if (!Sirit::ValidId(table_id) || !HasCbufWords(table.cbuf_index)) {
+            if (!Sirit::ValidId(table_id) || !Sirit::ValidId(cbufs[table.cbuf_index].U32x2)) {
                 continue;
             }
-            const bool views{Sirit::ValidId(cbufs[table.cbuf_index].U32x2)};   // (else through the u32x4 view: CbufU32x2)
             if (Sirit::ValidId(table_counter)) {
                 // (mma_layout.h global_table_loop) the same test as the written-out one below, entry k of the loop's counter, the
                 // driver asked not to unroll it. k is the same in every invocation that runs it: dynamic indexing, not non-uniform.
@@ -1937,18 +1862,13 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                 AddLabel(body);
                 // (entry k at cbuf_offset + 16k: its address in the U32x2 word cbuf_offset / 8 + 2k, its size in the next)
                 const Id word{OpIAdd(U32[1], Const(table.cbuf_offset / 8), OpShiftLeftLogical(U32[1], k, Const(1U)))};
-                const Id entry_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero, word)
-                                             : Id{}};
-                const Id size_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
-                                                            OpIAdd(U32[1], word, Const(1U)))
-                                            : Id{}};
+                const Id entry_pointer{OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero, word)};
+                const Id size_pointer{OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
+                                                    OpIAdd(U32[1], word, Const(1U)))};
                 const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
-                const Id unaligned_addr{
-                    OpBitcast(U64, views ? OpLoad(U32[2], entry_pointer) : CbufU32x2(table.cbuf_index, word))};
+                const Id unaligned_addr{OpBitcast(U64, OpLoad(U32[2], entry_pointer))};
                 const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
-                const Id size_word{OpCompositeExtract(
-                    U32[1], views ? OpLoad(U32[2], size_pointer) : CbufU32x2(table.cbuf_index, OpIAdd(U32[1], word, Const(1U))),
-                    0U)};
+                const Id size_word{OpCompositeExtract(U32[1], OpLoad(U32[2], size_pointer), 0U)};
                 Id ssbo_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size_word))};
                 if (const Id struct_pointer{struct_pointer_of(ssbo_member)}; Sirit::ValidId(struct_pointer)) {
                     const Id elements{OpArrayLength(U32[1], OpAccessChain(struct_pointer, table_id, k), 0U)};
@@ -1976,18 +1896,14 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
             }
             for (u32 k = 0; k < table.count; ++k) {
                 const u32 at{table.cbuf_offset + k * 16};
-                const Id entry_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
-                                                             Const(at / 8))
-                                             : Id{}};
-                const Id size_pointer{views ? OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
-                                                            Const(at / 8 + 1))
-                                            : Id{}};
+                const Id entry_pointer{OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
+                                                     Const(at / 8))};
+                const Id size_pointer{OpAccessChain(uniform_types.U32x2, cbufs[table.cbuf_index].U32x2, zero,
+                                                    Const(at / 8 + 1))};
                 const u64 ssbo_align_mask{~(profile.min_ssbo_alignment - 1U)};
-                const Id unaligned_addr{OpBitcast(U64, views ? OpLoad(U32[2], entry_pointer)
-                                                             : CbufU32x2(table.cbuf_index, Const(at / 8)))};
+                const Id unaligned_addr{OpBitcast(U64, OpLoad(U32[2], entry_pointer))};
                 const Id ssbo_addr{OpBitwiseAnd(U64, unaligned_addr, Constant(U64, ssbo_align_mask))};
-                const Id size_word{OpCompositeExtract(
-                    U32[1], views ? OpLoad(U32[2], size_pointer) : CbufU32x2(table.cbuf_index, Const(at / 8 + 1)), 0U)};
+                const Id size_word{OpCompositeExtract(U32[1], OpLoad(U32[2], size_pointer), 0U)};
                 Id ssbo_end{OpIAdd(U64, unaligned_addr, OpUConvert(U64, size_word))};
                 // (EvilOOT) an entry without a size (OoT's culling setup keeps bare pointers, the size word 0: the back end
                 // binds those up to 1 MB of their pool, vk_draw.cpp): the binding's own length is the end
@@ -2140,41 +2056,10 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
         }};
     std::tie(load_global_func_u32, write_global_func_u32) =
         define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
-    // (longshot) without descriptor aliasing (Profile::hlsl_mesh: HLSL has one view of a buffer) a storage buffer has its u32
-    // view alone (DefineStorageBuffers), and the 64- and 128-bit helpers' searches went through views no such program declares:
-    // sirit's null Id, and 40 of OoT's mesh programs left to the fallback. There they are the u32 helpers word by word, word
-    // i at addr + 4i, as EmitLoadStorage64/128 read a bound buffer without aliasing
-    const auto define_words{[&](Id type, u32 words) {
-        const auto word_addr{[&](Id addr, u32 i) { return i == 0 ? addr : OpIAdd(U64, addr, Constant(U64, u64{4} * i)); }};
-        const Id load_func{OpFunction(type, spv::FunctionControlMask::MaskNone, TypeFunction(type, U64))};
-        const Id load_addr{OpFunctionParameter(U64)};
-        AddLabel();
-        std::array<Id, 4> loaded{};
-        for (u32 i = 0; i < words; ++i) {
-            loaded[i] = OpFunctionCall(U32[1], load_global_func_u32, word_addr(load_addr, i));
-        }
-        OpReturnValue(OpCompositeConstruct(type, std::span<const Id>(loaded.data(), words)));
-        OpFunctionEnd();
-        const Id write_func{OpFunction(void_id, spv::FunctionControlMask::MaskNone, TypeFunction(void_id, U64, type))};
-        const Id write_addr{OpFunctionParameter(U64)};
-        const Id data{OpFunctionParameter(type)};
-        AddLabel();
-        for (u32 i = 0; i < words; ++i) {
-            OpFunctionCall(void_id, write_global_func_u32, word_addr(write_addr, i), OpCompositeExtract(U32[1], data, i));
-        }
-        OpReturn();
-        OpFunctionEnd();
-        return std::make_pair(load_func, write_func);
-    }};
-    if (profile.support_descriptor_aliasing) {
-        std::tie(load_global_func_u32x2, write_global_func_u32x2) =
-            define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
-        std::tie(load_global_func_u32x4, write_global_func_u32x4) =
-            define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
-    } else {
-        std::tie(load_global_func_u32x2, write_global_func_u32x2) = define_words(U32[2], 2);
-        std::tie(load_global_func_u32x4, write_global_func_u32x4) = define_words(U32[4], 4);
-    }
+    std::tie(load_global_func_u32x2, write_global_func_u32x2) =
+        define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+    std::tie(load_global_func_u32x4, write_global_func_u32x4) =
+        define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
     // (longshot) the 32-bit atomics' fallbacks, as the loads': the old value, 0 where no buffer holds the address
     using Atomic = Id (Sirit::Module::*)(Id, Id, Id, Id, Id);
     static constexpr std::array<Atomic, 9> atomics{
@@ -2352,24 +2237,13 @@ void EmitContext::DefineRescalingInputPushConstant() {
     boost::container::static_vector<Id, 12> members{};
     u32 member_index{0};
 
-    // (longshot) Profile::hlsl_mesh: the words as vectors, read by the same access chains at the same offsets. An array of a
-    // 4-byte stride is not an HLSL cbuffer's: its elements are 16 bytes apart there
-    if (profile.hlsl_mesh) {
-        rescaling_textures_type = U32[4];
-    } else {
-        rescaling_textures_type = TypeArray(U32[1], Const(4u));
-        Decorate(rescaling_textures_type, spv::Decoration::ArrayStride, 4u);
-    }
+    rescaling_textures_type = TypeArray(U32[1], Const(4u));
+    Decorate(rescaling_textures_type, spv::Decoration::ArrayStride, 4u);
     members.push_back(rescaling_textures_type);
     rescaling_textures_member_index = member_index++;
 
-    if (profile.hlsl_mesh) {
-        static_assert(NUM_IMAGE_SCALING_WORDS == 2);
-        rescaling_images_type = U32[2];
-    } else {
-        rescaling_images_type = TypeArray(U32[1], Const(NUM_IMAGE_SCALING_WORDS));
-        Decorate(rescaling_images_type, spv::Decoration::ArrayStride, 4u);
-    }
+    rescaling_images_type = TypeArray(U32[1], Const(NUM_IMAGE_SCALING_WORDS));
+    Decorate(rescaling_images_type, spv::Decoration::ArrayStride, 4u);
     members.push_back(rescaling_images_type);
     rescaling_images_member_index = member_index++;
 
@@ -2382,7 +2256,7 @@ void EmitContext::DefineRescalingInputPushConstant() {
         guest_pages_member_index = member_index++;
     }
     if (wants_mesh_first) {
-        members.push_back(mesh_fallback || profile.hlsl_mesh ? U32[1] : U64);
+        members.push_back(mesh_fallback ? U32[1] : U64);
         mesh_first_member_index = member_index++;
     }
     if (wants_mesh_fallback) {
@@ -2646,7 +2520,7 @@ void EmitContext::DefineStorageBuffers(const Info& info, u32& binding) {
         return;
     }
     AddExtension("SPV_KHR_storage_buffer_storage_class");
-    ssbo_array_mode = StorageArrayMode(profile, info);
+    ssbo_array_mode = StorageArrayMode(info);
     if (ssbo_array_mode) {
         AddCapability(spv::Capability::StorageBufferArrayDynamicIndexing);   // (the searches' loops index it by their counter)
     }
@@ -3273,25 +3147,6 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         if (stage == Stage::Task) {
             return;
         }
-    } else if (profile.hlsl_mesh && stage == Stage::Mesh && runtime_info.mesh_without_task) {
-        // (longshot) Profile::hlsl_mesh with no task stage: HLSL's mesh stage then has no payload. A private one of zeros,
-        // as an unwritten payload reads (its word 0, the workgroup index, is EmitIsbeRead's)
-        mesh_payload = DefineVariable(*this, payload_type, std::nullopt, spv::StorageClass::Private,
-                                      ConstantNull(payload_type));
-        Name(mesh_payload, "task_payload");
-        mesh_payload_u32 = TypePointer(spv::StorageClass::Private, U32[1]);
-    } else if (profile.hlsl_mesh) {
-        // (longshot) HLSL's payload is a struct (DXC: "User defined type intrinsic arg must be struct"): its words in one
-        const Id payload_struct{TypeStruct(payload_type)};
-        Name(payload_struct, "TaskPayload");
-        MemberName(payload_struct, 0, "w");
-        mesh_payload = DefineVariable(*this, payload_struct, std::nullopt, spv::StorageClass::TaskPayloadWorkgroupEXT);
-        Name(mesh_payload, "task_payload");
-        mesh_payload_u32 = TypePointer(spv::StorageClass::TaskPayloadWorkgroupEXT, U32[1]);
-        mesh_payload_struct = true;
-        if (stage == Stage::Task) {
-            return;
-        }
     } else {
         mesh_payload = DefineVariable(*this, payload_type, std::nullopt,
                                       spv::StorageClass::TaskPayloadWorkgroupEXT);
@@ -3426,16 +3281,11 @@ void EmitContext::DefineMesh(const IR::Program& program) {
         if (IR::IsGeneric(attribute)) {
             const u32 index{IR::GenericAttributeIndex(attribute)};
             Id& variable{generics[per_primitive][index]};
-            const bool remap{runtime_info.mesh_output_remap};
-            if (remap && (per_primitive || runtime_info.mesh_output_locations[index] < 0)) {
-                return {};   // (longshot, hlsl_mesh: the fragment stage does not read it)
-            }
             if (!Sirit::ValidId(variable)) {
                 variable = DefineVariable(
                     *this, TypeArray(F32[4], per_primitive ? primitive_count : vertex_count),
                     std::nullopt, spv::StorageClass::Output);
-                Decorate(variable, spv::Decoration::Location,
-                         remap ? static_cast<u32>(runtime_info.mesh_output_locations[index]) : index);
+                Decorate(variable, spv::Decoration::Location, index);
                 if (per_primitive) {
                     Decorate(variable, spv::Decoration::PerPrimitiveEXT);
                 }
@@ -3467,9 +3317,6 @@ void EmitContext::DefineMesh(const IR::Program& program) {
             return {output_position,
                     static_cast<u32>(attribute) - static_cast<u32>(IR::Attribute::PositionX), true};
         case IR::Attribute::PointSize:
-            if (profile.hlsl_mesh) {
-                return {};   // (longshot: HLSL's mesh stage has none; Direct3D 12 draws no point larger than a pixel)
-            }
             if (!Sirit::ValidId(point_size)) {
                 point_size = DefineVariable(*this, TypeArray(F32[1], vertex_count),
                                             spv::BuiltIn::PointSize, spv::StorageClass::Output);
@@ -3481,14 +3328,6 @@ void EmitContext::DefineMesh(const IR::Program& program) {
     };
     for (const u32 line : mesh_info.vertex_lines) {
         mesh_vertex_targets.push_back(target(line, false));
-    }
-    if (runtime_info.mesh_output_remap) {
-        // (longshot, hlsl_mesh) a generic the fragment stage reads and no vertex line writes: (0,0,0,1) below
-        for (u32 index = 0; index < IR::NUM_GENERICS; ++index) {
-            if (runtime_info.mesh_output_locations[index] >= 0) {
-                target(static_cast<u32>(IR::Attribute::Generic0X) + index * 4, false);
-            }
-        }
     }
     // (longshot) A component of a generic output no line writes was undefined at the fragment stage (the console's: 0, and 1 for .w,
     // as the vertex stage's defaults here). The foliage is drawn by mesh programs: neon plants

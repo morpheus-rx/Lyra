@@ -104,13 +104,8 @@ struct RuntimeInfo {
     bool force_early_z{};
     /// Work around drivers that mix up results across calls to the 128-bit global-load helper.
     bool inline_global_128_loads{};
-    /// (longshot) a mesh stage with no task stage before it (Profile::hlsl_mesh: its payload a private one of zeros)
+    /// (longshot) a mesh stage with no task stage before it: its workgroups start at the draw's first, as a task stage's do
     bool mesh_without_task{};
-    /// (longshot) Profile::hlsl_mesh's mesh stage: its generic outputs are those the fragment stage reads, at the locations
-    /// here (-1: none), each written whole (the components no vertex line writes as (0,0,0,1)). Mesa's fragment stage
-    /// numbers its inputs from 0 in their order, and Direct3D 12 links the stages by those registers
-    bool mesh_output_remap{};
-    std::array<s8, 32> mesh_output_locations{};
     /// (longshot) a GPU without VK_EXT_mesh_shader: task and mesh programs are compute shaders that write their stage
     /// buffer outputs to storage buffers, and a generated vertex stage reads those records back.
     bool mesh_fallback{};
