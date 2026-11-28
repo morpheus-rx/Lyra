@@ -9,7 +9,7 @@ and does not import it.)
 import hashlib
 import io
 import os
-import subprocess
+import subprocess, sys
 import tarfile
 import urllib.request
 import zipfile
@@ -105,7 +105,7 @@ def extract(archive, folder):
             except tarfile.LinkOutsideDestinationError as e:
                 # (a pinned archive's link to a sibling its source layout has and this archive does not, such as
                 #  llvm-mingw's aarch64 include: skipped; nothing is ever written outside folder)
-                print("extract: skipping a link outside the destination: %s" % e)
+                print("extract: skipping a link outside the destination: %s" % e, file=sys.stderr)
                 def skip_escaping(member, dest):
                     try:
                         return tarfile.data_filter(member, dest)
