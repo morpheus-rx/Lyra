@@ -1740,57 +1740,6 @@ uint64_t bounce_cap() {
 /// The buffer that holds a live copy
 ID3D12Resource* copy_buf(const LiveRange& r) { return r.buf ? static_cast<ID3D12Resource*>(r.buf) : bounce_buf.get(); }
 
-// (RX_D3D12_HOME_TRACE=<guest address, hex>, a diagnosis) each event of the homes and live copies over that address, logged (600
-// at most). RX_D3D12_HOME_TRACE=size:<hex>: those of the homes of that size, and the CPU's writes collected in them and the
-// queues' stops at waits, kept in a ring of the last 400, which the home check (RX_D3D12_HOME_CHECK) logs when one of those
-// homes differs from its pool
-uint64_t home_trace_at() {
-    static const uint64_t a = getenv("RX_D3D12_HOME_TRACE") ? strtoull(getenv("RX_D3D12_HOME_TRACE"), nullptr, 16) : 0;
-    return a;
-}
-uint64_t home_trace_size() {
-    static const uint64_t s = [] {
-        const char* e = getenv("RX_D3D12_HOME_TRACE");
-        return e && !strncmp(e, "size:", 5) ? strtoull(e + 5, nullptr, 16) : 0ull;
-    }();
-    return s;
-}
-bool traced(uint64_t lo, uint64_t hi) {
-    if (const uint64_t a = home_trace_at()) return lo <= a && a < hi;
-    const uint64_t s = home_trace_size();
-    if (!s || hi <= lo) return false;
-    if (hi - lo == s) return true;
-    for (const uint64_t k : homes.over(lo, hi))
-        if (homes.m[k].hi - homes.m[k].lo == s) return true;
-    return false;
-}
-std::deque<std::string> trace_ring;   // (size: the last 400 events)
-void home_trace(const char* fmt, ...) {
-    char b[400];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(b, sizeof b, fmt, ap);
-    va_end(ap);
-    char line[560];
-    snprintf(line, sizeof line, "d3d12: home trace (frame %llu, list %llu, GPU at %llu of %llu, generation %u): %s",
-             (unsigned long long)home_frame, (unsigned long long)flushes, (unsigned long long)dev.fence->GetCompletedValue(),
-             (unsigned long long)dev.signaled, memory_generation(), b);
-    if (home_trace_size()) {
-        trace_ring.emplace_back(line);
-        if (trace_ring.size() > 400) trace_ring.pop_front();
-        return;
-    }
-    static int told;
-    if (told++ < 600) logf("%s", line);
-}
-void home_trace_dump(const char* why) {
-    static int dumps;
-    if (trace_ring.empty() || dumps++ >= 8) return;
-    logf("d3d12: home trace: the last %zu events before %s", trace_ring.size(), why);
-    for (const std::string& s : trace_ring) logf("%s", s.c_str());
-    trace_ring.clear();
-}
-
 void back_census(ID3D12GraphicsCommandList* l, const LiveRange& r);   // (RX_D3D12_BACK_CENSUS, below)
 // (below) The homes in out a view wrote compared with their shadows on the GPU, and the blocks that differ written to their pools;
 // diffed[i]: out[i] went back so. back_diff_ready: the comparison's pipeline and the shadows made (once, before the first home)
@@ -1843,14 +1792,6 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
             if (out[i].dirty && !diffed[i]) buffer_use(l, copy_buf(out[i]), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         diag_aside_end();
     }
-    for (size_t i = 0; i < out.size(); i++)
-        if (traced(out[i].lo, out[i].hi))
-            home_trace("live copy %#llx+%#llx back: %s (%s)", (unsigned long long)out[i].lo,
-                       (unsigned long long)(out[i].hi - out[i].lo),
-                       !out[i].dirty ? "not written, not copied"
-                       : diffed[i]   ? "compared with its shadow, the blocks that changed written to its pool"
-                                     : "copied back to its pool",
-                       out[i].buf ? "a home" : "the bounce ring");
     for (size_t i = 0; i < out.size(); i++) {   // (its home: the pool's again, busy until this list has run)
         const LiveRange& r = out[i];
         if (!r.buf) continue;
@@ -1868,125 +1809,6 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
 
 /// The homes on: VRAM for them, and the CPU's writes seen
 bool homes_on() { return homes.heap.size && home_buf && memory_watched(); }
-
-// (RX_D3D12_HOME_CHECK=1, a diagnosis) each home that goes live copied out beside its pool's range once its copy-in is done (a
-// frame's, 32 MB at most, one frame's at a time), and the two compared once the GPU ran them. Out of a list a home is its pool's
-// range but for the pages the CPU wrote since its generation, which the take copies in: a difference is a write the home missed,
-// one the CPU made after the take was recorded (its page stamped since) or one no stamp shows
-struct HomeChecked {
-    uint64_t lo, hi, view_lo, view_hi, at, frame;
-    uint32_t gen_before, gen_take;
-    size_t runs;
-};
-bool home_check_on() {
-    static const bool on = env_on("RX_D3D12_HOME_CHECK");
-    return on;
-}
-constexpr uint64_t kCheckHalf = 32ull << 20;
-Ref<ID3D12Resource> check_buf;
-const uint8_t* check_map = nullptr;
-uint64_t check_used = 0, check_value = 0;
-bool check_sealed = false;
-std::vector<HomeChecked> checks;
-uint64_t take_view[2];   // (live_prepare: the view a home is taken for)
-int64_t checks_same, checks_differ, checks_wider;
-
-bool check_ready() {
-    static bool tried;
-    if (!tried) {
-        tried = true;
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 2 * kCheckHalf;
-        rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        void* m = nullptr;
-        const D3D12_RANGE all{0, (SIZE_T)rd.Width};
-        if (SUCCEEDED(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(check_buf.put()))) &&
-            SUCCEEDED(check_buf->Map(0, &all, &m)))
-            check_map = static_cast<const uint8_t*>(m), name_object(check_buf.get(), "the homes' check"),
-            logf("d3d12: RX_D3D12_HOME_CHECK: each home that goes live is compared with its pool once the GPU ran it");
-        else
-            check_buf.reset(), logf("d3d12: RX_D3D12_HOME_CHECK: no readback buffer, nothing is checked");
-    }
-    return check_map != nullptr;
-}
-
-void home_check(ID3D12GraphicsCommandList* l, const Home& h, size_t runs) {
-    const uint64_t n = h.hi - h.lo;
-    if (take_view[0] != h.lo || take_view[1] != h.hi) {
-        static int told;
-        if (told++ < 40)
-            logf("d3d12: home check: home %#llx+%#llx taken for a view %#llx+%#llx (frame %llu)", (unsigned long long)h.lo,
-                 (unsigned long long)n, (unsigned long long)take_view[0], (unsigned long long)(take_view[1] - take_view[0]),
-                 (unsigned long long)home_frame);
-        checks_wider++;
-    }
-    if (check_sealed || !check_ready() || check_used + n > kCheckHalf) return;
-    ID3D12Resource* pool = static_cast<ID3D12Resource*>(h.pool);
-    buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-    buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    l->CopyBufferRegion(check_buf.get(), check_used, home_buf.get(), h.at, n);
-    l->CopyBufferRegion(check_buf.get(), kCheckHalf + check_used, pool, h.pool_off, n);
-    buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    buffer_use(l, pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    checks.push_back({h.lo, h.hi, take_view[0], take_view[1], check_used, home_frame, h.gen, memory_generation(), runs});
-    check_used += (n + 255) & ~255ull;
-    check_value = dev.signaled + 1;   // (the open list's: cmd_flush signals it)
-}
-
-/// (draws_frame_end) the frame's checks sealed, and compared once the GPU passed them
-void home_check_frame() {
-    if (!checks.empty()) {
-        check_sealed = true;
-        if (dev.fence->GetCompletedValue() < check_value) return;
-        for (const HomeChecked& c : checks) {
-            const uint8_t* a = check_map + c.at;
-            const uint8_t* b = check_map + kCheckHalf + c.at;
-            const uint64_t n = c.hi - c.lo;
-            if (!memcmp(a, b, n)) {
-                checks_same++;
-                continue;
-            }
-            checks_differ++;
-            uint64_t pages = 0, bytes = 0, first = ~0ull, later = 0;
-            for (uint64_t g = c.lo & ~0xFFFull; g < c.hi; g += 4096) {
-                const uint64_t lo = std::max(g, c.lo), hi = std::min(g + 4096, c.hi), off = lo - c.lo;
-                if (!memcmp(a + off, b + off, hi - lo)) continue;
-                pages++;
-                for (uint64_t i = off; i < off + (hi - lo); i++)
-                    if (a[i] != b[i]) bytes++, first = std::min(first, i);
-                if (memory_written_since(g, 4096, c.gen_take)) later++;
-            }
-            static int told;
-            if (told++ < 60) {
-                char ha[56] = {}, pa[56] = {};
-                for (uint64_t i = first & ~3ull, k = 0; i < n && k < 16; i++, k++)
-                    snprintf(ha + k * 3, 4, "%02x ", a[i]), snprintf(pa + k * 3, 4, "%02x ", b[i]);
-                logf("d3d12: home check: home %#llx+%#llx (taken at frame %llu for a view %#llx+%#llx, %zu runs copied in, "
-                     "generation %u to %u) differs from its pool in %llu pages, %llu bytes, from +%#llx (home %s/ pool %s); "
-                     "%llu of those pages the CPU wrote since the take",
-                     (unsigned long long)c.lo, (unsigned long long)n, (unsigned long long)c.frame, (unsigned long long)c.view_lo,
-                     (unsigned long long)(c.view_hi - c.view_lo), c.runs, c.gen_before, c.gen_take, (unsigned long long)pages,
-                     (unsigned long long)bytes, (unsigned long long)first, ha, pa, (unsigned long long)later);
-            }
-            if (n == home_trace_size()) {   // (RX_D3D12_HOME_TRACE=size:<hex>: the events before it)
-                char why[120];
-                snprintf(why, sizeof why, "home %#llx+%#llx differed from its pool at its take in frame %llu",
-                         (unsigned long long)c.lo, (unsigned long long)n, (unsigned long long)c.frame);
-                home_trace_dump(why);
-            }
-        }
-        checks.clear(), check_used = 0, check_sealed = false;
-    }
-    if (home_frame % 300 == 0 && checks_same + checks_differ + checks_wider)
-        logf("d3d12: home check: %lld homes compared with their pools, %lld differ; %lld taken for a narrower view",
-             (long long)(checks_same + checks_differ), (long long)checks_differ, (long long)checks_wider);
-}
 
 // (RX_D3D12_BACK_CENSUS=<present>, a diagnosis) the live copies a view wrote that go back in the frame after that present: each
 // one's pool range copied out before its copy back, and its copy beside it (128 MB of each at most), and the two compared once
@@ -2115,7 +1937,7 @@ LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {
         if (r.lo < h.hi && h.lo < r.hi) return nullptr;
     std::vector<std::pair<uint64_t, uint64_t>> runs;
     memory_written_runs(h.lo, h.hi - h.lo, h.gen, &runs);
-    if ((!runs.empty() || home_check_on()) && !l && !(l = cmd())) return nullptr;
+    if (!runs.empty() && !l && !(l = cmd())) return nullptr;
     if (!runs.empty()) {
         ID3D12Resource* pool = static_cast<ID3D12Resource*>(h.pool);
         diag_aside("the bounce: copies into VRAM");
@@ -2129,14 +1951,6 @@ LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {
         buffer_use(l, home_buf.get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         buffer_use(l, pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         diag_aside_end();
-    }
-    if (home_check_on()) home_check(l, h, runs.size());
-    if (traced(h.lo, h.hi)) {
-        uint64_t off = 0, avail = 0;
-        ID3D12Resource* now = inplace_buffer(h.lo, &off, &avail);
-        home_trace("home %#llx+%#llx taken: %zu runs copied in (generation %u to %u), its pool %p+%#llx (in place now: %p+%#llx)",
-                   (unsigned long long)h.lo, (unsigned long long)(h.hi - h.lo), runs.size(), h.gen, memory_generation(), h.pool,
-                   (unsigned long long)h.pool_off, (void*)now, (unsigned long long)off);
     }
     if (!live.add({h.lo, h.hi, h.pool, h.pool_off, h.at, home_buf.get(), false, bounce_draw != nullptr})) return nullptr;
     fresh_n += bounce_draw != nullptr;
@@ -2410,15 +2224,11 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
     };
     for (const Stage& st : p.stages) stage(st);
     for (const Stage& st : p.mesh_cs) stage(st);
-    if (home_trace_size())   // (RX_D3D12_HOME_TRACE=size: global memory stores reach the pools past the homes)
-        for (const Stage& st : p.stages)
-            if (st.info.stores_global_memory)
-                home_trace("program %#llx stores global memory in NVN stage %d", (unsigned long long)p.key, st.nvn_stage);
     if (takes)   // (the rules below send it back when they must)
         for (const auto& v : views)
             if (!live.holding(v[0], v[1]))
                 if (Home* h = homes.holding(v[0], v[1]); h && !h->live)
-                    take_view[0] = v[0], take_view[1] = v[1], home_take(l, *h);   // (l null: it asks for the list when it copies)
+                    home_take(l, *h);   // (l null: it asks for the list when it copies)
     if (live.v.empty()) return;
     // (kept, as views and global: made for each draw while a copy was live, they were 4 allocations a draw)
     static std::vector<LiveRange> out;                       // (the copies sent back)
@@ -3226,17 +3036,6 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 viewed = copy_buf(*r);
                 if (gp_on) gp_live_copy(d.is_written, st.info.stores_global_memory, r->dirty, base, end);
                 if (d.is_written) r->dirty = true, r->wlo = std::min(r->wlo, base), r->whi = std::max(r->whi, end);
-                else if (st.info.stores_global_memory && home_check_on()) {   // (its global stores may reach the copy unmarked)
-                    static int64_t seen;
-                    static int told;
-                    seen++;
-                    if (told++ < 40 || seen % 500 == 0)
-                        logf("d3d12: home check: a stage that stores global memory (NVN stage %d) reads view %#llx+%#llx in live "
-                             "copy %#llx+%#llx (%s, %s), frame %llu (%lld such so far)",
-                             st.nvn_stage, (unsigned long long)base, (unsigned long long)(end - base), (unsigned long long)r->lo,
-                             (unsigned long long)(r->hi - r->lo), r->buf ? "a home" : "the bounce ring",
-                             r->dirty ? "written" : "not written", (unsigned long long)home_frame, (long long)seen);
-                }
             } else {
                 if (!live.v.empty()) {   // (over part of a live copy: live_prepare sent it back, unless the views changed since)
                     std::vector<LiveRange> out;
@@ -3244,9 +3043,6 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                     if (!out.empty())
                         if (ID3D12GraphicsCommandList* l = cmd()) live_back(l, out);
                 }
-                if (d.is_written && traced(base, end) && !homes.over(base, end).empty())
-                    home_trace("a view %#llx+%#llx written in place gives up the homes over it", (unsigned long long)base,
-                               (unsigned long long)(end - base));
                 if (d.is_written)   // (written in place over part of a home: the pool changes under it)
                     for (uint64_t lo : homes.over(base, end)) homes.drop(lo);
             }
@@ -3304,11 +3100,6 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 }
             if (gp_on && (copied || viewed == in || mirrored))   // (a live copy of it: gp_live_copy, above)
                 gp_in_place(copied, base, end, gpu_pool, mirrored, mirror_pages_on());
-            if (traced(base, end))
-                home_trace("a %s's view %#llx+%#llx%s: %s", bounce_here ? "dispatch" : "draw", (unsigned long long)base,
-                           (unsigned long long)(end - base), d.is_written ? " (written)" : "",
-                           copied ? (viewed == home_buf.get() ? "copied into a new home" : "copied into the bounce ring")
-                                  : mirrored ? "in its pool's VRAM mirror" : viewed != in ? "in a live copy" : "in place");
             sysmem_reads += viewed == in;   // (in the pool, in system memory: RX_D3D12_GPU_TIMES' draws)
             read_census(st.nvn_stage >= 6 ? kReadMesh : st.nvn_stage == 5 ? kReadCompute : kReadGraphics,
                         mirrored                       ? kInMirror
@@ -5207,28 +4998,7 @@ void draws_frame_end() {
     mirrors_make();   // (the VRAM mirrors wanted since; the audit)
     home_frame++;
     homes.stale(home_frame, 120);
-    if (home_check_on()) home_check_frame();
     if (census_at()) back_census_frame();
-    if (const uint64_t a = home_trace_at()) {   // (RX_D3D12_HOME_TRACE: a home there gone, stale or for room)
-        static bool had;
-        const Home* h = homes.holding(a, a + 1);
-        if (had && !h) home_trace("the home there is gone (not taken for 120 frames, or its room given to another)");
-        had = h != nullptr;
-    }
-    if (const uint64_t s = home_trace_size()) {   // (size: the homes of that size made and gone since the last present)
-        static std::vector<uint64_t> had;
-        std::vector<uint64_t> now;
-        for (const auto& [lo, h] : homes.m)
-            if (h.hi - h.lo == s) now.push_back(lo);
-        for (const uint64_t lo : had)
-            if (!std::binary_search(now.begin(), now.end(), lo))
-                home_trace("home %#llx+%#llx gone (not taken for 120 frames, its room given to another, or given up for a view "
-                           "written in place)", (unsigned long long)lo, (unsigned long long)s);
-        for (const uint64_t lo : now)
-            if (!std::binary_search(had.begin(), had.end(), lo))
-                home_trace("home %#llx+%#llx made since the last present", (unsigned long long)lo, (unsigned long long)s);
-        had.swap(now);
-    }
 }
 
 bool pool_closing(ID3D12Resource* buf) {
@@ -5250,60 +5020,14 @@ bool pool_closing(ID3D12Resource* buf) {
 
 void pool_closed(ID3D12Resource* buf) { buffer_uses.erase(buf); }
 
-void homes_note(const char* what) {
-    if (home_trace_size()) home_trace("%s", what);
-}
-
 void homes_collected(uint32_t before) {
     mirrors_collected(before);   // (the VRAM mirrors)
-    if (home_check_on())   // (the CPU's writes this collection found in a live copy: the copy goes back whole over them)
-        for (const LiveRange& r : live.v) {
-            std::vector<std::pair<uint64_t, uint64_t>> runs;
-            memory_written_runs(r.lo, r.hi - r.lo, before, &runs);
-            if (runs.empty()) continue;
-            static int64_t seen;
-            static int told;
-            seen++;
-            if (told++ < 40 || seen % 200 == 0)
-                logf("d3d12: home check: the CPU wrote %zu runs of live copy %#llx+%#llx (%s, %s) from +%#llx, frame %llu (%lld such "
-                     "so far)",
-                     runs.size(), (unsigned long long)r.lo, (unsigned long long)(r.hi - r.lo), r.buf ? "a home" : "the bounce ring",
-                     r.dirty ? "written" : "not written", (unsigned long long)(runs[0].first - r.lo),
-                     (unsigned long long)home_frame, (long long)seen);
-        }
-    const uint64_t s = home_trace_size();
-    if (!s || memory_generation() == before) return;
-    for (const auto& [lo, h] : homes.m) {
-        if (h.hi - h.lo != s) continue;
-        std::vector<std::pair<uint64_t, uint64_t>> runs;
-        memory_written_runs(h.lo, h.hi - h.lo, before, &runs);
-        if (runs.empty()) continue;
-        char b[200] = {};
-        for (size_t i = 0, at = 0; i < runs.size() && at + 32 < sizeof b; i++)
-            at += snprintf(b + at, sizeof b - at, " +%#llx-+%#llx", (unsigned long long)(runs[i].first - h.lo),
-                           (unsigned long long)(runs[i].second - h.lo));
-        home_trace("the CPU's writes collected: home %#llx+%#llx (%s) has pages written:%s", (unsigned long long)h.lo,
-                   (unsigned long long)s, h.live ? "live" : "not live", b);
-    }
 }
 
 void cbuf_retired_write(uint64_t dst, uint64_t n) { cbuf_retired_note(dst, n); }
 
 void homes_stream_write(uint64_t dst, uint64_t n, const char* what) {
     cbuf_stream_write(dst, n);   // (the uniform buffers' copies made before it, over its bytes, are not given again)
-    if (n && traced(dst, dst + n))
-        home_trace("the op stream: %s %#llx+%#llx", what, (unsigned long long)dst, (unsigned long long)n);
-    if (!home_check_on() || !n || homes.m.empty()) return;
-    const std::vector<uint64_t> over = homes.over(dst, dst + n);
-    if (over.empty()) return;
-    static int64_t told, seen;
-    seen++;
-    if (told++ < 40 || seen % 500 == 0) {
-        const Home& h = homes.m[over[0]];
-        logf("d3d12: home check: %s %#llx+%#llx over %zu homes (the first %#llx+%#llx, %s; frame %llu; %lld such writes so far)",
-             what, (unsigned long long)dst, (unsigned long long)n, over.size(), (unsigned long long)h.lo,
-             (unsigned long long)(h.hi - h.lo), h.live ? "live" : "not live", (unsigned long long)home_frame, (long long)seen);
-    }
 }
 
 void list_copied() { copied_at = flushes; }
@@ -7558,7 +7282,7 @@ void draw_spans(std::vector<VaSpan>& out) {
         {fb.payload.get(), "the mesh draws' payloads"}, {fb.consts.get(), "the mesh draws' header"},
         {upload_vram_buf.get(), "the upload ring in VRAM"},
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
-        {check_buf.get(), "the home check's copies"},   {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
+        {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},
         {census_buf.get(), "RX_D3D12_BACK_CENSUS' copies"}, {batch_payload.get(), "the mesh batches' payloads"}};
     for (const auto& [r, what] : all)

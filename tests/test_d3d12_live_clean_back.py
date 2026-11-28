@@ -122,9 +122,6 @@ struct {
 } dev;
 uint32_t memory_generation() { return 5; }
 int live_mode() { return 1; }
-uint64_t home_trace_size() { return 0; }
-void home_trace(const char*, ...) {}
-bool traced(uint64_t, uint64_t) { return false; }
 bool mirrors_wanted() { return false; }
 void mirror_mark(uint64_t, uint64_t) {}
 // (the marks: a live copy going back written, a storage buffer a stage may store through; tests/test_d3d12_mirrors.py)
@@ -134,7 +131,6 @@ bool diag_aside(const char*) { return false; }
 void diag_aside_end() {}
 int64_t live_back_bytes = 0;
 ID3D12Resource bounce{1}, home_memory{2}, pool{3};
-uint64_t take_view[2];
 
 @LIVE_RANGE@;
 @LIVE_SET@;

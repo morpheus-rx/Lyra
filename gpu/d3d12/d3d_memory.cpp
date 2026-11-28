@@ -116,7 +116,7 @@ void memory_collect_written() {
     if (n > 0) {
         const uint32_t g = ++gen_now;
         for (int64_t i = 0; i < n; i++) stamp_page(pages[i], g);
-        homes_collected(g - 1);   // (RX_D3D12_HOME_TRACE=size:<hex>)
+        homes_collected(g - 1);   // (the VRAM mirrors take what was written)
     }
     if (pages) host->free_pages(pages);
     static double ms;

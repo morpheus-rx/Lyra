@@ -117,7 +117,6 @@ struct RunDetail {};   // (the frame trace's detail of a run: tests/test_d3d12_f
 void work_ran(int64_t, const RunDetail&) {}
 void work_report() {}
 void send_if_long() {}
-void homes_note(const char*) {}   // (RX_D3D12_HOME_TRACE's)
 uint64_t flushed = 0;
 uint64_t cmd_flush() { return ++flushed; }
 const void* cmd_open() { return &flushed; }   // (a list is open)
