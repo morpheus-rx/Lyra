@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The full file's name: version, platform (+ `.exe` on Windows).
-pub const NAME: &str = "longshot-builder-{v}-{p}";
+pub const NAME: &str = "lyra-builder-{v}-{p}";
 /// A delta's name: from, version, platform.
-pub const DELTA: &str = "longshot-builder-{from}-to-{v}-{p}.zst-patch";
+pub const DELTA: &str = "lyra-builder-{from}-to-{v}-{p}.zst-patch";
 /// The manifest's name: version, platform.
-pub const MANIFEST: &str = "longshot-builder-{v}-{p}.json";
+pub const MANIFEST: &str = "lyra-builder-{v}-{p}.json";
 /// How many earlier releases of the channel a release has deltas from.
 pub const KEEP: usize = 5;
 /// The delta's window log: 1 GB, past any full file (LyraLauncher's LyraBuildRelease.DeltaWindowLog).
@@ -38,9 +38,9 @@ pub const LONG: u32 = 30;
 /// The platforms and their full file's extension.
 pub const PLATFORMS: [(&str, &str); 2] = [("linux-x64", ""), ("windows-x64", ".exe")];
 /// The release API's default server and repository.
-pub const API: &str = "https://git.magicbean.dev/api/v1";
+pub const API: &str = "https://api.github.com";
 /// The repository whose releases are read.
-pub const REPO: &str = "MagicBeanDev/Lyra";
+pub const REPO: &str = "morpheus-rx/Lyra";
 
 fn ext(platform: &str) -> &'static str {
     PLATFORMS.iter().find(|(p, _)| *p == platform).map_or("", |(_, e)| e)

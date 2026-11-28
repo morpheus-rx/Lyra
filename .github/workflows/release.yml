@@ -1,0 +1,493 @@
+# Lyra's releases (lyra-builder, one program per platform), built from this repository and published on it.
+# A GitHub Actions port of upstream Longshot's Forgejo release pipeline (MagicBeanAdmin/Release,
+# .forgejo/workflows/longshot.yml), with the same build steps and checks; the Forgejo/LAN pieces are replaced by
+# GitHub equivalents (actions/checkout, actions/upload-artifact, gh release).
+#
+# 1. plan     what to release and its notes. No secrets.
+# 2. linux    lyra-builder-<v>-linux-x64, its deltas, manifest and RecompLauncher zip.
+# 3. windows  the same for Windows, cross-built on Linux (llvm-mingw), smoke-tested under Wine.
+# 4. publish  SHA256SUMS over the builds' files and tools.lock, signed with Lyra's release key, and the release.
+#             The only job with secrets, and it runs no code of the released source: only the Tooling commit
+#             .tooling-rev names.
+#
+# Secrets: RELEASE_SIGNING_KEY (Lyra's release key, PEM). Publishing itself uses the run's GITHUB_TOKEN.
+# By hand (workflow_dispatch), publish: false (the default) is a dry run: everything but the release.
+# A pushed vX.Y.Z tag starts a publishing run for it.
+#
+# Third-party objects are reused from upstream's newest release (their signature checked against upstream's key,
+# kept in scripts/release_keys.json): the source tree is upstream's, so its objects match.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A stable's tag (vX.Y.Z); empty: a nightly of main, now"
+        required: false
+        type: string
+      publish:
+        description: "Publish the release (off: a dry run, nothing is released)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: lyra-releases
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SOURCE: morpheus-rx/Lyra
+  TOOLING_REPO: https://git.magicbean.dev/MagicBeanDev/Tooling.git
+  # (upstream's releases, for reusing their third-party objects; Lyra's own release.py API calls in plan/publish
+  #  get FORGEJO_API pointed at GitHub per step)
+  UPSTREAM_API: https://git.magicbean.dev/api/v1
+  UPSTREAM_REPO: MagicBeanDev/Longshot
+
+jobs:
+  plan:
+    name: What to release
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      ref: ${{ steps.plan.outputs.ref }}
+    steps:
+      - name: The source, with its history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tooling, at the pinned commit
+        run: |
+          git clone -q "$TOOLING_REPO" "$RUNNER_TEMP/tooling"
+          git -C "$RUNNER_TEMP/tooling" checkout -q --detach "$(cat .tooling-rev)"
+      - name: What to release, and its notes
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+          FORGEJO_API: https://api.github.com
+          GITHUB_REPOSITORY: ${{ env.SOURCE }}
+        run: |
+          set -euo pipefail
+          release() { python3 -I "$RUNNER_TEMP/tooling/scripts/release.py" --product longshot "$@"; }
+          stable='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ -n $INPUT_TAG && $INPUT_TAG != nightly-* ]]; then
+            [[ $INPUT_TAG =~ $stable ]] || { echo "::error::not a stable's tag: $INPUT_TAG"; exit 1; }
+            tag=$INPUT_TAG
+            git checkout -q --detach "refs/tags/$tag"
+          else
+            git checkout -q --detach origin/main
+            tag=$(release nightly-name)
+          fi
+          cliff=$(release git-cliff "$RUNNER_TEMP/cliff")
+          if ! GIT_CLIFF=$cliff release notes "$tag" --out notes.md; then
+            echo "::warning::git-cliff notes failed: plain notes instead"
+            { echo "Lyra $tag"; echo; git log --oneline -20; } > notes.md
+          fi
+          cat notes.md
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Keep the notes
+        if: steps.plan.outputs.tag != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+          if-no-files-found: error
+
+  # (built on Ubuntu 22.04, the oldest system the game it builds is for: glibc 2.35)
+  linux:
+    name: Linux
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      REF: ${{ needs.plan.outputs.ref }}
+    steps:
+      - name: System packages
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          for try in 1 2 3; do
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends git ca-certificates curl \
+              xz-utils zstd python3 build-essential && break
+            [ "$try" = 3 ] && exit 1
+            echo "::notice::the package install failed: trying again in 20 s ($try of 3)"
+            sleep 20
+          done
+      # (with its history and tags: the builder's version is git describe's)
+      - name: The source, at the planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      # (downloads, each also checked by its SHA-256 where used)
+      - name: Restore the downloads
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/link-tools/.cache
+          key: release-downloads-linux-${{ hashFiles('Cargo.lock', 'third_party/renhdrum/Cargo.lock', 'scripts/renhdrum.py', 'tools.lock') }}
+          restore-keys: release-downloads-linux-
+      - name: The linker and sysroot (tools.lock, linux-x64)
+        run: python3 -I scripts/longshot_builder.py link-tools "$RUNNER_TEMP/link-tools"
+      # (the compiled Rust, the packager's and the builder's, one entry per commit built)
+      - name: Restore the compiled Rust
+        id: rust
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/rust-work/target
+          key: release-rust-target-linux-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ needs.plan.outputs.ref }}
+          restore-keys: |
+            release-rust-target-linux-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-
+            release-rust-target-linux-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-
+      # (this job's tool, the release's packaging, built for this runner and never shipped. cargo goes by files'
+      #  times, and a checkout makes them all new: unchanged ones are dated back before the first compile, recorded
+      #  after the last)
+      - name: longshot-packager
+        run: |
+          target=$RUNNER_TEMP/rust-work/target
+          if [[ -f $target/source-hashes.json ]]; then python3 -I scripts/ci_source_times.py apply "$target"; fi
+          python3 -I scripts/longshot_builder.py packager --cache "$RUNNER_TEMP/rust" \
+            --out "$RUNNER_TEMP/host/longshot-packager" --jobs "$(nproc)"
+      # (every tool both builders carry has its line in tools.lock and its archive in upstream's public store:
+      #  a release uploads no tool. publish needs both builds, so a refusal ships nothing)
+      - name: The tools
+        run: |
+          TOOLS="$RUNNER_TEMP/host/longshot-packager tools"
+          if ! $TOOLS check; then
+            echo "::error::tools.lock lacks a tool a builder needs; docs/dev/reference/releases.md, Bumping a tool"
+            exit 1
+          fi
+          if ! $TOOLS check --require; then
+            echo "::error::a tools.lock line's archive is not in the store (above): fix the line"
+            exit 1
+          fi
+      # (compiled once, before it carries anything: the program the release ships)
+      - name: longshot-builder, before its pack
+        run: |
+          python3 -I scripts/longshot_builder.py build --target linux --profile dist --cache "$RUNNER_TEMP/rust" \
+            --out "$RUNNER_TEMP/host/longshot-builder" --jobs "$(nproc)" \
+            --linker "$RUNNER_TEMP/link-tools/llvm/bin/clang" --sysroot "$RUNNER_TEMP/link-tools/sysroot"
+          python3 -I scripts/ci_source_times.py record "$RUNNER_TEMP/rust-work/target"
+      - name: Save the compiled Rust
+        if: steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rust-work/target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+      - name: The build tools (tools.lock, linux-x64)
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" tools install "$PWD" --system linux-x64 --cache "$RUNNER_TEMP/tools-cache"
+      # (the third-party code's objects a player's build takes instead of compiling them: each unchanged one taken
+      #  from upstream's newest release, its signature checked first, the rest compiled)
+      - name: The third-party objects
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" release last-objects --version "$TAG" --platform linux-x64 \
+            --api "$UPSTREAM_API" --repo "$UPSTREAM_REPO" --out "$RUNNER_TEMP/last-objects"
+          last="$RUNNER_TEMP/last-objects/objects/third_party_objects"
+          [ -f "$last/set.json" ] || last=0
+          LONGSHOT_THIRD_PARTY_OBJECTS="$last" "$RUNNER_TEMP/host/longshot-packager" compile \
+            --work "$RUNNER_TEMP/third-party-work" --root "$PWD" --store "$RUNNER_TEMP/third-party-work/store" \
+            --jobs "$(nproc)" --third-party-objects "$RUNNER_TEMP/third_party_objects"
+      - name: liblongshot_rs.a
+        run: |
+          python3 -I scripts/longshot_builder.py game-rust --target linux --cache "$RUNNER_TEMP/rust" \
+            --out "$RUNNER_TEMP/longshot-rs/linux-x64"
+          "$RUNNER_TEMP/host/longshot-packager" rust-key --root "$PWD" > "$RUNNER_TEMP/longshot-rs/linux-x64/sources.key"
+      - name: renhdrum.so
+        run: >-
+          python3 -I scripts/renhdrum.py build --target linux --linker gcc --cache "$RUNNER_TEMP/rust"
+          --out "$RUNNER_TEMP/renhdrum/renhdrum.so"
+      # (saved after the last download: a later step that fails still leaves them)
+      - name: Save the downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/link-tools/.cache
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+      # (what the program carries, then the program with it appended, and its headers checked: x86-64, glibc 2.35 at most)
+      - name: lyra-builder-<version>-linux-x64
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" release sources --out "$RUNNER_TEMP/sources.pack" --version "$TAG" \
+            --third-party-objects "$RUNNER_TEMP/third_party_objects" \
+            --add "longshot-rs/prebuilt/linux-x64/liblongshot_rs.a=$RUNNER_TEMP/longshot-rs/linux-x64/liblongshot_rs.a" \
+            --add "longshot-rs/prebuilt/linux-x64/sources.key=$RUNNER_TEMP/longshot-rs/linux-x64/sources.key" \
+            --add "third_party/renhdrum/renhdrum.so=$RUNNER_TEMP/renhdrum/renhdrum.so" --tools "$PWD/tools" \
+            --reuse "$RUNNER_TEMP/last-objects/sources.pack"
+          "$RUNNER_TEMP/host/longshot-packager" release attach "$RUNNER_TEMP/host/longshot-builder" \
+            "$RUNNER_TEMP/sources.pack" --out "dist/lyra-builder-$TAG-linux-x64"
+          python3 -I scripts/longshot_builder.py check "dist/lyra-builder-$TAG-linux-x64"
+      # (what it carries is complete: a player's build from the program itself, up to where the game is needed)
+      - name: A player's build from the program
+        run: >-
+          "$RUNNER_TEMP/host/longshot-packager" release dry-run "dist/lyra-builder-$TAG-linux-x64" --clean
+          --cache "$RUNNER_TEMP/player-cache" --work "$RUNNER_TEMP/dry"
+      # (the deltas, the manifest and RecompLauncher's zip)
+      - name: The deltas, the manifest and RecompLauncher's zip
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" release files "dist/lyra-builder-$TAG-linux-x64" --version "$TAG" \
+            --platform linux-x64 --work "$RUNNER_TEMP/release"
+          "$RUNNER_TEMP/host/longshot-packager" release recomplauncher "dist/lyra-builder-$TAG-linux-x64" --out dist
+          ls -l dist
+      # (stored, compression-level 0: dist/ is compressed already)
+      - name: Upload the Linux files
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyra-builder-linux
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      REF: ${{ needs.plan.outputs.ref }}
+    steps:
+      - name: The source, at the planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      # (installed in the background beside the build steps; "Wine, installed" waits for it)
+      - name: Wine (installed in the background)
+        run: |
+          setsid nohup bash -c 'sudo apt-get update && sudo apt-get install -y --no-install-recommends wine64 xvfb xauth zstd
+            echo $? > "$1.tmp" && mv "$1.tmp" "$1.status"' wine "$RUNNER_TEMP/wine-apt" \
+            > "$RUNNER_TEMP/wine-apt.log" 2>&1 < /dev/null &
+      - name: Restore the downloads
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/llvm/.cache
+          key: release-downloads-windows-${{ hashFiles('Cargo.lock', 'third_party/renhdrum/Cargo.lock', 'scripts/renhdrum.py', 'builder/tools/pins.sh', 'tools.lock') }}
+          restore-keys: release-downloads-windows-
+      - name: llvm-mingw
+        run: echo "LLVM_MINGW=$(python3 -I scripts/longshot_builder.py llvm-mingw "$RUNNER_TEMP/llvm" --host linux)" >> "$GITHUB_ENV"
+      - name: Restore the compiled Rust
+        id: rust
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/rust-work/target
+          key: release-rust-target-windows-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-${{ needs.plan.outputs.ref }}
+          restore-keys: |
+            release-rust-target-windows-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-${{ hashFiles('Cargo.lock') }}-
+            release-rust-target-windows-${{ hashFiles('scripts/renhdrum.py', 'Cargo.toml') }}-
+      - name: longshot-packager
+        run: |
+          target=$RUNNER_TEMP/rust-work/target
+          if [[ -f $target/source-hashes.json ]]; then python3 -I scripts/ci_source_times.py apply "$target"; fi
+          python3 -I scripts/longshot_builder.py packager --cache "$RUNNER_TEMP/rust" \
+            --out "$RUNNER_TEMP/host/longshot-packager" --jobs "$(nproc)"
+      - name: The tools
+        run: |
+          TOOLS="$RUNNER_TEMP/host/longshot-packager tools"
+          if ! $TOOLS check || ! $TOOLS check --require; then
+            echo "::error::tools.lock lacks a tool, or a line's archive is not in the store"
+            exit 1
+          fi
+          "$RUNNER_TEMP/host/longshot-packager" tools install "$PWD" --system windows-x64 --cache "$RUNNER_TEMP/tools-cache"
+      - name: The third-party objects
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" release last-objects --version "$TAG" --platform windows-x64 \
+            --api "$UPSTREAM_API" --repo "$UPSTREAM_REPO" --out "$RUNNER_TEMP/last-objects"
+          last="$RUNNER_TEMP/last-objects/objects/third_party_objects"
+          [ -f "$last/set.json" ] || last=0
+          RX_TARGET=windows LONGSHOT_MINGW="$LLVM_MINGW" LONGSHOT_THIRD_PARTY_OBJECTS="$last" \
+            "$RUNNER_TEMP/host/longshot-packager" compile --work "$RUNNER_TEMP/third-party-work" \
+            --store "$RUNNER_TEMP/third-party-work/store" --root "$PWD" --jobs "$(nproc)" \
+            --third-party-objects "$RUNNER_TEMP/third_party_objects"
+      - name: liblongshot_rs.a
+        run: |
+          python3 -I scripts/longshot_builder.py game-rust --target windows --cache "$RUNNER_TEMP/rust" \
+            --out "$RUNNER_TEMP/longshot-rs/windows-x64"
+          "$RUNNER_TEMP/host/longshot-packager" rust-key --root "$PWD" > "$RUNNER_TEMP/longshot-rs/windows-x64/sources.key"
+      - name: renhdrum.dll
+        run: >-
+          python3 -I scripts/renhdrum.py build --target windows --llvm-mingw "$LLVM_MINGW" --cache "$RUNNER_TEMP/rust"
+          --out "$RUNNER_TEMP/renhdrum/renhdrum.dll"
+      - name: longshot-builder.exe, before its pack
+        run: |
+          python3 -I scripts/longshot_builder.py build --target windows --profile dist --llvm-mingw "$LLVM_MINGW" \
+            --cache "$RUNNER_TEMP/rust" --out "$RUNNER_TEMP/longshot-builder.exe"
+          python3 -I scripts/ci_source_times.py record "$RUNNER_TEMP/rust-work/target"
+      - name: Save the compiled Rust
+        if: steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/rust-work/target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+      - name: Save the downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/llvm/.cache
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+      - name: lyra-builder-<version>-windows-x64.exe
+        run: |
+          command -v zstd > /dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
+          "$RUNNER_TEMP/host/longshot-packager" release sources --out "$RUNNER_TEMP/sources.pack" --version "$TAG" \
+            --third-party-objects "$RUNNER_TEMP/third_party_objects" \
+            --add "longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=$RUNNER_TEMP/longshot-rs/windows-x64/liblongshot_rs.a" \
+            --add "longshot-rs/prebuilt/windows-x64/sources.key=$RUNNER_TEMP/longshot-rs/windows-x64/sources.key" \
+            --add "third_party/renhdrum/renhdrum.dll=$RUNNER_TEMP/renhdrum/renhdrum.dll" --tools "$PWD/tools" \
+            --reuse "$RUNNER_TEMP/last-objects/sources.pack"
+          mkdir -p dist
+          "$RUNNER_TEMP/host/longshot-packager" release attach "$RUNNER_TEMP/longshot-builder.exe" \
+            "$RUNNER_TEMP/sources.pack" --out "dist/lyra-builder-$TAG-windows-x64.exe"
+          python3 -I scripts/longshot_builder.py check "dist/lyra-builder-$TAG-windows-x64.exe"
+      # (a player's Windows build, over the tree the pack carries)
+      - name: A player's Windows build from what it carries
+        run: |
+          "$RUNNER_TEMP/host/longshot-packager" release unpack "$RUNNER_TEMP/sources.pack" "$RUNNER_TEMP/carried"
+          RX_TARGET=windows LONGSHOT_MINGW="$LLVM_MINGW" \
+            "$RUNNER_TEMP/host/longshot-packager" release dry-run "$RUNNER_TEMP/host/longshot-packager" \
+            --root "$RUNNER_TEMP/carried" --work "$RUNNER_TEMP/dry"
+      - name: Wine, installed
+        run: |
+          for _ in $(seq 600); do [ -f "$RUNNER_TEMP/wine-apt.status" ] && break; sleep 1; done
+          status=$(cat "$RUNNER_TEMP/wine-apt.status" 2>/dev/null || echo "no end in 10 minutes")
+          [ "$status" = 0 ] || { cat "$RUNNER_TEMP/wine-apt.log"; echo "::error::Wine's install failed ($status)"; exit 1; }
+      - name: Its first start, and the bundle's dav1d, under Wine
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all WINEDLLOVERRIDES="mshtml="
+          wine="$(command -v wine || command -v wine64 || echo /usr/lib/wine/wine64)"
+          "$wine" "dist/lyra-builder-$TAG-windows-x64.exe" --version | tee "$RUNNER_TEMP/version.txt"
+          grep -q "^longshot-builder " "$RUNNER_TEMP/version.txt"
+          "$wine" "dist/lyra-builder-$TAG-windows-x64.exe" sources --cache 'C:\longshot-cache'
+          dav1d=("$PWD"/tools/cpm/dav1d/*)
+          [ -f "${dav1d[0]}/lib/libdav1d.a" ] || { echo "::error::the bundle's cpm has no dav1d"; exit 1; }
+          python3 -I -B tests/test_dav1d_av1.py --cross "$LLVM_MINGW/bin/x86_64-w64-mingw32-clang" --run "$wine" \
+            --dav1d "${dav1d[0]}"
+      - name: The deltas, the manifest and RecompLauncher's zip
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all
+          "$RUNNER_TEMP/host/longshot-packager" release files "dist/lyra-builder-$TAG-windows-x64.exe" --version "$TAG" \
+            --platform windows-x64 --work "$RUNNER_TEMP/release" \
+            --runner "$(command -v wine || command -v wine64 || echo /usr/lib/wine/wine64)"
+          "$RUNNER_TEMP/host/longshot-packager" release recomplauncher "dist/lyra-builder-$TAG-windows-x64.exe" --out dist
+          ls -l dist
+      - name: Upload the Windows files
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyra-builder-windows
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Sign and publish
+    needs: [plan, linux, windows]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      REF: ${{ needs.plan.outputs.ref }}
+      # (as text: a boolean input may arrive as one, and 'true' == true is false)
+      PUBLISH: ${{ github.event_name == 'push' || format('{0}', inputs.publish) == 'true' }}
+    steps:
+      # (the source is read, never run: tools.lock, and the keys release.py takes from it)
+      - name: The source, at the planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Tooling, at the pinned commit
+        run: |
+          git clone -q "$TOOLING_REPO" "$RUNNER_TEMP/tooling"
+          git -C "$RUNNER_TEMP/tooling" checkout -q --detach "$(cat source/.tooling-rev)"
+      - name: The builds' files
+        uses: actions/download-artifact@v4
+        with:
+          name: lyra-builder-linux
+          path: files
+      - name: The Windows files
+        uses: actions/download-artifact@v4
+        with:
+          name: lyra-builder-windows
+          path: files
+      - name: The notes
+        uses: actions/download-artifact@v4
+        with:
+          name: notes
+          path: notes
+      - name: The release's files, checked
+        run: |
+          set -euo pipefail
+          cp source/tools.lock files/
+          ls -l files notes
+          for p in linux-x64 windows-x64; do
+            exe=; [ "$p" = windows-x64 ] && exe=.exe
+            for f in "lyra-builder-$TAG-$p$exe" "lyra-builder-$TAG-$p.json" "lyra-builder-$TAG-$p-recomplauncher.zip"; do
+              test -s "files/$f" || { echo "::error::the builds made no $f (or an empty one)"; exit 1; }
+            done
+          done
+      # (SHA256SUMS over files/, signed with Lyra's release key and verified with the keys the source trusts:
+      #  a key it does not trust stops here)
+      - name: SHA256SUMS, signed
+        working-directory: source
+        env:
+          KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n ${KEY:-} ]] || { echo "::error::no RELEASE_SIGNING_KEY secret"; exit 1; }
+          release() { python3 -I "$RUNNER_TEMP/tooling/scripts/release.py" --product longshot "$@"; }
+          trap 'rm -f -- "$RUNNER_TEMP/key.pem"' EXIT
+          release sums ../files/* --out ../files/SHA256SUMS
+          cat ../files/SHA256SUMS
+          (umask 077; printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem")
+          release sign ../files/SHA256SUMS --key "$RUNNER_TEMP/key.pem" --out ../files/SHA256SUMS.sig
+          rm -f -- "$RUNNER_TEMP/key.pem"
+          release verify ../files/SHA256SUMS --files ../files
+      - name: Publish (a dry run only reports what it would release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ $PUBLISH != true ]]; then
+            echo "::notice::dry run: would publish $TAG (target $REF) with:"
+            ls -l files
+            exit 0
+          fi
+          args=(--target "$REF" --title "Lyra $TAG" --notes-file notes/notes.md)
+          if [[ $TAG == nightly-* ]]; then args+=(--prerelease); fi
+          gh release create "$TAG" "${args[@]}" files/*
+          gh release view "$TAG" --json url --jq .url
