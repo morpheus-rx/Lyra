@@ -70,7 +70,7 @@ anything:
 
 | Image | Jobs | Parts (layers) | Size |
 |---|---|---|---|
-| `git.magicbean.dev/magicbeandev/longshot-ci-checks:<tag>` | `rust`, `host-windows`, `renderer`, `tests` | `system` (g++, clang, lld, llvm-mc, the sanitizer runtimes, spirv-tools, ccache, cmake, libdav1d: 943 MB), `python` (the tests' packages, pre-commit: 181 MB), `headers` (glslang 16.6.0, the SPIR-V and Vulkan headers: 71 MB), `node` (138 MB), `tools` (actionlint, ShellCheck, gitleaks: 37 MB), `rust` (mise.toml's Rust, minimal, rustfmt and clippy: 667 MB) | 2.1 GB |
+| `git.magicbean.dev/magicbeandev/longshot-ci-checks:<tag>` | `rust`, `host-windows`, `renderer`, `tests` | `system` (g++, clang, lld, llvm-mc, the sanitizer runtimes, spirv-tools, ccache, cmake, libdav1d: 943 MB), `python` (the tests' packages, pre-commit: 181 MB), `headers` (glslang 16.6.0, the SPIR-V, Vulkan and D3D12 headers: 71 MB), `node` (138 MB), `tools` (actionlint, ShellCheck, gitleaks: 37 MB), `rust` (mise.toml's Rust, minimal, rustfmt and clippy: 667 MB) | 2.1 GB |
 | `git.magicbean.dev/magicbeandev/longshot-ci-lite:<tag>` | `lint`, `website` | `system-lite` (git, curl, Python: 128 MB), `python`, `node`, `tools`, `hooks` (pre-commit's hooks fetched: 63 MB) | 0.6 GB |
 
 (Sizes unpacked, on the 78 MB Ubuntu base. `node` is in both: the actions run in it.)

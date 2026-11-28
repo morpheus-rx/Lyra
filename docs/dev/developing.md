@@ -276,8 +276,9 @@ the order of the work is the [fix-with-test skill](../../.claude/skills/fix-with
 
   ```python
   RUN_ALL_ARGS = ["--cxx", "{cxx}", "--headers", "{vulkan_headers}"]   # {cc}, {cxx}, {clang}, {vulkan_headers},
-                                                                        # {spirv_headers}, {spirv_val}, {glslang},
-                                                                        # {dav1d}, {cargo}, {llvm_mc}
+                                                                        # {spirv_headers}, {directx_headers},
+                                                                        # {spirv_val}, {glslang}, {dav1d}, {cargo},
+                                                                        # {llvm_mc}
   RUN_ALL_MODULES = ["zstandard"]                                       # packages it imports
   RUN_ALL_SKIP = {"windows": "POSIX signals: the Linux guard"}          # OS -> why it can't run there
   ```

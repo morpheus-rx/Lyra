@@ -35,6 +35,7 @@ CARGO_HOME=/opt/cargo
 PRE_COMMIT_HOME=/opt/pre-commit
 LONGSHOT_VULKAN_HEADERS=/opt/vulkan-headers/include
 LONGSHOT_SPIRV_HEADERS=/opt/spirv-headers/include
+LONGSHOT_DIRECTX_HEADERS=/opt/directx-headers/include
 EOF
 }
 # (prepended to PATH, in this order)
@@ -44,7 +45,7 @@ paths() {
   case $1 in
     system|system-lite) echo "./usr ./etc ./var/lib" ;;   # (but /usr/local/bin: tools)
     python) echo ./opt/python ;;
-    headers) echo "./opt/glslang ./opt/spirv-headers ./opt/vulkan-headers" ;;
+    headers) echo "./opt/glslang ./opt/spirv-headers ./opt/vulkan-headers ./opt/directx-headers" ;;
     node) echo ./opt/node ;;
     tools) echo ./usr/local/bin ;;
     rust) echo "./opt/rustup ./opt/cargo" ;;
@@ -144,7 +145,9 @@ part_headers() {
   # (the game-free checks' and the SPIR-V fixtures')
   scripts/fetch_commit.sh https://github.com/KhronosGroup/SPIRV-Headers 04f10f650d514df88b76d25e83db360142c7b174 /opt/spirv-headers
   scripts/fetch_commit.sh https://github.com/KhronosGroup/Vulkan-Headers 74d8a6cb930c68ef617b202c3ff3c59d919e086b /opt/vulkan-headers
-  rm -rf /opt/spirv-headers/.git /opt/vulkan-headers/.git
+  # (Microsoft's D3D12 headers, tag v1.620.2, builder/tools/pins.sh's DX_HEADERS: the Direct3D 12 back end's checks read them)
+  scripts/fetch_commit.sh https://github.com/microsoft/DirectX-Headers 61c7718954ec73dbdd43c723240fe1a0452a3724 /opt/directx-headers
+  rm -rf /opt/spirv-headers/.git /opt/vulkan-headers/.git /opt/directx-headers/.git
 }
 part_node() {   # (mise.toml's: the website, and the actions' runtime. No headers: nothing here builds an addon)
   read -r url sha < <(lock node)

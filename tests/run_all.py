@@ -11,7 +11,7 @@ Exits 1 when anything failed. On Linux a check that ends or times out takes ever
 
 A name picks the checks whose path contains it (--exact: only a check whose path is exactly the name; with names given
 and none matching, nothing runs and it exits 2). --strict: a check that needs a tool this PC lacks (a compiler, the
-SPIR-V or Vulkan headers, spirv-val) fails instead of being skipped (CI installs them all). --no-skip runs the checks a
+SPIR-V, Vulkan or D3D12 headers, spirv-val) fails instead of being skipped (CI installs them all). --no-skip runs the checks a
 test skips on this OS too. --list prints the checks a run would start, one a line, and runs none. --junit FILE also
 writes the results as JUnit XML. Standard library only: no package is installed for the runner itself.
 
@@ -28,8 +28,8 @@ no arguments and its own defaults.
     RUN_ALL_ALONE = True                                                  # it measures time or CPU: run alone, after
                                                                           # the others, one at a time
 
-{name} in an argument is a tool or folder find_tools looks for (cc, cxx, clang, vulkan_headers, spirv_headers, spirv_val,
-glslang, dav1d, cargo, llvm_mc, cmake; clang is a C compiler that is clang on every OS, $CLANG else PATH's, for the checks
+{name} in an argument is a tool or folder find_tools looks for (cc, cxx, clang, vulkan_headers, spirv_headers,
+directx_headers, spirv_val, glslang, dav1d, cargo, llvm_mc, cmake; clang is a C compiler that is clang on every OS, $CLANG else PATH's, for the checks
 that link an object clang made); a check whose tool, compiler (the word after --cc or --cxx) or module is missing here is skipped, or fails
 with --strict. A check skipped on both OSes (a GPU, the game) names both. A declaration that is not a plain literal of
 that shape, names an unknown placeholder or OS, or any other RUN_ALL_ name, stops the run with the file and line; so
@@ -156,6 +156,8 @@ def find_tools():
         "dav1d": None if WINDOWS else dav1d_prefix(),
         "spirv_headers": header_dir("LONGSHOT_SPIRV_HEADERS", "spirv-headers", os.path.join("spirv", "unified1", "spirv.h")),
         "vulkan_headers": header_dir("LONGSHOT_VULKAN_HEADERS", "vulkanheaders", os.path.join("vulkan", "vulkan.h")),
+        # (Microsoft's D3D12 headers, which the Direct3D 12 back end's checks read: with the build tools, not in the repository)
+        "directx_headers": header_dir("LONGSHOT_DIRECTX_HEADERS", "directx-headers", os.path.join("directx", "d3d12.h")),
         "spirv_val": which("spirv-val"),
         "glslang": which("glslangValidator", "glslang"),
         "cc": os.environ.get("CC") or which("gcc", "clang"),
