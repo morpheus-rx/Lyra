@@ -126,18 +126,12 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   (`RX_D3D12_LOG_DRAWS_MAX`, 400): program, targets, state, what it binds, and why one is left out.
   `RX_D3D12_LOG_DRAWS_BUSY=N[:after]` takes the frame `after` presents (5) past the first that drew N: `1000:150` is a
   gameplay frame at the save.
-- **Marks while playing:** with `RX_D3D12_MARK_KEY=1`, F9 in the game's window marks a spot to look at later: the next
-  frame's picture goes to `logs/marks/mark<n>_present<p>.png` and its draws to the log (the draw log, 4000 of them unless
-  `RX_D3D12_LOG_DRAWS_MAX` says), after the line `mark <n>`. `RX_D3D12_MARK_FILE=<path>`: that file appearing marks too,
-  for a test that steers the game (the walk's `touch`). A mark takes the draw log's frame from `RX_D3D12_LOG_DRAWS`.
-- **The menu in the shots:** `RX_D3D12_SHOT_MENU=1` makes the shots (a test's, the bug report's, the marks) copy the
+- **The menu in the shots:** `RX_D3D12_SHOT_MENU=1` makes the shots (a test's, the bug report's) copy the
   window's buffer, the Insert menu, the start-up screen and the FPS counter drawn over the picture; without it a shot
   is the game's picture alone. `RX_VK_MENU_SCRIPT` presses the menu's keys at set times, so a test opens it without
   typing in the window.
 - **Dumps of the logged frame:** `RX_D3D12_DUMP_TARGETS=<folder>` writes its render targets and storage images as DDS
   files, each as the frame left it (1 GB in all; at the save 106 targets, 386 MB).
-- **Memory:** `RX_D3D12_WATCH=<guest address>` logs 12 bytes there before and after each of the frame's draws and
-  dispatches.
 
 ### 2.3 Inside a shader
 

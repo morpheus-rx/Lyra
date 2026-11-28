@@ -446,7 +446,6 @@ void blocks_copy(ID3D12GraphicsCommandList* l, int half) {
 // (RX_D3D12_LOG_DRAWS=<n>) the draws and dispatches recorded after the n-th present, RX_D3D12_LOG_DRAWS_MAX (400) at most: what
 // each binds, and why one is left out; the frame's targets, clears and texture copies between them (d3d_replay.cpp)
 std::atomic<int64_t> log_at{-2};   // (-2: not read yet)
-void watch_op(const char* what);   // (RX_D3D12_WATCH, below)
 int64_t log_frame() {
     int64_t n = log_at.load();
     if (n == -2) {
@@ -456,13 +455,12 @@ int64_t log_frame() {
     }
     return n;
 }
-std::atomic<bool> log_marked{false};   // (RX_D3D12_MARK_KEY: the draw log's frame is a mark's: a whole frame, 4000 by default)
 int log_max() {
     static const int n = [] {
         const char* e = getenv("RX_D3D12_LOG_DRAWS_MAX");
         return e && *e ? std::max(atoi(e), 1) : 0;
     }();
-    return n ? n : log_marked ? 4000 : 400;
+    return n ? n : 400;
 }
 thread_local std::string* dlog;       // (while a draw or a dispatch is logged: its textures, as they were bound)
 thread_local const char* left_why;    // (why the last one was left out)
@@ -4904,12 +4902,10 @@ bool draw(const State& s, const Attachment color[8], const Attachment& depth, co
         dlog = nullptr;
         return ok;
     }
-    if (!logged_draws) watch_op("watch before");
     std::string tex;
     dlog = &tex, left_why = nullptr;
     const bool ok = draw_one(s, color, depth, a);
     dlog = nullptr;
-    watch_op("watch after");
     char line[3000];
     // (the outcome first: the host cuts a line at about a kilobyte, and log_long logs a longer one in pieces)
     int n = snprintf(line, sizeof line, "d3d12: draw %d: %s; program %llu, prim %d, %d %s x%d;", logged_draws++,
@@ -5590,18 +5586,6 @@ void args_watch(ID3D12GraphicsCommandList* l, ID3D12Resource* args, uint64_t off
     args_logged.push_back({logged_draws, what, addr, slot});
 }
 
-// (RX_D3D12_WATCH=<guest address, hex>) the draw log's frame: the 12 bytes of guest memory there, copied on the GPU before its first
-// draw or dispatch and after each (logged with the indirect arguments once the GPU ran the frame): which work changes them.
-// Only in a pool opened in place
-void watch_op(const char* what) {
-    static const uint64_t a = getenv("RX_D3D12_WATCH") ? strtoull(getenv("RX_D3D12_WATCH"), nullptr, 16) : 0;
-    if (!a) return;
-    ID3D12GraphicsCommandList* l = cmd();
-    uint64_t off = 0, avail = 0;
-    ID3D12Resource* r = l ? inplace_buffer(a, &off, &avail) : nullptr;
-    if (r && avail >= 12) live_back_all(l), args_watch(l, r, off, 12, what, a);   // (the pool as the GPU has it)
-}
-
 uint64_t dispatch_args_from(ID3D12GraphicsCommandList* l, ID3D12Resource* src, uint64_t off) {
     const uint64_t slot = indirect_slot();
     buffer_use(l, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -5708,12 +5692,10 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
 
 bool dispatch(const State& s) {
     if (!logging_now()) return dispatch_one(s);
-    if (!logged_draws) watch_op("watch before");
     std::string tex;
     dlog = &tex, left_why = nullptr;
     const bool ok = dispatch_one(s);
     dlog = nullptr;
-    watch_op("watch after");
     char head[300];
     snprintf(head, sizeof head, "d3d12: dispatch %d: %s; program %llu, key %016llx, grid %ux%ux%u;", logged_draws++,
              ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out", (unsigned long long)s.prog.serial,
@@ -5724,12 +5706,10 @@ bool dispatch(const State& s) {
 
 bool dispatch_indirect(const State& s, uint64_t addr) {
     if (!logging_now()) return dispatch_one(s, addr);
-    if (!logged_draws) watch_op("watch before");
     std::string tex;
     dlog = &tex, left_why = nullptr;
     const bool ok = dispatch_one(s, addr);
     dlog = nullptr;
-    watch_op("watch after");
     char head[300];
     snprintf(head, sizeof head, "d3d12: dispatch %d (indirect at %#llx): %s; program %llu, key %016llx;", logged_draws++,
              (unsigned long long)addr, ok ? (left_why ? left_why : "runs") : left_why ? left_why : "left out",
@@ -6531,12 +6511,10 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
 
 bool draw_mesh(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {
     if (!logging_now()) return mesh_one(s, color, depth, m);
-    if (!logged_draws) watch_op("watch before");
     std::string tex;
     dlog = &tex, left_why = nullptr;
     const bool ok = mesh_one(s, color, depth, m);
     dlog = nullptr;
-    watch_op("watch after");
     uint32_t g[2]{};   // (an indirect draw's {count, first} as guest memory holds them now: a GPU pass may write them still)
     if (m.kind != 0 && m.indirect) ub_read(m.indirect, g, sizeof g);
     char head[300];
@@ -6656,13 +6634,6 @@ std::function<void()> draw_log_after() {
 
 bool draw_log_on() { return logging_now(); }
 int64_t draw_log_frame() { return log_frame(); }
-
-void draw_log_mark(int64_t number) {
-    log_frame();   // (RX_D3D12_LOG_DRAWS read first: the mark's frame replaces its)
-    log_marked = true;
-    logged_draws = 0;
-    log_at = number;
-}
 
 void draw_log_present(int64_t number, int64_t frame_draws) {
     // (N[:after]: the frame `after` presents (5) past the first with N draws; the first few after a load may not be the game's
