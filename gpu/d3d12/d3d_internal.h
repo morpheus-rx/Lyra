@@ -122,7 +122,7 @@ struct Device {
         uint32_t wave_min = 0, wave_max = 0;
         bool relaxed_casting = false;      // RelaxedFormatCastingSupported, with ID3D12Device10: castable render targets (target_for)
         bool mesh_shaders = false;         // MeshShaderTier 1 and shader model 6.5 (Auto (this PC)'s hardware, d3d_menu.cpp)
-        int vrs_tier = 0;                  // VariableShadingRateTier (OPTIONS6): RX_D3D12_VRS's coarse shading (shading_rate_open)
+        int vrs_tier = 0;                  // VariableShadingRateTier (OPTIONS6), for the start-up log
         bool vrs_4x = false;               // AdditionalShadingRatesSupported: 2x4, 4x2 and 4x4 as well
     } caps;
 };
@@ -133,9 +133,6 @@ ID3D12GraphicsCommandList* cmd_open();  // the open command list, null when none
 /// The open command list itself, for another library to record on (Intel's XeSS): cmd's, the recorder settled first when it
 /// takes the list (RX_D3D12_RECORDER, d3d_recorder.h), which goes on after it
 ID3D12GraphicsCommandList* cmd_direct();
-/// (replay_mu) The open list back at full rate from here on, for a pass the back end draws itself (the scaling pass, the
-/// overlays, the gameplay upscale) where RX_D3D12_VRS shaded the list coarse: nothing otherwise
-void shading_full(ID3D12GraphicsCommandList* l);
 uint64_t cmd_flush();                   // the open list executed, if any: the timeline value that ends all work so far
 int64_t submit_ns();                    // (any thread) the time in ExecuteCommandLists so far: the FPS counter's Submits
 /// (any thread) The GPU's time in the command lists timed so far, ns: a timestamp at each list's start and end while the FPS

@@ -561,7 +561,6 @@ void present(const nvn_tex* t, const int crop[4]) {
             if (picture && (r.w != sw_w || r.h != sw_h || family != sw_format)) swap_resize(r.w, r.h, family);
             const UINT i = swap->GetCurrentBackBufferIndex();
             ID3D12GraphicsCommandList* c = cmd();
-            shading_full(c);   // (RX_D3D12_VRS: the scaling pass at full rate)
             if (c && buffers[i]) {
                 if (picture && r.w == sw_w && r.h == sw_h && family == sw_format) {
                     target_state(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
