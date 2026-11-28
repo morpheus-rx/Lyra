@@ -153,7 +153,6 @@ LiveRange* home_take(ID3D12GraphicsCommandList*, Home&) {
 int backs_all = 0;
 void live_back_all(ID3D12GraphicsCommandList*) { backs_all++; }
 ID3D12Resource* copy_buf(const LiveRange& r) { return r.buf ? static_cast<ID3D12Resource*>(r.buf) : &bounce; }
-void back_census(ID3D12GraphicsCommandList* l, const LiveRange&) { CHECK(l, "back_census with no list"); }
 void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>&, std::vector<uint8_t>&) {
     CHECK(l, "back_diffs with no list");   // (none compared with a shadow: each written copy goes back whole)
 }

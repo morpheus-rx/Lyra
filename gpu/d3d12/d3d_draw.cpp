@@ -1518,7 +1518,6 @@ struct LiveRange {
     bool dirty = true;     // (a view of it was written, or may have been: it goes back to its pool)
     bool fresh = false;    // (made live for the draw being taken: it stays live past a list sent on the way (copy_split),
                            // the take made again on the next list uses it; live_settle once the draw is drawn or left out)
-    uint64_t wlo = ~0ull, whi = 0;   // (the span of the views bound as written into it, guest addresses: RX_D3D12_BACK_CENSUS)
 };
 
 /// The live copies: no two over the same byte
@@ -1740,7 +1739,6 @@ uint64_t bounce_cap() {
 /// The buffer that holds a live copy
 ID3D12Resource* copy_buf(const LiveRange& r) { return r.buf ? static_cast<ID3D12Resource*>(r.buf) : bounce_buf.get(); }
 
-void back_census(ID3D12GraphicsCommandList* l, const LiveRange& r);   // (RX_D3D12_BACK_CENSUS, below)
 // (below) The homes in out a view wrote compared with their shadows on the GPU, and the blocks that differ written to their pools;
 // diffed[i]: out[i] went back so. back_diff_ready: the comparison's pipeline and the shadows made (once, before the first home)
 void back_diffs(ID3D12GraphicsCommandList* l, const std::vector<LiveRange>& out, std::vector<uint8_t>& diffed);
@@ -1771,8 +1769,6 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
             for (const LiveRange& r : out)
                 if (r.dirty) mark_back(r.lo, r.hi);
         diag_aside("the bounce: copies back to the pools");
-        for (const LiveRange& r : out)
-            if (r.dirty) back_census(l, r);
         back_diffs(l, out, diffed);
         for (size_t i = 0; i < out.size(); i++)
             if (out[i].dirty && !diffed[i]) buffer_use(l, copy_buf(out[i]), D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1809,123 +1805,6 @@ void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {
 
 /// The homes on: VRAM for them, and the CPU's writes seen
 bool homes_on() { return homes.heap.size && home_buf && memory_watched(); }
-
-// (RX_D3D12_BACK_CENSUS=<present>, a diagnosis) the live copies a view wrote that go back in the frame after that present: each
-// one's pool range copied out before its copy back, and its copy beside it (128 MB of each at most), and the two compared once
-// the GPU ran them: how much of each range the frame changed, what a copy back of the changed parts alone would move
-struct BackCounted {
-    uint64_t lo, hi, at, list;
-    uint64_t wlo, whi;   // (the span of the views bound as written into it: LiveRange's)
-};
-constexpr uint64_t kCensusHalf = 128ull << 20;
-Ref<ID3D12Resource> census_buf;
-const uint8_t* census_map = nullptr;
-uint64_t census_used = 0, census_value = 0, census_left_out = 0;
-std::vector<BackCounted> census;
-bool census_done = false;
-
-uint64_t census_at() {
-    static const uint64_t at = (uint64_t)std::max(0, env_int("RX_D3D12_BACK_CENSUS", 0));
-    return at;
-}
-bool census_ready() {
-    static bool tried;
-    if (!tried) {
-        tried = true;
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 2 * kCensusHalf;
-        rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        void* m = nullptr;
-        const D3D12_RANGE all{0, (SIZE_T)rd.Width};
-        if (SUCCEEDED(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(census_buf.put()))) &&
-            SUCCEEDED(census_buf->Map(0, &all, &m)))
-            census_map = static_cast<const uint8_t*>(m), name_object(census_buf.get(), "the copies back's census");
-        else
-            census_buf.reset(), logf("d3d12: RX_D3D12_BACK_CENSUS: no readback buffer, nothing is counted");
-    }
-    return census_map != nullptr;
-}
-
-/// (live_back) r's pool range and its copy, copied out before it goes back
-void back_census(ID3D12GraphicsCommandList* l, const LiveRange& r) {
-    if (census_done || !census_at() || home_frame != census_at() || !census_ready()) return;
-    const uint64_t n = r.hi - r.lo;
-    if (census_used + n > kCensusHalf) {
-        census_left_out += n;
-        return;
-    }
-    ID3D12Resource* pool = static_cast<ID3D12Resource*>(r.pool);
-    buffer_use(l, copy_buf(r), D3D12_RESOURCE_STATE_COPY_SOURCE);
-    buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    l->CopyBufferRegion(census_buf.get(), census_used, pool, r.pool_off, n);
-    l->CopyBufferRegion(census_buf.get(), kCensusHalf + census_used, copy_buf(r), r.at, n);
-    census.push_back({r.lo, r.hi, census_used, flushes, r.wlo, r.whi});
-    census_used += (n + 255) & ~255ull;
-    census_value = dev.signaled + 1;   // (the open list's: cmd_flush signals it)
-}
-
-/// (draws_frame_end) the census compared once the GPU ran it, and logged
-void back_census_frame() {
-    if (census_done || census.empty() || home_frame <= census_at() || dev.fence->GetCompletedValue() < census_value) return;
-    census_done = true;
-    uint64_t all = 0, changed = 0, blocks = 0, pages = 0, chunks = 0, span = 0, viewed = 0, outside = 0;
-    std::map<uint64_t, int> times;
-    std::set<uint64_t> lists;
-    for (const BackCounted& c : census) {
-        const uint8_t* was = census_map + c.at;
-        const uint8_t* now = census_map + kCensusHalf + c.at;
-        const uint64_t n = c.hi - c.lo;
-        uint64_t bytes = 0, b256 = 0, p4k = 0, c64k = 0, first = ~0ull, last = 0;
-        for (uint64_t g = 0; g < n; g += 256) {
-            const uint64_t e = std::min(n, g + 256);
-            if (!memcmp(was + g, now + g, e - g)) continue;
-            b256++;
-            for (uint64_t i = g; i < e; i++)
-                if (was[i] != now[i]) bytes++, first = std::min(first, i), last = i;
-        }
-        for (uint64_t g = 0; g < n; g += 4096)
-            p4k += memcmp(was + g, now + g, std::min(n, g + 4096) - g) != 0;
-        for (uint64_t g = 0; g < n; g += 65536)
-            c64k += memcmp(was + g, now + g, std::min(n, g + 65536) - g) != 0;
-        // (the views bound as written: their span in the range, and the bytes changed outside it)
-        const uint64_t vlo = c.whi > c.wlo ? std::max(c.wlo, c.lo) - c.lo : 0, vhi = c.whi > c.wlo ? std::min(c.whi, c.hi) - c.lo : 0;
-        uint64_t out = 0;
-        for (uint64_t i = 0; i < n; i++)
-            if ((i < vlo || i >= vhi) && was[i] != now[i]) out++;
-        viewed += vhi > vlo ? vhi - vlo : 0, outside += out;
-        all += n, changed += bytes, blocks += b256, pages += p4k, chunks += c64k;
-        span += bytes ? last - first + 1 : 0;
-        times[c.lo]++;
-        lists.insert(c.list);
-        static int told;
-        if (told++ < 80)
-            logf("d3d12: back census: a range of %.1f KB (list %llu): %llu bytes changed (%.1f %%), in %llu blocks of 256 B, "
-                 "%llu pages of 4 KB, %llu of 64 KB; from +%#llx to +%#llx; views written over +%#llx to +%#llx (%.1f KB), %llu "
-                 "bytes changed outside them",
-                 (double)n / 1024.0, (unsigned long long)c.list, (unsigned long long)bytes, 100.0 * (double)bytes / (double)n,
-                 (unsigned long long)b256, (unsigned long long)p4k, (unsigned long long)c64k,
-                 (unsigned long long)(bytes ? first : 0), (unsigned long long)(bytes ? last : 0), (unsigned long long)vlo,
-                 (unsigned long long)vhi, (double)(vhi > vlo ? vhi - vlo : 0) / 1024.0, (unsigned long long)out);
-    }
-    int most = 0;
-    for (const auto& [lo, k] : times) most = std::max(most, k);
-    logf("d3d12: back census of the frame after present %llu: %zu copies back of %zu ranges (one went back %d times) in %zu "
-         "lists, %.1f MB; changed %.2f MB of it, in blocks of 256 B %.2f MB, in pages of 4 KB %.2f MB, in 64 KB %.2f MB, from "
-         "first to last changed byte %.2f MB; the views bound as written span %.2f MB, %llu bytes changed outside them; %.1f "
-         "MB not counted (no room)",
-         (unsigned long long)census_at(), census.size(), times.size(), most, lists.size(), (double)all / 1048576.0,
-         (double)changed / 1048576.0, (double)blocks * 256 / 1048576.0, (double)pages * 4096 / 1048576.0,
-         (double)chunks * 65536 / 1048576.0, (double)span / 1048576.0, (double)viewed / 1048576.0,
-         (unsigned long long)outside, (double)census_left_out / 1048576.0);
-    census.clear();
-    census_buf.reset(), census_map = nullptr;
-}
 
 /// A home that is not live made a live copy (replay_mu; live_prepare), the pages the CPU wrote since its generation copied in.
 /// Its live copy, or null: a live copy over part of it (none: those over a home are made after it gives up the homes they
@@ -3035,7 +2914,7 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
                 u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
                 viewed = copy_buf(*r);
                 if (gp_on) gp_live_copy(d.is_written, st.info.stores_global_memory, r->dirty, base, end);
-                if (d.is_written) r->dirty = true, r->wlo = std::min(r->wlo, base), r->whi = std::max(r->whi, end);
+                if (d.is_written) r->dirty = true;
             } else {
                 if (!live.v.empty()) {   // (over part of a live copy: live_prepare sent it back, unless the views changed since)
                     std::vector<LiveRange> out;
@@ -3158,62 +3037,6 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
     return true;
 }
 
-// (RX_D3D12_TABLE_CENSUS=1, a diagnostic: nothing is taken again) How often a stage's tables come again, for whether they could
-// be taken again where they are in the view ring instead of written anew: the texture part (each register's handle, its
-// sampler's in it, and how the shader reads it) and the constant buffer part (each view's address and size), each against the
-// same stage's last, and against the tables of the last 256 lists (the view ring holds about 12 frames' tables). A texture let
-// go and another made at the same handle is not seen. rings_line's window
-struct TableCensus {
-    struct Seen {
-        uint64_t key = 0, at = 0;   // (at: flushes + 1 when last seen; 0: never)
-    };
-    int64_t stages = 0, srv = 0, srv_same = 0, srv_seen = 0, cbv = 0, cbv_same = 0, cbv_seen = 0, both = 0, both_same = 0,
-            both_seen = 0;
-    std::unordered_map<const Stage*, std::pair<uint64_t, uint64_t>> last;   // (a stage's last keys: textures, constant buffers)
-    std::vector<Seen> seen_srv = std::vector<Seen>(1 << 15), seen_cbv = std::vector<Seen>(1 << 15),
-                      seen_both = std::vector<Seen>(1 << 15);
-} tables_seen;
-
-bool table_census_on() {
-    static const bool on = [] {
-        const bool v = env_on("RX_D3D12_TABLE_CENSUS");
-        if (v)
-            logf("d3d12: RX_D3D12_TABLE_CENSUS: how often a stage's texture and constant buffer tables come again, counted (a "
-                 "diagnostic: each is still written)");
-        return v;
-    }();
-    return on;
-}
-
-/// (census) Whether key was seen in the last 256 lists; noted as seen now
-bool census_seen(std::vector<TableCensus::Seen>& t, uint64_t key) {
-    TableCensus::Seen& e = t[(key ^ key >> 29) & (t.size() - 1)];
-    const bool hit = e.at && e.key == key && flushes + 1 - e.at <= 256;
-    e.key = key, e.at = flushes + 1;
-    return hit;
-}
-
-void census_note(const Stage& st, bool has_srv, uint64_t srv_key, bool has_cbv, uint64_t cbv_key) {
-    tables_seen.stages++;
-    auto& last = tables_seen.last[&st];
-    if (has_srv) {
-        tables_seen.srv++;
-        tables_seen.srv_same += last.first == srv_key;
-        tables_seen.srv_seen += census_seen(tables_seen.seen_srv, srv_key);
-    }
-    if (has_cbv) {
-        tables_seen.cbv++;
-        tables_seen.cbv_same += last.second == cbv_key;
-        tables_seen.cbv_seen += census_seen(tables_seen.seen_cbv, cbv_key);
-    }
-    if (has_srv && has_cbv) {
-        tables_seen.both++;
-        tables_seen.both_same += last.first == srv_key && last.second == cbv_key;
-        tables_seen.both_seen += census_seen(tables_seen.seen_both, hash_of(cbv_key, srv_key));
-    }
-    last = {srv_key, cbv_key};
-}
-
 int64_t st_samps_memo = 0, st_samps_asked = 0;   // (replay_mu, RX_D3D12_MEMOS & 16: rings_line's window)
 /// (replay_mu, RX_D3D12_MEMOS & 16) A stage's last sampler table, a slot each by the stage, by what it was made of: what each
 /// sampler register took (its sampler id, or none, and whether its texture is a shadow's), the sampler registrations'
@@ -3271,8 +3094,6 @@ uint32_t stage_samplers(const Stage& st, const std::vector<uint32_t>& keys, std:
 bool stage_tables(const State& s, const Stage& st, Tables* t) {
     const Shader::Info& info = st.info;
     for (int c = 0; c < kClasses; c++) t->n[c] = st.count[c];
-    const bool counted = table_census_on();
-    uint64_t srv_key = hash_of(st.count[kSrv], hash_of(st.count[kSampler], 0x5157ull)), cbv_key = hash_of(st.count[kCbv], 0xcb7ull);
     const uint64_t views_n = (uint64_t)t->n[kCbv] + t->n[kSrv] + t->n[kUav];
     if (views_n) {
         t->first = views.alloc(views_n, 1);
@@ -3293,7 +3114,6 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
             D3D12_GPU_VIRTUAL_ADDRESS va;
             uint32_t size;
             if (!constant_buffer(s, st, d.index + k, &va, &size)) return false;
-            if (counted) cbv_key = hash_of((uint64_t)va, hash_of((uint64_t)size << 32 | (reg + k), cbv_key));
             if (!va && d.index + k < info.constant_buffer_used_sizes.size() && info.constant_buffer_used_sizes[d.index + k]) {
                 static int told;   // (a constant buffer the stage reads and nothing binds: its view null)
                 if (told++ < 24)
@@ -3319,10 +3139,6 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         }
         for (uint32_t k = 0; k < d.count && reg + k < t->n[kSrv]; k++) {
             const uint32_t h = d.handle_is_pointer_word ? 0 : handle_of(s, st, d, k);
-            if (counted)
-                srv_key = hash_of((uint64_t)h << 32 | (uint64_t)(reg + k) << 8 | (uint64_t)d.type << 4 | (uint64_t)d.is_depth << 3 |
-                                      (uint64_t)d.is_multisample << 2 | (uint64_t)d.is_integer << 1 | (uint64_t)d.handle_is_pointer_word,
-                                  srv_key);
             const D3D12_CPU_DESCRIPTOR_HANDLE at = view_at(srv0 + reg + k);
             if (dlog) {   // (which descriptor, which register; and why none is bound when none is)
                 char b[120];
@@ -3403,7 +3219,6 @@ bool stage_tables(const State& s, const Stage& st, Tables* t) {
         }
     }
     if (!skeys.empty()) t->samplers = stage_samplers(st, skeys, samps);
-    if (counted) census_note(st, t->n[kSrv] || t->n[kSampler], srv_key, t->n[kCbv] != 0, cbv_key);
     return true;
 }
 
@@ -4775,18 +4590,6 @@ std::string rings_line() {
         st_pipes_memo = st_pipes_asked = st_samps_memo = st_samps_asked = 0;
         s += b;
     }
-    if (tables_seen.stages) {   // (RX_D3D12_TABLE_CENSUS)
-        const auto pct = [](int64_t n, int64_t of) { return of ? 100.0 * (double)n / (double)of : 0.0; };
-        snprintf(b, sizeof b, " stage tables %lld: textures in %lld (%.1f %% as the stage's last, %.1f %% seen in the last 256 lists),",
-                 (long long)tables_seen.stages, (long long)tables_seen.srv, pct(tables_seen.srv_same, tables_seen.srv), pct(tables_seen.srv_seen, tables_seen.srv));
-        s += b;
-        snprintf(b, sizeof b, " constant buffers in %lld (%.1f %%, %.1f %%), both in %lld (%.1f %%, %.1f %%),", (long long)tables_seen.cbv,
-                 pct(tables_seen.cbv_same, tables_seen.cbv), pct(tables_seen.cbv_seen, tables_seen.cbv), (long long)tables_seen.both,
-                 pct(tables_seen.both_same, tables_seen.both), pct(tables_seen.both_seen, tables_seen.both));
-        s += b;
-        tables_seen.stages = tables_seen.srv = tables_seen.srv_same = tables_seen.srv_seen = tables_seen.cbv = tables_seen.cbv_same = tables_seen.cbv_seen = 0;
-        tables_seen.both = tables_seen.both_same = tables_seen.both_seen = 0;
-    }
     if (gp_rule.draws) {   // (RX_D3D12_GP_TABLE=3: what the rule said, whatever RX_D3D12_GP_TABLE_DRAWS made of it)
         const int64_t* by = gp_rule.by;
         snprintf(b, sizeof b, " global loads: %lld draws and dispatches, %lld to search (a copy written by the draw %lld,",
@@ -4998,7 +4801,6 @@ void draws_frame_end() {
     mirrors_make();   // (the VRAM mirrors wanted since; the audit)
     home_frame++;
     homes.stale(home_frame, 120);
-    if (census_at()) back_census_frame();
 }
 
 bool pool_closing(ID3D12Resource* buf) {
@@ -5847,7 +5649,7 @@ bool astc_decode(ID3D12Resource* res, ID3D12Resource* buf, uint64_t offset, uint
 // home as its pool has it (what was copied in, and what went back), and a home a view wrote is compared with its shadow on the
 // GPU as it goes back (back_diff.comp): each block of 256 bytes where they differ is written to the pool and to the shadow, the
 // others are left as the pool has them. In Zora's River the homes went back whole, 68 MB a frame over PCIe, 7 ms of the GPU's
-// 31.5 a frame, and the views had changed 1.4 MB of it, in 2.8 MB of blocks (RX_D3D12_BACK_CENSUS). The comparisons' views are
+// 31.5 a frame, and the views had changed 1.4 MB of it, in 2.8 MB of blocks. The comparisons' views are
 // sets of three at kDiffViews, taken in turn and each again once the GPU passed the list that used it: a take from the view
 // ring may send the open list, and live_back runs as it is sent. A home whose set is still the open list's goes back whole.
 // RX_D3D12_WHOLE_BACK=1: no shadows, the homes go back whole
@@ -7284,7 +7086,7 @@ void draw_spans(std::vector<VaSpan>& out) {
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
         {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},
-        {census_buf.get(), "RX_D3D12_BACK_CENSUS' copies"}, {batch_payload.get(), "the mesh batches' payloads"}};
+        {batch_payload.get(), "the mesh batches' payloads"}};
     for (const auto& [r, what] : all)
         if (r) out.push_back({r->GetGPUVirtualAddress(), r->GetGPUVirtualAddress() + desc_of(r).Width, what});
     for (const Ref<ID3D12Resource>& r : batch_records)   // (RX_D3D12_MESH_BATCH: a slot's)
