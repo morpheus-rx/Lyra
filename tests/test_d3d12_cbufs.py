@@ -197,8 +197,6 @@ bool storage_written_since(uint64_t gpu, uint64_t size, uint32_t gen) {
     return false;
 }
 void logf(const char*, ...) {}
-enum CopyKind { kCopyVertices, kCopyIndices, kCopyCbufs, kCopyKinds };   // (RX_D3D12_COPY_CENSUS's count: off here)
-void copy_census_add(int, uint64_t, uint64_t) {}
 std::string* dlog = nullptr;
 
 %(cbuf_used)s

@@ -1175,43 +1175,7 @@ uint32_t cbuf_used(const Stage& st, uint32_t index) {
     return used;
 }
 
-// (RX_D3D12_COPY_CENSUS=1, a diagnosis) What the draws copy into the upload ring, by kind, and how much of it the same open list,
-// or the same frame, copied before (the same bytes from the same address); and the draws whose vertex streams and index buffer
-// all lie in pools opened in place, and of those, the ones whose pools no view or copy of the open list took another way: what
-// binding them in place, as the Vulkan back end does, could save, and how often a pool would change its state for it. Logged
-// with the replay's line
-enum CopyKind { kCopyVertices, kCopyIndices, kCopyCbufs, kCopyKinds };
-struct CopyCensus {
-    int64_t n[kCopyKinds]{}, bytes[kCopyKinds]{}, list_n[kCopyKinds]{}, list_bytes[kCopyKinds]{}, frame_n[kCopyKinds]{},
-        frame_bytes[kCopyKinds]{};
-    int64_t draws = 0, in_place = 0, in_place_clean = 0;
-    std::unordered_set<uint64_t> list_seen, frame_seen;
-    uint64_t list = ~0ull, frame = ~0ull;
-} copy_census;   // (replay_mu)
-
-bool copy_census_on() {
-    static const bool on = [] {
-        const bool v = env_on("RX_D3D12_COPY_CENSUS");
-        if (v) logf("d3d12: RX_D3D12_COPY_CENSUS: the replay's line counts the draws' copies and the ones made again");
-        return v;
-    }();
-    return on;
-}
-
-uint64_t home_frame;   // (the presents so far: a home's age, and the census's frames)
-
-/// A copy of `bytes` from guest address `addr` into the upload ring, counted (and whether the open list or the frame made it
-/// already)
-void copy_census_add(int kind, uint64_t addr, uint64_t bytes) {
-    if (!copy_census_on() || !bytes) return;
-    CopyCensus& c = copy_census;
-    if (c.list != flushes) c.list = flushes, c.list_seen.clear();
-    if (c.frame != home_frame) c.frame = home_frame, c.frame_seen.clear();
-    const uint64_t key = (addr * 0x9E3779B97F4A7C15ull) ^ (bytes + ((uint64_t)kind << 60));
-    c.n[kind]++, c.bytes[kind] += (int64_t)bytes;
-    if (!c.list_seen.insert(key).second) c.list_n[kind]++, c.list_bytes[kind] += (int64_t)bytes;
-    if (!c.frame_seen.insert(key).second) c.frame_n[kind]++, c.frame_bytes[kind] += (int64_t)bytes;
-}
+uint64_t home_frame;   // (the presents so far: a home's age)
 
 /// (replay_mu) The last of each driver bank and stage the open list holds: its place in the upload ring and its bytes. A bank
 /// of the same bindings takes that place again: a graphics stage's c2 is made from its textures, samplers and images and its
@@ -1272,8 +1236,8 @@ bool driver_bank(const State& s, const Stage& st, uint32_t index, D3D12_GPU_VIRT
 /// retirer makes those once the GPU passed the work before them, while later lists are recorded: cbuf_retired_note), and, in
 /// a virtual pool, no page of it was mapped elsewhere since. By size as well as address: an address is bound with different
 /// sizes (each stage's used size of it). The ring's room goes back with its list, so a copy is given within its list only
-/// (flushes). In Castle Town's market 91 % of the uniform buffers' bytes were copied again in the same list
-/// (RX_D3D12_COPY_CENSUS). RX_D3D12_CBUF_DEDUP=0: a copy for every draw, as before; 2 (a test): a copy for every draw all the
+/// (flushes). In Castle Town's market 91 % of the uniform buffers' bytes were copied again in the same list.
+/// RX_D3D12_CBUF_DEDUP=0: a copy for every draw, as before; 2 (a test): a copy for every draw all the
 /// same, each compared with the list's first copy of its range, the differences counted in the log
 struct CbufCopy {
     uint64_t addr = 0, n = 0, list = ~0ull;
@@ -1427,7 +1391,6 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
                 ub_read(u.addr, p, n);
             }
             *size = (uint32_t)n;
-            copy_census_add(kCopyCbufs, u.addr, n);
             if (e && !hit) {
                 e->addr = u.addr, e->n = n, e->list = flushes, e->va = *va, e->gen = memory_generation();
                 e->vmap = u.addr >= kVirtualPools ? vmap_generation() : 0;
@@ -3889,69 +3852,6 @@ bool geometry_in_place(const State& s, const DrawArgs& a, uint32_t streams, uint
     return true;
 }
 
-/// (RX_D3D12_COPY_CENSUS) A drawn draw's copies of its indices and vertex streams, counted; whether they all lie in pools opened
-/// in place (an index buffer of 16- or 32-bit indices not made here, each stream as far as its bound size reaches); and whether
-/// the open list's views and copies left those pools in no state of theirs (none to change for them)
-void copy_census_draw(const State& s, const DrawArgs& a, uint32_t streams, bool converted, int64_t first_vertex,
-                      int64_t last_vertex) {
-    CopyCensus& c = copy_census;
-    c.draws++;
-    bool in_place = true, clean = true;
-    const auto check = [&](uint64_t addr, uint64_t bytes) {
-        uint64_t off = 0, avail = 0;
-        ID3D12Resource* r = addr ? inplace_buffer(addr, &off, &avail) : nullptr;
-        if (!r || avail < bytes) {
-            in_place = false;
-            return;
-        }
-        const auto it = buffer_uses.find(r);
-        if (it != buffer_uses.end() && it->second.list == flushes && it->second.state != D3D12_RESOURCE_STATE_COMMON) clean = false;
-    };
-    if (a.indexed) {
-        const uint32_t unit = a.itype == 0 ? 1 : a.itype == 1 ? 2 : 4;
-        copy_census_add(kCopyIndices, a.ibuf, (uint64_t)a.count * unit);
-        if (converted || unit == 1) in_place = false;
-        else check(a.ibuf, (uint64_t)a.count * unit);
-    }
-    for (int j = 0; j < 16; j++) {
-        if (!(streams >> j & 1)) continue;
-        const NVNbufferRange& b = s.vbuf[j];
-        const nvn_vs_st& vs = s.vstream[j];
-        uint32_t reach = 16;   // (as upload_vertices)
-        for (int i = 0; i < s.nvattr && i < 16; i++) {
-            nvn_va_st at;
-            std::memcpy(&at, &s.vattr[i], sizeof at);
-            if ((int)at.stream == j) reach = std::max<uint32_t>(reach, at.offset + 16);
-        }
-        const StreamCopy sc = stream_copy(vs.stride, vs.divisor, reach, first_vertex, last_vertex, a.base_instance, a.instances, b.size);
-        if (!b.address || !sc.bytes) continue;
-        copy_census_add(kCopyVertices, b.address + sc.from, sc.bytes);
-        check(b.address, b.size ? b.size : sc.from + sc.bytes);
-    }
-    if (in_place) c.in_place++;
-    if (in_place && clean) c.in_place_clean++;
-}
-
-/// (rings_line) the census's window
-std::string copy_census_line() {
-    CopyCensus& c = copy_census;
-    std::string s;
-    const char* names[kCopyKinds] = {"vertex streams", "indices", "uniform buffers"};
-    char b[260];
-    for (int k = 0; k < kCopyKinds; k++) {
-        snprintf(b, sizeof b, " %s %lld %.1f MB (again in the list %lld %.1f MB, in the frame %lld %.1f MB),", names[k],
-                 (long long)c.n[k], c.bytes[k] / 1048576.0, (long long)c.list_n[k], c.list_bytes[k] / 1048576.0,
-                 (long long)c.frame_n[k], c.frame_bytes[k] / 1048576.0);
-        s += b;
-        c.n[k] = c.bytes[k] = c.list_n[k] = c.list_bytes[k] = c.frame_n[k] = c.frame_bytes[k] = 0;
-    }
-    snprintf(b, sizeof b, " draws %lld, all in pools opened in place %lld, those pools in no state of the list's %lld",
-             (long long)c.draws, (long long)c.in_place, (long long)c.in_place_clean);
-    s += b;
-    c.draws = c.in_place = c.in_place_clean = 0;
-    return s;
-}
-
 // ---------------------------------------------------------------- targets
 
 /// A draw's targets: the colour targets' formats and views (a gap: the null view), what the fragment stage writes to each, the
@@ -4474,7 +4374,6 @@ std::string rings_line() {
              borders.all.size(), borders.sampled.size());
     s += b;
     samplers.waits = 0, samplers.wait_ns = 0;
-    if (copy_census_on()) logf("d3d12: the last window's copies (census):%s", copy_census_line().c_str());
     if (st_geo_in_place || st_geo_given_up)   // (its own line: the replay's is cut at about a kilobyte)
         logf("d3d12: the last window's draws: %lld read their indices and vertices in place, %lld copied them (%lld of those "
              "after their own views took a pool another way)",
@@ -4870,7 +4769,6 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
             },
             global ? 2 : 1);
     if (taken) (in_place ? st_geo_in_place : st_geo_copied)++;
-    if (taken && !in_place && copy_census_on()) copy_census_draw(s, a, il.streams, converted, first_vertex, last_vertex);
     const uint64_t index_count = scanned || in_place ? (uint64_t)a.count : (uint64_t)draw_indices.size();
     const bool depth_read = draw_depth && draw_depth_sampled;
     draw_depth = nullptr;
