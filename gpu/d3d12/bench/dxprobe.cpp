@@ -442,104 +442,6 @@ static int cmd_bypass(int argc, char** argv) {
     return 0;
 }
 
-// ---------------------------------------------------------------- meshlanes
-// How many lanes the GPU runs an amplification and a mesh shader with: each stores its WaveGetLaneCount at word 0 (task) and 1
-// (mesh), the lanes a WaveActiveBallot(true) counts at 2 and 3, and each thread's WaveGetLaneIndex from byte 256 (task) and 512
-// (mesh); a second mesh shader stores its own at 4 and 5 and from byte 768. One workgroup of each, 32 threads
-static bool mesh_pso(Gpu& g, ID3D12RootSignature* root, const std::vector<uint8_t>* as, const std::vector<uint8_t>& ms,
-                     Com<ID3D12PipelineState>& out, HRESULT* why) {
-    // (a subobject: its type, then the struct at that struct's own alignment, the whole aligned to a pointer: d3dx12's
-    // CD3DX12_PIPELINE_STATE_STREAM_SUBOBJECT)
-    std::vector<uint8_t> stream;
-    const auto add = [&](D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const void* data, size_t size, size_t align) {
-        const size_t at = (stream.size() + sizeof(void*) - 1) & ~(sizeof(void*) - 1);
-        const size_t body = (at + sizeof type + align - 1) & ~(align - 1);
-        stream.resize((body + size + sizeof(void*) - 1) & ~(sizeof(void*) - 1));
-        memcpy(stream.data() + at, &type, sizeof type);
-        memcpy(stream.data() + body, data, size);
-    };
-    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, &root, sizeof root, alignof(ID3D12RootSignature*));
-    D3D12_SHADER_BYTECODE a{as ? as->data() : nullptr, as ? as->size() : 0}, m{ms.data(), ms.size()};
-    if (as) add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, &a, sizeof a, alignof(D3D12_SHADER_BYTECODE));
-    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, &m, sizeof m, alignof(D3D12_SHADER_BYTECODE));
-    D3D12_RT_FORMAT_ARRAY rts{};
-    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, &rts, sizeof rts, alignof(D3D12_RT_FORMAT_ARRAY));
-    D3D12_DEPTH_STENCIL_DESC ds{};
-    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, &ds, sizeof ds, alignof(D3D12_DEPTH_STENCIL_DESC));
-    D3D12_RASTERIZER_DESC rs{D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
-    rs.DepthClipEnable = TRUE;
-    add(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, &rs, sizeof rs, alignof(D3D12_RASTERIZER_DESC));
-    Com<ID3D12Device2> d2;
-    if (FAILED(g.dev->QueryInterface(__uuidof(ID3D12Device2), d2.put_void()))) return *why = E_NOINTERFACE, false;
-    D3D12_PIPELINE_STATE_STREAM_DESC sd{stream.size(), stream.data()};
-    *why = d2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), out.put_void());
-    return SUCCEEDED(*why);
-}
-static int cmd_meshlanes(int argc, char** argv) {
-    std::vector<uint8_t> as, ms, ms2;
-    if (argc < 5 || !read_file(argv[2], as) || !read_file(argv[3], ms) || !read_file(argv[4], ms2)) {
-        printf("usage: dxprobe meshlanes <as.dxil> <ms.dxil> <ms2.dxil>\n");
-        return 2;
-    }
-    Gpu g;
-    if (!open_gpu(g, arg_of(argc, argv, "--adapter", "Arc"))) return 3;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1{};
-    g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1);
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7{};
-    g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof o7);
-    printf("wave lanes %u-%u, mesh shader tier %d\n", o1.WaveLaneCountMin, o1.WaveLaneCountMax, (int)o7.MeshShaderTier);
-    D3D12_ROOT_PARAMETER1 p{D3D12_ROOT_PARAMETER_TYPE_UAV};
-    p.Descriptor = {0, 0, D3D12_ROOT_DESCRIPTOR_FLAG_NONE};
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsd{D3D_ROOT_SIGNATURE_VERSION_1_1};
-    rsd.Desc_1_1 = {1, &p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
-    Com<ID3DBlob> blob, err;
-    if (FAILED(D3D12SerializeVersionedRootSignature(&rsd, blob.put(), err.put()))) return 2;
-    Com<ID3D12RootSignature> root;
-    if (FAILED(g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
-                                          root.put_void())))
-        return 2;
-    Com<ID3D12Resource> out, readback;
-    if (!buffer(g, D3D12_HEAP_TYPE_DEFAULT, 1024, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, out, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-        !buffer(g, D3D12_HEAP_TYPE_READBACK, 1024, D3D12_RESOURCE_STATE_COPY_DEST, readback))
-        return 2;
-    Com<ID3D12GraphicsCommandList6> l6;
-    if (FAILED(g.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList6), l6.put_void()))) return printf("no list 6\n"), 2;
-    for (int round = 0; round < 3; round++) {
-        Com<ID3D12PipelineState> a, b;
-        HRESULT ha = 0, hb = 0;
-        if (!mesh_pso(g, root.p, &as, ms, a, &ha) || !mesh_pso(g, root.p, nullptr, ms2, b, &hb)) {
-            printf("pipelines: 0x%08lx 0x%08lx\n", (unsigned long)ha, (unsigned long)hb);
-            return 4;
-        }
-        auto* l = begin(g);
-        l->SetGraphicsRootSignature(root.p);
-        l->SetGraphicsRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
-        l->SetPipelineState(a.p);
-        l6->DispatchMesh(1, 1, 1);
-        l->SetPipelineState(b.p);
-        l6->DispatchMesh(1, 1, 1);
-        D3D12_RESOURCE_BARRIER t{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
-        t.Transition = {out.p, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        l->ResourceBarrier(1, &t);
-        l->CopyBufferRegion(readback.p, 0, out.p, 0, 1024);
-        t.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE, t.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        l->ResourceBarrier(1, &t);
-        if (!run(g)) return 6;
-        uint32_t* r = nullptr;
-        D3D12_RANGE all{0, 1024};
-        readback->Map(0, &all, (void**)&r);
-        printf("task: %u lanes, ballot %u; mesh: %u lanes, ballot %u; heavy mesh: %u lanes, ballot %u\n", r[0], r[2], r[1], r[3],
-               r[4], r[5]);
-        for (int k = 0; k < 3; k++) {
-            printf("  %s lane ids:", k == 0 ? "task " : k == 1 ? "mesh " : "heavy");
-            for (int i = 0; i < 32; i++) printf(" %u", r[64 + k * 64 + i]);
-            printf("\n");
-        }
-        readback->Unmap(0, nullptr);
-    }
-    return 0;
-}
-
 // ---------------------------------------------------------------- views
 // What a view costs the CPU to make, against copying one made before from a heap the shaders do not see
 // (CopyDescriptorsSimple): constant buffer views at addresses that move as the upload ring's do, a texture's SRV, a null SRV,
@@ -665,8 +567,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "bypass")) return cmd_bypass(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "freed")) return cmd_freed(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "runtime")) return cmd_runtime();
-    if (argc >= 2 && !strcmp(argv[1], "meshlanes")) return cmd_meshlanes(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "views")) return cmd_views(argc, argv);
-    printf("usage: dxprobe heap [--mb N] | freed | bypass <compute.dxil> | runtime | meshlanes | views [--n N]\n");
+    printf("usage: dxprobe heap [--mb N] | freed | bypass <compute.dxil> | runtime | views [--n N]\n");
     return 1;
 }
