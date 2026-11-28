@@ -203,7 +203,7 @@ static int reserve_guest(void) {
                     warned = 1;
                     const char *warning = "WARNING: /dev/udmabuf permission denied; GPU imports may be slower, especially on AMD/RADV. "
                         "Ask your administrator for access via its device group or a device-specific udev rule "
-                        "(see https://longshot.magicbean.dev/settings/advanced/, udmabuf). Do not run the game as root.";
+                        "(see https://github.com/morpheus-rx/Lyra/blob/main/docs/user/advanced.md, udmabuf). Do not run the game as root.";
                     if (startup_stderr >= 0) dprintf(startup_stderr, "%s (%s)\n", warning, strerror(err));
                     hos_log("%s (%s)", warning, strerror(err));
                 }

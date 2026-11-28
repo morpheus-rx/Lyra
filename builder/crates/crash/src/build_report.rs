@@ -16,7 +16,9 @@ use crate::clean::json;
 use std::fmt::Write as _;
 
 /// Where reports go (the launcher's BuildReports.Address).
-pub const ADDRESS: &str = "https://data-services.magicbean.dev/telemetry/build";
+// Lyra has no report server: reports stay on the player's PC instead of going to the
+// upstream project's telemetry. send() keeps the report file and says so.
+pub const ADDRESS: &str = "";
 /// Who sent it.
 pub const CLIENT: &str = "longshot-builder";
 /// The user agent it is posted with.
@@ -417,6 +419,13 @@ impl Build {
 pub fn send(json_text: &str, payload: &std::path::Path, address: &str) -> (bool, String, bool) {
     if std::fs::write(payload, json_text).is_err() {
         return (false, "Not sent: the report could not be saved for sending.".into(), false);
+    }
+    if address.is_empty() {
+        return (
+            false,
+            format!("Not sent: Lyra has no report server. A copy was kept at {}.", payload.display()),
+            false,
+        );
     }
     let (status, body) = crate::post::post(payload, address, AGENT);
     let _ = std::fs::remove_file(payload);
