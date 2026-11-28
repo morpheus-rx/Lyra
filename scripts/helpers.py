@@ -100,18 +100,20 @@ def extract(archive, folder):
         return
     with tarfile.open(archive) as t:
         if hasattr(tarfile, "data_filter"):
-            try:
-                t.extractall(folder, filter="data")
-            except tarfile.LinkOutsideDestinationError as e:
-                # (a pinned archive's link to a sibling its source layout has and this archive does not, such as
-                #  llvm-mingw's aarch64 include: skipped; nothing is ever written outside folder)
-                print("extract: skipping a link outside the destination: %s" % e, file=sys.stderr)
-                def skip_escaping(member, dest):
-                    try:
-                        return tarfile.data_filter(member, dest)
-                    except tarfile.LinkOutsideDestinationError:
-                        return None
-                t.extractall(folder, filter=skip_escaping)
+            def checked(member, dest):
+                try:
+                    return tarfile.data_filter(member, dest)
+                except tarfile.LinkOutsideDestinationError:
+                    # (some tarfile backports mis-resolve a link that stays inside folder, such as llvm-mingw's
+                    #  per-target include -> ../generic-w64-mingw32/include: checked here ourselves instead;
+                    #  a link that truly leaves folder is skipped, never written)
+                    if member.issym():
+                        target = os.path.normpath(os.path.join(dest, os.path.dirname(member.name), member.linkname))
+                        if target == dest or target.startswith(dest + os.sep):
+                            return member
+                    print("extract: skipping a link outside the destination: %s" % member.name, file=sys.stderr)
+                    return None
+            t.extractall(folder, filter=checked)
         else:
             t.extractall(folder)
 
