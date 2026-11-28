@@ -270,7 +270,9 @@ jobs:
     name: Windows
     needs: plan
     if: needs.plan.outputs.tag != ''
-    runs-on: ubuntu-22.04
+    # (24.04 for its Wine 9: 22.04's Wine 6 cannot start llvm-mingw's UCRT programs. Nothing shipped is a Linux
+    #  program - the game is cross-built for Windows - so the image's glibc does not reach players)
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
       TAG: ${{ needs.plan.outputs.tag }}
