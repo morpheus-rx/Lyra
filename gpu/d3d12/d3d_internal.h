@@ -11,7 +11,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <d3d12.h>   // (third_party/directx-headers: gpu/d3d12/build.py puts it before llvm-mingw's)
+#include <d3d12.h>   // (Microsoft's DirectX-Headers, with the build tools: gpu/d3d12/build.py puts it before llvm-mingw's)
 #include <dxgi1_6.h>
 #include <dxguids/dxguids.h>   // (the D3D12 interfaces' IDs for MinGW's __uuidof)
 

@@ -1,6 +1,6 @@
 """The recorder's command list proxy (gpu/d3d12/d3d_recorder.cpp ListProxy, RX_D3D12_RECORDER): its methods below
-QueryInterface, AddRef and Release, made from the D3D12 headers' interfaces (third_party/directx-headers' d3d12.h, the C++
-part): every method of ID3D12GraphicsCommandList6 and its bases, in their order.
+QueryInterface, AddRef and Release, made from the D3D12 headers' interfaces (Microsoft's d3d12.h, where the build finds it: build.py
+directx_headers; the C++ part): every method of ID3D12GraphicsCommandList6 and its bases, in their order.
 
 - VALUE: all arguments values (numbers, handles, COM pointers): one packet, the arguments captured;
 - HAND: arrays or structs behind pointers: each copied into the packet, the call given the copies;
@@ -14,13 +14,28 @@ method made at once forgets it all first: the real list is used past the proxy.
     python -I gpu/d3d12/recorder_proxy.py           the made part, printed
     python -I gpu/d3d12/recorder_proxy.py --write   d3d_recorder.cpp's made part replaced with it
     python -I gpu/d3d12/recorder_proxy.py --check   exit 1 when d3d_recorder.cpp's made part is not what it makes now
+
+Exit 3 when the headers are not on this PC: they come with the build tools, not with the repository.
 """
+import importlib.util
 import re
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-HEADER = HERE.parent.parent / "third_party" / "directx-headers" / "include" / "directx" / "d3d12.h"
+
+
+def header():
+    """d3d12.h where the build finds it (build.py directx_headers, loaded by its path: python -I leaves this folder off the
+    path), or None"""
+    spec = importlib.util.spec_from_file_location("d3d12_build", HERE / "build.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    include = build.directx_headers()
+    return Path(include) / "directx" / "d3d12.h" if include else None
+
+
+HEADER = header()
 SOURCE = HERE / "d3d_recorder.cpp"
 BEGIN = "    // ---- made from the headers (gpu/d3d12/recorder_proxy.py) ----\n"
 END = "    // ---- end of the made part ----\n"
@@ -153,6 +168,10 @@ def made():
 
 
 def main():
+    if HEADER is None:
+        print("recorder_proxy.py: no D3D12 headers here (Microsoft's DirectX-Headers: LONGSHOT_DIRECTX_HEADERS, or the CPM "
+              "packages' directx-headers, RX_CPM or tools/cpm)")
+        return 3
     text = made()
     if len(sys.argv) < 2:
         sys.stdout.write(text)

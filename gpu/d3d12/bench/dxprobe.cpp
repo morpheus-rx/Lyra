@@ -18,7 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <d3d12.h>   // (third_party/directx-headers, before llvm-mingw's: README.md)
+#include <d3d12.h>   // (Microsoft's DirectX-Headers, before llvm-mingw's: README.md)
 #include <dxgi1_6.h>
 #include <dxguids/dxguids.h>
 

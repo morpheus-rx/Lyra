@@ -4,7 +4,8 @@ only. scripts/dev.py d3d12 runs it through the PC's job queue and checks the DLL
     python -I gpu/d3d12/build.py --out DIR [--mingw DIR] [--cpm DIR] [--jobs N]
 
 --mingw: the llvm-mingw folder (default LONGSHOT_MINGW, which scripts/dev.py's environment sets). --cpm: the CPM
-packages, for the SPIR-V headers (default RX_CPM, set there too).
+packages, for the SPIR-V headers and Microsoft's D3D12 headers (default RX_CPM, set there too; LONGSHOT_DIRECTX_HEADERS
+names the D3D12 headers' folder where the packages have none: directx_headers).
 
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
 and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
@@ -41,8 +42,6 @@ TRIPLE = ["--target=x86_64-w64-mingw32"]
 # (every compile's: the checkout's folder written as "." where an object keeps a source's path, __FILE__ in the
 # translator's checks, so the DLL names no folder of the PC that built it, as longshot-builder's -ffile-prefix-map does)
 TARGET = TRIPLE + ["-ffile-prefix-map=%s=." % ROOT]
-# (Microsoft's D3D12 headers, third_party/directx-headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's)
-DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
 # (Mesa's spirv_to_dxil interface: the DLL is loaded at run time, nothing of Mesa's is linked)
 MESA_HEADERS = os.path.join(ROOT, "third_party", "mesa-spirv-to-dxil", "include")
 # (Intel's MIT XeSS headers, for their types: d3d_xess.cpp loads the player's libxess.dll at run time, nothing of Intel's is
@@ -260,6 +259,24 @@ def cpm_package(cpm, name):
     return os.path.join(d, sorted(os.listdir(d))[-1]) if os.path.isdir(d) and os.listdir(d) else None
 
 
+def directx_headers(cpm=""):
+    """The include folder of Microsoft's D3D12 headers (DirectX-Headers at builder/tools/pins.sh's DX_HEADERS, MIT), which come
+    with the build tools and are not in the repository: LONGSHOT_DIRECTX_HEADERS (the package or its include/), else the CPM
+    packages' directx-headers (cpm, then RX_CPM, then the checkout's tools/cpm: mise run tools). None when none of them has
+    directx/d3d12.h"""
+    roots = [os.environ.get("LONGSHOT_DIRECTX_HEADERS", "")]
+    roots += [cpm_package(c, "directx-headers") for c in (cpm, os.environ.get("RX_CPM", ""), os.path.join(ROOT, "tools", "cpm")) if c]
+    for inc in [d for r in roots if r for d in (os.path.join(r, "include"), r)]:
+        if os.path.isfile(os.path.join(inc, "directx", "d3d12.h")):
+            return inc
+    return None
+
+
+# (Microsoft's D3D12 headers, before llvm-mingw's, which stop at ID3D12Device9; DXGI is llvm-mingw's. main() takes --cpm's;
+# without any, a folder that is not there: the flags can still be read, tests/test_d3d12_build_paths.py)
+DX_HEADERS = directx_headers() or os.path.join(ROOT, "tools", "cpm", "directx-headers", "include")
+
+
 def compile_one(cxx, src, obj, flags):
     r = subprocess.run([cxx] + flags + ["-c", src, "-o", obj], capture_output=True, text=True, encoding="utf-8", errors="replace")
     return src, r.returncode, (r.stdout + r.stderr).strip()
@@ -269,7 +286,7 @@ def main():
     p = argparse.ArgumentParser(description="Builds longshot_d3d12.dll (docs/d3d12.md)")
     p.add_argument("--out", required=True, help="the folder for the DLL (its objects go to obj/ in it)")
     p.add_argument("--mingw", default=os.environ.get("LONGSHOT_MINGW", ""), help="the llvm-mingw folder")
-    p.add_argument("--cpm", default=os.environ.get("RX_CPM", ""), help="the CPM packages (the SPIR-V headers)")
+    p.add_argument("--cpm", default=os.environ.get("RX_CPM", ""), help="the CPM packages (the SPIR-V and D3D12 headers)")
     p.add_argument("--jobs", type=int, default=0)
     a = p.parse_args()
     if not a.mingw:
@@ -284,6 +301,11 @@ def main():
     if not vulkan_headers or not vma_headers:
         sys.exit("build.py: no Vulkan or VMA headers (the types the Insert menu's headers name): --cpm <folder> with "
                  "vulkanheaders and vulkanmemoryallocator in it, or RX_CPM (python -I scripts/dev.py env)")
+    global DX_HEADERS
+    if not directx_headers(a.cpm):
+        sys.exit("build.py: no D3D12 headers (Microsoft's DirectX-Headers): --cpm <folder> with directx-headers in it, or "
+                 "LONGSHOT_DIRECTX_HEADERS=<its folder, or its include/> (docs/d3d12.md, section 10.1)")
+    DX_HEADERS = directx_headers(a.cpm)
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
     menu_dir = os.path.join(obj_dir, "menu")

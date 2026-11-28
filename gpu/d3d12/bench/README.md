@@ -37,10 +37,11 @@ what the device supports.
 guest memory opened in place (`dxprobe heap [--mb 256]`), DXIL with the BYPASS hash (`dxprobe bypass <compute.dxil>`, a
 compute shader with a `RWByteAddressBuffer` at `u0` storing `i ^ 0xA5A5A5A5` at word `i` of 64), the runtime's version
 (`dxprobe runtime`), and what a view costs the CPU to make against copying one made before (`dxprobe views [--n 200000]`,
-in ns a view; run it in mode `timing`: docs/d3d12.md §4 has the B580's). Build it in mode `light`, against Microsoft's headers before llvm-mingw's:
+in ns a view; run it in mode `timing`: docs/d3d12.md §4 has the B580's). Build it in mode `light`, against Microsoft's headers before llvm-mingw's (`<dx>`: DirectX-Headers' `include`,
+where `gpu/d3d12/build.py` finds it, docs/d3d12.md §10.1):
 
-    <llvm-mingw>/bin/clang++ --target=x86_64-w64-mingw32 -std=c++20 -O2 -isystem third_party/directx-headers/include/directx
-        -isystem third_party/directx-headers/include gpu/d3d12/bench/dxprobe.cpp -o dxprobe.exe -static -ld3d12 -ldxgi -lversion
+    <llvm-mingw>/bin/clang++ --target=x86_64-w64-mingw32 -std=c++20 -O2 -isystem <dx>/directx
+        -isystem <dx> gpu/d3d12/bench/dxprobe.cpp -o dxprobe.exe -static -ld3d12 -ldxgi -lversion
 
 and run it in mode `gpu`.
 

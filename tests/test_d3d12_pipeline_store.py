@@ -33,7 +33,11 @@ make_pipeline and count the store's apart, and graphics_pipeline's makes the sto
 puts them in place right after its list is executed (no list open); that make_root hashes the graphics and compute root
 signatures for the stamp; and that the store's switches are read where it opens.
 
-    python -I -B tests/test_d3d12_pipeline_store.py [--cxx clang++]
+    python -I -B tests/test_d3d12_pipeline_store.py --dx-headers <DirectX-Headers/include> [--cxx clang++]
+
+The headers are Microsoft's DirectX-Headers, which come with the build tools and are not in the repository (the CPM
+packages' directx-headers, or LONGSHOT_DIRECTX_HEADERS): tests/run_all.py's {directx_headers}, which skips this check
+where they are not.
 """
 import argparse
 import os
@@ -46,7 +50,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
 from srccut import block, between   # noqa: E402
 
-RUN_ALL_ARGS = ["--cxx", "{cxx}"]
+RUN_ALL_ARGS = ["--cxx", "{cxx}", "--dx-headers", "{directx_headers}"]
 
 ROOT = Path(__file__).resolve().parents[1]
 D3D12 = ROOT / "gpu" / "d3d12"
@@ -54,8 +58,7 @@ DRAW = D3D12 / "d3d_draw.cpp"
 STORE = D3D12 / "d3d_pipestore.cpp"
 INTERNAL = D3D12 / "d3d_internal.h"
 PRESENT = D3D12 / "d3d_present.cpp"
-DX = ROOT / "third_party" / "directx-headers" / "include" / "directx"
-HEADERS = [DX / "d3d12.h", DX / "dxgicommon.h", DX / "dxgiformat.h"]
+HEADERS = []   # (d3d12.h, dxgicommon.h and dxgiformat.h of --dx-headers: main)
 
 # d3d12.h's structs a pipeline's description is made of, each after those it holds; and the cut of d3d_draw.cpp that keys
 # their members (None: a struct the key leaves out whole)
@@ -1074,7 +1077,13 @@ def wiring(fails, bodies, draw, store, internal, present):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--cxx", default="c++")
+    parser.add_argument("--dx-headers", required=True, type=Path,
+                        help="the include folder of Microsoft's DirectX-Headers (directx/d3d12.h in it)")
     args = parser.parse_args()
+    HEADERS[:] = [args.dx_headers / "directx" / n for n in ("d3d12.h", "dxgicommon.h", "dxgiformat.h")]
+    for h in HEADERS:
+        if not h.is_file():
+            raise SystemExit("FAIL: --dx-headers: no %s" % h)
     fails = []
     draw = DRAW.read_text(encoding="utf-8")
     store = STORE.read_text(encoding="utf-8")
