@@ -21,7 +21,7 @@ pub const MAX_MANIFEST: u64 = 1 << 20;
 /// The manifest's name for a version and platform.
 #[must_use]
 pub fn manifest_name(version: &str, platform: &str) -> String {
-    format!("longshot-builder-{version}-{platform}.json")
+    format!("lyra-builder-{version}-{platform}.json")
 }
 
 /// A file the manifest names.
@@ -155,7 +155,7 @@ pub(crate) mod tests {
             })
             .collect();
         serde_json::json!({"v": 1, "version": version, "channel": channel, "platform": platform,
-            "full": {"name": format!("longshot-builder-{version}-{platform}"), "size": full_size, "sha256": sha_of('f')},
+            "full": {"name": format!("lyra-builder-{version}-{platform}"), "size": full_size, "sha256": sha_of('f')},
             "deltas": ds, "stamps": {"compiler": "c", "translator": "t", "empty": ""}})
         .to_string()
     }

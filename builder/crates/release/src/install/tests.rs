@@ -87,11 +87,11 @@ impl FakeForge {
     /// A release of longshot-builder's kind: its full file `full`, a delta from each `(tag, its full file, delta)`,
     /// its manifest and its signed SHA256SUMS; pushed as the newest.
     fn release(&mut self, tag: &str, full: &[u8], deltas: &[(&str, &[u8], Vec<u8>)]) {
-        let full_name = format!("longshot-builder-{tag}-{P}");
+        let full_name = format!("lyra-builder-{tag}-{P}");
         let mut files: Vec<(String, Vec<u8>)> = vec![(full_name.clone(), full.to_vec())];
         let mut ds = Vec::new();
         for (from, from_full, delta) in deltas {
-            let name = format!("longshot-builder-{from}-to-{tag}-{P}.zst-patch");
+            let name = format!("lyra-builder-{from}-to-{tag}-{P}.zst-patch");
             ds.push(json!({"from": from, "from_sha256": crate::sha256_hex(from_full), "name": name,
                            "size": delta.len(), "sha256": crate::sha256_hex(delta), "long": 30}));
             files.push((name, delta.clone()));
@@ -217,7 +217,7 @@ fn a_real_single_delta_and_a_real_two_hop_chain() {
     assert_eq!((got.how, got.through.clone()), (How::Chain, vec![nightly(2)]));
     assert!(std::fs::read(d.join("v3/Lyra.x86_64")).unwrap() == c);
     assert!(
-        f.asked.borrow().iter().all(|u| !u.ends_with(&format!("longshot-builder-{}-{P}", nightly(3)))),
+        f.asked.borrow().iter().all(|u| !u.ends_with(&format!("lyra-builder-{}-{P}", nightly(3)))),
         "no full file"
     );
     // (again: present, nothing downloaded)
@@ -258,7 +258,7 @@ fn a_broken_middle_hop_falls_back_to_the_full_file() {
     let d = scratch("broken");
     let mut f = line(11, 0);
     // (the middle delta's download fails)
-    let mid = link(&nightly(6), &format!("longshot-builder-{}-to-{}-{P}.zst-patch", nightly(1), nightly(6)));
+    let mid = link(&nightly(6), &format!("lyra-builder-{}-to-{}-{P}.zst-patch", nightly(1), nightly(6)));
     f.failing.insert(mid);
     let have = installed(&d.join("v1"), &nightly(1), &full(1));
     let r = run(&f, &nightly(11), &d.join("v11"), &[have], &fake_patch);

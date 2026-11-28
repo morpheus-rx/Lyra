@@ -418,13 +418,13 @@ fn dry_run_cmd(a: &Args) -> Result<(), String> {
 // ---- RecompLauncher's release file ----
 
 /// RecompLauncher's release file's name: version, platform.
-const RECOMPLAUNCHER: &str = "longshot-builder-{v}-{p}-recomplauncher.zip";
+const RECOMPLAUNCHER: &str = "lyra-builder-{v}-{p}-recomplauncher.zip";
 /// Each file's time in the zip: 2026-01-01 00:00, as DOS writes it.
 const ZIP_DATE: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
-/// The version and platform a release's full file's name says (`longshot-builder-<v>-<p>[.exe]`).
+/// The version and platform a release's full file's name says (`lyra-builder-<v>-<p>[.exe]`).
 fn release_of(name: &str) -> Option<(String, &'static str)> {
-    let rest = name.strip_prefix("longshot-builder-")?;
+    let rest = name.strip_prefix("lyra-builder-")?;
     let rest = rest.strip_suffix(".exe").unwrap_or(rest);
     rd::PLATFORMS.iter().find_map(|(p, _)| {
         let v = rest.strip_suffix(p)?.strip_suffix('-')?;
@@ -488,7 +488,7 @@ pub fn stored_zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
 fn recomplauncher(full: &Path, out: Option<&Path>, manifest: &Path) -> Result<PathBuf, String> {
     let name = full.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let (version, platform) = release_of(&name).ok_or_else(|| {
-        format!("{} is not named as a release's full file (longshot-builder-<v>-<p>[.exe])", full.display())
+        format!("{} is not named as a release's full file (lyra-builder-<v>-<p>[.exe])", full.display())
     })?;
     let full_abs = std::path::absolute(full).map_err(|e| e.to_string())?;
     let dir = out.map(Path::to_path_buf).unwrap_or_else(|| full_abs.parent().unwrap_or(Path::new(".")).to_path_buf());

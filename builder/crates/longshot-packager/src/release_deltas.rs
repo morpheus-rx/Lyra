@@ -425,7 +425,7 @@ pub fn deltas(d: &Deltas<'_>, say: &mut dyn FnMut(String)) -> Result<PathBuf, St
     let bases: Vec<(String, String)> = names
         .into_iter()
         .filter_map(|base| {
-            let from = base.strip_prefix("longshot-builder-").and_then(|r| r.strip_suffix(&suffix))?.to_string();
+            let from = base.strip_prefix("lyra-builder-").and_then(|r| r.strip_suffix(&suffix))?.to_string();
             (!from.is_empty() && from != d.version).then_some((base, from))
         })
         .collect();
@@ -515,7 +515,7 @@ pub fn deltas(d: &Deltas<'_>, say: &mut dyn FnMut(String)) -> Result<PathBuf, St
 
 /// What [`files`] makes a release's files from.
 pub struct Files<'a> {
-    /// The full file, named as the release names it (dist/longshot-builder-<v>-<p>[.exe]).
+    /// The full file, named as the release names it (dist/lyra-builder-<v>-<p>[.exe]).
     pub full: &'a Path,
     pub version: &'a str,
     pub platform: &'a str,

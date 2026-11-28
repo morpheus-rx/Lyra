@@ -11,9 +11,8 @@ use build_driver::tools::archive::Reader;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
-/// Lyra's repository on the forge, as its API names it: `--url`'s default (`<it>/archive/<commit>.tar.gz` is the
-/// archive; the web page's own `/archive/` is not served for a commit).
-pub const DEFAULT_URL: &str = "https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot";
+/// Lyra's repository on GitHub: `--url`'s default (`<it>/archive/<commit>.tar.gz` is the archive).
+pub const DEFAULT_URL: &str = "https://github.com/morpheus-rx/Lyra";
 /// The largest archive taken (the launcher's cap; Lyra's is about 20 MB).
 pub const MAX_ARCHIVE: u64 = 128 << 20;
 /// The most an archive may unpack to (a gzip bomb stops here; Lyra's tree is about 150 MB).
