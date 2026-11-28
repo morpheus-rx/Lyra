@@ -11,8 +11,9 @@ float ml_pitch_by(int32_t dy, double k, int invert) { return (float)((invert ? -
 
 float ml_wrap180(float a) {
     if (!isfinite(a)) return a;
-    while (a >= 180.0f) a -= 360.0f;
-    while (a < -180.0f) a += 360.0f;
+    a = fmodf(a, 360.0f);
+    if (a >= 180.0f) a -= 360.0f;
+    if (a < -180.0f) a += 360.0f;
     return a;
 }
 

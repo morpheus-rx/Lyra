@@ -8,7 +8,7 @@
 #include "input_constants.inc"
 #include "../host/hold_toggle.h"
 static int toggle_flags, toggle_reset;
-static int controls_case, mouse_mode, native_free = 1, mouse_pointing;
+static int controls_case, mouse_mode, native_free = 1, mouse_pointing, mouse_captured;
 static int held_keys[256], walk_mode, walk_speed;
 static uint64_t physical_buttons;
 static int InterlockedExchange(int *p, int v) { int old = *p; *p = v; return old; }
@@ -119,7 +119,7 @@ void hos_mouse_native_stick(int held) { (void)held; }
 void hos_mouse_native_held(int zr, int wheel) { (void)zr; (void)wheel; }
 static void mouse_setup(void) {}
 static void mouse_sens_keys(void) {}
-int mouse_stick(int32_t *x, int32_t *y, int held) { (void)x; (void)y; mouse_pointing = held; mouse_queries++; return 0; }
+int mouse_stick(int32_t *x, int32_t *y, int held) { (void)x; (void)y; mouse_pointing = held; mouse_queries++; return mouse_captured; }
 void rx_request_frame_dump(void) { commands++; }
 void rx_set_screenshot_ms(int64_t ms) { (void)ms; commands++; }
 void rx_request_rdoc_capture(int frames) { (void)frames; commands++; }
@@ -200,6 +200,21 @@ static void hold_mouse_case(void) {
             physical_buttons = 0; packet(0, 0, 0, 0);
         }
     }
+}
+
+/* A captured mouse button bound to R reserves motion for the game on the following read. */
+static void mouse_r_case(void) {
+    const uint64_t r = 1ULL << B_R;
+    front = controls_case = mouse_mode = mouse_captured = 1;
+    key_bind[B_R][0] = VK_LBUTTON;
+    packet(0, 0, 0, 0); CHECK(native_free);   /* capture and arm */
+    held_keys[VK_LBUTTON] = 1;
+    packet(r, 0, 0, 0);
+    packet(r, 0, 0, 0); CHECK(!native_free);
+    packet(r, 0, 0, 0); CHECK(!native_free);   /* stays reserved through the stick fallback */
+    held_keys[VK_LBUTTON] = 0;
+    packet(0, 0, 0, 0); CHECK(!native_free);
+    packet(0, 0, 0, 0); CHECK(native_free);
 }
 
 static void hold_background_case(void) {
@@ -339,6 +354,11 @@ int main(int argc, char **argv) {
     CHECK(!pads_in_background("0", 1));    /* HOS_INPUT_BACKGROUND=0 wins over the menu */
     memory = calloc(512, 1); CHECK(memory);
     const char *name = argv[1];
+    if (!strcmp(name, "mouse-r")) {
+        mouse_r_case();
+        puts("PASS: captured mouse button bound to R reserves mouse motion");
+        free(memory); return 0;
+    }
     if (!strcmp(name, "walk-toggle")) {
         walk_toggle_case();
         puts("PASS: Walk Hold/Toggle beside button Toggle; independent edges, speed and menu/focus/pause resets");

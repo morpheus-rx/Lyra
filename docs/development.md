@@ -125,7 +125,8 @@ one on, `0` included. A switch that takes a number or a list reads its value as 
 
 The native mouse (`host/mouse_native.c`): `HOS_MOUSE_NATIVE=1` or `0` stands in for the menu's Mouse camera (Native or
 not), `HOS_MOUSE_INVERT_Y` (set) for Invert mouse vertical, `HOS_MOUSE_AIM_SCALE=<x>` scales the aims' sensitivity
-(the bow's, the locked-on aim's) against the camera's (1), and `HOS_MOUSE_DEBUG` (set) logs whose the mouse is, which
+(the bow's, the locked-on aim's) against the camera's (default 1; finite values greater than 0 and at most 100; invalid
+values use 1), and `HOS_MOUSE_DEBUG` (set) logs whose the mouse is, which
 lock-on node runs in which mode, and the follow camera update by update for 40 updates after each aim (`mouse native
 trace:` lines: what the game left, what the hook put, the view's own pitch).
 

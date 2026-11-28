@@ -25,6 +25,7 @@ Z-targeting (hos_mouse_lockon): in the node's mode of the player (1) the mouse's
 and the pitch at +0xd8 and are given back for the game's turn; in the other modes the mouse stays the right stick.
 python -I -B tests/test_mouse_native.py   (Windows: the compiler's windows.h; Linux: host/posix's)
 """
+import os
 import shutil
 import subprocess
 import sys
@@ -230,6 +231,10 @@ int main(void) {
         CHECK(move_x == 10 && near_f(getf(SH + 0x52c), 0.0f) && hos_mouse_native() == -1);
         hos_mouse_native_held(1, 0); hos_mouse_native_free(1); move_x = 0;
         hos_mouse_aim(NODE); CHECK(hos_mouse_native() == 1);
+        /* R reserves the stick even while ZR is held. */
+        hos_mouse_native_free(0); move_x = 10; hos_mouse_aim(NODE);
+        CHECK(move_x == 10 && hos_mouse_native() == -1);
+        hos_mouse_native_free(1); move_x = 0;
         /* the aim ends: after 150 ms without the node and ZR up, the stick again (no camera here) */
         hos_mouse_native_held(0, 0); state(0); clock_ns += 16666667; hos_mouse_camera(CAM);
         clock_ns += 200000000LL;
@@ -337,6 +342,11 @@ int main(void) {
         move_y = 5; CHECK(near_f(hos_mouse_turn(0), 0.0f)); clock_ns += 200000000LL;
         CHECK(near_f(hos_mouse_turn(1), 0.0f));   /* kept too long: dropped */
         const uint64_t LN = HOS_HEAP_BASE + 45 * 4096;
+        hos_mouse_native_free(0); move_x = 10; move_y = 4;
+        CHECK(hos_mouse_turn(0) == 0.0f && hos_mouse_native() == -1 && move_x == 10 && move_y == 4);
+        putf(LN + 0x1d0, 1), putf(LN + 0x1d4, 2); hos_mouse_lock_aim(LN);
+        CHECK(move_x == 10 && move_y == 4 && near_f(getf(LN + 0x1d4), 2.0f));
+        hos_mouse_native_free(1); move_x = move_y = 0;
         putf(LN + 0x1d0, 1), putf(LN + 0x1d4, 2); move_x = 10; move_y = 10; hos_mouse_lock_aim(LN);
         CHECK(near_f(getf(LN + 0x1d0), 2.0f) && near_f(getf(LN + 0x1d4), 1.0f) && move_x == 0);
         /* the view's own angles turn with the offsets; the game's limits cut both */
@@ -465,6 +475,9 @@ int main(void) {
         hos_mouse_native_held(0, 1); move_x = 10; clock_ns += 16666667;
         CHECK(hos_mouse_lockon(ZN, 1, 0) == 0.0f && move_x == 10 && near_f(getf(ZN + 0xec), 0.0f) && hos_mouse_native() == -1);
         hos_mouse_native_held(0, 0); move_x = 0;
+        hos_mouse_native_free(0); move_x = 10;
+        CHECK(hos_mouse_lockon(ZN, 1, 0) == 0.0f && move_x == 10 && hos_mouse_native() == -1);
+        hos_mouse_native_free(1); move_x = 0;
         /* Mouse camera off, or not a node: nothing */
         menu_native = 0; move_x = 10;
         CHECK(hos_mouse_lockon(ZN, 1, 0) == 0.0f && move_x == 10);
@@ -501,8 +514,13 @@ class MouseNativeTests(unittest.TestCase):
                                     "-lm"],
                                    text=True, capture_output=True)
             self.assertEqual(build.returncode, 0, build.stderr)
-            run = subprocess.run([str(binary)], text=True, capture_output=True, timeout=30)
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HOS_MOUSE_")}
+            for scale in (None, "1e20", "inf", "nan", "101", "0"):
+                fixture_env = dict(env)
+                if scale is not None:
+                    fixture_env["HOS_MOUSE_AIM_SCALE"] = scale
+                run = subprocess.run([str(binary)], text=True, capture_output=True, timeout=30, env=fixture_env)
+                self.assertEqual(run.returncode, 0, "scale %s: %s%s" % (scale, run.stdout, run.stderr))
 
 
 if __name__ == "__main__":

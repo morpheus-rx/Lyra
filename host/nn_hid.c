@@ -1074,14 +1074,14 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
     void hos_mouse_native_free(int free);
     void hos_mouse_native_held(int zr, int wheel);
     /* (ZR, the aim, is no longer among them: the aiming camera takes the mouse's motion itself, mouse_native.c
-       hos_mouse_aim. A mouse button bound to ZR or L is only known after the capture below: the last read's counts) */
+       hos_mouse_aim. Mouse buttons are only known after the capture below: the last read's counts) */
     const uint64_t game_stick = (1ULL << B_L) | (1ULL << B_R);
     static uint64_t last_buttons;
     int captured = 0, as_stick = mode == 0;
     if (native) {
         mouse_setup();
         mouse_sens_keys();
-        hos_mouse_native_free(!((*buttons | toggles.latched) & game_stick));
+        hos_mouse_native_free(!((*buttons | toggles.latched | last_buttons) & game_stick));
         {   /* (a button held by the hold-to-toggle counts as held: ZR's aim and L's wheel too) */
             const uint64_t held = *buttons | toggles.latched | last_buttons;
             hos_mouse_native_held((int)(held >> B_ZR & 1), (int)(held >> B_L & 1));

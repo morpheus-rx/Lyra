@@ -48,7 +48,7 @@
    branch, with no dead zone, curve or top speed, and the game's own limits, recoil and collision follow. The signs are the
    stick's (f_80643e70 and f_80643ac0: the turn is -0.5 * speed * stick), as in the camera that follows Link. While the
    shared state's flags at +0x218 (bits 30 and 53) make the update skip its input, the motion is dropped as the stick's
-   would be. HOS_MOUSE_AIM_SCALE=<x> scales the aim's sensitivity against the camera's (1).
+   would be. HOS_MOUSE_AIM_SCALE=<x> scales the aim's sensitivity against the camera's (1; > 0 and <= 100).
 
    A mouse at rest (someone on a controller): with Mouse camera off no hook writes anything. With it on, the camera that
    follows Link has its angles put back every frame, as above, and the other hooks (hos_mouse_aim, hos_mouse_turn,
@@ -263,7 +263,7 @@ void hos_mouse_camera(uint64_t cam) {
 /* Whether the aiming camera takes the mouse now: its update ran within the last 150 ms, and the item wheel (L), where the
    mouse points as the stick, is not open */
 static int aim_live(void) {
-    return !wheel_held && hos_now_ns() - InterlockedCompareExchange64(&aim_hook_ns, 0, 0) < LIVE_NS;
+    return game_free && !wheel_held && hos_now_ns() - InterlockedCompareExchange64(&aim_hook_ns, 0, 0) < LIVE_NS;
 }
 
 /* nn_hid.c, with each read of the controller: whether ZR (the aim) and L (the item wheel) are held */
@@ -293,7 +293,9 @@ static double aim_scale(void) {
     static double scale = -1;
     if (scale < 0) {
         const char *e = getenv("HOS_MOUSE_AIM_SCALE");
-        scale = e && atof(e) > 0 ? atof(e) : 1.0;
+        char *end;
+        const double value = e ? strtod(e, &end) : 0.0;
+        scale = e && end != e && !*end && isfinite(value) && value > 0.0 && value <= 100.0 ? value : 1.0;
     }
     return scale;
 }
@@ -301,7 +303,7 @@ static double aim_scale(void) {
 /* f_827c0470's first line (nx2/oot_patches.py, patch_mouse_aim): node is the player camera's aiming node, on the game's
    thread, once a frame while the game aims */
 void hos_mouse_aim(uint64_t node) {
-    if (!node || !native_on()) return;
+    if (!node || !native_on() || !game_free || wheel_held) return;
     uint64_t shared;
     memcpy(&shared, GP(node + AIM_SHARED_AT), 8);
     if (!shared) return;
@@ -393,7 +395,7 @@ static ml_latch turn;   /* (the motion taken and not yet asked for, axis by axis
 static long long turn_applied;
 
 static int turn_live(void) {
-    return !wheel_held && hos_now_ns() - InterlockedCompareExchange64(&turn_hook_ns, 0, 0) < LIVE_NS;
+    return game_free && !wheel_held && hos_now_ns() - InterlockedCompareExchange64(&turn_hook_ns, 0, 0) < LIVE_NS;
 }
 
 static void turn_take(int64_t now) {
@@ -407,7 +409,7 @@ float hos_mouse_turn(int axis) {
     if (!native_on()) return 0.0f;
     const int64_t now = hos_now_ns();
     InterlockedExchange64(&turn_hook_ns, now);
-    if (wheel_held) return 0.0f;
+    if (!game_free || wheel_held) { turn.x = turn.y = 0; return 0.0f; }
     turn_take(now);
     const double k = ml_degrees_per_count(hos_mouse_sens, 1.0);
     const float by = axis == 0 ? ml_yaw_by(ml_latch_take(&turn, 0), k) : ml_pitch_by(ml_latch_take(&turn, 1), k, invert_y());
@@ -425,7 +427,7 @@ void hos_mouse_lock_aim(uint64_t node) {
     if (!isfinite(pitch) || !isfinite(yaw) || fabsf(pitch) > 360.0f || fabsf(yaw) > 360.0f) return;
     const int64_t now = hos_now_ns();
     InterlockedExchange64(&turn_hook_ns, now);
-    if (wheel_held) return;
+    if (!game_free || wheel_held) { turn.x = turn.y = 0; return; }
     turn_take(now);
     if (!turn.x && !turn.y) return;
     const double k = ml_degrees_per_count(hos_mouse_sens, aim_scale());
@@ -511,7 +513,7 @@ float hos_mouse_lockon(uint64_t node, uint32_t mode, int axis) {
     if (!isfinite(angle) || fabsf(angle) > 360.0f) return 0.0f;   /* (not the node this build's offsets are for) */
     const int64_t now = hos_now_ns();
     InterlockedExchange64(&turn_hook_ns, now);
-    if (wheel_held) return 0.0f;
+    if (!game_free || wheel_held) { turn.x = turn.y = 0; return 0.0f; }
     turn_take(now);
     const double k = ml_degrees_per_count(hos_mouse_sens, 1.0);
     const float by = axis == 0 ? ml_yaw_by(ml_latch_take(&turn, 0), k) : ml_pitch_by(ml_latch_take(&turn, 1), k, invert_y());
@@ -541,11 +543,14 @@ int hos_mouse_native(void) {
            few frames away, and the motion waits for it rather than push the stick meanwhile. When no aiming camera comes
            (ZR with nothing to aim), what waited is dropped, so the stick does not get it as one push */
         const int64_t down_ns = InterlockedCompareExchange64(&zr_down_ns, 0, 0);
-        if (zr_held && !wheel_held && now - (down_ns > live_ns ? down_ns : live_ns) < AIM_WAIT_NS)
+        if (zr_held && game_free && !wheel_held && now - (down_ns > live_ns ? down_ns : live_ns) < AIM_WAIT_NS)
             waited = 1;
         else {
             int32_t dx, dy;
-            if (waited) waited = 0, hos_mouse_take(&dx, &dy);
+            if (waited) {
+                waited = 0;
+                if (game_free && !wheel_held) hos_mouse_take(&dx, &dy);
+            }
             debug_owner("the right stick's");
             return -1;
         }

@@ -5,6 +5,7 @@ toward the player unless inverted, the game's wrap (-180 in, 180 out), a directi
 blend's offset kept, and the two-axis latch that drops what nobody took within its time.
 python -I -B tests/test_mouse_look.py   (needs a C compiler)
 """
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ int main(void) {
     CHECK(ml_yaw_by(0, k) == 0.0f && ml_pitch_by(0, k, 1) == 0.0f);
     CHECK(near_f(ml_wrap180(180.0f), -180.0f) && near_f(ml_wrap180(-180.0f), -180.0f) && near_f(ml_wrap180(190.0f), -170.0f));
     CHECK(near_f(ml_wrap180(-540.0f), -180.0f) && near_f(ml_wrap180(725.0f), 5.0f) && isnan(ml_wrap180(NAN)));
+    CHECK(isfinite(ml_wrap180(1e20f)) && fabsf(ml_wrap180(1e20f)) <= 180.0f);
     CHECK(ml_clamp(5, -1, 1) == 1 && ml_clamp(-5, -1, 1) == -1 && ml_clamp(0.5f, -1, 1) == 0.5f);
     float p = 99;
     CHECK(ml_pitch_of_vector(1, 0, 0, &p) && near_f(p, 0.0f));
@@ -63,7 +65,7 @@ class MouseLookTests(unittest.TestCase):
         for text, name in ((source, "mouse_look.c"), (header, "mouse_look.h")):
             includes = re.findall(r'^#include [<"]([^>"]+)[>"]', text, re.M)
             self.assertTrue(set(includes) <= {"mouse_look.h", "math.h", "stdint.h"}, "%s includes %s" % (name, includes))
-        compiler = shutil.which("gcc") or shutil.which("clang")
+        compiler = os.environ.get("CC") or shutil.which("gcc") or shutil.which("clang")
         if not compiler:
             self.skipTest("no C compiler")
         with tempfile.TemporaryDirectory(prefix="longshot-mouse-look-") as tmp:
