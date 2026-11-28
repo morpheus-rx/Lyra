@@ -1,5 +1,5 @@
 // The shader store (gpu/vk/spirv_pack.h), on its own: tests/test_spirv_pack.py builds and runs this.
-// Synthetic SPIR-V words only. Two Store objects on one folder stand for two Longshots sharing it (each takes the store's lock
+// Synthetic SPIR-V words only. Two Store objects on one folder stand for two Lyras sharing it (each takes the store's lock
 // as another process would).
 #include "spirv_pack.h"
 
@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(dir, ec);
     const auto a = words(1, 1000), b = words(2, 1000), c = words(3, 7);
 
-    // (one Longshot: the same words are one blob, read back by their place)
+    // (one Lyra: the same words are one blob, read back by their place)
     spirv_pack::Store one;
     CHECK(one.open(dir));
     CHECK(one.on() && one.id() != 0);
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     }
     const uint32_t id = one.id();
 
-    // (a second Longshot on the same store: it finds the first one's blobs, and each finds what the other adds)
+    // (a second Lyra on the same store: it finds the first one's blobs, and each finds what the other adds)
     spirv_pack::Store two;
     CHECK(two.open(dir));
     CHECK(two.id() == id);
@@ -224,9 +224,9 @@ int main(int argc, char** argv) {
         next.close();
     }
 
-    // (a store made again while another Longshot reads it, one of its files damaged: the reader keeps reading its blobs.
+    // (a store made again while another Lyra reads it, one of its files damaged: the reader keeps reading its blobs.
     // Linux: the store is made as new files in the old ones' place, the reader keeps the old ones. Windows: while the reader
-    // has them open they are not replaced, and the other Longshot goes without the store this run)
+    // has them open they are not replaced, and the other Lyra goes without the store this run)
     {
         const std::string sub = dir + "/live";
         const auto v = words(12, 800);
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
         reader.close();
     }
 
-    // (an index entry cut short, by a full disk: the entries after it stay on the grid, for this Longshot and the others)
+    // (an index entry cut short, by a full disk: the entries after it stay on the grid, for this Lyra and the others)
     {
         const std::string sub = dir + "/idx";
         const auto f1 = words(7, 50), f2 = words(8, 60), f3 = words(9, 70);
@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    // (with_lock: another Longshot's f waits for this one's to end, so the program cache's copy beside the store and its
+    // (with_lock: another Lyra's f waits for this one's to end, so the program cache's copy beside the store and its
     // index are read and written as one: vk_progcache.cpp)
     {
         spirv_pack::Store first, second;
@@ -342,7 +342,7 @@ int main(int argc, char** argv) {
         }
         put("spirv.idx.programs-00000000000000b0", 1);   // (an index whose pack is gone: oldest)
         put("spirv.pack", 1000);
-        put("spirv.pack.programs-00000000000000a9.new", 1000);   // (a copy a stopped Longshot left: removed)
+        put("spirv.pack.programs-00000000000000a9.new", 1000);   // (a copy a stopped Lyra left: removed)
         put("spirv.idx.programs-00000000000000a5.new-123", 2);    // (another left a day ago)
         put("spirv.pack.programs-00000000000000a5.new-456", 0);   // (one being written now: kept, not a pair's)
         auto there = [&](const std::string& name) { return std::filesystem::exists(seeds + "/" + name); };

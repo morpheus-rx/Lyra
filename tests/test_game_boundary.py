@@ -25,7 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = (".c", ".cc", ".cpp", ".h", ".hh", ".hpp", ".inc", ".inl", ".def")
-# (third-party code the renderer compiles: not Longshot's, and none of it is the game's)
+# (third-party code the renderer compiles: not Lyra's, and none of it is the game's)
 NOT_OURS = ("gpu/vk/eden/", "gpu/vk/sirit/", "third_party/")
 GAME_FOR_THE_HOST = {"game/game.h", "game/options.h"}
 HOST_FOR_THE_GAME = {"host/game_host.h"}

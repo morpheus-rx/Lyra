@@ -245,7 +245,7 @@ def check_journal(cxx, tmp):
     # (the game reads what the supervisor appends, "<vendor> <driver> <program>" under its comment lines: the real
     # driver_faults::parse on the file's text; another driver's line is not this one's)
     faults = tmp / "longshot_driver_faults.txt"
-    faults.write_text("# Longshot: programs the graphics driver's compiler faulted on\n# (a comment)\n"
+    faults.write_text("# Lyra: programs the graphics driver's compiler faulted on\n# (a comment)\n"
                       "1002 00800161 000000000000aaaa\n1002 00800161 000000000000cccc\n1002 00800170 000000000000dddd\n",
                       encoding="utf-8")
     keys = subprocess.run([str(exe), "faults", str(faults)], capture_output=True, text=True, timeout=60, check=True).stdout.split()

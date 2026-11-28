@@ -5,10 +5,10 @@ which file wins, and what the loader does not do.
 
 ## One mod format
 
-A Longshot mod is a **manifest mod**: a folder with `mod.json` in a profile's `mods/` (the Mod API's; the
+A Lyra mod is a **manifest mod**: a folder with `mod.json` in a profile's `mods/` (the Mod API's; the
 [profile](profiles.md) the game plays). A mod made for emulators, in their layout (bare `romfs/`, `exefs/` and
 `cheats/` folders, `local/<name>/`, `contents/<title id>/<name>/`, IPS files in `exefs/`), is converted **once, at
-import**, into a manifest mod in `<profile>/mods/`: `Longshot.exe mod import <folder>` (the Mod API's modtool `import`).
+import**, into a manifest mod in `<profile>/mods/`: `Lyra.exe mod import <folder>` (the Mod API's modtool `import`).
 Nothing else reads that layout from a profile:
 
 - **The builder** builds in the ExeFS patches of the profile's manifest mods alone (the Mod API's layer gives them to
@@ -16,7 +16,7 @@ Nothing else reads that layout from a profile:
   in `<profile>/mods/`, up to four deep, with no `mod.json` (`game_files::mod_layout::needing_import`) is never read:
   a build or an update of the profile says it with the warning `mod_needs_import`, and so does play at each start
   (an event with `--output json`, a line on stderr, a message that does not wait with `--output user`), naming the
-  folders and `Longshot.exe mod import` ([events](build-events.md#codes)).
+  folders and `Lyra.exe mod import` ([events](build-events.md#codes)).
 - **The game's loader** below (`host/mods.c`) still reads a game folder's `mods/` in the emulators' layout for its RomFS
   files and cheats, until the Mod API's loader takes its place; such a mod's ExeFS patches are not built in, and the
   Mods tab says they are not in the game.
@@ -64,7 +64,7 @@ type, and no host code runs from a mod.
   on and goes after the named ones, by its path below the root, ignoring case. With no `mods.json` the order is the
   paths', so numbering mods (`01-...`, `02-...`) at one level still sets it.
 - **The list.** `mods.json` sits beside the settings file (the profile's `settings.ini`, else the game folder's
-  `longshot_options.ini`):
+  `lyra_options.ini`):
   `{ "mods": [ { "id": "local/<path under mods>", "enabled": true }, ... ], "cheats": { "<key>": true } }`. The game
   writes only what the tab changed, onto the file as it is then; keys it doesn't know and entries of mods that aren't
   there are kept. A file that isn't a list leaves every mod on for that start and is kept as `mods.json.bad` once the
@@ -89,7 +89,7 @@ overlay or the game's romfs supplied it.
 
 The game sets aside a fixed size per file in its `System/Resource/ResourceSizeTable.*.rsizetable.zs`
 (`ResourceSizeTable.Product.111.Nin_Ounce_NVN2.rsizetable.zs` in the current version). At a start with mod files,
-Longshot serves one table made from the game's own, with the button prompts' font entry raised in it, every enabled mod's
+Lyra serves one table made from the game's own, with the button prompts' font entry raised in it, every enabled mod's
 own table merged in (the larger entry wins) and the entry of every file a mod serves raised to what its size needs; a
 file the game doesn't have gets an estimate unless a mod's table gives it. Two mods that each grow files load together.
 The table is written to `modcache/rsizetable.zs` in the game folder. A mod file whose path is in another case than the
@@ -121,7 +121,7 @@ switches) is <file>`, `mods: <mod>: ExeFS <file>: <state>`, `mods: resource size
 
 `tests/test_mods_size_table.py` builds the files below in a temporary folder, runs the real `game/mods.c` and
 `host/prompts.c` against them through a Linux file-system stand-in, and checks the results. It reads this block, so
-keep its markers. The paths are invented; this is test input, not a format Longshot reads. There is no `mods.json`, so
+keep its markers. The paths are invented; this is test input, not a format Lyra reads. There is no `mods.json`, so
 the order is the paths'.
 
 <!-- romfs-example -->

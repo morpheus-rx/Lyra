@@ -24,7 +24,7 @@ release's build jobs builds both: the packager for itself, and the longshot-buil
   cache key): the Linux build of tools.lock's release (builder/tools/pins.sh pins it), which links the Windows
   longshot-builder, so it is needed before that program exists. (On Windows, tools.lock's own llvm-mingw:
   `longshot-builder dev tools install . --system windows-x64 --only llvm-mingw`.)
-- `link-tools`: tools.lock's linux-x64 `llvm` and `sysroot` from Longshot's store, each archive checked by its size and
+- `link-tools`: tools.lock's linux-x64 `llvm` and `sysroot` from Lyra's store, each archive checked by its size and
   SHA-256 and unpacked into <folder>/<name>, each printed as `<name>=<folder>`: what links the Linux longshot-builder
   (`build --linker <llvm>/bin/clang --sysroot <sysroot>`), needed before there is a builder to install them with
   (`longshot-builder dev tools install`). Needs the zstd program (the archives are .tar.zst).

@@ -1,7 +1,7 @@
 /* (longshot) The performance summary (perf_report.cpp gathers it, the launcher sends it: longshot-builder perf-report, builder/crates/build-driver/src/perf.rs): what a
    player who ticked "Send performance statistics" in the launcher sends about their frames, split by the map they were
    on. Frame totals are sampled every second with Link's position and camera view. Every few minutes and at the end the game writes one summary into the game folder's
-   perf_pending folder; the launcher sends them to the perf relay (Longshot-api's telemetry, /telemetry/perf: telemetry/perf there, whose
+   perf_pending folder; the launcher sends them to the perf relay (Lyra-api's telemetry, /telemetry/perf: telemetry/perf there, whose
    format this is) at its next start, and deletes them.
 
    Plain functions and a summary's data: tests/test_perf_report.cpp checks them. The bucket lists are the relay's
@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "fps_stats.h"
-#include "perf_report_schema.h"   // (generated from Longshot-api's telemetry/perf/schema.go)
+#include "perf_report_schema.h"   // (generated from Lyra-api's telemetry/perf/schema.go)
 
 namespace mkwvk::perf_report {
 
@@ -214,7 +214,7 @@ inline std::string json_signed_num(double v) {
 inline std::string json_num(double v) { return json_signed_num(std::max(v, 0.0)); }
 
 /// What is sent of a sample's place and view, so the exact position and view never leave the PC and the relay files the sample
-/// where it would have filed the exact one. It files a place under the nearest multiple of 100 on each axis (Longshot-api's
+/// where it would have filed the exact one. It files a place under the nearest multiple of 100 on each axis (Lyra-api's
 /// telemetry/perf, totals.go: math.Round(v / 100) * 100, a half going away from zero), so that is what is sent: the relay
 /// rounds it onto itself. Not the middle of the 100-unit cell (50, 150, -50): those are the relay's ties, and every one
 /// would land a cell off. Its yaw bin is 45 degrees from -180 (the angle wrapped round) and its pitch bin 30 degrees from
@@ -260,7 +260,7 @@ inline std::string sample_json(const PositionSample& s) {
 /// kMaxBody, else an even spread of them that does (a long RX_VK_PERF_INTERVAL, or many maps with long names)
 inline std::string summary_json(const Machine& m, bool first, double session_s, const std::string& map, const Memory* mem,
                                 const std::map<std::string, MapTotals>& maps, const std::vector<PositionSample>& samples = {}) {
-    std::string o = "{\"v\":2,\"client\":\"Longshot\",\"version\":" + json_text(m.version, 40) + ",\"release\":" + (m.release ? "true" : "false") +
+    std::string o = "{\"v\":2,\"client\":\"Lyra\",\"version\":" + json_text(m.version, 40) + ",\"release\":" + (m.release ? "true" : "false") +
                     ",\"first\":" + (first ? "true" : "false") + ",\"session_s\":" + json_num(session_s) +
                     ",\"os\":" + json_text(m.os, 60) + ",\"kernel\":" + json_text(m.kernel, 60) +
                     ",\"renderer\":" + json_text(m.renderer, 40) + ",\"gpu\":" + json_text(m.gpu) +

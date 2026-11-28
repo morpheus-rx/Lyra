@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn its_answer_s_shape() {
         let d = scratch("shape");
-        let exe = d.join("Longshot.x86_64");
+        let exe = d.join("Lyra.x86_64");
         let profile = d.join("profile");
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(d.join("Game.nup"), b"nup").unwrap();

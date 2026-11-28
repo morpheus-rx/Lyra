@@ -3,7 +3,7 @@
 The game sees one Pro Controller on Npad No. 1. [`host/nn_hid.c`](../../../host/nn_hid.c) builds it by merging every
 source: SDL controllers, XInput, the keyboard and the mouse. Buttons map by position (the bottom face button is the
 Switch's bottom one, B). The player's bindings come from the Insert menu's Controls page and are saved in
-`longshot_options.ini` (`binds_load`). Player-facing controls are in [Settings](../../user/graphics-and-controls.md).
+`lyra_options.ini` (`binds_load`). Player-facing controls are in [Settings](../../user/graphics-and-controls.md).
 
 | Source | Code | Notes |
 |---|---|---|
@@ -32,7 +32,7 @@ The game sends a value per side: a low and a high band, an amplitude and a frequ
 
 | Vibration row | Plays |
 |---|---|
-| Auto (default) | Through RenHDrum, every pad it plays: a DualSense's voice coils (on a cable its own sound card, over Bluetooth HID report `0x36`), a Microsoft Xbox One or Series pad's four motors, an original Nintendo Switch Pro Controller's HD rumble, a Steam Controller (2026)'s grips (HID report `0x88`, experimental in RenHDrum). Switch pads outside the RenHDrum path use Longshot's HD rumble where SDL accepts the reports. Controllers whose driver refuses the reports use their motors (`rumble_map` in `nn_hid.c`) |
+| Auto (default) | Through RenHDrum, every pad it plays: a DualSense's voice coils (on a cable its own sound card, over Bluetooth HID report `0x36`), a Microsoft Xbox One or Series pad's four motors, an original Nintendo Switch Pro Controller's HD rumble, a Steam Controller (2026)'s grips (HID report `0x88`, experimental in RenHDrum). Switch pads outside the RenHDrum path use Lyra's HD rumble where SDL accepts the reports. Controllers whose driver refuses the reports use their motors (`rumble_map` in `nn_hid.c`) |
 | Basic | Every pad's motors |
 | Off | Nothing |
 

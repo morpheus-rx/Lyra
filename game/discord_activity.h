@@ -4,13 +4,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* The status's text, from longshot_options.ini (discord_text=, discord_image=, discord_image_text=; see
+/* The status's text, from lyra_options.ini (discord_text=, discord_image=, discord_image_text=; see
    discord_activity.c). The texts are templates:
      {location}  the place Link is (Kakariko Village), empty when he is not in a map (the title)
      {age}       Child or Adult, {map} the game's own name for the map: both empty when not in a map
      {hearts} 2.75, {max_hearts} 3: Link's hearts (quarters as .25 .5 .75); {rupees} 120; {skulltulas} the Gold Skulltula
                  tokens; {heart_pieces} the pieces of heart he has found (game/oot_heart_containers.c): all empty when not in a map
-     {version} v3.0.0, {build} RC7, {commit} 25-g7a029028, {release} v3.0.0-rc.7-25-g7a029028: Longshot's version
+     {version} v3.0.0, {build} RC7, {commit} 25-g7a029028, {release} v3.0.0-rc.7-25-g7a029028: Lyra's version
      {break}     the end of the status's first line: what follows is its second, smaller line
      {name|text} text (itself a template) when name is not empty, else nothing
      {!name|text} text when name is empty (the title: {!location|...})
@@ -29,7 +29,7 @@ typedef struct {
 /* Life in quarter hearts as hearts, in plain digits: 12 "3", 11 "2.75", 2 "0.5"; "" for a negative (not known). */
 void discord_hearts_text(int quarters, char *out, size_t cap);
 
-/* Longshot's version ("v3.0.0-rc.7-25-g7a029028-dirty (source ...)", git describe's) in parts: version "v3.0.0", build
+/* Lyra's version ("v3.0.0-rc.7-25-g7a029028-dirty (source ...)", git describe's) in parts: version "v3.0.0", build
    "RC7" (rc.7 and rc7 alike; "beta.2" "Beta 2"; none on a release), commit "25-g7a029028-dirty" (none on the release's own
    commit), release the whole before " (source". A name that is not v<numbers>: all of it the version (a nightly,
    "nightly-486-09a20cd6": build "N486", commit "09a20cd6"), or a bare hash the commit. Each out holds cap bytes. */

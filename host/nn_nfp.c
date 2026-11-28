@@ -2,7 +2,7 @@
  *
  * The game asks for an NFC tag with StartDetection, polls GetDeviceState until a tag is found, mounts it and reads what it
  * wants (GetTagInfo, GetModelInfo, the application area), then StopDetection. Here the reader is a pretended one: the tags
- * are files in the player's NFC folder (hos_nfc_dir: put there by the Longshot Launcher's NFC page, or by hand), and the
+ * are files in the player's NFC folder (hos_nfc_dir: put there by the Lyra Launcher's NFC page, or by hand), and the
  * Insert menu's NFC tab holds one of them to the reader (hos_nfc_tap), as tapping a figure on the controller does.
  *
  * A file is a dump of an NTAG215 tag: 540 bytes as they are on the tag (".bin", as most tools write them; 532 and 572 byte
@@ -10,7 +10,7 @@
  * model (pages 21 and 22) are plain on the tag and are all that is read from it. The rest of a real tag (its owner, its
  * write counter, the games' application areas) is encrypted with keys this code does not have and does not need: a tag here
  * is never written back, so what a game keeps on it (its application area, by the game's access ID) is kept in a file of
- * Longshot's own beside the saves instead (user/nfc/<uid>.area), and an NFC tag is always shown as registered.
+ * Lyra's own beside the saves instead (user/nfc/<uid>.area), and an NFC tag is always shown as registered.
  *
  * Nothing of a dump leaves the PC, and none is in the repository. */
 #include "hos.h"
@@ -61,7 +61,7 @@ static uint8_t area[AREA_SIZE];
 static uint32_t area_id;
 static int area_there, area_open;
 
-/* The NFC tag folder: LONGSHOT_NFC_DIR; else %LOCALAPPDATA%\Longshot\nfc (Windows), $XDG_DATA_HOME/longshot/nfc
+/* The NFC tag folder: LONGSHOT_NFC_DIR; else %LOCALAPPDATA%\Lyra\nfc (Windows), $XDG_DATA_HOME/longshot/nfc
    (Linux, ~/.local/share by default): every build of the game and the launcher share it */
 const char *hos_nfc_dir(void) {
     static char dir[520];
@@ -76,11 +76,11 @@ const char *hos_nfc_dir(void) {
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", w, MAX_PATH);
     char base[400] = "";
     if (n && n < MAX_PATH) WideCharToMultiByte(CP_UTF8, 0, w, -1, base, sizeof base, NULL, NULL);
-    snprintf(dir, sizeof dir, "%s\\Longshot\\nfc", base[0] ? base : ".");
+    snprintf(dir, sizeof dir, "%s\\Lyra\\nfc", base[0] ? base : ".");
 #else
     const char *xdg = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
     if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/longshot/nfc", xdg);
-    else snprintf(dir, sizeof dir, "%s/.local/share/longshot/nfc", home && *home ? home : ".");
+    else snprintf(dir, sizeof dir, "%s/.local/share/lyra/nfc", home && *home ? home : ".");
 #endif
     return dir;
 }
@@ -197,7 +197,7 @@ static int load_tag(const char *path, uint8_t out[TAG_SIZE]) {
     return out[0x0c] == 0xf1 && out[0x0d] == 0x10 && out[0x0e] == 0xff && out[0x0f] == 0xee && out[0x5b] == 0x02;
 }
 
-/* ---- the application area a game keeps on the tag: Longshot's own file, by the tag's UID ------------------------------------ */
+/* ---- the application area a game keeps on the tag: Lyra's own file, by the tag's UID ------------------------------------ */
 static void make_dir(const char *path) {
 #ifdef _WIN32
     wchar_t w[700];

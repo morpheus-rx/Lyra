@@ -1,4 +1,4 @@
-//! The forge's releases (docs/dev/reference/releases.md; the Longshot Launcher's Core/Releases.cs, ReleaseManifest.cs
+//! The forge's releases (docs/dev/reference/releases.md; the Lyra Launcher's Core/Releases.cs, ReleaseManifest.cs
 //! and CdnFetcher.cs, ported): the published releases listed, a channel's newest, and a release's files each with the
 //! SHA-256 its signed `SHA256SUMS` gives.
 //!
@@ -28,7 +28,7 @@ pub const ORIGIN: &str = "https://git.magicbean.dev";
 /// Cloudflare's edge in front of its release files and lists.
 pub const CDN: &str = "https://git-cdn.magicbean.dev";
 /// The repository whose releases these are.
-pub const REPO: &str = "MagicBeanDev/Longshot";
+pub const REPO: &str = "MagicBeanDev/Lyra";
 /// The query that keeps git.magicbean.dev from redirecting a download to the edge.
 pub const NO_REDIRECT: &str = "cdn=0";
 /// The variables that turn the edge off.
@@ -380,7 +380,7 @@ impl<'a> Forge<'a> {
             return Err(refused("it is not published".into()));
         }
         if crate::Channel::of(tag).is_none() {
-            return Err(refused("it is no version of Longshot".into()));
+            return Err(refused("it is no version of Lyra".into()));
         }
         let (Some(sums), Some(sig)) = (listed.asset(SUMS), listed.asset(SIG)) else {
             return Err(refused("it has no signed SHA256SUMS".into()));
@@ -423,7 +423,7 @@ mod tests {
         let file = "https://git.magicbean.dev/MagicBeanDev/Longshot/releases/download/v3.0.0/a.json";
         assert_eq!(
             cdn_of(file).as_deref(),
-            Some("https://git-cdn.magicbean.dev/MagicBeanDev/Longshot/releases/download/v3.0.0/a.json")
+            Some("https://git-cdn.magicbean.dev/MagicBeanDev/Lyra/releases/download/v3.0.0/a.json")
         );
         assert_eq!(direct(file), format!("{file}?cdn=0"));
         assert_eq!(direct(&format!("{file}?x=1")), format!("{file}?x=1&cdn=0"));
@@ -433,7 +433,7 @@ mod tests {
         let list = "https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot/releases?limit=50&page=2";
         assert_eq!(
             list_cdn_of(list).as_deref(),
-            Some("https://git-cdn.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot/releases?limit=50&page=2")
+            Some("https://git-cdn.magicbean.dev/api/v1/repos/MagicBeanDev/Lyra/releases?limit=50&page=2")
         );
         assert!(
             list_cdn_of("https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot/releases/tags/v3.0.0").is_some()

@@ -1,6 +1,6 @@
 # Architecture
 
-Longshot runs the game's Switch 2 code natively on x86-64 Windows and Linux. Its AArch64 code is lifted ahead of time
+Lyra runs the game's Switch 2 code natively on x86-64 Windows and Linux. Its AArch64 code is lifted ahead of time
 from your own dump to LLVM IR and compiled with clang. Horizon OS and NVN2 are implemented natively in the host, and the
 game's GPU work is replayed on Vulkan. Nothing is emulated at run time.
 
@@ -68,7 +68,7 @@ staticlib: two would each carry Rust's standard library. A player's build compil
 
 ```
 .nup ──read (game-files)──▶ exefs/ (the code modules; LZ4 and ZBIC segments decoded)      ┐
-  │                         longshot_romfs.idx in the game folder: the romfs read in place  │ on a thread of its own,
+  │                         lyra_romfs.idx in the game folder: the romfs read in place  │ on a thread of its own,
   │                                                                                         │ beside the lift and compile
   │  image (image::build): the modules in Eden's layout from 0x80000000 (rtld, main, subsdk*, sdk),
   │  the mods' ExeFS patches written into main, relocated, imports bound, the HLE set hooked
@@ -105,7 +105,7 @@ changed, and a new builder release reuses the object store ([the builder](builde
 
 The lifter does not write C and patch it. Each guest function is built as mid IR (`builder/crates/mir`): blocks of typed
 SSA values over the guest state's locations, each instruction's semantics from the Arm ARM (`crates/sem`). Every change
-Longshot makes to a function is an edit of that IR, in Rust data (`crates/edits`): each [hook site](hooks.md)'s form,
+Lyra makes to a function is an edit of that IR, in Rust data (`crates/edits`): each [hook site](hooks.md)'s form,
 placed by `crates/sites` from `game/`'s tables, the supported build's patches, and the host's entry hooks of the
 SDK's functions. The function builder writes them in as it builds the function, where it knows each instruction's
 place, so nothing matches lifted text. The passes then share page marks and remove the guest state's dead reads and
@@ -138,7 +138,7 @@ flowchart TD
     damaged -->|no| api["host/romfs.h"]
     api --> where{"an index open?"}
     where -->|no| folder["the romfs folder<br/>(--romfs, or romfs beside the game)"]
-    where -->|yes| entry["the file's entry in longshot_romfs.idx:<br/>its offset and size in the .nup"]
+    where -->|yes| entry["the file's entry in lyra_romfs.idx:<br/>its offset and size in the .nup"]
     entry -->|stored as it is| inplace["read in place from the .nup, at its offset"]
     entry -->|stored as one zstd frame| copy{"a decoded copy open or kept?"}
     copy -->|yes| reuse["that copy"]
@@ -150,7 +150,7 @@ A folder of the RomFS is listed from `romfs.h` with the mods' own entries added.
 ### The game folder
 
 What the build puts in it is listed in [the builder](builder.md#the-game-folder): the game and the renderer (a folder an
-older builder made has them in `bin/`, which the host still reads), `image.bin`, `longshot_romfs.idx`, the
+older builder made has them in `bin/`, which the host still reads), `image.bin`, `lyra_romfs.idx`, the
 assets and the build's records. It has no `romfs` folder: the game reads the .nup in place, so the .nup must stay where
 it was. What the game writes at run time goes in two subfolders, which the host creates (`game/game_layout.c`,
 `gpu/vk/vk_paths.h`):
@@ -165,7 +165,7 @@ it was. What the game writes at run time goes in two subfolders, which the host 
 - `logs/`: logs and traces.
 
 The programs' SPIR-V is not in `longshot_programs.bin` but in the player's **shader store** (`gpu/vk/spirv_pack.h`):
-`%LOCALAPPDATA%\Longshot\shaders` on Windows, `$XDG_CACHE_HOME/longshot/shaders` (else `~/.cache/longshot/shaders`) on
+`%LOCALAPPDATA%\Lyra\shaders` on Windows, `$XDG_CACHE_HOME/longshot/shaders` (else `~/.cache/longshot/shaders`) on
 Linux. Each program's SPIR-V is kept there once, by its content, for every game folder, and a record names its place
 and hash: a read gives those words or nothing, whatever is at that place now. Builds with different translators share
 nearly all of it (99.6% of programs between a stable and a nightly), so a further build adds about 0.15 GB of records
@@ -577,7 +577,7 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
   and to frame interpolation.
 - **Float colour outputs are kept finite** (`GuardFragmentOutputs`, `RX_VK_NAN_GUARD`). A single NaN spreads through
   the bloom to the whole picture.
-- **Fog and exposure come from the game's own values.** No Longshot factor scales them.
+- **Fog and exposure come from the game's own values.** No Lyra factor scales them.
 - **A program the driver's compiler faulted on is never sent to that driver again**, in this run or later ones
   (`gpu/vk/driver_faults.h`, `RX_VK_DRIVER_FAULTS`).
 - **The renderer's own compute pipelines are asked again without the optimizer** when the driver refuses the optimized
@@ -605,7 +605,7 @@ MENU_MODULE(hdr) {
 }
 ```
 
-- **Its key is its line** in `longshot_options.ini` and its name over the control bridge. Every saved key is in FROZEN in
+- **Its key is its line** in `lyra_options.ini` and its name over the control bridge. Every saved key is in FROZEN in
   `tests/test_menu_ini_keys.py`: a new row's key goes there, and a row renamed or moved keeps its key, or players lose
   that setting.
 - **Its texts are the translations' keys**: a row moved keeps its label, help and choices to the character.

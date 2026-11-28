@@ -192,7 +192,7 @@ static int oot_item_count(Ctx *c, const char *name);
 static const char *oot_gamedata_queue_bool(Ctx *c, uint32_t hash, int value);
 static int oot_event_playing(Ctx *c);
 
-/* The first adult night's time lock (Longshot #1064, #2636): f_8347c020 holds the clock (at 20:00 on the reports) while
+/* The first adult night's time lock (Lyra #1064, #2636): f_8347c020 holds the clock (at 20:00 on the reports) while
    quest Meet_DekuTree (0x4dbca27f) is not Ready and the saved Bool HrlField_HasEnteredFirstTime_Adult (0x8592aa82) is 1.
    The Temple of Time sets it when Link becomes adult; only the arrival from the Market's main gate onto the field
    (Dm_SY_BancChangeArrive_HyruleField_02) clears it. So the lock belongs to the Temple (inside the Market's maps) and

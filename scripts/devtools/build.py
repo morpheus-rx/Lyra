@@ -29,7 +29,7 @@ The environment:
   - DLSS: when LONGSHOT_NGX_SDK is unset, the development folder's sdk/ngx-<linux|windows> (scripts/fetch.py dlss); with
     an SDK, the builds have DLSS (--upscaler dlss)
   - the development folder's config/dev_build.json: "env" (variables for every build), "game", "fsr" (always FSR 4). The
-    game: LONGSHOT_DEV_GAME, else "game", else the newest .nup in ~/Games (Windows also ~/Games/Longshot), a folder or
+    game: LONGSHOT_DEV_GAME, else "game", else the newest .nup in ~/Games (Windows also ~/Games/Lyra), a folder or
     two down; a .nup or a dump folder with romfs/ and exefs/
   - the stores every build shares: the development folder's store/ (LONGSHOT_STORE moves it)
 """
@@ -178,10 +178,10 @@ def toolchain(tree=ROOT):
 
 
 def game_roots():
-    """The folders whose game folders may hold the game: ~/Games; on Windows also ~/Games/Longshot, the Longshot Launcher's
+    """The folders whose game folders may hold the game: ~/Games; on Windows also ~/Games/Lyra, the Lyra Launcher's
     builds folder (LauncherSettings.DefaultBuildsFolder)"""
     games = os.path.expanduser(os.path.join("~", "Games"))
-    return [games, os.path.join(games, "Longshot")] if common.WINDOWS else [games]
+    return [games, os.path.join(games, "Lyra")] if common.WINDOWS else [games]
 
 
 def game_source(c):
@@ -230,7 +230,7 @@ def environment(quiet=False, tree=ROOT):
     env.setdefault("LONGSHOT_STORE", packs.store())
     not_on_ram(env["LONGSHOT_STORE"], "the store")
     # (longshot-builder's per-user cache, its runtimes: the development folder's, never the player's
-    # ~/.cache/longshot-builder or %LOCALAPPDATA%\Longshot\Builder, that the launcher's builds use)
+    # ~/.cache/longshot-builder or %LOCALAPPDATA%\Lyra\Builder, that the launcher's builds use)
     env.setdefault("LONGSHOT_CACHE", common.dev_path("builder-cache"))
     return env
 

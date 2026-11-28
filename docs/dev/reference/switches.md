@@ -15,14 +15,14 @@ At start the game takes switches from, in order:
 
 1. **The environment.** A name already set when the game starts wins.
 2. **One switches file.** An explicit `HOS_ENV_FILE` selects that file alone. Otherwise the game reads
-   `<profile>/longshot_env.txt` when present, falling back to `config/longshot_env.txt` in an organized build or
-   `longshot_env.txt` at the root of an older build when the profile has no file or the game starts without a profile. An empty profile file overrides the build file.
+   `<profile>/lyra_env.txt` when present, falling back to `config/lyra_env.txt` in an organized build or
+   `lyra_env.txt` at the root of an older build when the profile has no file or the game starts without a profile. An empty profile file overrides the build file.
    The log identifies lines skipped because the environment already set their values.
 
 Settings from the Insert menu live in the profile's [`settings.ini`](#the-options-file). A `player` switch that
 stands in for a menu row overrides it for that run only; the options file keeps the player's own value.
 
-### longshot_env.txt
+### lyra_env.txt
 
 - One `NAME=VALUE` a line. `#` starts a note, on a line of its own or after a value and a space. A UTF-8 BOM is fine.
 - Players pass this file around, so it only takes the game's own names (`RX_`, `HOS_`, `LONGSHOT_`, `EDEN_`, `NVN_`,
@@ -37,7 +37,7 @@ stands in for a menu row overrides it for that run only; the options file keeps 
 - The file `HOS_ENV_FILE` names has none of these limits: use it for a scripted or A/B run, so the player's file stays as
   it is. Its settings come from the run's own profile (`LONGSHOT_PROFILE`'s `settings.ini`), the only place the game
   reads them from.
-- Lines left out are logged as `env: longshot_env.txt: <name> left out (...)`.
+- Lines left out are logged as `env: lyra_env.txt: <name> left out (...)`.
 
 ### On and off
 
@@ -86,11 +86,11 @@ the translator doesn't read belongs elsewhere.
 
 ## The options file
 
-`longshot_options.ini`'s lines hold the Insert menu's settings. They live in the profile the game plays, with its saves
+`lyra_options.ini`'s lines hold the Insert menu's settings. They live in the profile the game plays, with its saves
 (`host/options_path.c`):
 
 1. the profile's `settings.ini` (`LONGSHOT_PROFILE`, [profiles](profiles.md));
-2. without a profile (a developer's game folder), `longshot_options.ini` beside the game.
+2. without a profile (a developer's game folder), `lyra_options.ini` beside the game.
 
 No switch and no command line names another file: a scripted or test run plays a profile of its own, with the settings
 it wants in its `settings.ini` (`scripts/longshot_bridge.py` `start_session(options=...)`).
@@ -137,7 +137,7 @@ Upscaler switches are in [upscalers](upscalers.md#switches).
 
 | Switch | What it does |
 |---|---|
-| `LONGSHOT_CHECK_CACHE=<folder>\|0` | Where `tests/run_all.py` keeps compiled checks, shared across worktrees. Unset: `%LOCALAPPDATA%\Longshot\check-cache` on Windows when available, else `$XDG_CACHE_HOME/longshot-checks` or `~/.cache/longshot-checks`. Set a folder to move it, or `0` to turn it off. |
+| `LONGSHOT_CHECK_CACHE=<folder>\|0` | Where `tests/run_all.py` keeps compiled checks, shared across worktrees. Unset: `%LOCALAPPDATA%\Lyra\check-cache` on Windows when available, else `$XDG_CACHE_HOME/longshot-checks` or `~/.cache/longshot-checks`. Set a folder to move it, or `0` to turn it off. |
 
 ### Switches for test runs
 
@@ -151,11 +151,11 @@ Upscaler switches are in [upscalers](upscalers.md#switches).
 | `HOS_CONTROL=<socket>` | Start the [control bridge](control-bridge.md) |
 | `HOS_ENV_FILE=<path>` | A test's own switches file (its settings: its own profile's `settings.ini`) |
 | `HOS_SKIP_OPENING=1` | Skip the new-game opening |
-| `LONGSHOT_BUILDER_CHANNEL=<read>,<write>` | Set by longshot-builder's play: the descriptors (Windows: handle values) of the two pipes to the builder that started the game, which only that process has. The game opens them (host/builder_channel.c), makes them non-inheritable and takes the variable out of its environment ([the game's channel to its builder](build.md#the-games-channel-to-its-builder)). Environment only: `longshot_env.txt` cannot set it |
+| `LONGSHOT_BUILDER_CHANNEL=<read>,<write>` | Set by longshot-builder's play: the descriptors (Windows: handle values) of the two pipes to the builder that started the game, which only that process has. The game opens them (host/builder_channel.c), makes them non-inheritable and takes the variable out of its environment ([the game's channel to its builder](build.md#the-games-channel-to-its-builder)). Environment only: `lyra_env.txt` cannot set it |
 | `LONGSHOT_DEV_MODS=<folders>` | Set by `longshot-builder mod run`: mod folders linked in for this run beside the profile's mods, joined by the OS's path separator (`:` on Linux, `;` on Windows). The builder only passes it on; the Mod API's game side reads it ([the mod command](build.md#the-mod-command)). Environment only |
-| `LONGSHOT_PROFILE=<folder>` | Play that [profile](profiles.md) (longshot-builder's play sets it, and so does `longshot_bridge.start_session` for a developer's run): the run keeps its saves in its `saves/` and its settings in its `settings.ini`, and starts on its `profile.json`'s `start_slot`. The one place of the three: no switch and no `--user` names another. A profile folder the game cannot write in is the builder's to say before the game starts ([an unusable profile folder](profiles.md#an-unusable-profile-folder)). Environment only (`longshot_env.txt` cannot name a folder). The game says it can (`longshot-builder info`'s `capabilities.game` lists `profile`) |
+| `LONGSHOT_PROFILE=<folder>` | Play that [profile](profiles.md) (longshot-builder's play sets it, and so does `longshot_bridge.start_session` for a developer's run): the run keeps its saves in its `saves/` and its settings in its `settings.ini`, and starts on its `profile.json`'s `start_slot`. The one place of the three: no switch and no `--user` names another. A profile folder the game cannot write in is the builder's to say before the game starts ([an unusable profile folder](profiles.md#an-unusable-profile-folder)). Environment only (`lyra_env.txt` cannot name a folder). The game says it can (`longshot-builder info`'s `capabilities.game` lists `profile`) |
 | `LONGSHOT_SAFE_START=1` | Set by `longshot-builder play --safe-start` for that play. The builder only passes it on; the Mod API's game side is to read it (no mod starts, and the Mods tab says why): this release's game does not read it yet. Environment only |
-| `LONGSHOT_SHADER_CACHE=<folder>` | Keep the shader and pipeline caches (the prepared programs, the pipeline cache and its play files, the pipeline notes, the preparation's record, the driver's faults) in that folder instead of the game folder's `cache/`. longshot-builder sets it for the game it plays and for its shader preparation: `<the builder's cache>/shaders/<translator stamp>/<driver>/`, shared by every build of that translator on this driver ([where things are](build.md#where-things-are)). A whole path, made when missing. Environment only (`longshot_env.txt` cannot name a folder) |
+| `LONGSHOT_SHADER_CACHE=<folder>` | Keep the shader and pipeline caches (the prepared programs, the pipeline cache and its play files, the pipeline notes, the preparation's record, the driver's faults) in that folder instead of the game folder's `cache/`. longshot-builder sets it for the game it plays and for its shader preparation: `<the builder's cache>/shaders/<translator stamp>/<driver>/`, shared by every build of that translator on this driver ([where things are](build.md#where-things-are)). A whole path, made when missing. Environment only (`lyra_env.txt` cannot name a folder) |
 | `HOS_START_SLOT` | Not a switch to set: the game sets it at the start from the profile's `start_slot`, for its own side (the Mod API's Skip title mod presses through to it), and takes away one the environment brought. A run that starts on a slot plays a profile whose `profile.json` names it |
 | `HOS_OOT_CHEATS=1` | The Debug tab's tools (flight, free camera, teleport, inventory) |
 | `HOS_FIXED_TIME=<POSIX seconds>` | The game's clock starts there, so runs compare |
@@ -237,7 +237,7 @@ the vibration's stream (`hos_pad_speaker_fill`); otherwise the speaker opens its
 | `RX_VK_TRANSLATE_WAIT_MS=<ms>` | Bound the wait for translating shaders, then leave their draws out (off by default) |
 | `RX_VK_DRIVER_FAULTS=0/2` | Ask the driver again for programs it faulted on (`0`), or build one at a time on every driver (`2`) |
 | `RX_VK_PROGRAM_CACHE_ZSTD=1` | Keep translated programs zstd-compressed in `longshot_programs.zst.bin`, a file of its own: `longshot_programs.bin` is left alone, and the first run translates every program again. Its records are only read whole, so programs load before the title (`RX_VK_LOAD=start`'s way, `load_default.h`) |
-| `LONGSHOT_SHADER_STORE=<folder>\|0` | Where the shader store keeps the programs' SPIR-V once for every game folder (`spirv.pack`, `spirv.idx`, `spirv.lock`; [architecture](architecture.md)). Unset: `%LOCALAPPDATA%\Longshot\shaders`, on Linux `$XDG_CACHE_HOME/longshot/shaders` (else `~/.cache/longshot/shaders`). `0`: none, each record keeps its SPIR-V as before. A cache written for another store starts over at the next start; one whose store did not open this run (a file held by another program) is kept for the next. Kept for the game `longshot-builder` and the launcher start (`build_driver::shaders::game_env`: the preparation at the build, the launcher's Play), so it is set where the build runs too. Not with `RX_VK_PROGRAM_CACHE_ZSTD` |
+| `LONGSHOT_SHADER_STORE=<folder>\|0` | Where the shader store keeps the programs' SPIR-V once for every game folder (`spirv.pack`, `spirv.idx`, `spirv.lock`; [architecture](architecture.md)). Unset: `%LOCALAPPDATA%\Lyra\shaders`, on Linux `$XDG_CACHE_HOME/longshot/shaders` (else `~/.cache/longshot/shaders`). `0`: none, each record keeps its SPIR-V as before. A cache written for another store starts over at the next start; one whose store did not open this run (a file held by another program) is kept for the next. Kept for the game `longshot-builder` and the launcher start (`build_driver::shaders::game_env`: the preparation at the build, the launcher's Play), so it is set where the build runs too. Not with `RX_VK_PROGRAM_CACHE_ZSTD` |
 | `LONGSHOT_PREVIOUS_SHADER_STORE=<former path>` | Builder migration hint for a custom SPIR-V store moved before upgrading. Use the exact original path spelling alongside the current `LONGSHOT_SHADER_STORE`. The builder verifies the old cache's GPU/driver hash and the current store's pack and index. The old path is used only to reconstruct the key. After a successful preparation the hint can be removed. |
 
 #### Intel's compiler on Windows
@@ -284,7 +284,7 @@ above): the device line (`vk: <GPU>, Vulkan ...; mesh shaders ...`) says `used`,
 | `RX_VK_VRAM_MB=<MB>` | The texture budget, in place of the hardware rule |
 | `RX_VK_TEST_VRAM_MB=<MiB>` | Treat the card as having at most this much VRAM, to play a smaller card |
 | `RX_VK_TEST_ALLOWED_MB=<MiB>` | Cap the VRAM allowance the renderer sees, to exercise eviction |
-| `RX_VK_LOW_SPEC=1` | A first run (no `longshot_options.ini` yet) starts on Minimum (4GB) with frame generation and the upscaling filter off, keeps no staging blocks and uses no capture copy helpers |
+| `RX_VK_LOW_SPEC=1` | A first run (no `lyra_options.ini` yet) starts on Minimum (4GB) with frame generation and the upscaling filter off, keeps no staging blocks and uses no capture copy helpers |
 | `RX_VK_WB_MAX_KB=<KB>` | Size from which a GPU-written binding is written back only where the CPU reads or writes it (1024; `0`: every written binding written back whole) |
 | `RX_VK_WB_PROBATION=<n>` | Submissions that write such a binding back whole before it may be left out (8) |
 | `RX_VK_ASTC_BC7=1` | Re-encode big ASTC textures as BC7 instead of BC3: the same memory, better gradients and alpha. `RX_VK_ASTC_RGBA8=1` wins over it |

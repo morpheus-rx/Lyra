@@ -1,5 +1,5 @@
 //! Windows resource files (`.res`, what an exe's link takes) and icon files (`.ico`), as the builder writes them:
-//! Longshot's icon and the manifest (build-compile), the game's name in the version strings (build-assets).
+//! Lyra's icon and the manifest (build-compile), the game's name in the version strings (build-assets).
 //!
 //! A `.res` is a run of entries, each a header (data size, header size, type and name by number, flags, language)
 //! and its data padded to 4, after an empty entry that says it is one. An `.ico` here holds PNG images, as Windows

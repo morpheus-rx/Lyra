@@ -62,7 +62,7 @@ class Update(unittest.TestCase):
         self.game = os.path.join(self.tmp, "game")
         os.makedirs(self.game)
         self.write(EXE, "old game")
-        self.write("longshot_env.txt", "RX_VK_FRAME_TRACE=1\n")
+        self.write("lyra_env.txt", "RX_VK_FRAME_TRACE=1\n")
         self.builds = []
         r = mock.patch.object(update, "running_in", lambda g: False)
         r.start()
@@ -139,7 +139,7 @@ class Update(unittest.TestCase):
         with open(update.part("history.md"), encoding="utf-8") as f:
             hist = f.read()
         self.assertIn("change 3", hist)
-        self.assertEqual(self.read("longshot_env.txt"), "RX_VK_FRAME_TRACE=1\n")
+        self.assertEqual(self.read("lyra_env.txt"), "RX_VK_FRAME_TRACE=1\n")
 
     def test_check_lists_new_commits_and_builds_nothing(self):
         with self.fake_build():
@@ -320,7 +320,7 @@ class Update(unittest.TestCase):
         self.assertEqual([(r["pr"], r["subject"]) for r in d["commits"]], [(41, "feat(x): a (#41)")])
 
     def test_logs(self):
-        for rel, text in (("logs/longshot_log.txt", "line"), ("logs/longshot_frames.csv", "f"),
+        for rel, text in (("logs/lyra_log.txt", "line"), ("logs/longshot_frames.csv", "f"),
                           ("logs/profile-1/all.txt", "big"), ("bug-reports/pending/crash-1.txt", "crash"),
                           ("bug-reports/local-only/x.dmp", "private")):
             os.makedirs(os.path.dirname(os.path.join(self.game, rel)), exist_ok=True)
@@ -330,8 +330,8 @@ class Update(unittest.TestCase):
         with zipfile.ZipFile(z) as zf:
             names = [n.replace("\\", "/") for n in zf.namelist()]
             summary = zf.read("summary.txt").decode()
-        for want in ("game/logs/longshot_log.txt", "game/logs/longshot_frames.csv", "game/bug-reports/pending/crash-1.txt",
-                     "game/longshot_env.txt", "summary.txt"):
+        for want in ("game/logs/lyra_log.txt", "game/logs/longshot_frames.csv", "game/bug-reports/pending/crash-1.txt",
+                     "game/lyra_env.txt", "summary.txt"):
             self.assertIn(want, names)
         self.assertFalse([n for n in names if "local-only" in n or "profile-" in n], names)
         self.assertIn("game folder built from", summary)
@@ -407,7 +407,7 @@ class Update(unittest.TestCase):
                            "https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot"),
                           ("git@git.magicbean.dev:MagicBeanDev/Longshot.git",
                            "https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot"),
-                          ("https://github.com/someone/Longshot", "https://api.github.com/repos/someone/Longshot"),
+                          ("https://github.com/someone/Lyra", "https://api.github.com/repos/someone/Lyra"),
                           ("ssh://git@example.org:2222/o/r.git", "https://example.org/api/v1/repos/o/r")):
             with mock.patch.object(update, "git", lambda *a, **k: url):
                 self.assertEqual(update.forge_api({"remote": "origin"}), want, url)

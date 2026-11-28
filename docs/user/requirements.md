@@ -14,7 +14,7 @@ performance depends on the resolution and settings you choose.
 | **Operating system** | **64-bit Windows 10 / 11**, or **64-bit Linux** with glibc 2.35 or newer. | Same. |
 | **Processor** | A 6-core x86-64 CPU, such as an AMD Ryzen 5 2600 or Intel Core i5-8400. AVX2 is not required. | AMD Ryzen 7 7800X3D or Intel Core i5-13600K. |
 | **Graphics card** | **Vulkan 1.3.** NVIDIA GeForce GTX 1060 6 GB or GTX 1650, or AMD Radeon RX 5500 XT. | **Vulkan 1.3 with mesh shaders.** NVIDIA GeForce RTX 4070 or AMD Radeon RX 7800 XT. [Common problems](common-issues.md) has each maker's known issues. |
-| **Mesh shaders** | Not required: without them, Longshot draws through a slower compute fallback. | **Strongly recommended:** NVIDIA RTX 20 series and newer, or AMD RX 6000 series and newer. |
+| **Mesh shaders** | Not required: without them, Lyra draws through a slower compute fallback. | **Strongly recommended:** NVIDIA RTX 20 series and newer, or AMD RX 6000 series and newer. |
 | **Video memory (VRAM)** | **4 GB**, with the in-game Minimum (4GB) quality preset. | **12 GB or more.** |
 | **System memory (RAM)** | **16 GB.** See the memory note below. | **32 GB or more.** |
 | **Storage** | **About 5 GB free** for the build (the builder keeps about 2 GB of it for quick updates; [how it adds up](../dev/reference/build.md#disk-space)), besides your game copy. A hard drive works, but builds are much slower. | **An SSD with about 5 GB free.** |
@@ -34,5 +34,5 @@ Fedora, Arch and SteamOS all work.
 **Download:** an internet connection. The launcher installs the builder, one file that brings its own compiler and tools
 (an update downloads only what changed): there is nothing else to install.
 
-**We do not host, store, or distribute game files.** You need your own supported copy, and Longshot builds it on your
-PC. Next: [install Longshot](getting-started.md).
+**We do not host, store, or distribute game files.** You need your own supported copy, and Lyra builds it on your
+PC. Next: [install Lyra](getting-started.md).

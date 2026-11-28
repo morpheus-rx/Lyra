@@ -1,0 +1,40 @@
+name: Sync upstream Longshot
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge upstream main
+        id: merge
+        run: |
+          git config user.name "Lyra Sync"
+          git config user.email "lyra-sync@users.noreply.github.com"
+          git remote add upstream https://git.magicbean.dev/MagicBeanDev/Longshot.git
+          git fetch upstream main
+          if git merge --no-edit upstream/main; then
+            git push origin main
+          else
+            git merge --abort || true
+            echo conflict=1 >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open an issue when the merge conflicts
+        if: steps.merge.outputs.conflict == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --title "Upstream sync needs a manual merge ($(date +%F))" \
+            --body "The automatic daily merge of upstream Longshot main into Lyra conflicted. Resolve it by hand, then push." \
+            --label upstream-sync || true

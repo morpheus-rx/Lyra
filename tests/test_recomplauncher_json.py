@@ -1,6 +1,6 @@
-"""Game-free checks of recomplauncher.json, RecompLauncher's profile of Longshot: it parses, every settings key is a row of
-the in-game menu, and its steps are longshot-builder's: the release's one program, Longshot.exe or Longshot.x86_64, builds the
-version folder's game folder builds/default for the profile {config}/Longshot (build --game ... --profile ...
+"""Game-free checks of recomplauncher.json, RecompLauncher's profile of Lyra: it parses, every settings key is a row of
+the in-game menu, and its steps are longshot-builder's: the release's one program, Lyra.exe or Lyra.x86_64, builds the
+version folder's game folder builds/default for the profile {config}/Lyra (build --game ... --profile ...
 --output recomplauncher, RecompLauncher's progress and error lines: the profile's profile.json, then the build) and is what
 players start (play.rs, with the same --profile: the fast check, the folder updated when needed, then the game), the game
 reads the player's .nup where it is, and the saves are the save folders.
@@ -41,16 +41,16 @@ class RecompLauncherJsonTests(unittest.TestCase):
         self.assertEqual(keys - rows - read_elsewhere, set())
 
     def test_builds_into_the_launchers_game_folder(self):
-        # (RecompLauncher issue 215: without --out the build went to ~/Games/Longshot, not the drive the player
+        # (RecompLauncher issue 215: without --out the build went to ~/Games/Lyra, not the drive the player
         # installed to. The install folder is the version folder (build_driver::play): the program and the game folder
-        # builds/default it plays, beside it. The profile is {config}/Longshot (on Windows %APPDATA%\Longshot, where the
+        # builds/default it plays, beside it. The profile is {config}/Lyra (on Windows %APPDATA%\Lyra, where the
         # game kept its saves before): the game keeps its saves in its saves/ and its settings in its settings.ini
         # (LONGSHOT_PROFILE, host/longshot_profile.h).)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
         prepare = manifest["prepare"]["args"]
-        self.assertEqual(prepare[prepare.index("--profile") + 1], "{config}/Longshot")
+        self.assertEqual(prepare[prepare.index("--profile") + 1], "{config}/Lyra")
         self.assertNotIn("--out", prepare)
-        out, profile = "{install}/builds/default", "{config}/Longshot"
+        out, profile = "{install}/builds/default", "{config}/Lyra"
         play = (ROOT / "builder" / "crates" / "build-driver" / "src" / "play.rs").read_text(encoding="utf-8")
         crate = (ROOT / "builder" / "crates" / "launcher-profile" / "src" / "lib.rs").read_text(encoding="utf-8")
         for const in ('BUILDS: &str = "builds"', 'DEFAULT_BUILD: &str = "default"'):
@@ -59,8 +59,8 @@ class RecompLauncherJsonTests(unittest.TestCase):
             self.assertIn(const, crate)
         # (Play starts the release's program for the same profile, which updates that folder and starts the game it
         # holds: play.rs)
-        self.assertEqual(manifest["start"]["program"], ["Longshot.exe", "Longshot.x86_64"])
-        self.assertEqual(manifest["start"]["args"], ["--profile", "{config}/Longshot"])
+        self.assertEqual(manifest["start"]["program"], ["Lyra.exe", "Lyra.x86_64"])
+        self.assertEqual(manifest["start"]["args"], ["--profile", "{config}/Lyra"])
         self.assertEqual(manifest["folders"]["game"][0]["path"], out)
         self.assertEqual(manifest["config"][0]["file"][0]["path"], profile + "/settings.ini")
         self.assertIn(profile + "/saves/save", manifest["saves"])
@@ -70,14 +70,14 @@ class RecompLauncherJsonTests(unittest.TestCase):
         # (RecompLauncher's backups and cloud saves copy what "saves" names. Started by the launcher's Play, the game keeps
         # its saves in the profile's saves/save (LONGSHOT_PROFILE), and its mouse's sensitivity in its user folder, the
         # per-user place below, as a game started by itself has it. Started by itself, before the
-        # instance, it kept them in <user>/save: on Windows %APPDATA%\Longshot ({config}/Longshot, RecompLauncher's AppData\Roaming), where
+        # instance, it kept them in <user>/save: on Windows %APPDATA%\Lyra ({config}/Lyra, RecompLauncher's AppData\Roaming), where
         # hos_main.c's saves_dir moves <game folder>/user once, or <game folder>/user when that could not move;
         # $XDG_DATA_HOME/longshot ({local}/longshot) on Linux. That
-        # Linux folder, and %LOCALAPPDATA%\Longshot on Windows, also hold the builder, the launcher, NVIDIA's DLSS files, the
+        # Linux folder, and %LOCALAPPDATA%\Lyra on Windows, also hold the builder, the launcher, NVIDIA's DLSS files, the
         # NFC tags and the save backups, none of which a save copy may carry: so the save folder, never the whole data folder)
         # (save-work beside it holds a save while it is being written: the game moves it into save at Commit, host/nn_fs.c)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
-        profile, linux, roaming = "{config}/Longshot/saves", "{local}/longshot", "{config}/Longshot"
+        profile, linux, roaming = "{config}/Lyra/saves", "{local}/longshot", "{config}/Lyra"
         self.assertEqual(manifest["saves"], [profile + "/save",
                                              linux + "/save", linux + "/mouse_sens.txt",
                                              roaming + "/save", roaming + "/mouse_sens.txt"])
@@ -86,7 +86,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
         self.assertIn('snprintf(beside_user, HOS_PATH_CAP, "%s" SEP_S "user", dir);', main)
         self.assertIn('if (!hos_user_dir) hos_user_dir = saves_dir(beside_user);', main)
         self.assertIn('"/longshot"', main)
-        self.assertIn('"%s\\\\Longshot", appdata', main)
+        self.assertIn('"%s\\\\Lyra", appdata', main)
         self.assertIn('"%s/mouse_sens.txt", hos_user_dir', (ROOT / "host" / "nn_hid.c").read_text(encoding="utf-8"))
 
     def test_old_save_copies_go_back_where_they_came_from(self):
@@ -94,7 +94,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
         # the list keeps its length. The copies made before this list name <user> itself, so a copy of <user>/save/<id>
         # would land in <user>/save/save/<id>. A list of another length restores each copy into the folders it names)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
-        before = ["{local}/longshot", "{install}/Longshot/user"]   # (the list before the instance had 6, of another order)
+        before = ["{local}/longshot", "{install}/Lyra/user"]   # (the list before the instance had 6, of another order)
         self.assertNotEqual(len(manifest["saves"]), len(before))
 
     def test_the_saves_button_opens_the_save_folder_there_is(self):
@@ -102,17 +102,17 @@ class RecompLauncherJsonTests(unittest.TestCase):
         places = manifest["folders"]["saves"]
         self.assertEqual([p.get("if") for p in places[:3]], [p["path"] for p in places[:3]])
         self.assertEqual([p["path"] for p in places],
-                         ["{config}/Longshot/saves/save", "{local}/longshot/save", "{config}/Longshot/save",
-                          "{config}/Longshot/saves"])
+                         ["{config}/Lyra/saves/save", "{local}/longshot/save", "{config}/Lyra/save",
+                          "{config}/Lyra/saves"])
 
     def test_longshot_builder_builds_it(self):
         # (the release's program, longshot-builder, as recomplauncher.json's zip holds it: its build, with RecompLauncher's
         # progress and error lines on stdout (--output recomplauncher). A build of a folder it built before keeps what did not change, as an update)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
         prepare = manifest["prepare"]
-        self.assertEqual(prepare["program"], ["Longshot.exe", "Longshot.x86_64"])
+        self.assertEqual(prepare["program"], ["Lyra.exe", "Lyra.x86_64"])
         self.assertEqual(prepare["args"][0], "build")
-        self.assertEqual(prepare["args"][prepare["args"].index("--profile") + 1], "{config}/Longshot")
+        self.assertEqual(prepare["args"][prepare["args"].index("--profile") + 1], "{config}/Lyra")
         self.assertEqual(prepare["args"][prepare["args"].index("--output") + 1], "recomplauncher")
         self.assertEqual(prepare["args"][prepare["args"].index("--game") + 1], "{input:game}")
         main = (ROOT / "builder" / "crates" / "longshot-builder" / "src" / "main.rs").read_text(encoding="utf-8")
@@ -125,7 +125,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
         self.assertIn('format!("error {}"', report)
         # (nothing of the old builder: its --cli and --prepare, make_game.py's options, the AppImage, its tools)
         text = json.dumps(manifest)
-        for old in ("--cli", "--prepare", "--fetch-", "--accept-nvidia", "AppImage", "LongshotBuilder", "make_game"):
+        for old in ("--cli", "--prepare", "--fetch-", "--accept-nvidia", "AppImage", "LyraBuilder", "make_game"):
             self.assertNotIn(old, text)
         # (each tick adds an upscaler and the license it is fetched under, longshot-builder's --upscaler and --accept-licenses)
         for option in prepare["options"]:
@@ -138,7 +138,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
         # (RecompLauncher's "Recomp Standards": ship one program and keep it the one players start; it builds the game
         # when it must, then runs it; it is never named builder. Easy Setup off, a shortcut or a Steam entry runs the
         # release's program with start's arguments: by these names and no command, longshot-builder plays (play.rs). On Linux
-        # not "Longshot", the game folder's name beside it)
+        # not "Lyra", the game folder's name beside it)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
         start, prepare = manifest["start"]["program"], manifest["prepare"]["program"]
         self.assertEqual(start, prepare)
@@ -171,7 +171,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
         self.assertIn("keep it there", manifest["inputs"][0]["label"])
 
     def test_the_work_folder_is_the_builder_s_own(self):
-        # (no --work: longshot-builder's per-user cache, ~/.cache/longshot-builder or %LOCALAPPDATA%\Longshot\Builder
+        # (no --work: longshot-builder's per-user cache, ~/.cache/longshot-builder or %LOCALAPPDATA%\Lyra\Builder
         # (LONGSHOT_CACHE), with the stores every game folder on the PC shares, so a second build compiles only what changed)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
         self.assertNotIn("--work", manifest["prepare"]["args"])
@@ -187,7 +187,7 @@ class RecompLauncherJsonTests(unittest.TestCase):
 
     def test_the_copy_is_the_input_game(self):
         # (RecompLauncher's named input game: the .nup or the extracted folder, refused when its build ID isn't the one
-        # Longshot is made from)
+        # Lyra is made from)
         manifest = json.loads((ROOT / "recomplauncher.json").read_text(encoding="utf-8"))
         self.assertNotIn("game", manifest)
         copy = manifest["inputs"][0]

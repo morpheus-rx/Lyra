@@ -28,7 +28,7 @@ them (build-core's [`report::console`](../build-core/src/report/console.rs)).
   carries, by build-driver's `sources` writer: the same files give the same bytes), `unpack` (a pack into a plain
   folder, checked), `attach` (the pack appended to a linked program and read back), `dry-run <program>` (a player's
   build's dry run, with and without AMD FSR 4, checked), `recomplauncher <full file>` (RecompLauncher's zip: the program
-  as `Longshot.exe`, made a windowed program, or `Longshot.x86_64`, stored, the same files giving the same bytes);
+  as `Lyra.exe`, made a windowed program, or `Lyra.x86_64`, stored, the same files giving the same bytes);
 - [`src/release_objects.rs`](src/release_objects.rs): `last-objects`, the last signed release's third-party objects and
   pack;
 - [`src/release_deltas.rs`](src/release_deltas.rs): `fetch-bases` (the channel's last 5 releases' full files, from the

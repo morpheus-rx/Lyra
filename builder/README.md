@@ -1,6 +1,6 @@
 # builder/: the builder
 
-Longshot's builder: `longshot-builder`, which turns a player's own dump into a game folder, and `longshot-builder dev`,
+Lyra's builder: `longshot-builder`, which turns a player's own dump into a game folder, and `longshot-builder dev`,
 the lifter's own commands for developers. How it works is written in
 [docs/dev/reference/builder.md](../docs/dev/reference/builder.md) (its crates in [the parts](../docs/dev/reference/builder.md#the-parts));
 how to run it, its switches, its times and its errors in [docs/dev/reference/build.md](../docs/dev/reference/build.md);
@@ -22,7 +22,7 @@ Each has a README: what it does, its main parts, what it uses, the rules it keep
 | [image](crates/image/README.md) | The game's image: the modules laid out, patched, relocated and bound (`image.bin`, `image.json`), and read back as the lift reads it |
 | [cfg](crates/cfg/README.md) | Discovery: the functions and their control flow, from the image alone, and the lift plan it gives |
 | [sites](crates/sites/README.md) | The hook sites: the tables read, each site found once and placed |
-| [edits](crates/edits/README.md) | Every change Longshot makes to the game's functions, as mid IR edits |
+| [edits](crates/edits/README.md) | Every change Lyra makes to the game's functions, as mid IR edits |
 | [mir](crates/mir/README.md) | The mid IR: a function's blocks of typed SSA values over guest state |
 | [sem](crates/sem/README.md) | Each instruction's semantics, from the Arm ARM, as mid IR |
 | [passes](crates/passes/README.md) | Mid IR passes: shared page marks, the state simplified, big functions split |
@@ -34,7 +34,7 @@ Each has a README: what it does, its main parts, what it uses, the rules it keep
 | [build-compile](crates/build-compile/README.md) | The compile: units, keys, the object store, the scheduler, the links |
 | [build-assets](crates/build-assets/README.md) | The finish's assets: texts, button prompts, shader list, pipeline lists, icons |
 | [build-driver](crates/build-driver/README.md) | The driver: the stages in order, the work folder, the stores, the game folder |
-| [steam](crates/steam/README.md) | Longshot as a non-Steam game in Steam's library: `shortcuts.vdf`, the tile's id and art |
+| [steam](crates/steam/README.md) | Lyra as a non-Steam game in Steam's library: `shortcuts.vdf`, the tile's id and art |
 | [longshot-builder](crates/longshot-builder/README.md) | The command the launcher runs, and `dev`: the lifter's own commands, for developers |
 | [longshot-packager](crates/longshot-packager/README.md) | What packages a release of longshot-builder, run by the release's jobs, never shipped |
 | [synthetic-game](crates/synthetic-game/README.md) | The builder end to end on a synthetic game |

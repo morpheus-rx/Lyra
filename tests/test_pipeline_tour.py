@@ -120,12 +120,12 @@ def source(tour, a):
         fail("game/oot_tools.c's clock action is not TIME_ACTION + hour")
     # the inventory: the item list's order is the action's index; kinds 0 (unlock) and 1 (a quantity)
     names = list(a["items"])
-    for must in ("Item_Bomb", "Item_Hookshot", "Item_Longshot", "Item_Arrow_Fire", "Item_DinFire", "Weapon_Range_Bow",
+    for must in ("Item_Bomb", "Item_Hookshot", "Item_Lyra", "Item_Arrow_Fire", "Item_DinFire", "Weapon_Range_Bow",
                  "Item_Ocarina_Time"):
         if must not in a["items"]:
             fail("%s is not in the inventory list" % must)
-    if a["items"][names[0]][0] != 0 or a["items"]["Item_Bomb"][1] != 1 or a["items"]["Item_Longshot"][1] != 0 or \
-            a["items"]["Item_Hookshot"][1] != 0 or a["items"]["Item_Hookshot"][0] + 1 != a["items"]["Item_Longshot"][0]:
+    if a["items"][names[0]][0] != 0 or a["items"]["Item_Bomb"][1] != 1 or a["items"]["Item_Lyra"][1] != 0 or \
+            a["items"]["Item_Hookshot"][1] != 0 or a["items"]["Item_Hookshot"][0] + 1 != a["items"]["Item_Lyra"][0]:
         fail("the inventory's indices or kinds are read wrong: %s" % list(a["items"].items())[:16])
     unlock = route.items_unlock(a)
     count = len(re.findall(r'OOT_ITEM\("', text("game/oot_cheat_items.h")))
@@ -151,7 +151,7 @@ def source(tour, a):
     keys.update(re.findall(r'\.key = "([^"]+)"', text("game/menu/rows.c")))
     for key in tour.BASE_INI:
         if key not in keys:
-            fail("%s: no Insert menu row writes it to longshot_options.ini" % key)
+            fail("%s: no Insert menu row writes it to lyra_options.ini" % key)
     if tour.BASE_INI["frame_rate_cap"] != "6" or "Uncapped" not in re.search(r"tx_fps_cap\(int v\) \{(.*?)\}", menu, re.S).group(1).split(",")[6]:
         fail("frame_rate_cap=6 is not Uncapped")
     # the lists the tour moves aside and reads: the notes and play's lists in the game folder's cache/ (the tour starts the game
@@ -440,7 +440,7 @@ def list_tools(tour, states, rec):
         ran = subprocess.run([sys.executable, "-I", str(TOUR), "compare", out, one], capture_output=True, text=True)
         if ran.returncode or "lost): none" not in ran.stdout:
             fail("compare against a list it holds whole: %s%s" % (ran.stdout, ran.stderr))
-        ini = os.path.join(d, "longshot_options.ini")
+        ini = os.path.join(d, "lyra_options.ini")
         open(ini, "w").write("dlss=1\nhdr=0\n")
         old = tour.set_ini(ini, [("hdr", "1"), ("handheld_profile", "1")])
         if old != "dlss=1\nhdr=0\n" or open(ini).read() != "dlss=1\nhdr=1\nhandheld_profile=1\n":
@@ -767,7 +767,7 @@ def folder_kept(tour):
         # the executable: bin/'s in a builder's folder, whose top-level longshot starts the launcher
         open(os.path.join(game, "longshot"), "w").close()
         os.makedirs(os.path.join(game, "bin"))
-        if bridge.game_exe(game) != os.path.join(game, "bin", "longshot.exe" if os.name == "nt" else "longshot"):
+        if bridge.game_exe(game) != os.path.join(game, "bin", "lyra.exe" if os.name == "nt" else "longshot"):
             fail("game_exe starts the builder's launcher, not bin/'s game: %s" % bridge.game_exe(game))
     for bad in ("0-3,", "x", "5-2"):
         try:
@@ -785,12 +785,12 @@ def folder_kept(tour):
         fail("the run changes the game folder before what can fail, or outside the try that puts it back")
     if "except KeyboardInterrupt:" not in body or "hold_stops()" not in body.split("finally:", 1)[1][:40]:
         fail("a stopped run does not write its report, or a second stop can cut its putting back short")
-    # the environment: the shell's Longshot switches are not the run's
+    # the environment: the shell's Lyra switches are not the run's
     env = drive.run_environ({"PATH": "/bin", "RX_VK_NO_STATE_LIST": "1", "HOS_FPS_MAX": "30", "HOME": "/h"}, {"HOS_FPS_MAX": "1000"})
     if env != {"PATH": "/bin", "HOME": "/h", "HOS_FPS_MAX": "1000"}:
         fail("run_environ: %s" % env)
     if '"HOS_ENV_FILE": no_env' not in src or '[exe, "--user", user]' not in src or '"LONGSHOT_PROFILE": profile' not in src:
-        fail("the game reads the folder's longshot_env.txt, or its saves are not the run's own (its profile)")
+        fail("the game reads the folder's lyra_env.txt, or its saves are not the run's own (its profile)")
     # tour.md: no path of the run's, the options as the runs had them
     if tour.published_settings({"RX_VK_SHOTS": "/home/u/run/shots", "RX_VK_PGO_FILE": "/r/vk.profraw", "RX_VK_SHOT_W": "320",
                                 "HOS_OUTPUT_RES": "640x360", "RX_VK_X": "/abs"}) != {"RX_VK_SHOT_W": "320", "HOS_OUTPUT_RES": "640x360"}:
@@ -1141,7 +1141,7 @@ def game_copy(tour):
         with tempfile.TemporaryDirectory() as d:
             game = os.path.join(d, "game")
             for rel, data in (("romfs/Pack/a.pack", b"A" * 4096), ("romfs/b.bin", b"B"), ("bin/longshot", b"\x7fELF"),
-                              ("cache/longshot_programs.bin", b"P"), ("longshot_options.ini", b"dlss=2\n"), ("image.bin", b"I")):
+                              ("cache/longshot_programs.bin", b"P"), ("lyra_options.ini", b"dlss=2\n"), ("image.bin", b"I")):
                 os.makedirs(os.path.dirname(os.path.join(game, rel)), exist_ok=True)
                 with open(os.path.join(game, rel), "wb") as f:
                     f.write(data)
@@ -1152,7 +1152,7 @@ def game_copy(tour):
             for rel in ("romfs/Pack/a.pack", "romfs/b.bin"):
                 if os.stat(os.path.join(game, rel)).st_ino != os.stat(os.path.join(copy, rel)).st_ino:
                     fail("%s is not hard-linked in the copy" % rel)
-            for rel in ("bin/longshot", "cache/longshot_programs.bin", "longshot_options.ini", "image.bin"):
+            for rel in ("bin/longshot", "cache/longshot_programs.bin", "lyra_options.ini", "image.bin"):
                 p = os.path.join(copy, rel)
                 if os.path.islink(p) or os.stat(p).st_ino == os.stat(os.path.join(game, rel)).st_ino:
                     fail("%s in the copy is not a file of its own" % rel)

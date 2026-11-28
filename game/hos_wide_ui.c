@@ -122,7 +122,7 @@ static volatile int ui_menus, ui_overlay;   /* (ui_overlay: the system overlay's
 static int menus_fast;   /* (avoid taking the planner lock in menu-only hooks while off) */
 static unsigned menu_generation;
 /* (the loading fade's pane that spans its canvas, drawn the whole picture: ui_fill_x wider (a wider screen, its layout in the
-   middle 16:9), ui_fill_y taller (a narrower one, its layout at the HUD's size). Longshot #82,
+   middle 16:9), ui_fill_y taller (a narrower one, its layout at the HUD's size). Lyra #82,
    https://github.com/NotRexed/Hookshot/issues/2220: in the centred Ultrawide menus modes the fade covered the middle 16:9
    alone, the world still showing beside it. While its screen is not kept whole (fade_planned) on a narrower screen
    (fade_icon_planned), the rest of its layout, the loading icon, is placed as the HUD's: at the screen's corner, at the HUD's

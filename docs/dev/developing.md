@@ -105,7 +105,7 @@ python -I scripts/dev.py packs run [--tree <checkout>] -- <longshot-builder args
 
 - `--seed` copies an older game folder's shader caches into a new base first, so the preparation redoes only what changed.
 - A base built from a .nup has no `romfs` folder: it and its runtimes read the romfs from the .nup through
-  `longshot_romfs.idx`, so keep the .nup where it is while you use them (`nup_moved` otherwise). Nothing of the romfs
+  `lyra_romfs.idx`, so keep the .nup where it is while you use them (`nup_moved` otherwise). Nothing of the romfs
   is copied or compared.
 - Upscalers: `--upscaler`, or with none, the ones the environment names (as the Test Farm sets them): `LONGSHOT_NGX_SDK`
   (DLSS, from that SDK), `LONGSHOT_FSR=1` (FSR 4), `LONGSHOT_XESS_SDK` (XeSS). `LONGSHOT_FFX_SDK` beside `LONGSHOT_FSR=1`,
@@ -144,7 +144,7 @@ python -I scripts/dev.py update --gui               # all of it in a window: mer
 - **The game files:** a folder with a `longshot_build.json` is built again from the .nup it names
   (`longshot-builder update`); any other folder is built from the game `dev.py` finds (`LONGSHOT_DEV_GAME`, else
   `"game"` in `dev_build.json`, below).
-- **What it keeps:** saves, mods, `longshot_options.ini` and `longshot_env.txt`, as a launcher update does. Before each
+- **What it keeps:** saves, mods, `lyra_options.ini` and `lyra_env.txt`, as a launcher update does. Before each
   build it backs up the folder's build files into `update/backups/` (the last three); a failed or stopped build is put
   back. `--rollback` puts the last backup back.
 - **Picking:** `--pick` (or unticking pull requests in the window) builds the folder's commit with only the picked
@@ -229,7 +229,7 @@ where you invoked the command. Other destinations are rejected before the image 
 `gpu/vk/tests` and a byte-compile of every tracked Python file. It keeps going after a failure and ends with a table and
 every failure's output. `mise run test-changed` is `run_all.py --strict --changed`: a quick check while you work, never
 the whole suite's stand-in. Ruff (`ruff.toml`: pyflakes and a few error rules, 120 columns, no formatting) runs from
-`mise run lint` on the Python files a branch changes. Its docstring has every option: `--exact`, `--changed [BASE]` (default: the Longshot remote's
+`mise run lint` on the Python files a branch changes. Its docstring has every option: `--exact`, `--changed [BASE]` (default: the Lyra remote's
 `main`, else `origin/main`), `--strict`, `--no-skip` (also the checks a test skips on this OS), `--list`. **A skip is not a pass**: read the table. C++ checks
 compile with `-Werror`; when you change C++ that a check compiles, run them with both compilers (`CXX=g++ ...`, then
 `CXX=clang++ ...`). Before a pull request, run the whole suite.
@@ -259,7 +259,7 @@ need your dump read your work folder, on your PC only:
 | `longshot-builder dev sites --image <dir>/image --tables game` | The hook sites placed over the image's discovery, without a lift |
 | `python -I scripts/lower_test.py <folder>` | Shader programs that failed to translate (from `RX_VK_DUMP_FAILED`): a renderer tool, not the build's |
 
-The parity gates 3 to 5 (behaviour, saves, nothing started), which a refactor of how Longshot changes the game's code
+The parity gates 3 to 5 (behaviour, saves, nothing started), which a refactor of how Lyra changes the game's code
 must pass, need two games: `python -I scripts/parity_gates.py ab --a main=<game> --b branch=<game>`
 ([parity gates](reference/parity-gates.md)). Linux; every run through the job queue.
 
@@ -336,12 +336,12 @@ Only `stop: close work done ...` in the log **and** an observed exit code 0 mean
 
 ### Read the log
 
-The log is `logs/longshot_log.txt` in the game folder when the game has no stderr (started from its icon or the
+The log is `logs/lyra_log.txt` in the game folder when the game has no stderr (started from its icon or the
 launcher); started from a terminal, it logs to stderr.
 
 - The first line is the version; the next names the run's random `run_id`, which its crash records repeat.
 - `vk: switches set (n): ...` lists every switch the run set, and names any `RX_` or `HOS_` name that is no switch
-  (misspelt, removed, or from another build). `env: ... left out` says a line of `longshot_env.txt` was not applied.
+  (misspelt, removed, or from another build). `env: ... left out` says a line of `lyra_env.txt` was not applied.
 - `vk: policy:` lines say what the renderer learned of the PC and which hardware rules apply
   ([device policy](reference/architecture.md#device-policy)).
 - `vk: driver shader cache:` lines (Linux, `gpu/vk/driver_cache_env.h`) give the size of the driver's own shader cache,
@@ -392,7 +392,7 @@ never sees it as a button. `MX=<counts>` and `MY=<counts>` move the mouse that m
 native mouse camera (`60:MX=40/1000` turns it for a second). A press is held 200 ms unless `/<ms>` says otherwise; names are case-sensitive. Scripted and bridge
 presses count while the window is in the background; the game still has to be in a state that reads the controller.
 Switches that name a file or press buttons are taken only from the environment or `HOS_ENV_FILE`, never from
-`longshot_env.txt` ([switches](reference/switches.md#longshot_envtxt)).
+`lyra_env.txt` ([switches](reference/switches.md#longshot_envtxt)).
 
 ### Replay a recording
 
@@ -490,7 +490,7 @@ the settings pinned (`--options`, the run's profile's `settings.ini`) and each l
 Two runs of one build can differ by a few fps, more than many changes are worth. `HOS_AB` measures both sides of a
 switch in one run ([`host/hos_ab.c`](../../host/hos_ab.c)):
 
-1. Set, in the environment or `longshot_env.txt`:
+1. Set, in the environment or `lyra_env.txt`:
 
    ```sh
    HOS_AB=<switch>=<value>[,<seconds>[,<warm-up seconds>]]   # e.g. HOS_AB=HOS_COLLECT_WIDE=0,3,60
@@ -540,7 +540,7 @@ answers which question, the switches and the readers: [profiling](reference/prof
 
 ### Profile a run
 
-1. Set `HOS_PROFILE=1` (environment or `longshot_env.txt`) and play the scene. The log's
+1. Set `HOS_PROFILE=1` (environment or `lyra_env.txt`) and play the scene. The log's
    `env: HOS_PROFILE=1: a profile of this run in ...` line names the folder, `logs/profile-<date>-<time>/`.
 2. Read it: `python -I scripts/perf.py report <profile folder> [--from-s 60] [--to-s 300]`. It writes `report.md`
    (start at **At a glance**), `trace.json.gz` for [Perfetto](https://ui.perfetto.dev) and `speedscope.json` for
@@ -591,7 +591,7 @@ stable when the renderer changed much, so the nightly testers play has it:
 4. Ship it in a pull request: `assets/profiles/longshot_vk.profdata.xz` (xz -9e) and its note in
    `assets/profiles/README.md`.
 
-A profile holds function names, shape hashes and branch counts of Longshot's own renderer code, nothing of the game.
+A profile holds function names, shape hashes and branch counts of Lyra's own renderer code, nothing of the game.
 
 ## From claim to merge
 

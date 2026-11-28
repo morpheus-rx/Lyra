@@ -186,7 +186,7 @@ fn folders_writable_or_said() {
 
 #[test]
 fn long_paths_on_or_the_deepest_path_short_enough() {
-    let short = Path::new(r"C:\Games\Longshot\cache");
+    let short = Path::new(r"C:\Games\Lyra\cache");
     assert_eq!(long_paths_check(Some(true), short).status, "ok");
     assert_eq!(long_paths_check(Some(false), short).status, "ok");
     let near = PathBuf::from(format!(r"C:\{}", "a".repeat(MAX_PATH - DEEPEST_IN_CACHE - 15)));
@@ -199,7 +199,7 @@ fn long_paths_on_or_the_deepest_path_short_enough() {
 
 #[test]
 fn defender_read_only_and_explained() {
-    let cache = Path::new(r"C:\Games\Longshot\cache");
+    let cache = Path::new(r"C:\Games\Lyra\cache");
     let off = Defender { present: true, realtime_off: true, exclusions: None };
     assert_eq!(defender_check(&off, cache).status, "ok");
     let excluded =

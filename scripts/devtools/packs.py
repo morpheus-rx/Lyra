@@ -94,7 +94,7 @@ SEED = "longshot_shaders.bin"   # (the shader list the prepare goes through: a n
 # (module, its map, its link list in the work folder's build/, the object that holds the version: build-compile's
 # generated/version.rs gives host/version.c and gpu/vk/vk_version.cpp a fingerprint of every source, so those two objects
 # differ in every build of another tree; STAMPED_SOURCES are their sources, in the same order)
-MODULES = ((("longshot.exe", "longshot.map", "objs.rsp", "host_version.o"),
+MODULES = ((("lyra.exe", "longshot.map", "objs.rsp", "host_version.o"),
             ("longshot_vk.dll", "longshot_vk.map", "vk_objs.rsp", "vk_vk_version.o")) if TARGET_WINDOWS else
            (("longshot", None, "objs.rsp", "host_version.o"), ("longshot_vk.so", None, "vk_objs.rsp", "vk_vk_version.o")))
 GAME, RENDERER = MODULES[0][0], MODULES[1][0]
@@ -109,7 +109,7 @@ HEADERS = (".h", ".hpp", ".hh", ".inc", ".inl")
 SOURCES = (".c", ".cc", ".cpp") + HEADERS
 # (what the game writes beside itself while it runs, never a build's output: settings, logs and reports, and the markers of a
 # skipped preparation and of a slow load (vk_main.cpp, vk_draw.cpp); not seeded either)
-WRITTEN_IN_PLAY = ("longshot_options.ini", "longshot_log.txt", "longshot_log.1.txt", "longshot_driver_faults.txt",
+WRITTEN_IN_PLAY = ("lyra_options.ini", "lyra_log.txt", "longshot_log.1.txt", "longshot_driver_faults.txt",
                    "longshot_prepared.bin.warming", "longshot_pipelines.bin.predicting", "longshot_pipelines.bin.running",
                    "longshot_pipelines.bin.built.warming", "longshot_prepare_skipped", "longshot_load_start.txt",
                    "longshot_load_start.txt.waited", "longshot_pipeline_report.txt", "longshot_frames.csv",
@@ -284,7 +284,7 @@ def clear_output(game, keep=()):
 
 
 # (the record: its files are the install note (an earlier builder's apart, .longshot_installed.json))
-PACK_KEEPS = (GAME, RENDERER, "image.bin", "longshot_romfs.idx", "longshot_build.json", ".longshot_installed.json")
+PACK_KEEPS = (GAME, RENDERER, "image.bin", "lyra_romfs.idx", "longshot_build.json", ".longshot_installed.json")
 
 
 def store():
@@ -437,10 +437,10 @@ def run(cmd, cwd, env=None, events=False):
 
 
 def folder_compile_level(game):
-    """The game folder's Compile shaders choice (longshot_options.ini's compile_shaders=, as gpu/vk/vk_draw.cpp reads it:
+    """The game folder's Compile shaders choice (lyra_options.ini's compile_shaders=, as gpu/vk/vk_draw.cpp reads it:
     1 all, else most), or None when it has none"""
     try:
-        with open(os.path.join(game, "longshot_options.ini"), encoding="utf-8", errors="replace") as f:
+        with open(os.path.join(game, "lyra_options.ini"), encoding="utf-8", errors="replace") as f:
             for line in f:
                 k, _, v = line.partition("=")
                 if k.strip() == "compile_shaders":
@@ -735,7 +735,7 @@ def resolves_inside(rt, path):
 RT_LAYOUT = 2   # (dev_packs.json's "layout": a runtime of another, or none, is made again, its play state kept: refresh_runtime)
 # (what a runtime holds that no build made, kept when it is refreshed or made again: the game's caches and logs, the saves, the
 # settings and what else the game writes beside itself; dev_packs.json is written anew)
-PLAY_STATE = (CACHE_DIR, "logs", "user", "longshot_env.txt") + WRITTEN_IN_PLAY
+PLAY_STATE = (CACHE_DIR, "logs", "user", "lyra_env.txt") + WRITTEN_IN_PLAY
 
 
 def runtime_files(b, over):

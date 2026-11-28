@@ -18,9 +18,9 @@ pub struct Paths {
     pub game: PathBuf,
     /// The records' folder, `bug-reports/` (the game's: in its game folder).
     pub reports: PathBuf,
-    /// The run's log (`logs/longshot_log.txt`), None when it logged to no file.
+    /// The run's log (`logs/lyra_log.txt`), None when it logged to no file.
     pub log: Option<PathBuf>,
-    /// The run's `longshot_options.ini`, None for the game folder's.
+    /// The run's `lyra_options.ini`, None for the game folder's.
     pub options: Option<PathBuf>,
     /// `longshot_crash.ini` (`send=1`: reports sent with no window), written by the launcher.
     pub crash_ini: PathBuf,
@@ -30,13 +30,13 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// The game's own places in `game`: `bug-reports/`, `logs/longshot_log.txt`, `longshot_crash.ini`, the options file
+    /// The game's own places in `game`: `bug-reports/`, `logs/lyra_log.txt`, `longshot_crash.ini`, the options file
     /// the game folder's.
     pub fn of_game(game: &Path) -> Paths {
         Paths {
             game: game.to_path_buf(),
             reports: build_core::game_layout::diagnostics(game).join("bug-reports"),
-            log: Some(build_core::game_layout::diagnostics(game).join("logs").join("longshot_log.txt")),
+            log: Some(build_core::game_layout::diagnostics(game).join("logs").join("lyra_log.txt")),
             options: None,
             crash_ini: build_core::game_layout::config(game).join("longshot_crash.ini"),
             extra: Vec::new(),
@@ -85,7 +85,7 @@ impl Paths {
             if build_core::game_layout::organized(&self.game) {
                 self.game.join("config/settings.ini")
             } else {
-                self.game.join("longshot_options.ini")
+                self.game.join("lyra_options.ini")
             }
         })
     }
@@ -167,7 +167,7 @@ fn valid_run_id(id: &str) -> bool {
 }
 
 fn session_of(b: &[u8]) -> Option<Session> {
-    if b.len() < SESSION || &b[..19] != b"Longshot running 1\0" {
+    if b.len() < SESSION || &b[..19] != b"Lyra running 1\0" {
         return None;
     }
     let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default());
@@ -231,7 +231,7 @@ fn unclean_record(s: &Session, quit: bool, now: i64, who: &Who) -> String {
     };
     let base = s.log_path.rsplit(['/', '\\']).next().unwrap_or("");
     let mut lines = vec![
-        "Longshot unclean record 1".to_string(),
+        "Lyra unclean record 1".to_string(),
         format!("version: {}", label(&s.version)),
         format!("run_id: {}", s.run_id),
         format!("when: {}", names::utc(now)),
@@ -311,7 +311,7 @@ pub fn recover(paths: &Paths, pid: u32, oom: bool, who: &Who) -> Option<String> 
     }
     let saved = read_text(&staging, 24_575).unwrap_or_default();
     let complete = saved.len() > 30
-        && saved.starts_with("Longshot crash record 1\n")
+        && saved.starts_with("Lyra crash record 1\n")
         && saved.contains("\nrecord_complete: yes\n");
     let now = now();
     if !complete {

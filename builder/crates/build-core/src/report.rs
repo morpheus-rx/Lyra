@@ -294,7 +294,7 @@ pub enum Event {
         /// The files put back (`--repair`).
         repaired: Vec<String>,
     },
-    /// Longshot's tile in Steam's library, after `longshot-builder steam-shortcut` added, changed or removed it.
+    /// Lyra's tile in Steam's library, after `longshot-builder steam-shortcut` added, changed or removed it.
     SteamShortcut {
         /// What it did: `added`, `updated`, `unchanged`, `removed` or `absent` (`--remove`, and there was none).
         action: &'static str,
@@ -328,7 +328,7 @@ pub enum Event {
         /// What happened and why.
         text: String,
     },
-    /// A failed build's report, as Send would post it to Longshot-api's telemetry/build (crash::build_report): for a
+    /// A failed build's report, as Send would post it to Lyra-api's telemetry/build (crash::build_report): for a
     /// launcher to show the player and send itself. Nothing is sent by the builder for it.
     BuildReport {
         /// The report's JSON, exactly as it would be sent.
@@ -406,7 +406,7 @@ pub enum Event {
     FromSource {
         /// The version folder.
         folder: String,
-        /// The program in it, the one players start (`Longshot.exe`, `Longshot.x86_64`).
+        /// The program in it, the one players start (`Lyra.exe`, `Lyra.x86_64`).
         program: String,
         /// The commit it was built from (40 hex).
         commit: String,
@@ -822,7 +822,7 @@ fn text_line(event: &Event, shown_percent: &mut i64, shown_eta: &mut u64) -> Opt
                     text += &format!("          fix: {}\n", c.fix);
                 }
             }
-            text + if *ok { "Nothing stops Longshot here." } else { "Something above stops Longshot: see its fix." }
+            text + if *ok { "Nothing stops Lyra here." } else { "Something above stops Lyra: see its fix." }
         }
         Event::Crash { record, text, .. } => match record {
             Some(r) => format!("crash: {text}\ncrash record: {r}"),

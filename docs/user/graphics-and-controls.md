@@ -1,6 +1,6 @@
 # Settings
 
-Everything you can change while you play is in Longshot's in-game menu: graphics, sound, gameplay and controls. Pick a
+Everything you can change while you play is in Lyra's in-game menu: graphics, sound, gameplay and controls. Pick a
 starting point below, then look up any single setting in the list.
 
 ## Open the menu
@@ -23,7 +23,7 @@ A and B on. Beside the rows, the help says what the row does and what the chosen
 
 *UI-only example in the Modern dark theme, from e78aa33d (after nightly 798) on Linux. The Custom values shown are illustrative, not recommended defaults.*
 
-Your choices are saved as you go, in `longshot_options.ini`: in `%APPDATA%\Longshot` when the launcher starts the game
+Your choices are saved as you go, in `lyra_options.ini`: in `%APPDATA%\Lyra` when the launcher starts the game
 on Windows, so every version shares them, otherwise in the game folder ([where the files go](updates-and-saves.md#where-the-files-go)).
 A setting marked **After a restart** applies the next time the game starts: when you close the menu it asks whether to
 restart. **Later** keeps the change for next time; **Restart now** starts the game again, and you lose any progress
@@ -90,7 +90,7 @@ elements retain their usual placement, including the width limit on very wide sc
 | | Dynamic resolution | Off, On: lets the game lower the 3D resolution automatically when the GPU is busy (shown unless the Upscaler fixes the render size; hides the fixed Render resolution slider while On) | On; a quality preset sets it |
 | | Render resolution | Stepped slider of fixed render scales (shown while Dynamic resolution is Off). Game's own: 50%, 67%, 75%, 100% (each with its size). With DLSS or FSR 4: Ultra Performance (33%), Performance (50%), Balanced (58%), Quality (67%), 75%, 83%, 92%, Native (DLAA or FSR 4 Native AA: the 3D at full size). With Intel XeSS the same stops, named by the XeSS mode each runs under: Ultra Performance (33%), Balanced (50%, 58%), Ultra Quality (67%, 75%), Ultra Quality Plus (83%, 92%), Native (XeSS Native AA). With FSR 3.1: 33% to 92%, 100% (its native AA). With Off: 33%, 50%, 67%, 75%, 100% | Quality (67%) when Dynamic resolution is turned Off; a quality preset sets it |
 | | Sharpness | 0 to 100%, in steps of 10 | 0%; a quality preset sets it |
-| | DLSS 5 | Off, On: NVIDIA's DLSS 5 model adds detail to faces, skin and surfaces after the upscaler, before the HUD (it costs a lot of GPU time). Shown only with NVIDIA's `nvngx_dlssnr.dll` in the game's `ngx` folder (or `%LOCALAPPDATA%\Longshot\ngx`; on Windows also the community FP16 one in that folder's `fp16` folder, which RTX 20, 30 and 40 cards run), on an NVIDIA GPU, with NVIDIA DLSS, DLAA or AMD FSR as the Upscaler; Longshot does not include or download either file ([DLSS 5](dlss5.md)). The DLSS 5 settings row shows while it is On | Off |
+| | DLSS 5 | Off, On: NVIDIA's DLSS 5 model adds detail to faces, skin and surfaces after the upscaler, before the HUD (it costs a lot of GPU time). Shown only with NVIDIA's `nvngx_dlssnr.dll` in the game's `ngx` folder (or `%LOCALAPPDATA%\Lyra\ngx`; on Windows also the community FP16 one in that folder's `fp16` folder, which RTX 20, 30 and 40 cards run), on an NVIDIA GPU, with NVIDIA DLSS, DLAA or AMD FSR as the Upscaler; Lyra does not include or download either file ([DLSS 5](dlss5.md)). The DLSS 5 settings row shows while it is On | Off |
 | | DLSS 5 settings | Opens the DLSS 5 page (shown while DLSS 5 is On; [DLSS 5](dlss5.md) has every row): DLSS 5 preset (Default: our values for the rows below, tuned in the game; Custom: the values you last set there, kept while you try Default), Model resolution (25% to 100% of the picture), Detail strength and Colour strength (0 to 2), Style (Standard, Natural, Cinematic), Model strengths (As in OptiScaler, Model defaults, Applied: whether the next four reach the model), Intensity, Local structure, Local tone (0 to 2), Skin structure (Follows local structure, 0 to 2), Automatic skin mask (Off, On), Highlight guard (1.0x to 8.0x), and DLSS 5 model (Auto, NVIDIA, FP16: which file runs DLSS 5; only on an RTX 50 card with both DLSS 5 files, Windows; `RX_VK_DLSS_NR_MODEL` sets it for a run; a change to it waits for the game to start again) | Default: Default, 65%, 1.64, 1.26, Cinematic, Applied, 1.62, 1.22, 1.14, 0.74, On, 1.7x, Auto |
 | | Frame generation | Off, Auto (it shows who makes its frames: FSR 3.1 FG or Built-in FG), Fixed | Off |
 | | Frame generation multiplier | Stepped slider from 2x to 8x (shown while Frame generation is Fixed); with DLSS FG up to what NVIDIA's runtime makes on the GPU (6x on an RTX 50, 2x on an RTX 40) | 2x |
@@ -152,7 +152,7 @@ elements retain their usual placement, including the width limit on very wide sc
 | | Skip title screen | Off, On (after a restart) | Off |
 | | Game language | The game's 16 languages, each by its own name (after a restart) | `language.txt`'s, else English (US) |
 | | Menu language | Auto (the game's language), or English, Português (Brasil), Español (Latinoamérica), Español (España), Français, Deutsch, Italiano, Nederlands, Polski, Русский, 日本語, 한국어, 简体中文, 繁體中文 | Auto |
-| | Discord status | Off, On ("Playing Longshot" and the time played in your Discord status, while Discord runs on this PC) | On |
+| | Discord status | Off, On ("Playing Lyra" and the time played in your Discord status, while Discord runs on this PC) | On |
 | | Skip opening | Off, On (skips the new-game opening: the story movie and Navi waking Link; later cutscenes and the title screen stay) | Off |
 | | Bug report | Saves a report into a new folder in `bug-reports` | |
 | Controls | Controller in background | Off, On | Off |
@@ -204,7 +204,7 @@ elements retain their usual placement, including the width limit on very wide sc
 
 For a live preview while adjusting Custom HUD placement, use the compact menu. Right Shift switches to it by default.
 
-The **Debug** tab is for testing. Its **Debug tools** (or `HOS_OOT_CHEATS=1` in `longshot_env.txt`) add flight, a free
+The **Debug** tab is for testing. Its **Debug tools** (or `HOS_OOT_CHEATS=1` in `lyra_env.txt`) add flight, a free
 camera, teleport, the inventory and the other tools below the row. Its **Developer** rows are workarounds to try when a
 helper asks you to.
 
@@ -230,7 +230,7 @@ helper asks you to.
   integrated GPU, a Steam Deck or a card without mesh shaders), DLSS on an NVIDIA RTX card or FSR 4 on an AMD RDNA 4 card (RX 9000)
   where the build has them. In the first minute of play it lowers the Render resolution a step while frames are missed
   with the GPU busy, or raises it while the cap holds with the GPU under half busy: at most two steps. It chooses again
-  when the card or the screen changes; `longshot_log.txt`'s `Auto (this PC)` lines say what it chose and why.
+  when the card or the screen changes; `lyra_log.txt`'s `Auto (this PC)` lines say what it chose and why.
 - **The scaling rows**, in the picture's order: **Output resolution** is the size of the whole frame, HUD included. The
   **Upscaler** fills it from the 3D, whose share is the **Render resolution**. **Off** is no upscaler at all, not even
   the game's own: the fastest choice, with jagged edges. The **Window scaling filter** then scales the frame to your
@@ -249,7 +249,7 @@ helper asks you to.
   default elsewhere) or **Built-in FG**. **Frame pacing** (Debug tab) shows those frames at an even interval: less
   stutter, up to a frame of delay. **Present queue** (Debug tab) can make them more even with V-Sync Off on some cards,
   but lost the GPU on others: if the game then crashes before you reach the menu, put `RX_VK_PRESENT_QUEUE=0` in
-  `longshot_env.txt`, turn the row off and remove the line.
+  `lyra_env.txt`, turn the row off and remove the line.
 - **Game frame rate cap** limits the frames the game renders: with a cap of 60 and Frame generation at 2x, the output
   reaches 120 FPS. A cap above 60 is experimental: the game keeps real time, but some cutscenes and bosses count frames
   and can misbehave. **Uncapped** renders as fast as the PC can; with V-Sync on, the display's refresh still holds it.
@@ -350,16 +350,16 @@ helper asks you to.
 
 ### Discord status
 
-**Discord status** shows "Playing Longshot" with where Link is, his age, hearts, Gold Skulltula tokens and pieces of
+**Discord status** shows "Playing Lyra" with where Link is, his age, hearts, Gold Skulltula tokens and pieces of
 heart, and the time played, while the Discord app runs on this PC. You can change what it says in
-`longshot_options.ini`:
+`lyra_options.ini`:
 
 | Line | What it sets | Default |
 |---|---|---|
 | `discord_text=` | the status's two lines | `{location\|{location} - {age}{break}{hearts\|❤️ {hearts}/{max_hearts} · }{skulltulas\|🕷️ {skulltulas} · }{heart_pieces\|💗 {heart_pieces}}}{!location\|{version} {build}{!version\| {commit}}}` |
 | `discord_image=` | the large picture: an art asset's name in the Discord application, or an `https://` link to a picture | `longshot` |
-| `discord_image_text=` | the picture's text, shown on hover | `Longshot {version} {build}{!version\| {commit}}` |
-| `discord_app_id=` | the Discord application: the bold name and its art | Longshot's |
+| `discord_image_text=` | the picture's text, shown on hover | `Lyra {version} {build}{!version\| {commit}}` |
+| `discord_app_id=` | the Discord application: the bold name and its art | Lyra's |
 
 The fields: `{location}`, `{age}`, `{map}` (the game's own name for it), `{hearts}`, `{max_hearts}`, `{rupees}`,
 `{skulltulas}`, `{heart_pieces}`, `{version}` (v3.0.0), `{build}` (RC7, N486, nothing on a release), `{commit}` and
@@ -403,7 +403,7 @@ scrolls lists and zooms the map, and dragging pans the map.
 
 **Rumble:** a Switch Pro Controller plays the game's HD rumble as the console does (on Linux it needs Steam's
 udev rules, the `steam-devices` package on most distributions). A third-party pad in Switch mode that turns it into
-weak rumble or none gets the plain motor rumble with `HOS_HD_RUMBLE=0` in `longshot_env.txt`.
+weak rumble or none gets the plain motor rumble with `HOS_HD_RUMBLE=0` in `lyra_env.txt`.
 
 **DualSense haptics:** a DualSense on a USB cable plays the game's own fine vibration on its voice coils, through
 RenHDrum, which the build puts beside the game. Without it, the pad gets its motors. With **DualSense HD
@@ -414,13 +414,13 @@ rumble. Choose its own Layout preset for its buttons and icons; its Home button 
 button**). Close Steam and any bridge program first: only one program can have the controller. Not over Bluetooth.
 
 **NFC tags:** where the game asks for a figure's tag, the menu's **NFC** tab gives it one. The tags are dumps of tags you
-own (`.bin`, or a Flipper Zero's `.nfc`) in `%LOCALAPPDATA%\Longshot\nfc` on Windows or `~/.local/share/longshot/nfc` on
-Linux; the Longshot Launcher's NFC page adds and removes them. Choose one in **NFC tag** and press **Tap tag**. A real
+own (`.bin`, or a Flipper Zero's `.nfc`) in `%LOCALAPPDATA%\Lyra\nfc` on Windows or `~/.local/share/lyra/nfc` on
+Linux; the Lyra Launcher's NFC page adds and removes them. Choose one in **NFC tag** and press **Tap tag**. A real
 tag held on that Pro Controller over USB is read too, and **Scan tag on controller** saves one. No tag is ever
 written.
 
 <details>
-<summary>Writing the controls in longshot_options.ini yourself</summary>
+<summary>Writing the controls in lyra_options.ini yourself</summary>
 
 ```ini
 pad_a=0

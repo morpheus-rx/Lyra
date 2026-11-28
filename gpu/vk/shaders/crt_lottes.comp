@@ -12,7 +12,7 @@
 // It is an example what I personally would want as a display option for pixel art games.
 // Please take and use, change, or whatever.
 
-// Longshot compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
+// Lyra compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
 // Source is the SDR virtual raster, sampled nearest with an opaque-black border.
 // style 1: flat aperture grille (not a calibrated Sony model); style 2: curved TV shadow mask.
 layout(local_size_x = 8, local_size_y = 8) in;

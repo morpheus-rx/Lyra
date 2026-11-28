@@ -15,8 +15,8 @@
 //! longshot-builder storage [--prune]                                  (the cache by kind, pruned to its budget)
 //! longshot-builder verify --out <folder> [--repair]                   (its files checked against what the build put there)
 //! longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove] [--quit-steam]
-//!                                                     (Longshot as a non-Steam game in Steam's library: steam_cmd.rs)
-//! longshot-builder doctor [--profile <dir>]           (what on this PC could stop Longshot, each with its fix: doctor.rs)
+//!                                                     (Lyra as a non-Steam game in Steam's library: steam_cmd.rs)
+//! longshot-builder doctor [--profile <dir>]           (what on this PC could stop Lyra, each with its fix: doctor.rs)
 //! longshot-builder from-source (--archive <file> | --commit <40 hex> [--url <base>]) --out <version folder>
 //!                              [--name <version>] [--jobs N]
 //!                                                     (a version folder made from a commit's source: from_source/)
@@ -31,8 +31,8 @@
 //! ```
 //!
 //! In a version folder (a `builds/` or `profile/` beside it, build_driver::play) and given no arguments, or named
-//! `Longshot.exe`
-//! or `Longshot.x86_64` (RecompLauncher's zip) and given no command, it plays (play.rs).
+//! `Lyra.exe`
+//! or `Lyra.x86_64` (RecompLauncher's zip) and given no command, it plays (play.rs).
 //!
 //! A release's program carries the sources it builds the game from (build_driver::sources), unpacked into its cache at
 //! the first use; `--root <checkout>` (or `LONGSHOT_ROOT`) builds from a checkout instead, as a developer's must.
@@ -96,7 +96,7 @@ const USAGE: &str =
        longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove] [--quit-steam]
                             (this program added to Steam's library as a non-Steam game that plays the profile)
        longshot-builder doctor [--profile <dir>]
-                            (what on this PC could stop Longshot building or running, each with its fix)
+                            (what on this PC could stop Lyra building or running, each with its fix)
        longshot-builder from-source (--archive <file> | --commit <40 hex> [--url <base>]) --out <version folder>
                             [--name <version>] [--jobs N]
                             (a version folder made from a commit's source: the source's Rust, crates and tools
@@ -104,8 +104,8 @@ const USAGE: &str =
        longshot-builder play [--profile <dir>] [--game <file.nup | dump folder>] [--upscaler ..] [--safe-start] [--] [game args]
                             (the profile's game folder beside this program, builds/default, updated or built when the
                             fast check says so, then the game started with the profile (default: profile/ beside this
-                            program); in a version folder with no arguments, or by the name Longshot.exe or
-                            Longshot.x86_64 with no command, it plays)
+                            program); in a version folder with no arguments, or by the name Lyra.exe or
+                            Lyra.x86_64 with no command, it plays)
        longshot-builder fetch <tag | stable | nightly> --out <version folder> [--from <version folder> ...]
                             [--platform linux-x64|windows-x64]
                             (a release's builder installed into a version folder: by a delta or a chain of them from a
@@ -365,7 +365,7 @@ fn drive_error(e: Error) -> Error {
     Error::player(
         "drive_error",
         format!(
-            "Your drive could not read {}: {reason}. This is a fault of the drive or its file system, not of Longshot or \
+            "Your drive could not read {}: {reason}. This is a fault of the drive or its file system, not of Lyra or \
              your game files. To repair it, {fix}, then build again. If it keeps happening the drive may be failing: \
              build on another drive.",
             path.display()
@@ -379,7 +379,7 @@ fn say_error(r: &Reporter, e: Error, log: Option<&Path>) -> String {
     let text = match (&e, log) {
         (Error::Player { .. }, _) => e.to_string(),
         (_, Some(log)) => format!(
-            "The builder stopped on an error: {e}. Please send the build log ({}) to the Longshot issues page.",
+            "The builder stopped on an error: {e}. Please send the build log ({}) to the Lyra issues page.",
             log.display()
         ),
         (_, None) => format!("The builder stopped on an error: {e}."),
@@ -441,7 +441,7 @@ fn build_cmd(a: &Args, release: Option<&str>, builder: &str, version: &Path) -> 
             let kind =
                 if a.command == "build" { crash::build_report::FIRST_BUILD } else { crash::build_report::UPDATE };
             after::build_began(&o, kind);
-            let done = play::shown_build(&o, run_build, format(a), Some("Longshot is building the game"), false);
+            let done = play::shown_build(&o, run_build, format(a), Some("Lyra is building the game"), false);
             after::build_ended(&done, release, builder);
             after::wait_sent();
             done
@@ -565,7 +565,7 @@ fn steam_shortcut_cmd(a: &Args, exe: &Path) -> ExitCode {
         Ok(()) => {
             if output::chosen().windows() {
                 let what = if a.remove { "taken out of" } else { "in" };
-                play::say(&format!("Longshot is {what} your Steam library."), false, true);
+                play::say(&format!("Lyra is {what} your Steam library."), false, true);
             }
             ExitCode::SUCCESS
         }
@@ -763,7 +763,7 @@ fn run(a: &Args, r: &Reporter) -> Result<bool> {
             // runtime's, `dev.py packs rt`. Exit status 1 when they were not: the warning says why)
             let folder = std::path::absolute(a.folder.as_deref().unwrap_or(Path::new(".")))
                 .map_err(|e| Error::io(a.folder.as_deref().unwrap_or(Path::new(".")), e))?;
-            let name = if cfg!(windows) { "longshot.exe" } else { "longshot" };
+            let name = if cfg!(windows) { "lyra.exe" } else { "lyra" };
             let Some(exe) = [folder.join(name), folder.join("bin").join(name)].into_iter().find(|p| p.is_file()) else {
                 return Err(Error::player("game_folder_incomplete", format!("{} has no {name}.", folder.display())));
             };
@@ -879,7 +879,7 @@ fn on_panic(format: Format, logs: Vec<PathBuf>) {
             let place = info.location().map(|l| format!(" at {}:{}", l.file(), l.line())).unwrap_or_default();
             let text = format!(
                 "The builder stopped on an internal error ({what}{place}). Please send the build log{} to the \
-                 Longshot issues page.",
+                 Lyra issues page.",
                 logs.first().map(|l| format!(" ({})", l.display())).unwrap_or_default()
             );
             let who = build_driver::redact::Who::here();
@@ -972,7 +972,7 @@ fn version_line(pack: &[u8]) -> String {
 
 fn main() -> ExitCode {
     build_core::report::console::init("longshot", "longshot_builder");
-    // (Windows: the version folder's Longshot.exe is a windowed program, release::swap::windowed: what it starts opens
+    // (Windows: the version folder's Lyra.exe is a windowed program, release::swap::windowed: what it starts opens
     // no window; started from a terminal, it says what it does there)
     build_core::hidden_console();
     // (Windows: the builder in its own job, so all it starts is from its creation and ends with it; the game breaks
@@ -1008,7 +1008,7 @@ fn main() -> ExitCode {
             None => {
                 return usage_error(
                     format!(
-                        "the folder {} is not named in Unicode: move Longshot to a folder that is",
+                        "the folder {} is not named in Unicode: move Lyra to a folder that is",
                         cache.display()
                     ),
                     json,
@@ -1246,7 +1246,7 @@ mod tests {
     }
 
     /// Every command `parse` takes (its `missing` match's arms) and `main` answers itself is in play.rs's `COMMANDS`,
-    /// so under a play name (`Longshot.exe verify`) it runs the command and doesn't start the game with it.
+    /// so under a play name (`Lyra.exe verify`) it runs the command and doesn't start the game with it.
     #[test]
     fn every_command_it_takes_is_one_play_leaves_alone() {
         let src = include_str!("main.rs");
@@ -1274,7 +1274,7 @@ mod tests {
         assert!(taken.len() > 15, "{taken:?}");
         for c in &taken {
             assert!(play::COMMANDS.contains(c), "{c} is a command, missing from play.rs's COMMANDS");
-            let exe = Path::new("/v/Longshot.exe");
+            let exe = Path::new("/v/Lyra.exe");
             assert_eq!(play::wanted(exe, &[c.to_string()]), None, "{c}: run, not played");
         }
         for c in play::COMMANDS.iter().filter(|c| !c.starts_with('-') && **c != "help" && **c != "play") {
@@ -1329,7 +1329,7 @@ mod tests {
             .join(format!("main-portable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
-        let exe = d.join("Longshot.x86_64");
+        let exe = d.join("Lyra.x86_64");
         let none = |_: &str| None;
         let w = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         if cfg!(any(target_os = "linux", windows)) {
@@ -1347,17 +1347,17 @@ mod tests {
         assert_eq!(portable_cache(&exe, &w("--cache=/c"), true, none), None);
         let set = |k: &str| (k == "LONGSHOT_CACHE").then(|| "/dev-cache".into());
         assert_eq!(portable_cache(&exe, &[], true, set), None, "dev.py's LONGSHOT_CACHE");
-        let portable = d.join("Longshot");
+        let portable = d.join("Lyra");
         let version = portable.join("data/versions/nightly");
         std::fs::create_dir_all(&version).unwrap();
         std::fs::write(portable.join(".portable"), "").unwrap();
-        let carried = version.join("Longshot");
+        let carried = version.join("Lyra");
         assert_eq!(portable_cache(&carried, &[], true, none), Some(portable.join("cache/longshot-builder")));
         assert_eq!(portable_cache(&carried, &w("--cache /explicit"), true, none), None);
         for own in ["dev tools check", "--version", "help"] {
             assert_eq!(portable_cache(&exe, &w(own), true, none), None, "{own}");
         }
-        assert_eq!(portable_cache(&d.join("missing/Longshot.x86_64"), &[], true, none), None, "can't be made there");
+        assert_eq!(portable_cache(&d.join("missing/Lyra.x86_64"), &[], true, none), None, "can't be made there");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1430,7 +1430,7 @@ mod tests {
             line.extend(fill(&o["args"]));
         }
         let a = parse(&line).ok().unwrap_or_else(|| panic!("{line:?} is not taken"));
-        assert_eq!((a.command.as_str(), a.profile.as_deref()), ("build", Some(Path::new("/c/Longshot"))));
+        assert_eq!((a.command.as_str(), a.profile.as_deref()), ("build", Some(Path::new("/c/Lyra"))));
         assert_eq!(format(&a), Format::Lines);
         assert_eq!(a.upscalers.map(|u| u.len()), Some(m["prepare"]["options"].as_array().unwrap().len()));
         let programs: Vec<&str> =
@@ -1443,7 +1443,7 @@ mod tests {
         assert_eq!(start, programs, "the one program players start, and the one that builds");
         // (its arguments: the same profile as prepare's)
         let start_args = fill(&m["start"]["args"]);
-        assert_eq!(start_args, ["--profile", "/c/Longshot"]);
+        assert_eq!(start_args, ["--profile", "/c/Lyra"]);
         assert_eq!(play::wanted(name, &start_args), Some(start_args.clone()));
         assert!(play::wanted(name, &[]).is_some());
         assert_eq!(m["exit_codes"][play::NOT_BUILT.to_string()].as_str().map(|t| t.contains("Easy Setup")), Some(true));
@@ -1453,7 +1453,7 @@ mod tests {
         let game = build_driver::play::game_folder(Path::new("{install}"), None);
         assert_eq!(m["folders"]["game"][0]["path"], game.to_string_lossy().as_ref());
         assert_eq!(m["prepare"]["done"][0], game.join(build_driver::folder::RECORD_FILE).to_string_lossy().as_ref());
-        let saves = build_driver::play::saves(Path::new("{config}/Longshot"));
+        let saves = build_driver::play::saves(Path::new("{config}/Lyra"));
         assert_eq!(m["saves"][0], saves.join("save").to_string_lossy().as_ref());
     }
 }

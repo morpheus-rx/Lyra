@@ -211,7 +211,7 @@ why. For the two sides:
 - no overlays, ReShade or shader-cache tools;
 - the log lines the numbers come from pasted below the table.
 
-The numbers come from the FPS counter's **Breakdown** or **Dev** level, the `fps` lines of `longshot_log.txt`,
+The numbers come from the FPS counter's **Breakdown** or **Dev** level, the `fps` lines of `lyra_log.txt`,
 `RX_VK_DRAW_STATS`, or a test ([measure skill](../../.claude/skills/measure/SKILL.md)). An example, which compares
 against another baseline and so says so:
 

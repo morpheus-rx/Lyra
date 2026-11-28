@@ -20,7 +20,7 @@ Notes:  This shader does scaling with a weighted linear filter for adjustable
 	resolutions (1920x1080 or 1600x1200).
 */
 
-// Longshot compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
+// Lyra compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
 // Source is the SDR virtual raster, sampled linearly with an opaque-black border.
 // FINEMASK is the imported entry point; vertex maskFade/invDims are carried into main.
 layout(local_size_x = 8, local_size_y = 8) in;

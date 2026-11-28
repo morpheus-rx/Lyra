@@ -882,7 +882,7 @@ fn parallel<T: Send>(n: usize, jobs: usize, f: impl Fn(usize) -> T + Sync) -> Ve
     out.into_inner().unwrap_or_else(|p| p.into_inner()).into_iter().flatten().collect()
 }
 
-/// The game's Windows resources: Longshot's icon (`assets/longshot.ico`, icon 1 the window loads), and the
+/// The game's Windows resources: Lyra's icon (`assets/longshot.ico`, icon 1 the window loads), and the
 /// name Windows shows for the exe when the driver wrote it (`<work>/longshot_game.res`; a resource of an older
 /// builder with a game icon in it is kept without the icon); and the manifest.
 fn exe_resources(o: &Options, l: &Layout) -> Result<Vec<PathBuf>> {
@@ -918,9 +918,9 @@ fn exe_resources(o: &Options, l: &Layout) -> Result<Vec<PathBuf>> {
 }
 
 /// The game's file name: `longshot` on Linux, whose name NVIDIA's driver files its shader cache by (another name
-/// starts every player's cache from nothing), `longshot.exe` on Windows.
+/// starts every player's cache from nothing), `lyra.exe` on Windows.
 pub(crate) fn game_exe_name(linux: bool) -> &'static str {
-    if linux { "longshot" } else { "longshot.exe" }
+    if linux { "longshot" } else { "lyra.exe" }
 }
 
 /// A file copied beside the game when it is not there with the same size.

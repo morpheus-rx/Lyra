@@ -6,7 +6,7 @@
 // off). DLSS's runtime (Windows: nvngx_dlss.dll; Linux: libnvidia-ngx-dlss.so.*), and DLSS Frame Generation's beside it
 // (nvngx_dlssg.dll; libnvidia-ngx-dlssg.so.*: without one there NGX takes the driver's own copy, which may be older), is
 // looked for in RX_VK_DLSS_DIR=<folder>
-// when set, the game folder's ngx folder, and %LOCALAPPDATA%\Longshot\ngx (Linux: $XDG_DATA_HOME/longshot/ngx): NGX takes
+// when set, the game folder's ngx folder, and %LOCALAPPDATA%\Lyra\ngx (Linux: $XDG_DATA_HOME/longshot/ngx): NGX takes
 // the newest one it finds in them. Windows' paths are wide all the way (GetModuleFileNameW, _wgetenv), so any folder name
 // works. On Linux NGX takes only ASCII paths: a folder named otherwise goes to it as /proc/self/fd/<n> (wide()), and the
 // runtime itself has to be in a folder whose real path is ASCII (the log and the menu say so when it is not). The Insert
@@ -14,7 +14,7 @@
 // less than 7 GB of video memory), M, L, or NVIDIA's default (0). RX_VK_DLSS_PRESET=<letter> (or 0) over it.
 // RX_VK_DLSS_LOG=1: NGX's own log in ours.
 //
-// NVIDIA's NGX SDK is not part of Longshot (NVIDIA's license): a local build fetches it (scripts/fetch.py dlss) and builds with
+// NVIDIA's NGX SDK is not part of Lyra (NVIDIA's license): a local build fetches it (scripts/fetch.py dlss) and builds with
 // LONGSHOT_NGX_SDK, which compiles this file with LONGSHOT_NGX. Without it only the stubs at the end are here.
 // NGX's core is the driver's (Windows: _nvngx.dll, which NVIDIA's loader finds in the driver's own folder; Linux:
 // libnvidia-ngx.so). It is never put beside the game: a copy there would be loaded in place of the driver's.
@@ -726,7 +726,7 @@ std::vector<fs::path> runtime_dirs(const fs::path& game) {
 #ifdef _WIN32
     if (fs::path e = env_path(L"RX_VK_DLSS_DIR"); !e.empty()) dirs.push_back(e);
     dirs.push_back(game / L"ngx");
-    if (fs::path l = env_path(L"LOCALAPPDATA"); !l.empty()) dirs.push_back(l / L"Longshot" / L"ngx");
+    if (fs::path l = env_path(L"LOCALAPPDATA"); !l.empty()) dirs.push_back(l / L"Lyra" / L"ngx");
 #else
     if (fs::path e = env_path("RX_VK_DLSS_DIR"); !e.empty()) dirs.push_back(e);
     dirs.push_back(game / "ngx");
@@ -736,7 +736,7 @@ std::vector<fs::path> runtime_dirs(const fs::path& game) {
     return dirs;
 }
 
-/// (a project id of Longshot's own: NGX wants one with the custom engine type, any GUID)
+/// (a project id of Lyra's own: NGX wants one with the custom engine type, any GUID)
 constexpr const char* kProjectId = "7b2f5d0c-6a1e-4c39-9f84-3d5e2a1b0c96";
 
 /// NGX on this device, once: false when DLSS cannot run here (the reason logged)
@@ -831,7 +831,7 @@ bool ngx_init_locked() {
 bool ngx_init() { std::lock_guard lock(st().mu); return ngx_init_locked(); }
 
 /// NVIDIA's DLSS 5 model, nvngx_dlssnr.dll: the first of the folders NGX searches for DLSS's runtime (runtime_dirs) that holds
-/// it as a file with something in it; empty when none does. Longshot neither ships nor downloads it: the player puts it
+/// it as a file with something in it; empty when none does. Lyra neither ships nor downloads it: the player puts it
 /// there. NGX loads it itself (feature 18), only signed by NVIDIA: this says only whether it is there
 [[maybe_unused]] fs::path nr_runtime() {
 #ifdef _WIN32
@@ -847,7 +847,7 @@ bool ngx_init() { std::lock_guard lock(st().mu); return ngx_init_locked(); }
 }
 #ifdef _WIN32
 /// The community FP16 DLSS 5 file (dlss_nr_model.h): the first <folder>\fp16\nvngx_dlssnr.dll of the folders NGX searches
-/// (runtime_dirs) that is one Longshot runs (kFp16Known: its size, then its SHA-256); empty when none is. Hashed as it is
+/// (runtime_dirs) that is one Lyra runs (kFp16Known: its size, then its SHA-256); empty when none is. Hashed as it is
 /// read, through a handle that lets no one write, rename or delete the file while the game runs: the handle stays open for
 /// the run (*held), and the file loaded later is that handle's (nr_direct_load). Another file is said in the log and not used
 fs::path nr_fp16_runtime(HANDLE* held = nullptr) {

@@ -93,10 +93,10 @@ pub fn fetch(a: &FetchArgs, r: &Reporter, cancel: &Cancel, show: bool) -> Result
     let mut progress = |p: install::Progress| {
         r.send(Event::FetchProgress { step: p.step, hop: p.hop, hops: p.hops, bytes: p.bytes, total: p.total });
         let text = match p.step {
-            "delta" | "patch" | "check" if p.hops > 1 => format!("Updating Longshot (step {} of {})", p.hop, p.hops),
-            "delta" | "patch" | "check" => "Updating Longshot".to_string(),
-            "full" => "Downloading Longshot".to_string(),
-            _ => "Checking for Longshot's release".to_string(),
+            "delta" | "patch" | "check" if p.hops > 1 => format!("Updating Lyra (step {} of {})", p.hop, p.hops),
+            "delta" | "patch" | "check" => "Updating Lyra".to_string(),
+            "full" => "Downloading Lyra".to_string(),
+            _ => "Checking for Lyra's release".to_string(),
         };
         let f = if p.total > 0 { p.bytes as f64 / p.total as f64 } else { 0.0 };
         if text != said || p.total > 0 {

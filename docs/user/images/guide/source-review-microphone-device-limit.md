@@ -23,7 +23,7 @@ visual review when proposed.
 ## Existing drift and evidence limits
 
 The read-only `scripts/check_guide_screenshots.py --review-sources` check validates all seven image assets but reports
-12 changed Longshot input fingerprints relative to its recorded `e9bed614` review. Eleven of those source paths are
+12 changed Lyra input fingerprints relative to its recorded `e9bed614` review. Eleven of those source paths are
 unchanged by this topic. `gpu/vk/vk_menu.cpp` also contains upstream changes predating this fix, in addition to the
 one changed microphone constant. The displayed Graphics help still describes the older VRAM-budget behavior, which
 upstream main changed before this topic. This review does not certify that older illustration as a fresh rendering

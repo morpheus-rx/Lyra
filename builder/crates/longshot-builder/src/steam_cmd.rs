@@ -1,7 +1,7 @@
-//! `longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove] [--quit-steam]`: Longshot as a
-//! non-Steam game in the signed-in Steam account's library (the `steam` crate: the Longshot Launcher's Steam tile,
+//! `longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove] [--quit-steam]`: Lyra as a
+//! non-Steam game in the signed-in Steam account's library (the `steam` crate: the Lyra Launcher's Steam tile,
 //! ported), pointing at this program (the version folder's builder, which plays), with `--profile <dir>` in its launch
-//! options when given, and Longshot's icon. Its tile only: one of that name it did not make is left as it is
+//! options when given, and Lyra's icon. Its tile only: one of that name it did not make is left as it is
 //! (`steam_name_taken`). Steam reads its library when it starts: with Steam running the tile shows after Steam starts
 //! again (a `steam_running` warning), unless `--quit-steam` asks Steam to quit first. Said as a `steam_shortcut` event.
 
@@ -9,8 +9,8 @@ use build_core::report::{Event, Reporter};
 use build_core::{Error, Result};
 use std::path::Path;
 
-/// Longshot's icon, the tile's (Steam draws an `.ico` named in the tile's `icon` on the Steam Deck's Gaming mode; a
-/// `.png` there shows the blank default: the Longshot Launcher's finding).
+/// Lyra's icon, the tile's (Steam draws an `.ico` named in the tile's `icon` on the Steam Deck's Gaming mode; a
+/// `.png` there shows the blank default: the Lyra Launcher's finding).
 const ICON: &[u8] = include_bytes!("../../../../assets/longshot.ico");
 
 /// What the command was asked.
@@ -99,7 +99,7 @@ pub fn run(asked: &Asked, exe: &Path, r: &Reporter) -> Result<()> {
                 return Err(Error::player(
                     "steam_name_taken",
                     format!(
-                        "Steam already has a game called {name} that this program didn't add (yours, or the Longshot \
+                        "Steam already has a game called {name} that this program didn't add (yours, or the Lyra \
                          Launcher's): it stays as it is. Give this one another name with --name."
                     ),
                 ));
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn the_tile_plays_the_profile_given_with_play_first_when_the_program_needs_it() {
-        let named = Path::new("/v/Longshot.x86_64");
+        let named = Path::new("/v/Lyra.x86_64");
         assert_eq!(launch_options(named, None), "", "by its name, no arguments: it plays the default profile");
         let p = launch_options(named, Some(Path::new("/p/my profile")));
         assert_eq!(p, "--profile \"/p/my profile\"");

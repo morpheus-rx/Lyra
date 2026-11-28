@@ -31,7 +31,7 @@ A game folder you play, kept on the newest commit of main (scripts/devtools/upda
     dev.py update [--game DIR] [--check | --rollback | --gui] [--force]
                                             built from main's newest commit as soon as it lands, backed up first
 This PC's development folder (scripts/devtools/home.py):
-    dev.py paths [NAME]                     where it is and what it holds (~/.local/share/longshot-dev,
+    dev.py paths [NAME]                     where it is and what it holds (~/.local/share/lyra-dev,
                                             %LOCALAPPDATA%\\longshot-dev, or LONGSHOT_DEV_HOME)
     dev.py migrate [--dry-run]              move what older tools kept in ~/.cache and ~/.config/longshot into it
 

@@ -1,6 +1,6 @@
 /* The game's rows of the Insert menu: rows of game features, as data (game/game.h GameMenuRow). The renderer adds them to
    its menu at the start, in place (gpu/vk/menu/game_rows.cpp), keeps their values by their option ids (game/options.h),
-   saves them under their keys in longshot_options.ini and answers rx_option for them. A key never changes: it is the
+   saves them under their keys in lyra_options.ini and answers rx_option for them. A key never changes: it is the
    player's setting. The texts are the menu's text ids (gpu/vk/menu_i18n.h translates them): a row moved keeps them to the
    character. */
 #include "../game.h"
@@ -51,7 +51,7 @@ static const GameMenuRow rows[] = {
      .before = "bug_report", .order = 340, .restart = 1, .preset_exempt = 1},
     {.key = "discord_status",
      .label = "Discord status",
-     .help = "Shows \"Playing Longshot\" and the time played in your Discord status, while Discord runs on this PC.",
+     .help = "Shows \"Playing Lyra\" and the time played in your Discord status, while Discord runs on this PC.",
      .tab = "gameplay", .kind = GAME_MENU_TOGGLE, .option = HOS_OPT_DISCORD,   /* (game/discord_rpc.c) */
      .lo = 0, .hi = 1, .step = 1, .default_value = 1,
      .before = "bug_report", .order = 500, .preset_exempt = 1},

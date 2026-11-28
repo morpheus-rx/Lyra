@@ -1,4 +1,4 @@
-//! `longshot-builder doctor [--profile <dir>] [--output text|json|user]`: what on this PC could stop Longshot building
+//! `longshot-builder doctor [--profile <dir>] [--output text|json|user]`: what on this PC could stop Lyra building
 //! or running, each check with a plain fix (docs/dev/reference/build.md, "Doctor"). It reads; it changes no setting
 //! (the folders' check writes one empty file in each and removes it).
 //!
@@ -164,7 +164,7 @@ pub fn vulkan_checks(probe: &Probe, no_gpu: &NoGpu, windows: bool) -> Vec<Doctor
             "vulkan",
             "fail",
             format!(
-                "The Vulkan loader is {}, but no driver took Longshot's request (error {}).",
+                "The Vulkan loader is {}, but no driver took Lyra's request (error {}).",
                 vulkan::version_text(loader),
                 v.instance_result
             ),
@@ -351,7 +351,7 @@ pub fn disk_check(rooms: &[Room]) -> DoctorCheck {
             "disk_space",
             "warn",
             short.join("; ") + ".",
-            "Free some space on that drive (or move Longshot's folder to a drive with more), so a build doesn't stop \
+            "Free some space on that drive (or move Lyra's folder to a drive with more), so a build doesn't stop \
              on a full drive.",
         )
     } else if unknown && said.is_empty() {
@@ -399,7 +399,7 @@ pub enum GameCopy {
 
 /// The check `game_copy`.
 pub fn copy_check(c: &GameCopy) -> DoctorCheck {
-    let set_up = "Set the game up from your launcher (RecompLauncher's Easy Setup), or start Longshot once with --game \
+    let set_up = "Set the game up from your launcher (RecompLauncher's Easy Setup), or start Lyra once with --game \
                   <your .nup file or dump folder>.";
     match c {
         GameCopy::NotSet(None) => check("game_copy", "warn", "The profile names no game files yet.", set_up),
@@ -444,7 +444,7 @@ pub fn folders_check(places: &[(&'static str, PathBuf, Result<(), String>)]) -> 
             "folders",
             "fail",
             format!("Can't write {}.", bad.join("; ")),
-            "Move Longshot's folder to one of your own (not under Program Files, not on a read-only drive), or give \
+            "Move Lyra's folder to one of your own (not under Program Files, not on a read-only drive), or give \
              your user write access to it.",
         )
     }
@@ -466,7 +466,7 @@ fn writable(dir: &Path) -> Result<(), String> {
 pub fn long_paths_check(enabled: Option<bool>, cache: &Path) -> DoctorCheck {
     let deepest = cache.as_os_str().len() + 1 + DEEPEST_IN_CACHE;
     let fix = format!(
-        "Move Longshot's folder somewhere with a shorter path (like C:\\Games\\Longshot), or turn on long paths: in \
+        "Move Lyra's folder somewhere with a shorter path (like C:\\Games\\Lyra), or turn on long paths: in \
          PowerShell as administrator, run New-ItemProperty -Path HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem \
          -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force, then restart. (The deepest path a build writes is \
          about {DEEPEST_IN_CACHE} characters past the cache's own.)"
@@ -523,7 +523,7 @@ pub fn defender_check(d: &Defender, cache: &Path) -> DoctorCheck {
         "A build writes thousands of files into {}, and Defender scans each one as it is written, which can make a \
          build several times slower. To exclude that folder: open Windows Security, then Virus & threat protection, \
          Manage settings, Exclusions, Add or remove exclusions, Add an exclusion, Folder, and choose it (or in \
-         PowerShell as administrator: Add-MpPreference -ExclusionPath \"{}\"). Exclude that folder only. Longshot \
+         PowerShell as administrator: Add-MpPreference -ExclusionPath \"{}\"). Exclude that folder only. Lyra \
          changes no setting itself.",
         cache.display(),
         cache.display()
@@ -589,11 +589,11 @@ pub fn running_check(held: bool, holder: Option<u32>, profile: &Path) -> DoctorC
         check(
             "game_running",
             "warn",
-            format!("Longshot is running for the profile {}{by}: the game, or its build.", profile.display()),
+            format!("Lyra is running for the profile {}{by}: the game, or its build.", profile.display()),
             "Close the game (or wait for its build to end) before you build, update or start it again.",
         )
     } else {
-        check("game_running", "ok", format!("Longshot isn't running for the profile {}.", profile.display()), "")
+        check("game_running", "ok", format!("Lyra isn't running for the profile {}.", profile.display()), "")
     }
 }
 

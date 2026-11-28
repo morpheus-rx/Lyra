@@ -8,7 +8,7 @@ kept at its 16:9 shape and not moved: in the middle 16:9 of a wider screen, and 
 root pane to fit the width. The map page (the minimap's layout showing it) is drawn as a menu's; the text box and its
 choices are held where the game puts them at the HUD's size, but for the choices' column, at the canvas's right edge: on a
 screen where the HUD's canvas is wider than the screen (16:10 and narrower) it moves in to the screen's right side, so the
-choices stay on it (Longshot #1050). The text box's button guide is the HUD's. At 16:9 nothing changes. The UI projection's
+choices stay on it (Lyra #1050). The text box's button guide is the HUD's. At 16:9 nothing changes. The UI projection's
 site scales every screen not kept whole.
 
 python -I -B tests/test_hud_layout.py [--cc clang] [--cargo cargo]
@@ -182,7 +182,7 @@ int main(void) {
     CHECK(mapfx == -1700 && maps == 1.0f && dcx == 1460 && dbtn == 1460 && dbx == 0 && ds == 1.0f && near(lgx, 1600 + e) &&
           lgy == -900);
     /* (the loading fade, its layout in the middle 16:9 as the centred Ultrawide menus modes draw it: its pane over the whole
-       picture, its icon as it is, Longshot #82) */
+       picture, its icon as it is, Lyra #82) */
     drawn_size(fpane, &fw, &fh), drawn_size(ficon, &iw, &ih);
     CHECK(near(fw * hos_ui_qx, 3840.0f) && fh == 2160.0f && iw == 160.0f && ih == 160.0f);
     /* (its icon left in the middle 16:9: beside it, the centred modes' sides cover the picture while the world is not drawn) */
@@ -218,7 +218,7 @@ int main(void) {
     CHECK(near(3840.0f * mrs * hos_ui_qx, 3840.0f));
     /* (the text box held at the HUD's size in the middle; its choices' column in to the screen's right side, its boxes with
        it and not moved again, as far from the screen's edge as at 16:9 (the canvas's half width there, 1920 / hos_ui_qx).
-       Left where the game puts it, its boxes' right 200 units were off the screen, Longshot #1050) */
+       Left where the game puts it, its boxes' right 200 units were off the screen, Lyra #1050) */
     CHECK(ds == 1.0f && dbx == 0 && dby == -704 && near(dcx, 1460 + e) && near(dbtn, dcx) && dcy == -500);
     CHECK(near(1920.0f / hos_ui_qx - (dbtn + 470.0f), 1920.0f - (1460.0f + 470.0f)));
 

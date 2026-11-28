@@ -102,7 +102,7 @@ fn folder(name: &str, summaries: usize) -> PathBuf {
     std::fs::write(f.join(VERSION_FILE), "version=v3.1.0\nsource=abcd1234\nperf_reports=https://relay.example/perf\n")
         .unwrap();
     std::fs::create_dir_all(f.join("logs")).unwrap();
-    std::fs::write(f.join("logs/longshot_log.txt"), "[0.0] longshot v3.1.0 (source abcd1234) starting\n").unwrap();
+    std::fs::write(f.join("logs/lyra_log.txt"), "[0.0] longshot v3.1.0 (source abcd1234) starting\n").unwrap();
     for n in 0..summaries {
         std::fs::write(
             f.join(PENDING).join(format!("{}-{n}.json", 1_700_000_000 + n)),
@@ -149,7 +149,7 @@ fn the_tick_and_what_off_deletes() {
 fn the_folder_facts() {
     let f = folder("facts", 0);
     assert_eq!(build_facts(&f), ("v3.1.0".into(), true, "https://relay.example/perf".into()));
-    std::fs::write(f.join("logs/longshot_log.txt"), "longshot v3.1.0 (source ffff0000)\n").unwrap();
+    std::fs::write(f.join("logs/lyra_log.txt"), "longshot v3.1.0 (source ffff0000)\n").unwrap();
     assert!(!build_facts(&f).1, "built from other sources: not a release");
     std::fs::write(f.join(VERSION_FILE), "version=v3.1.0-4-gabc\nsource=ffff0000\nperf_reports=http://x/\n").unwrap();
     let (v, release, relay) = build_facts(&f);
@@ -372,7 +372,7 @@ fn the_relay_is_the_builder_s_own_never_the_game_folder_s() {
 #[test]
 fn a_file_that_is_not_a_summary_the_game_writes_is_not_sent() {
     use serde_json::json;
-    let mut good = json!({"v": 2, "client": "Longshot", "fps_cap": 60, "memory": {"ram_used_gb": 3.5},
+    let mut good = json!({"v": 2, "client": "Lyra", "fps_cap": 60, "memory": {"ram_used_gb": 3.5},
         "maps": {"Kokiri": {"new": true, "frame_ms": vec![0; 13], "fine_ms": vec![0; 19], "gpu_ms": vec![0; 11],
             "phases_ms": {"any phase": 1.5}, "shown_ms": {"sum": 1, "count": 2}}},
         "samples": [{"map": "Kokiri", "x": 1, "frames": 3}]});
@@ -412,7 +412,7 @@ fn the_schema_is_the_game_s() {
     for (_, fixed) in schema::FIXED {
         ours.extend(fixed.iter().map(|k| k.to_string()));
     }
-    ours.insert("Longshot".into()); // (the client's value)
+    ours.insert("Lyra".into()); // (the client's value)
     assert_eq!(summary, ours, "summary_json's keys");
     let sample: std::collections::BTreeSet<String> = schema::SAMPLE.iter().map(|k| k.to_string()).collect();
     assert_eq!(keys(&body("inline std::string sample_json")), sample);

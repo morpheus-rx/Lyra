@@ -8,11 +8,11 @@ files, where they live, how the save script works and how a save gets into the r
 
 | Tool | What it does |
 |---|---|
-| [`scripts/longshot_saves.py`](../../../scripts/longshot_saves.py) | `list`, `import`, `export` between Longshot, Hookshot and the emulators; `scrub` and `check-repo-saves` for the repository's saves. Standard library only |
+| [`scripts/longshot_saves.py`](../../../scripts/longshot_saves.py) | `list`, `import`, `export` between Lyra, Hookshot and the emulators; `scrub` and `check-repo-saves` for the repository's saves. Standard library only |
 
 ## The files
 
-Longshot, Hookshot and the emulators that run the game keep the same files, so a transfer is a byte-for-byte copy:
+Lyra, Hookshot and the emulators that run the game keep the same files, so a transfer is a byte-for-byte copy:
 
 ```
 <save folder>/
@@ -25,13 +25,13 @@ Longshot, Hookshot and the emulators that run the game keep the same files, so a
 
 The save folder is `save/<user id>/` under the [profile](profiles.md)'s `saves/` the game plays (`LONGSHOT_PROFILE`), or
 under the user folder for a game started with no profile (a developer's game folder). The user id is `5a3c9e1f0b7d24680000000000000001` in every
-Longshot and Hookshot build (`user_uid` in `host/nn_applet.c`; `host/nn_fs.c` mounts `save/<id>`).
+Lyra and Hookshot build (`user_uid` in `host/nn_applet.c`; `host/nn_fs.c` mounts `save/<id>`).
 
 | Where | User folder |
 |---|---|
-| Linux | `$XDG_DATA_HOME/longshot` (`~/.local/share/longshot`), so every build shares it (`saves_dir` in `host/hos_main.c` moves an old `user/` beside the executable there once) |
-| Windows, launched by the launcher | `%APPDATA%\Longshot` (the launcher passes `--user`) |
-| Windows, started directly | `%APPDATA%\Longshot` too (`saves_dir` moves an old `<game folder>\user` there once, unless the folder holds an entry of the same name as any of `user`'s already or one is a link; then `<game folder>\user` stays. The move copies each entry under `.moving-<name>`, renames them in, commits by renaming `.moving-names` to `.moved-names`, then deletes the old entries: a start cut anywhere leaves every save in the place the next start uses, and `tests/test_linux_saves_move.py` cuts it at every step) |
+| Linux | `$XDG_DATA_HOME/longshot` (`~/.local/share/lyra`), so every build shares it (`saves_dir` in `host/hos_main.c` moves an old `user/` beside the executable there once) |
+| Windows, launched by the launcher | `%APPDATA%\Lyra` (the launcher passes `--user`) |
+| Windows, started directly | `%APPDATA%\Lyra` too (`saves_dir` moves an old `<game folder>\user` there once, unless the folder holds an entry of the same name as any of `user`'s already or one is a link; then `<game folder>\user` stays. The move copies each entry under `.moving-<name>`, renames them in, commits by renaming `.moving-names` to `.moved-names`, then deletes the old entries: a start cut anywhere leaves every save in the place the next start uses, and `tests/test_linux_saves_move.py` cuts it at every step) |
 | Any, with `--user <folder>` | `<folder>` (its saves only without a profile) |
 
 ## The script
@@ -54,12 +54,12 @@ How it works:
   `nand/user/save/account/<id>/0400486024DEC000/0`, then `nand/user/save/0000000000000000/<id>/0400486024DEC000`,
   NX2navi's `profile/save/<id>`, then `user/save/<id>` and `save/<id>`. More than one profile with saves stops the
   script until you pass `--profile`.
-- **Safety.** It refuses while Longshot, Hookshot or an emulator runs, while NX2navi has a save waiting in
+- **Safety.** It refuses while Lyra, Hookshot or an emulator runs, while NX2navi has a save waiting in
   `profile/save-tx`, or when the save holds a link (`--force` skips the first two; `--dry-run` also skips the running
   check). Importing from Hookshot checks the save as the launcher does: only `account.sav`, `option.sav` and `slot_NN`
   folders (each with a `progress.sav`, and no other file but `caption.sav`), no link, no empty file, none over 4 MB.
 - **Backup, then swap.** The side being overwritten is copied to `<import|export>-<name>-<YYYYmmdd-HHMMSS>/` in the
-  launcher's backups folder (`$XDG_DATA_HOME/longshot/save-backup` on Linux, `%LOCALAPPDATA%\Longshot\oot-save-backups`
+  launcher's backups folder (`$XDG_DATA_HOME/longshot/save-backup` on Linux, `%LOCALAPPDATA%\Lyra\oot-save-backups`
   on Windows). The new save is copied into a folder inside the target and swapped in only when the copy worked. All the
   target's `slot_*` are replaced, and its `account.sav` and `option.sav` when the source has them (`--keep-settings`
   keeps `option.sav`).

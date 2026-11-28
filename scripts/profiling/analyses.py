@@ -4,14 +4,14 @@ stacks    one thread's samples (HOS_SAMPLE=<thread> + HOS_SAMPLE_FILE, host/mkw_
           sample, leaf first. The functions by inclusive share (in the stack at all) and self share (the leaf), and the leaf
           modules.
 threads   an all-thread file (HOS_SAMPLE_ALL; a profile folder's all.txt; HOS_SLOW_FRAMES' files): every 2 ms each guest and
-          renderer thread, "<ms> <thread>|<frames>". A thread is blocked at an instant when its leaf is outside Longshot and
-          the innermost frame of Longshot's under it is a wait (symbols.WAIT_FRAMES: a condition variable, a sleep, a fence,
+          renderer thread, "<ms> <thread>|<frames>". A thread is blocked at an instant when its leaf is outside Lyra and
+          the innermost frame of Lyra's under it is a wait (symbols.WAIT_FRAMES: a condition variable, a sleep, a fence,
           the present); running otherwise, libc's copies and the driver's own work included. Prints each thread's running
           share; for the instants when no game thread runs (the frame waits on something outside the game's CPU work): what
           each serial thread waits in and what the renderer's threads do; for the instants when the main thread is blocked:
           how many game threads run and the functions they are in.
 renderer  an all-thread file: for the renderer's threads (named mkw_vk...), the share of samples running
-          (leaf in Longshot or the GPU driver), and the functions by inclusive and self share of the running samples.
+          (leaf in Lyra or the GPU driver), and the functions by inclusive and self share of the running samples.
 """
 import collections, itertools, os, stat
 from contextlib import ExitStack

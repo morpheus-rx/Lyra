@@ -74,12 +74,12 @@ int hos_stand_in_damaged(const char *guest, char *path, size_t cap);
 /* ---- the Insert menu's rows of the game (game/menu/): plain data, which the renderer adds to its menu at the start, in
    place, as a module of gpu/vk/menu/ adds its own (gpu/vk/menu/game_rows.cpp, through MkwVkHost's game_menu_rows). A row is
    the game's when it changes the game, not the picture. The renderer keeps each row's value by its option id, saves it
-   under its key in longshot_options.ini and answers rx_option for it. A row that needs the renderer's code (ImGui, hooks)
+   under its key in lyra_options.ini and answers rx_option for it. A row that needs the renderer's code (ImGui, hooks)
    is the renderer's, in gpu/vk/menu/. */
 enum GameMenuKind { GAME_MENU_CHOICE, GAME_MENU_TOGGLE, GAME_MENU_SLIDER };
 enum GameMenuText { GAME_MENU_TEXT_NUMBER, GAME_MENU_TEXT_PERCENT };
 typedef struct GameMenuRow {
-    const char *key;      /* its line in longshot_options.ini and its name over the control bridge: never changes */
+    const char *key;      /* its line in lyra_options.ini and its name over the control bridge: never changes */
     const char *label;    /* (label, help, choices and hints are the menu's text ids, its English text: a row moved keeps
                              them to the character) */
     const char *help;

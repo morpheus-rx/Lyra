@@ -1,8 +1,8 @@
 # steam
 
-Longshot as a non-Steam game in Steam's library, for `longshot-builder steam-shortcut`
-([build.md, Steam](../../../docs/dev/reference/build.md#steam)): the Longshot Launcher's Steam tile
-(`Core/SteamShortcuts.cs` in the LongshotLauncher repository), ported.
+Lyra as a non-Steam game in Steam's library, for `longshot-builder steam-shortcut`
+([build.md, Steam](../../../docs/dev/reference/build.md#steam)): the Lyra Launcher's Steam tile
+(`Core/SteamShortcuts.cs` in the LyraLauncher repository), ported.
 
 ## Main parts
 

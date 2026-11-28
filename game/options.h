@@ -1,6 +1,6 @@
 /* The option ids of the game's own features: the numbers its code reads with rx_option (game_host.h) and the Insert
    menu's rows save. The renderer and the host keep theirs in gpu/vk/vk_api.h, which includes this file: one space of ids,
-   answered by one option callback. An id's value never changes: longshot_options.ini and the input recordings hold them.
+   answered by one option callback. An id's value never changes: lyra_options.ini and the input recordings hold them.
    Header only, C and C++. */
 #ifndef LONGSHOT_GAME_OPTIONS_H
 #define LONGSHOT_GAME_OPTIONS_H

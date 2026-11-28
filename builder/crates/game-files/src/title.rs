@@ -4,7 +4,7 @@
 //! bytes: 1 the NPDM, 3 the icon (a JPEG), 4 the version ("1.1.1"), 5 the name, 8 a short name. What is read is kept in
 //! the game folder, so an update built from the folder (with no .nup) has them too, and the game reads the title from
 //! there: `longshot_title.txt` (its first line: host/hos_paths.h hos_game_title) and `.longshot_icon.jpg`. Without a
-//! name the game is "Longshot".
+//! name the game is "Lyra".
 
 use crate::nup::{Nup, read_at};
 use build_core::{IoContext, Result};
@@ -16,7 +16,7 @@ pub const TITLE_FILE: &str = "longshot_title.txt";
 /// The icon's file in the game folder.
 pub const ICON_FILE: &str = ".longshot_icon.jpg";
 /// What follows the game's name in the window's title.
-pub const SUFFIX: &str = " (Longshot)";
+pub const SUFFIX: &str = " (Lyra)";
 const ICON: u32 = 3;
 const NAME: u32 = 5;
 
@@ -114,7 +114,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         assert_eq!(kept(&d), (None, None));
         keep(&d, "A Game", Some(&[0xff, 0xd8, 0xff, 1])).unwrap();
-        assert_eq!(kept(&d), (Some("A Game (Longshot)".into()), Some(vec![0xff, 0xd8, 0xff, 1])));
+        assert_eq!(kept(&d), (Some("A Game (Lyra)".into()), Some(vec![0xff, 0xd8, 0xff, 1])));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

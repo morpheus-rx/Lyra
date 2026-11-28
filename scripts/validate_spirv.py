@@ -1,16 +1,16 @@
-"""The SPIR-V Longshot's translator kept in longshot_programs.bin, checked offline before a driver sees it again.
+"""The SPIR-V Lyra's translator kept in longshot_programs.bin, checked offline before a driver sees it again.
 
 Each stage goes through the Vulkan SDK's spirv-val, and through the device limits spirv-val does not know: the workgroup's
 invocations and its workgroup memory (the mesh fallback keeps a mesh program's outputs there, on top of the game's own
 shared memory). A stage that fails is written to --out as <key>_<n>_<stage>.spv, its disassembly (.spvasm, spirv-dis) and
 the reasons (.txt); the summary groups the validator's errors by message.
 
-python -I scripts/validate_spirv.py "D:\\Games\\Longshot\\cache\\longshot_programs.bin"    (the mesh-as-compute programs)
+python -I scripts/validate_spirv.py "D:\\Games\\Lyra\\cache\\longshot_programs.bin"    (the mesh-as-compute programs)
 python -I scripts/validate_spirv.py <file> --all                                        (every program)
 python -I scripts/validate_spirv.py <file> --key a5da9f84b72d1471                       (the programs whose key starts so)
 
 A stage whose SPIR-V is in the shader store (gpu/vk/spirv_pack.h) is read from it: --store names its folder, else the
-player's (LONGSHOT_SHADER_STORE, then %LOCALAPPDATA%\\Longshot\\shaders or ~/.cache/longshot/shaders). The store must be
+player's (LONGSHOT_SHADER_STORE, then %LOCALAPPDATA%\\Lyra\\shaders or ~/.cache/longshot/shaders). The store must be
 the one the cache's head names, and each stage the store does not give (another blob at its place, or none) is a failure:
 a run that could not read the stages it found does not pass.
 
@@ -29,7 +29,7 @@ import sys
 CACHE_MAGIC = 0x31505348   # (gpu/vk/vk_shader.cpp kDiskMagic)
 FALLBACK = 4               # (a record's kind: a task or mesh program run as compute)
 SPV_MAGIC = b"\x03\x02\x23\x07"
-TARGET_ENV = "vulkan1.3"   # (the Vulkan Longshot asks for)
+TARGET_ENV = "vulkan1.3"   # (the Vulkan Lyra asks for)
 MAX_SHARED = 65536         # (maxComputeSharedMemorySize: RDNA1's)
 MAX_INVOCATIONS = 1024     # (maxComputeWorkGroupInvocations: RDNA1's)
 STORE_WORDS = 1 << 63      # (a stage's word count with this bit: its SPIR-V is in the shader store, at the i64 after it,
@@ -47,7 +47,7 @@ def records(path, want):
     with open(path, "rb") as f:
         head = f.read(16)
         if len(head) < 16 or struct.unpack_from("<I", head)[0] != CACHE_MAGIC:
-            raise SystemExit("%s: not a Longshot program cache" % path)
+            raise SystemExit("%s: not a Lyra program cache" % path)
         while True:
             rec = f.read(16)
             if len(rec) < 16:
@@ -73,7 +73,7 @@ def store_dir():
     if s:
         return "" if s == "0" else s
     if os.name == "nt":
-        return os.path.join(os.environ["LOCALAPPDATA"], "Longshot", "shaders") if os.environ.get("LOCALAPPDATA") else ""
+        return os.path.join(os.environ["LOCALAPPDATA"], "Lyra", "shaders") if os.environ.get("LOCALAPPDATA") else ""
     x = os.environ.get("XDG_CACHE_HOME", "")
     return os.path.join(x if x.startswith("/") else os.path.expanduser("~/.cache"), "longshot", "shaders")
 

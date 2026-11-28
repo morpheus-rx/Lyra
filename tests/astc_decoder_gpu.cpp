@@ -976,7 +976,7 @@ int run_gpu(const std::vector<Vector>& vectors, const char* device, bool print_t
         }
     }
 
-    // 3. the hand-built blocks (Longshot #2194's cases)
+    // 3. the hand-built blocks (Lyra #2194's cases)
     {
         uint64_t levels = 0, bad = 0;
         for (size_t d = 0; d < kFootprints.size(); d++) {

@@ -1,6 +1,6 @@
 [package]
 name = "edits"
-description = "The changes Longshot makes to the game's functions (hook sites, the game's patches, entry hooks) as edits of the mid IR"
+description = "The changes Lyra makes to the game's functions (hook sites, the game's patches, entry hooks) as edits of the mid IR"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

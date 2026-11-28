@@ -1,6 +1,6 @@
 // The Insert menu's HDR rows (#1633): the Graphics tab's HDR section, after Screen. HDR is the picture's mode (Off, Expanded,
 // Native); the paper white, peak brightness and contrast show with HDR on, the tone mapper with Native alone. Their keys in
-// longshot_options.ini are as they were in vk_menu.cpp's table (tests/test_menu_ini_keys.py keeps them).
+// lyra_options.ini are as they were in vk_menu.cpp's table (tests/test_menu_ini_keys.py keeps them).
 #include "menu_module.h"
 
 #include <cstdio>

@@ -28,7 +28,7 @@ bool dlss_nr_pending();   // (a check asked for (dlss_nr_retry) waits for the re
 /// f.output; false, nothing done (off, not available, or failed: the upscaler's picture is shown)
 bool dlss_nr_chain(VkCommandBuffer cmd, TemporalFrame& f, bool native_hdr, TemporalImage& result);
 /// The menu's DLSS 5 rows show (gpu/vk/menu/dlss5.cpp): NVIDIA's model, nvngx_dlssnr.dll, is in one of the folders NGX
-/// searches for DLSS's runtime (runtime_dirs: RX_VK_DLSS_DIR, the game's ngx folder, LOCALAPPDATA's Longshot/ngx), or
+/// searches for DLSS's runtime (runtime_dirs: RX_VK_DLSS_DIR, the game's ngx folder, LOCALAPPDATA's Lyra/ngx), or
 /// (Windows) the known community FP16 one in such a folder's fp16 folder (dlss_nr_model.h), on an NVIDIA GPU, in a build
 /// with DLSS. Linux: only with RX_VK_DLSS_NR_LINUX=1 (native NGX finds its own runtime). Looked for once a run: a DLL put in
 /// while the game runs shows the rows at the next start

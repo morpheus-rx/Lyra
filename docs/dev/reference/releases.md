@@ -1,12 +1,12 @@
 # Releases
 
-How Longshot is versioned, released and delivered to players. A release is made by pushing a tag: CI checks the
+How Lyra is versioned, released and delivered to players. A release is made by pushing a tag: CI checks the
 number, builds `longshot-builder` for each platform, signs and publishes. There are no release pull requests, no release branches and no
 changelog file.
 
-The Longshot Launcher is released the same way from its own repository,
+The Lyra Launcher is released the same way from its own repository,
 [MagicBeanDev/LongshotLauncher](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher), with its own numbers (from
-`v1.0.0`) and the same `release.py`. This page covers Longshot.
+`v1.0.0`) and the same `release.py`. This page covers Lyra.
 
 `release.py` is Tooling's ([scripts/release.py](https://git.magicbean.dev/MagicBeanDev/Tooling/src/branch/main/scripts/release.py)):
 run it from this repository's root as `python -I ../Tooling/scripts/release.py`. CI clones Tooling at the commit
@@ -15,29 +15,29 @@ request, then one here that moves `.tooling-rev` to its commit.
 
 ## What a release is
 
-One Forgejo release of MagicBeanDev/Longshot: a tag, a page with the notes, and these files.
+One Forgejo release of MagicBeanDev/Lyra: a tag, a page with the notes, and these files.
 
 | File | What it is |
 |---|---|
 | `longshot-builder-<v>-linux-x64`, `longshot-builder-<v>-windows-x64.exe` | the builder, one self-contained program per platform (about 162 MB and 99 MB): the sources it builds the game from (`host/`, `gpu/`, the `third_party/` and assets the build reads, `VERSION`), the prebuilt third-party objects and the build tools, in one pack appended to the program after it is linked ([what it carries](builder.md#what-a-release-carries)) |
 | `longshot-builder-<from>-to-<v>-<platform>.zst-patch` | a delta to it from each of the channel's last 5 releases, and a nightly's from the latest stable with the platform's file too (a player on a stable who switches to nightlies): `zstd --patch-from=<that release's file> --long=30`, about 760 KB for a one-file change |
 | `longshot-builder-<v>-<platform>.json` | the manifest: the full file's name, size and SHA-256, and each delta's, with the file it applies to |
-| `longshot-builder-<v>-<platform>-recomplauncher.zip` | for [RecompLauncher](#recomplauncher): the same program, as `Longshot.exe` (made a windowed program) or `Longshot.x86_64`, and `recomplauncher.json`, stored |
+| `longshot-builder-<v>-<platform>-recomplauncher.zip` | for [RecompLauncher](#recomplauncher): the same program, as `Lyra.exe` (made a windowed program) or `Lyra.x86_64`, and `recomplauncher.json`, stored |
 | `SHA256SUMS`, `SHA256SUMS.sig` | each file's SHA-256 (`sha256sum` format), and its signature by the release key |
 
 A release carries no game and no Vulkan back end: the player's own build compiles the back end from the sources for
 their PC. A release's files never change: a fix is the next version. Never put game files, keys, builds or anything
 made from a dump in a release ([CONTRIBUTING.md](../../../CONTRIBUTING.md#the-rule-with-no-exceptions)).
 
-Players build through the Longshot Launcher only. It follows a channel and installs a new `longshot-builder` by asking
+Players build through the Lyra Launcher only. It follows a channel and installs a new `longshot-builder` by asking
 the builder it has: [`longshot-builder fetch`](build.md#fetch-a-version) checks the signature, then applies a delta from
 a version the launcher keeps when the manifest lists one (or a chain of them, below), checking the result against the
-full file's SHA-256, or else downloads the full file. The launcher updates itself. Longshot's release pages therefore open with links to the launcher of the same channel and tell players
+full file's SHA-256, or else downloads the full file. The launcher updates itself. Lyra's release pages therefore open with links to the launcher of the same channel and tell players
 not to download the files below.
 
 ## Versions
 
-Longshot follows [Semantic Versioning](https://semver.org/) from `v3.0.0` (earlier numbers are Hookshot's). One
+Lyra follows [Semantic Versioning](https://semver.org/) from `v3.0.0` (earlier numbers are Hookshot's). One
 version covers the game, the Vulkan back end and `longshot-builder`: they are built from one commit.
 
 | Channel | Tag | Made by |
@@ -45,7 +45,7 @@ version covers the game, the Vulkan back end and `longshot-builder`: they are bu
 | `stable` | `vX.Y.Z` | a maintainer's tag on a tested nightly's commit of `main` |
 | `nightly` | `nightly-<count>-<8 hex>` | every push to `main` that brings something for the notes |
 
-A nightly's count is the number of commits since the fork (`e2a4d45`, "Rename the project to Longshot"). A build from a
+A nightly's count is the number of commits since the fork (`e2a4d45`, "Rename the project to Lyra"). A build from a
 checkout is named by `git describe --tags --always --dirty` (or `unknown`). It is on no channel, and never offered as
 an update.
 
@@ -66,17 +66,17 @@ candidate tag (`vX.Y.Z-rc.N`) is on no channel.
 ### What the version protects
 
 The public surface is the command line of `longshot-builder`, `longshot-builder --output json`'s events and
-error codes ([builder events](build-events.md)), the `RX_` and `HOS_` switches, `longshot_options.ini`,
-`longshot_env.txt`, the files a build writes into a game folder (`language.txt`, `longshot_version.txt`,
-`longshot_build.json`, `longshot_romfs.idx`), the version folder's layout (`builds/`, `cache/`, `profile/`), the keys of
+error codes ([builder events](build-events.md)), the `RX_` and `HOS_` switches, `lyra_options.ini`,
+`lyra_env.txt`, the files a build writes into a game folder (`language.txt`, `longshot_version.txt`,
+`longshot_build.json`, `lyra_romfs.idx`), the version folder's layout (`builds/`, `cache/`, `profile/`), the keys of
 `profile.json` the builder reads (`game`, `upscalers`), the game's channel to its builder (`LONGSHOT_BUILDER_CHANNEL`), saves, the release files' names, the manifest's format, `SHA256SUMS` and the format of
-`longshot_log.txt`. C sources and internal headers are not an API.
+`lyra_log.txt`. C sources and internal headers are not an API.
 
 ### Where the version shows
 
 | Place | Comes from |
 |---|---|
-| `longshot_log.txt`'s first line and the Insert menu | the compile (`builder/crates/build-compile/src/generated/version.rs`): `LONGSHOT_VERSION`, then a `VERSION` or `version.txt` file, then `git describe --tags --always --dirty --match "v[0-9]*"`, else `unknown` |
+| `lyra_log.txt`'s first line and the Insert menu | the compile (`builder/crates/build-compile/src/generated/version.rs`): `LONGSHOT_VERSION`, then a `VERSION` or `version.txt` file, then `git describe --tags --always --dirty --match "v[0-9]*"`, else `unknown` |
 | `longshot-builder` and its files | the release workflow's version name (`VERSION` in the pack it carries, and the files' names) |
 | `longshot_version.txt` in a game folder | the same release name, written by the build's finish |
 
@@ -92,7 +92,7 @@ run there by hand with its tag and **publish** on:
 | Job | What it does | Run by |
 |---|---|---|
 | The version | names the version: a tag is checked; a push gets the nightly name, after waiting for more merges and only when it brings something for the notes | `release.py check-tag`, `nightly-age`, `nightly-news`, `nightly-name` |
-| longshot-builder (Linux) | builds [`longshot-packager`](../../../builder/crates/longshot-packager/README.md), the job's tool, for itself (`scripts/longshot_builder.py packager`: the release profile, never shipped); checks `tools.lock` has every tool the packs carry and every line's archive is in Longshot's store with its size and SHA-256 (a release uploads no tool, and stops on a line whose archive isn't there: [bumping a tool](#bumping-a-tool)); compiles the program it ships once (the dist profile, linked by tools.lock's clang against its sysroot, glibc 2.35, the game's floor; `scripts/longshot_builder.py link-tools` fetches both first, each checked by its size and SHA-256), which carries nothing yet; installs `tools.lock`'s linux-x64 tools, builds the third-party objects, packs the sources, objects, RenHDrum and tools (`release sources`, taking each member that did not change from the last release's pack), and appends the pack to a copy of the program, the release's file (`release attach`, read back; its headers then checked); then starts a player's build's dry run from that file, makes the stamps, the deltas from the channel's last 5 releases and a nightly's from the latest stable (their full files through the server's LAN address; fewer than 5 while more releases have the platform's files is a warning, and so is the latest stable's file that could not be had, though no stable with it yet is not) and the manifest, zips RecompLauncher's file and uploads all of it. Only the release's own caches are restored ([ci](ci.md#the-releases-cache)) | *Linux*: `scripts/longshot_builder.py packager`, `build`; `longshot-packager tools check`, `tools check --require`, `tools install`, `release last-objects`, `compile --third-party-objects`, `rust-key`, `release sources`, `release attach`, `scripts/longshot_builder.py check`, `longshot-packager release dry-run`, `release files` (which runs `fetch-bases`, then `deltas`), `release recomplauncher` |
+| longshot-builder (Linux) | builds [`longshot-packager`](../../../builder/crates/longshot-packager/README.md), the job's tool, for itself (`scripts/longshot_builder.py packager`: the release profile, never shipped); checks `tools.lock` has every tool the packs carry and every line's archive is in Lyra's store with its size and SHA-256 (a release uploads no tool, and stops on a line whose archive isn't there: [bumping a tool](#bumping-a-tool)); compiles the program it ships once (the dist profile, linked by tools.lock's clang against its sysroot, glibc 2.35, the game's floor; `scripts/longshot_builder.py link-tools` fetches both first, each checked by its size and SHA-256), which carries nothing yet; installs `tools.lock`'s linux-x64 tools, builds the third-party objects, packs the sources, objects, RenHDrum and tools (`release sources`, taking each member that did not change from the last release's pack), and appends the pack to a copy of the program, the release's file (`release attach`, read back; its headers then checked); then starts a player's build's dry run from that file, makes the stamps, the deltas from the channel's last 5 releases and a nightly's from the latest stable (their full files through the server's LAN address; fewer than 5 while more releases have the platform's files is a warning, and so is the latest stable's file that could not be had, though no stable with it yet is not) and the manifest, zips RecompLauncher's file and uploads all of it. Only the release's own caches are restored ([ci](ci.md#the-releases-cache)) | *Linux*: `scripts/longshot_builder.py packager`, `build`; `longshot-packager tools check`, `tools check --require`, `tools install`, `release last-objects`, `compile --third-party-objects`, `rust-key`, `release sources`, `release attach`, `scripts/longshot_builder.py check`, `longshot-packager release dry-run`, `release files` (which runs `fetch-bases`, then `deltas`), `release recomplauncher` |
 | longshot-builder (Windows) | the same for windows-x64, beside the Linux job, not after it: it builds its own `longshot-packager` for its Linux runner, cross-builds the program it ships once, on Linux with llvm-mingw's Linux build, attaches its pack and checks it under Wine. The dry run of a player's Windows build is the packager's own `compile --dry-run` (the builder's code, from the same commit) over the pack's tree, unpacked | *Windows*: `scripts/longshot_builder.py llvm-mingw`, `packager`, `build`, `check`; `longshot-packager tools`, `release last-objects`, `compile`, `rust-key`, `release sources`, `attach`, `unpack`, `dry-run`, `files`, `recomplauncher` |
 | Sign and publish | compiling nothing: checks every platform's files are there (RecompLauncher's zips too), writes and signs `SHA256SUMS`, checks the signature with the key the launcher trusts, writes the notes, uploads everything to a draft and publishes it; a nightly also deletes the nightlies past the newest 20 that are 5 days old or more | `release.py sums`, `sign`, `verify`, `notes`, `publish`, `prune` |
 
@@ -173,7 +173,7 @@ the next version is tried). There are no release candidates.
    the colocated clone):
 
    ```sh
-   git tag -a v3.1.0 -m "Longshot v3.1.0" nightly-412-1a2b3c4d^{}
+   git tag -a v3.1.0 -m "Lyra v3.1.0" nightly-412-1a2b3c4d^{}
    python -I ../Tooling/scripts/release.py check-tag v3.1.0   # optional: the same check CI runs
    git push forge v3.1.0
    ```
@@ -241,7 +241,7 @@ page only.
 ## Signing
 
 CI signs `SHA256SUMS` with the release key (ECDSA P-256, a secret of MagicBeanAdmin/Release: [CI](ci.md#secrets)), then checks
-the signature against the public keys the launcher trusts (Longshot's [release_keys.json](../../../scripts/release_keys.json),
+the signature against the public keys the launcher trusts (Lyra's [release_keys.json](../../../scripts/release_keys.json),
 the launcher's `Core/ReleaseTrust.cs`): a key the launcher doesn't trust stops the release in CI. The launcher checks
 the signature, then each file it downloads against `SHA256SUMS`, and a file it made from a delta against the
 manifest's SHA-256 of the full file. `longshot-builder` checks every file of its pack against its SHA-256 as it unpacks it.
@@ -263,7 +263,7 @@ tool <name> <version> <system> <sha256> <size> <dest> <prefix> <url> [<url> ...]
 ```
 
 `system` is `windows-x64` or `linux-x64`; `dest` is where the tool is unpacked under the builder's tree (`tools/<name>`);
-`prefix` the archive's folder that is the tool (`-`: the whole archive); the URLs are Longshot's store, a file
+`prefix` the archive's folder that is the tool (`-`: the whole archive); the URLs are Lyra's store, a file
 `<sha256>-<name>.tar.zst` of the organization's generic package `<name>-<system>`, version `<version>`, from
 `git-cdn.magicbean.dev` (Cloudflare's edge), then `git.magicbean.dev`. A package version's files never change and are
 never pruned.
@@ -322,7 +322,7 @@ and developers run. Making them is for whoever bumps a pin. A bump is two pull r
 2. **The archive.** Once the pin is on `main`, someone with access to
    [MagicBeanAdmin/Release](https://git.magicbean.dev/MagicBeanAdmin/Release) starts its *Longshot tools* workflow
    ([`longshot-tools.yml`](https://git.magicbean.dev/MagicBeanAdmin/Release/src/branch/main/.forgejo/workflows/longshot-tools.yml):
-   *Actions* > *Longshot tools* > *Run workflow*, **tools** `<system>/<name> ...` or `all`, **publish** on; off is a dry
+   *Actions* > *Lyra tools* > *Run workflow*, **tools** `<system>/<name> ...` or `all`, **publish** on; off is a dry
    run that uploads nothing). Its make job makes each archive of `main` with its recipe in Ubuntu 22.04, makes it again from
    nothing but the downloads and stops unless the two are the same bytes; its publish job, which runs nothing of this
    repository's, refuses a version `tools.lock` names with other bytes, uploads the archives as BeanTools with Release's
@@ -336,7 +336,7 @@ be that line's bytes (`make.sh` and Release's upload refuse another), so a recip
 new version (its `*_TRIM`). Every line's first two URLs must be the store's (`dev tools check` refuses any other), and
 each of the release's build jobs checks before it builds the program it ships that every line's archive is there with
 its size and SHA-256 (`longshot-packager tools check --require`): a release only downloads tools. A line whose archive
-is not there stops it with "a tools.lock line's archive is not in Longshot's store": run Release's *Longshot tools*
+is not there stops it with "a tools.lock line's archive is not in Lyra's store": run Release's *Lyra tools*
 workflow for it. Every one of these is build-driver's `tools/`, the one reader of `tools.lock`, run as
 `longshot-builder dev tools` (developers, CI) or `longshot-packager tools` (the release); each job that runs one builds
 its program first, which needs none of the tools to be built. In an emergency an archive can be
@@ -395,17 +395,17 @@ launcher: `/download/launcher/<os>` for the best channel there is (stable, else 
 
 ### Installing the launcher
 
-The Rust launcher ships one program per platform. Download `LongshotLauncher-<v>-windows-x64.exe` on Windows or
-`LongshotLauncher-<v>-linux-x64.AppImage` on Linux. On first launch, choose where the program and its data should live.
+The Rust launcher ships one program per platform. Download `LyraLauncher-<v>-windows-x64.exe` on Windows or
+`LyraLauncher-<v>-linux-x64.AppImage` on Linux. On first launch, choose where the program and its data should live.
 
 | Choice | Where files go |
 | --- | --- |
-| Install on Windows | The program goes in `%LOCALAPPDATA%\Programs\LongshotLauncher`, with a Start menu shortcut and an Apps & features entry. |
-| Install on Linux | The AppImage goes in `$XDG_DATA_HOME/longshot`, normally `~/.local/share/longshot/LongshotLauncher.AppImage`. The installer adds an applications menu entry. |
-| Use the download portably | A `Longshot` folder beside the program contains `.portable`, `data/` for profiles, saves, mods and versions, and `cache/` for generated build files. Move the program and this folder together. |
+| Install on Windows | The program goes in `%LOCALAPPDATA%\Programs\LyraLauncher`, with a Start menu shortcut and an Apps & features entry. |
+| Install on Linux | The AppImage goes in `$XDG_DATA_HOME/longshot`, normally `~/.local/share/lyra/LyraLauncher.AppImage`. The installer adds an applications menu entry. |
+| Use the download portably | A `Lyra` folder beside the program contains `.portable`, `data/` for profiles, saves, mods and versions, and `cache/` for generated build files. Move the program and this folder together. |
 
 Existing portable installations keep their data location. Windows recognizes the `portable` file beside the executable
-and its `LongshotLauncher-data` folder. Linux recognizes an existing `<AppImage>.home` folder. Package-managed copies
+and its `LyraLauncher-data` folder. Linux recognizes an existing `<AppImage>.home` folder. Package-managed copies
 receive launcher updates through their package manager.
 
 **Compatibility downloads.** Releases also publish the Windows executable under its old `-windows-x64-setup.exe`
@@ -435,7 +435,7 @@ once) and the crates (about 55 MB, once). CI builds no pull request's files for 
 
 ## RecompLauncher
 
-[RecompLauncher](https://recomplauncher.com) can install and build Longshot through `recomplauncher.json`
+[RecompLauncher](https://recomplauncher.com) can install and build Lyra through `recomplauncher.json`
 (`tests/test_recomplauncher_json.py`). A release carries it in `longshot-builder-<v>-<platform>-recomplauncher.zip`, made
 by each platform's build job (`longshot-packager release recomplauncher`, right after
 `release files`) from the platform's full file, and uploaded with it: `SHA256SUMS` names both. RecompLauncher only finds releases on GitHub, so a
@@ -444,22 +444,22 @@ player adds the zip to it by hand.
 RecompLauncher's [Recomp Standards](https://github.com/elripalda/RecompLauncher/blob/main/docs/DEVELOPERS.md#recomp-standards)
 ask for one program, the one players start, that builds the game when it must and then runs it, and that is not named
 a builder: with Easy Setup off, and from a shortcut or a Steam entry, RecompLauncher starts the release's program with
-its `start` arguments. So the zip holds longshot-builder once, as `Longshot.exe` on Windows and `Longshot.x86_64` on
+its `start` arguments. So the zip holds longshot-builder once, as `Lyra.exe` on Windows and `Lyra.x86_64` on
 Linux, and `start` and `prepare` both run it. The install folder is a version folder
-([play](build.md#play-the-version-folder-and-the-profile)), and the player's profile is `{config}/Longshot`
-(`%APPDATA%\Longshot` on Windows, where the game kept its saves before; `~/.config/Longshot` on Linux):
+([play](build.md#play-the-version-folder-and-the-profile)), and the player's profile is `{config}/Lyra`
+(`%APPDATA%\Lyra` on Windows, where the game kept its saves before; `~/.config/Lyra` on Linux):
 
 | Where | What it is |
 |---|---|
-| `{install}/Longshot.exe` / `Longshot.x86_64` | longshot-builder: the program players start, and the build step |
+| `{install}/Lyra.exe` / `Lyra.x86_64` | longshot-builder: the program players start, and the build step |
 | `{install}/recomplauncher.json` | this profile of RecompLauncher's |
-| `{install}/builds/default/` | the game folder the build makes: the game (`longshot`, `longshot.exe`), its record, `logs/` |
+| `{install}/builds/default/` | the game folder the build makes: the game (`longshot`, `lyra.exe`), its record, `logs/` |
 | `{install}/cache/` | the builder's cache (tools, work folders, stores), the version folder's own |
-| `{config}/Longshot/profile.json` | the player's profile: the copy (`game`) and the upscalers, beside the Mod API's keys |
-| `{config}/Longshot/settings.ini` | the game's settings (from `LONGSHOT_PROFILE`): RecompLauncher's `config` |
-| `{config}/Longshot/saves/` | the game's saves (from `LONGSHOT_PROFILE`): `save/`, `save-work/` |
+| `{config}/Lyra/profile.json` | the player's profile: the copy (`game`) and the upscalers, beside the Mod API's keys |
+| `{config}/Lyra/settings.ini` | the game's settings (from `LONGSHOT_PROFILE`): RecompLauncher's `config` |
+| `{config}/Lyra/saves/` | the game's saves (from `LONGSHOT_PROFILE`): `save/`, `save-work/` |
 
-- **Play** (`start`: `Longshot.exe --profile {config}/Longshot`): longshot-builder plays (`src/play.rs`,
+- **Play** (`start`: `Lyra.exe --profile {config}/Lyra`): longshot-builder plays (`src/play.rs`,
   `build_driver::play`): the fast check, `update` only when it says so (the log in
   `builds/default/logs/longshot_update.log`), then `builds/default/longshot` with every other argument and
   `LONGSHOT_PROFILE` in its environment (the game's saves are the profile's `saves/`, its settings its `settings.ini`). It waits for the game and its exit status is the game's; a game that asked to be built again over its channel and exited 0 is an update and a new start. A profile with no copy and none chosen exits 120; a build or a
@@ -470,7 +470,7 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
   [output](build.md#output)), and `exit_codes` explain them; `folders.logs` is the game folder's `logs/`.
   RecompLauncher's placeholders are taken in `start.args` as in `prepare.args`; should a
   RecompLauncher take none there, `start` with no arguments still plays, with `profile/` beside the program.
-- **No console on Windows**: the zip's `Longshot.exe` is the full file with its PE subsystem made a windowed one's (2,
+- **No console on Windows**: the zip's `Lyra.exe` is the full file with its PE subsystem made a windowed one's (2,
   not 3: `windowed` in the release crate's `swap.rs`), so nothing opens a console when it starts, and it gives what it starts (the
   compilers, the shader preparation) a hidden console of its own (build-core's `hidden_console`). Started from a
   console (a developer's terminal), it joins that one instead (`AttachConsole(ATTACH_PARENT_PROCESS)`), so what it says
@@ -478,11 +478,11 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
   game, given none, writes its log file. That one field is all that differs from the full file. The release's main
   file (`longshot-builder-<v>-windows-x64.exe`) stays a console program: developers, CI and a launcher reading `--output json`
   run it as one, and a console program's start waits in a terminal while a windowed one's returns at once. A launcher
-  that makes a version folder players start puts the windowed `Longshot.exe` there: the RecompLauncher zip's, or the
+  that makes a version folder players start puts the windowed `Lyra.exe` there: the RecompLauncher zip's, or the
   main file with that one field (2 bytes at the PE header's offset + 92) set to 2.
 - **The game files** are its input `game`: the .nup (or a dump's folder), checked by its build ID. The game reads the
   .nup where it is, so it must stay there; nothing of it is copied, and there is no `keeps_copy`.
-- **The build** (`prepare`) is `Longshot.exe build --game <copy> --profile {config}/Longshot --output recomplauncher` (a builder
+- **The build** (`prepare`) is `Lyra.exe build --game <copy> --profile {config}/Lyra --output recomplauncher` (a builder
   command, so by that name too it builds): the profile's `profile.json` written (its copy and upscalers), then
   `{install}/builds/default` built with the stamp the fast check compares.
   RecompLauncher reads `progress <0..1> <the step>` and `error <text>` lines on stdout (`--output recomplauncher`, build-core's
@@ -494,7 +494,7 @@ Linux, and `start` and `prepare` both run it. The install folder is a version fo
   the folder has its record, `builds/default/longshot_build.json` (`done`).
 - **Saves** are the save folders only: the profile's `saves/save`, and the save folders and mouse sensitivity of the
   per-user place, where the game kept its saves before and keeps the mouse's sensitivity still (`{local}/longshot`,
-  `{config}/Longshot`), never the whole data folder: on Linux, `~/.local/share/longshot` also holds the NFC tags, NVIDIA's files and the save backups.
+  `{config}/Lyra`), never the whole data folder: on Linux, `~/.local/share/lyra` also holds the NFC tags, NVIDIA's files and the save backups.
 - RecompLauncher builds the game again whenever the release it installed changes, so the file ships as it is, with
   nothing stamped per release. It needs RecompLauncher 0.90 Beta 68 or newer (an input's `check`).
 
@@ -504,7 +504,7 @@ not `--output json`'s events).
 
 ## One-time setup
 
-What a repository needs before its first release (the organization's secret is shared by Longshot and the launcher):
+What a repository needs before its first release (the organization's secret is shared by Lyra and the launcher):
 
 1. **The key.** On a PC you trust, `python -I ../Tooling/scripts/release.py keygen <safe folder>`. Put the printed line in the
    launcher's `Core/ReleaseTrust.cs` and in [`scripts/release_keys.json`](../../../scripts/release_keys.json), a pull
@@ -522,7 +522,7 @@ What a repository needs before its first release (the organization's secret is s
    `SHA256SUMS` are accepted.
 5. **Actions and runners:** Actions enabled on the repository, and Linux runners registered (the Windows files are
    cross-built on Linux; the runners are in [CI](ci.md#runners)).
-6. **The tools' packages:** every line's archive in the store (Release's *Longshot tools* workflow uploads them), so that
+6. **The tools' packages:** every line's archive in the store (Release's *Lyra tools* workflow uploads them), so that
    `longshot-builder dev tools check --require` passes.
 7. **Try it** on a fork, or with a throwaway key: `LONGSHOT_LAUNCHER_TRUST=<test .pub.pem>` makes a launcher accept a
    release signed with it.
@@ -539,8 +539,8 @@ What a repository needs before its first release (the organization's secret is s
 | *Publish*: HTTP 401/403 | the run isn't a push to this repository: release from a tag or push here only |
 | "is already published" | a re-run of a released version: nothing to do |
 | *The version*: "tools.lock is missing" | [bump the tool](#bumping-a-tool) |
-| *The version*: "a tools.lock line's archive is not in Longshot's store" | run Release's *Longshot tools* workflow for that tool, or fix the line ([bumping a tool](#bumping-a-tool)) |
-| *Longshot tools*: "is not made the same twice" or "A package version's files never change" | the recipe's output depends on something unpinned (a time stamp, a path, the system's own tool), or its files changed under a version already in the store: fix the recipe, or give it a new version (its `*_TRIM`) |
+| *The version*: "a tools.lock line's archive is not in Lyra's store" | run Release's *Lyra tools* workflow for that tool, or fix the line ([bumping a tool](#bumping-a-tool)) |
+| *Lyra tools*: "is not made the same twice" or "A package version's files never change" | the recipe's output depends on something unpinned (a time stamp, a path, the system's own tool), or its files changed under a version already in the store: fix the recipe, or give it a new version (its `*_TRIM`) |
 | Too many nightlies | the prune failed on a protected `nightly-*` tag: unprotect it, or `RELEASE_TOKEN=<token> release.py prune` |
 | `next` or `notes`: "git-cliff is needed" | `export GIT_CLIFF=$(python -I ../Tooling/scripts/release.py git-cliff <folder>)` |
 | A launcher offers nothing on a channel | `release.py channels`, then check that release's files and signature |

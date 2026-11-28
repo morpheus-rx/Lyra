@@ -77,7 +77,7 @@ int a64_call_miss(Ctx *c, uint64_t target) {
     if (!target) {
         /* (longshot) a callback table entry zeroed at run time: OoT's UpdateTextBoxTextureThread reaches its text release trampoline
            with a null function pointer at the same cutscene point every session. 0 is never a real function; returning 1 turns the
-           tail call into a plain return. chrispository, Longshot PR 55 */
+           tail call into a plain return. chrispository, Lyra PR 55 */
         static volatile LONG logged;
         if (InterlockedIncrement(&logged) <= 8)
             hos_log("skipped an indirect call to 0 (lr %#llx, thread %s)", (unsigned long long)c->x[30], hos_thread_name(hos_self()));

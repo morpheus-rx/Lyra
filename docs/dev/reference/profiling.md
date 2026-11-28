@@ -1,6 +1,6 @@
 # Profiling
 
-How to find where Longshot's time goes: the profiling mode, Tracy, the samplers and traces, and the scripts that read
+How to find where Lyra's time goes: the profiling mode, Tracy, the samplers and traces, and the scripts that read
 them. To measure a change against `main` once you know what to change, follow the
 [measure skill](../../../.claude/skills/measure/SKILL.md); this page is about finding what to change.
 
@@ -22,14 +22,14 @@ numbers.
 | What each program's draws produce on the GPU in one frame | [Draw statistics](#draw-statistics) |
 | Is switch A faster than switch B, within the noise? | [An A/B within one run](../developing.md#an-ab-within-one-run) (`HOS_AB`) |
 | Where CPU time goes by category, for a publishable report | [CPU profile](#cpu-profile) |
-| How does Longshot run on players' PCs? | [Performance statistics](#performance-statistics) |
+| How does Lyra run on players' PCs? | [Performance statistics](#performance-statistics) |
 | How often each of the game's functions, blocks and branches runs, for the lifter to optimise by | The guest profile: an instrumented build and `HOS_GUEST_PROFILE` ([the build](build.md#the-guest-profile)) |
 
 Every profiling tool costs frame rate. Use them to find what to optimise, then measure the change without them.
 
 ## The profiling mode
 
-`HOS_PROFILE=1` (in the environment or `longshot_env.txt`) turns on the samplers, traces and timing logs for one run and
+`HOS_PROFILE=1` (in the environment or `lyra_env.txt`) turns on the samplers, traces and timing logs for one run and
 records them in `logs/profile-<date>-<time>/` in the game folder ([`host/profiling.c`](../../../host/profiling.c)). The
 log's `env: HOS_PROFILE=1: a profile of this run in ...` line names the folder. It is also what
 [Report slow performance](../../user/performance-report.md) asks players to turn on.
@@ -48,7 +48,7 @@ It sets these defaults; a switch you set yourself keeps your value (`RX_VK_PASS_
 
 The folder also gets `cpu.csv` (the process's CPU and memory, and the system's available memory, every second),
 `events.txt` (each wait of `HOS_VCORE_LOG_MS`, default 50 ms, or more for a virtual core, with its cause), and
-`process.json` plus `longshot_options.ini` (the run's switches and settings). All times are on the host's clock
+`process.json` plus `lyra_options.ini` (the run's switches and settings). All times are on the host's clock
 (`hos_now_ns`), so samples, frames, presents and events line up.
 
 Read it:
@@ -113,7 +113,7 @@ The profiling switches beyond those the profiling mode sets. Defaults and the fu
 [switches](switches.md) and [`switches.def`](../../../gpu/vk/switches.def).
 
 Switches that name a file (`HOS_SAMPLE_FILE`, `HOS_SAMPLE_ALL`, `HOS_SLOW_FRAMES`, `HOS_CHAIN`, `HOS_PRESENT_TRACE`,
-`RX_VK_FRAME_LOG`) take their value from the environment only, never from `longshot_env.txt`.
+`RX_VK_FRAME_LOG`) take their value from the environment only, never from `lyra_env.txt`.
 
 | Switch | What it records |
 |---|---|

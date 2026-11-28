@@ -3,9 +3,9 @@
 Find what you see below and follow its steps: each one names the exact message, file or setting to look for. Nothing
 fits, or the fix didn't work? [Still stuck?](#still-stuck) says where the log is and how to ask.
 
-Not sure where to start? Run Longshot's own check in a terminal, in its folder: `./Longshot.x86_64 doctor` on Linux,
-`Longshot.exe doctor` on Windows (add `--profile <folder>` for a profile of your own). It looks at your graphics driver,
-free space, game files, folders, Windows' long paths and Defender, and whether Longshot is already running, and says a
+Not sure where to start? Run Lyra's own check in a terminal, in its folder: `./Lyra.x86_64 doctor` on Linux,
+`Lyra.exe doctor` on Windows (add `--profile <folder>` for a profile of your own). It looks at your graphics driver,
+free space, game files, folders, Windows' long paths and Defender, and whether Lyra is already running, and says a
 fix for anything in the way. It changes nothing.
 
 - [Installing and building](#installing-and-building)
@@ -20,7 +20,7 @@ fix for anything in the way. It changes nothing.
 
 ### The launcher says "This version isn't supported"
 
-Or: "Longshot supports build e0f3ccfa". Longshot builds from one version of the game only.
+Or: "Lyra supports build e0f3ccfa". Lyra builds from one version of the game only.
 
 1. **Check the version.** You need program `0400486024DEC000` with update **v131072** (build `e0f3ccfa`); see
    [the requirements](requirements.md). The game without its update, or with another one, won't build.
@@ -43,14 +43,14 @@ The game reads its files from the `.nup` you built it from, where it was then. M
 
 ### "Your antivirus removed part of the build tools"
 
-A false alarm on unsigned programs: Longshot isn't code-signed yet.
+A false alarm on unsigned programs: Lyra isn't code-signed yet.
 
 1. **Get the files back.** Restore them from Windows Security's **Protection history**, and add the launcher's folders
-   to its exclusions: `%LOCALAPPDATA%\LongshotLauncher` (its data: each version's builder, in
-   `toolchains`, and the build files, where the builder unpacks its build tools) and `%LOCALAPPDATA%\Programs\LongshotLauncher` (the launcher itself). The portable
-   launcher keeps its data in `LongshotLauncher-data` beside `LongshotLauncher.exe` instead.
+   to its exclusions: `%LOCALAPPDATA%\LyraLauncher` (its data: each version's builder, in
+   `toolchains`, and the build files, where the builder unpacks its build tools) and `%LOCALAPPDATA%\Programs\LyraLauncher` (the launcher itself). The portable
+   launcher keeps its data in `LyraLauncher-data` beside `LyraLauncher.exe` instead.
 2. **Build again.** If a file is still missing, delete that version's folder in
-   `%LOCALAPPDATA%\LongshotLauncher\toolchains` (it is named after the version, such as `v3.0.0`): the next build
+   `%LOCALAPPDATA%\LyraLauncher\toolchains` (it is named after the version, such as `v3.0.0`): the next build
    downloads it again and checks it. If the build then says a build tool is missing, remove the build files (the launcher's
    **Storage** page): the builder unpacks its tools again, checking every file.
 
@@ -69,14 +69,14 @@ download is genuine.
    2 GB: the compiled files) in the launcher's build files, so the next update only rebuilds what changed; the
    launcher's **Storage** page shows them and removes them. Removing them is safe; the next build then takes as long as
    the first. (`longshot-builder` run by hand keeps them in `~/.cache/longshot-builder` on Linux and
-   `%LOCALAPPDATA%\Longshot\Builder` on Windows.)
+   `%LOCALAPPDATA%\Lyra\Builder` on Windows.)
 
 [Search build reports](https://longshot.magicbean.dev/progress/#problem-search?q=build)
 
 ### Linux: the launcher or the build won't start
 
 1. **Let the launcher run as a program.** In your file manager, open its **Properties** and turn on "Allow executing
-   file as program", or run `chmod +x LongshotLauncher-*-x86_64.AppImage`.
+   file as program", or run `chmod +x LyraLauncher-*-x86_64.AppImage`.
 2. **Check your system.** Linux needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or newer). A CPU without AVX2
    builds and plays too: the game and its renderer are built for your processor.
 
@@ -87,13 +87,13 @@ download is genuine.
 ### The game opens and closes, shows a black screen, or the log says "device lost"
 
 1. **Update your graphics driver.** On Linux, update Mesa or the NVIDIA driver.
-2. **Check your graphics card.** Longshot needs **Vulkan 1.3**; see [the requirements](requirements.md). A
+2. **Check your graphics card.** Lyra needs **Vulkan 1.3**; see [the requirements](requirements.md). A
    driver update can't add it to an older card that doesn't have it.
 3. **AMD cards** have known crashes ([#708](https://github.com/NotRexed/Hookshot/issues/708),
    [#614](https://github.com/NotRexed/Hookshot/issues/614)). To try the other drawing path, add the line
-   `RX_VK_MESH_SHADERS=compute` to your profile's [`longshot_env.txt`](advanced.md#switches-longshot_envtxt) (usually a little slower; delete the line to
+   `RX_VK_MESH_SHADERS=compute` to your profile's [`lyra_env.txt`](advanced.md#switches-longshot_envtxt) (usually a little slower; delete the line to
    undo it).
-4. **Read the end of the log.** `longshot_log.txt` in the game folder's `logs` folder has the last run; its last lines
+4. **Read the end of the log.** `lyra_log.txt` in the game folder's `logs` folder has the last run; its last lines
    usually say what failed.
 
 [Search crash reports](https://longshot.magicbean.dev/progress/#problem-search?q=crash) · [Search black-screen reports](https://longshot.magicbean.dev/progress/#problem-search?q=black+screen)
@@ -111,7 +111,7 @@ The log names `igvk64.dll`, Intel's driver.
 4. **On integrated graphics with 4 CPU threads or fewer,** choose **Set up for a weak laptop** on the Debug tab, and leave
    **ASTC as RGBA8** off: its larger textures take memory the graphics share with the rest of the PC.
 
-If it still crashes, [report it](#still-stuck) with a log from a run with `HOS_VIDEO_LOG=1` in `longshot_env.txt`, and
+If it still crashes, [report it](#still-stuck) with a log from a run with `HOS_VIDEO_LOG=1` in `lyra_env.txt`, and
 the FPS on the title screen and in the first scene.
 
 [Search Intel reports](https://longshot.magicbean.dev/progress/#problem-search?q=intel)
@@ -163,7 +163,7 @@ says `0xc00000fd` with those lines is the same thing, from a version before the 
 
 ### Parts of the picture are missing, or a message says your card has no mesh shader support
 
-Without mesh shaders, Longshot draws through its compute fallback, which leaves some draws out
+Without mesh shaders, Lyra draws through its compute fallback, which leaves some draws out
 ([#640](https://github.com/NotRexed/Hookshot/issues/640)).
 
 1. **Update your graphics driver:** a card and driver with mesh shaders draw everything. NVIDIA RTX 20 series and
@@ -176,7 +176,7 @@ Without mesh shaders, Longshot draws through its compute fallback, which leaves 
 
 1. **Look for `longshot_damaged_files.txt`** in the game folder. The build writes it when your dump of the game is
    incomplete (about 23.3 GB instead of 23.8 GB), listing each damaged file and what was put in its place.
-2. **Look in `longshot_log.txt` for `is damaged in this copy of the game`.** A game built from `romfs` and `exefs`
+2. **Look in `lyra_log.txt` for `is damaged in this copy of the game`.** A game built from `romfs` and `exefs`
    folders (unpacked by another tool, or by hand) rather than from the `.nup` gets no `longshot_damaged_files.txt`. The game then reads a similar
    texture in place of each damaged one as it plays, writes nothing to your game files, and logs one line per file.
    Without it, the Great Fairy Fountain's damaged floor cost about a third of the frame rate in the starting forest
@@ -192,14 +192,14 @@ Without mesh shaders, Longshot draws through its compute fallback, which leaves 
 2. **Watch the memory.** It can use much more graphics memory, and stalls when the card runs out. To undo it, turn the
    row off and restart.
 
-If the row can't be changed, `longshot_env.txt` sets it: remove its `RX_VK_ASTC_RGBA8=1` line.
+If the row can't be changed, `lyra_env.txt` sets it: remove its `RX_VK_ASTC_RGBA8=1` line.
 
 [Search AMD reports](https://longshot.magicbean.dev/progress/#problem-search?q=amd)
 
 ### Windows: HDR is on, but the game stays SDR
 
 The **HDR** row in the **Graphics** tab of the menu (<kbd>F1</kbd>) says why under its help ("The picture stays
-SDR: ..."), and `longshot_log.txt` has the same in its `vk: HDR:` line.
+SDR: ..."), and `lyra_log.txt` has the same in its `vk: HDR:` line.
 
 1. **"HDR is off for this display":** turn on **Use HDR** for the display the game is on, in Windows' **Settings >
    System > Display**.
@@ -207,7 +207,7 @@ SDR: ..."), and `longshot_log.txt` has the same in its `vk: HDR:` line.
    the driver doesn't offer HDR to Vulkan games. Updating the driver may not be enough: reinstall it with a clean
    install (NVIDIA: run the driver's installer from nvidia.com, choose **Custom**, tick **Perform a clean
    installation**), then restart the PC. A clean install resets the driver's settings, such as the output colour
-   depth. If the line stays, [report it](#still-stuck) with your graphics card, your display and `longshot_log.txt`.
+   depth. If the line stays, [report it](#still-stuck) with your graphics card, your display and `lyra_log.txt`.
 3. **Update the graphics driver** if neither fits.
 
 [Search HDR reports](https://longshot.magicbean.dev/progress/#problem-search?q=hdr)
@@ -256,15 +256,15 @@ driver's limit itself.
 
 ### A movie stutters, falls behind its sound, or starts on a black picture
 
-On a CPU with 4 logical processors or fewer, the decoder uses 2 threads; `HOS_DAV1D_THREADS=<n>` in `longshot_env.txt`
-sets another count. Run once with `HOS_VIDEO_LOG=1` in `longshot_env.txt` and attach the log: its `video:` lines say how
+On a CPU with 4 logical processors or fewer, the decoder uses 2 threads; `HOS_DAV1D_THREADS=<n>` in `lyra_env.txt`
+sets another count. Run once with `HOS_VIDEO_LOG=1` in `lyra_env.txt` and attach the log: its `video:` lines say how
 long each picture took to decode.
 
 [Search movie reports](https://longshot.magicbean.dev/progress/#problem-search?q=movie)
 
 ### Steam Deck: the game freezes and closes in the starting area or first dungeon
 
-`journalctl -k` shows `gfx_0.0.0 timeout`. Add the line `RX_VK_MESH_NOCULL=2c56dc1006942f74` to `longshot_env.txt` in
+`journalctl -k` shows `gfx_0.0.0 timeout`. Add the line `RX_VK_MESH_NOCULL=2c56dc1006942f74` to `lyra_env.txt` in
 the game folder: it turns off the culling pass that runs for seconds there, and every model is still drawn
 ([#817](https://github.com/NotRexed/Hookshot/issues/817)).
 
@@ -310,7 +310,7 @@ Input**.
 ### A save is missing, or a save transfer or update went wrong
 
 1. **Close the game** and stop copying, so nothing else is overwritten.
-2. **Copy the save folder somewhere safe:** see [where Longshot keeps them](saves.md#where-longshot-keeps-them).
+2. **Copy the save folder somewhere safe:** see [where Lyra keeps them](saves.md#where-longshot-keeps-them).
 3. **Put the backup back.** Every copy the launcher makes backs up the save it replaces first:
    [undo a copy](saves.md#undo-a-copy) shows where. An update keeps your saves; the
    [updates guide](updates-and-saves.md) says what else it keeps.
@@ -330,29 +330,29 @@ the file lists them all, and an update keeps the one you set.
 
 ### Windows Defender or the browser flags the download
 
-Longshot isn't code-signed yet, so Defender often guesses `Trojan:Win32/Wacatac.H!ml` or `Wacatac.B!ml`: the `!ml`
+Lyra isn't code-signed yet, so Defender often guesses `Trojan:Win32/Wacatac.H!ml` or `Wacatac.B!ml`: the `!ml`
 means a guess, not a known virus.
 
 1. **Check where it came from.** Only the [launcher's releases](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher/releases)
    and [Longshot's](https://git.magicbean.dev/MagicBeanDev/Longshot/releases) are official;
    [the download page](https://longshot.magicbean.dev/download) sends you there.
 2. **Let it through safely.** The [antivirus guide](https://longshot.magicbean.dev/help/antivirus/) shows how to check
-   the file, restore it, and exclude only Longshot's folders.
+   the file, restore it, and exclude only Lyra's folders.
 
 [Search antivirus reports](https://longshot.magicbean.dev/progress/#problem-search?q=antivirus)
 
 ## Still stuck?
 
-1. **After a crash, click Report.** When Longshot closes unexpectedly, at the start or while you play, a window says what
-   happened and, where it can tell, why (update the graphics driver: Longshot needs Vulkan 1.3; out of memory; build
+1. **After a crash, click Report.** When Lyra closes unexpectedly, at the start or while you play, a window says what
+   happened and, where it can tell, why (update the graphics driver: Lyra needs Vulkan 1.3; out of memory; build
    the game again). **Report** copies a report to your clipboard (the error, your PC's hardware and the end of the log,
    with your home folder and user name taken out; no saves or game files) and opens the issue form in your browser:
-   paste it into the form's `longshot_log.txt` box, then say what you were doing. The game sends nothing itself.
+   paste it into the form's `lyra_log.txt` box, then say what you were doing. The game sends nothing itself.
    **Open the log folder** shows the logs. The report is also saved in the game folder's `bug-reports/pending` folder.
 2. **Make a bug report.** Open the menu (<kbd>F1</kbd>), go to **Gameplay** and choose **Bug report**. It saves a folder
    in `bug-reports` in the game folder with the log, a picture and `report.txt`, which ends with a link that opens the
    report form already filled in. Your home folder and user name are taken out.
-3. **Or find the log yourself,** if the game doesn't get that far: `longshot_log.txt` in the game folder's `logs` folder is the last
+3. **Or find the log yourself,** if the game doesn't get that far: `lyra_log.txt` in the game folder's `logs` folder is the last
    run, and `longshot_log.1.txt` to `.4.txt` the four before it. On Linux, `longshot_startup.log` has the startup
    errors. The logs are safe to send: your home folder is written `~` and your user name `<user>`.
 4. **Search the reports.** [Someone may have had it already](https://longshot.magicbean.dev/progress/#problem-search),

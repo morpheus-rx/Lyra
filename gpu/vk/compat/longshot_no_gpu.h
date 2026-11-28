@@ -20,10 +20,10 @@ enum {
     LONGSHOT_NO_GPU_NVIDIA_VULKAN,     // an NVIDIA card and NVIDIA's driver loaded, but no Vulkan device listed
     LONGSHOT_NO_GPU_COUNT
 };
-typedef struct LongshotNoGpu {
+typedef struct LyraNoGpu {
     int cause, realtime, nvidia_card, nvidia_loaded;
     char cards[160];   // the graphics cards' PCI vendor:device, "10de:2d05 1002:164e" ("" none found)
-} LongshotNoGpu;
+} LyraNoGpu;
 
 // The cause's name in the log line, and back (the crash window: -1 for a name it does not know)
 static inline const char *longshot_no_gpu_key(int cause) {
@@ -59,7 +59,7 @@ static inline int longshot_no_gpu_is_dir(const char *root, const char *rel) {
     return !stat(path, &s) && S_ISDIR(s.st_mode);
 }
 // What the PC says: root "" for its own /sys and /proc, a folder that holds sys/ and proc/ for a test, NULL for nothing
-static inline void longshot_no_gpu_probe(const char *root, LongshotNoGpu *g) {
+static inline void longshot_no_gpu_probe(const char *root, LyraNoGpu *g) {
     memset(g, 0, sizeof *g);
     if (!root) return;
     char text[256];
@@ -91,7 +91,7 @@ static inline void longshot_no_gpu_probe(const char *root, LongshotNoGpu *g) {
                                                                                : LONGSHOT_NO_GPU_NVIDIA_UNLOADED;
 }
 // The renderer's line (after "vk: "): "no Vulkan device (cause nvidia-rt): graphics cards 10de:2d05; ...". The length written
-static inline size_t longshot_no_gpu_line(char *out, size_t cap, const LongshotNoGpu *g) {
+static inline size_t longshot_no_gpu_line(char *out, size_t cap, const LyraNoGpu *g) {
     const char *why = g->cause == LONGSHOT_NO_GPU_NVIDIA_RT ? "NVIDIA's module is not loaded on a real-time kernel (PREEMPT_RT); "
                                                               "a driver compatibility or loading issue is possible"
                     : g->cause == LONGSHOT_NO_GPU_NVIDIA_UNLOADED ? "NVIDIA's kernel module is not loaded"

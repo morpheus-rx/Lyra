@@ -1,5 +1,5 @@
 //! The Windows game's resources, as `.res` files its link takes: the
-//! manifest, Longshot's icon, and the game's name when the builder read it.
+//! manifest, Lyra's icon, and the game's name when the builder read it.
 
 use build_core::res;
 pub use build_core::res::{ico_images, without_icons};
@@ -13,7 +13,7 @@ pub use build_core::res::{ico_images, without_icons};
 /// take a path of more than 260 units (host/hos_paths.h's buffers hold HOS_PATH_CAP bytes).
 pub const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Longshot.Game" version="1.0.0.0"/>
+  <assemblyIdentity type="win32" name="Lyra.Game" version="1.0.0.0"/>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
       <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>

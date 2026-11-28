@@ -1,4 +1,4 @@
-//! The `mod` command's one dispatch point: `longshot-builder mod <anything...>` (and `Longshot.exe mod ...`) calls
+//! The `mod` command's one dispatch point: `longshot-builder mod <anything...>` (and `Lyra.exe mod ...`) calls
 //! [`run`] with the arguments after `mod` and a [`BuilderCx`], what the builder already knows. Here [`run`] is a stub
 //! that says the tools are not built in ([`MISSING_EXIT`], the `mod_tooling_missing` error); the Mod API's `modtool`
 //! crate fills it (the same extension pattern as [`crate::play::mods_stamp`]).

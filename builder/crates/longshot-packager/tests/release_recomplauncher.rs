@@ -29,7 +29,7 @@ fn the_command_zips_the_checkout_s_recomplauncher_json() {
     let json = std::fs::read(checkout.join("recomplauncher.json")).unwrap();
     // (a stored zip: each member's name and bytes as they are)
     let has = |what: &[u8]| bytes.windows(what.len()).any(|w| w == what);
-    assert!(has(b"Longshot.x86_64") && has(b"the program"), "the program players start");
+    assert!(has(b"Lyra.x86_64") && has(b"the program"), "the program players start");
     assert!(has(b"recomplauncher.json") && has(&json), "the checkout's recomplauncher.json, as it is");
     let _ = std::fs::remove_dir_all(&d);
 }

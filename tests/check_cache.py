@@ -18,7 +18,7 @@ profiling, coverage, response files (`@file`), standard input, an input that isn
 named by its path (what they bring in, the key would not cover), a second output (`-gsplit-dwarf`, a linker's import
 library, map or PDB). Only a compile that succeeds is kept, with what it printed. The cache is shared by every worktree on
 the PC:
-LONGSHOT_CHECK_CACHE=<dir> (default %LOCALAPPDATA%\\Longshot\\check-cache, else $XDG_CACHE_HOME/longshot-checks or
+LONGSHOT_CHECK_CACHE=<dir> (default %LOCALAPPDATA%\\Lyra\\check-cache, else $XDG_CACHE_HOME/longshot-checks or
 ~/.cache/longshot-checks); LONGSHOT_CHECK_CACHE=0 turns it off. run_all.py lets entries unused for 14 days go, and the
 oldest while the cache is over 4 GB. Standard library only.
 
@@ -63,7 +63,7 @@ def root():
     if v and v.strip():
         return v
     if os.name == "nt" and os.environ.get("LOCALAPPDATA"):
-        return os.path.join(os.environ["LOCALAPPDATA"], "Longshot", "check-cache")
+        return os.path.join(os.environ["LOCALAPPDATA"], "Lyra", "check-cache")
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.join(base, "longshot-checks")
 

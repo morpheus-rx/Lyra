@@ -258,11 +258,11 @@ def test_generated_and_runtime(d):
     write(game / vk_mod, b"base renderer")
     write(game / "cache" / "longshot_programs.bin", b"cache")
     write(game / "cache" / "prompts" / "Common.bntx.zs", b"made at run time")   # (the game's, never a build's output)
-    write(game / "logs" / "longshot_log.txt", b"a log")
+    write(game / "logs" / "lyra_log.txt", b"a log")
     write(game / "language.txt", b"en-US")
     write(game / "prompts" / "Common.bntx", b"base prompts")
     write(game / "longshot_pipeline_states_shipped.bin", b"shipped")
-    write(game / "longshot_options.ini", b"[menu]")
+    write(game / "lyra_options.ini", b"[menu]")
     write(game / "cache" / "longshot_vk_pipelines_play_2.bin", b"seeded play cache")   # (what --seed brings, before the build records outputs)
     write(game / "cache" / "longshot_vk_pipelines.stamp", b"the pipeline cache's stamp")
     write(game / "longshot_pipelines.bin.predicting", b"a prediction a crash left unfinished")
@@ -273,7 +273,7 @@ def test_generated_and_runtime(d):
           "cache/longshot_vk_pipelines_play_2.bin" not in outputs and "cache/longshot_vk_pipelines.stamp" not in outputs
           and "longshot_pipelines.bin.predicting" not in outputs)
     write(game / "user" / "save0.bin", b"a save, made in play")
-    write(game / "longshot_env.txt", b"HOS_X=1")
+    write(game / "lyra_env.txt", b"HOS_X=1")
     os.makedirs(out / "romfs" / "a")
     os.link(game / "romfs" / "a" / "data.bin", out / "romfs" / "a" / "data.bin")
     write(out / "romfs" / "prompts" / "icon.bntx", b"new icon")
@@ -381,9 +381,9 @@ def test_rt_refresh(d):
     check("the pack's game", (rt / packs.GAME).read_bytes() == b"pack game, longer")
     renderer_ino = (rt / packs.RENDERER).stat().st_ino
     write(rt / "cache" / "longshot_programs.bin", b"grown in play")
-    write(rt / "logs" / "longshot_log.txt", b"a log")
+    write(rt / "logs" / "lyra_log.txt", b"a log")
     write(rt / "user" / "save0.bin", b"a save")
-    write(rt / "longshot_options.ini", b"[menu]")
+    write(rt / "lyra_options.ini", b"[menu]")
     packs_main(["rt", str(base_dir), str(rt)])   # (the same runtime, now with no pack)
     check("the base's game again", (rt / packs.GAME).read_bytes() == b"base game")
     check("the base's text again", (rt / "texts" / "a.txt").read_bytes() == b"base text")
@@ -391,8 +391,8 @@ def test_rt_refresh(d):
     check("romfs still hard-linked", os.path.samefile(rt / "romfs" / "a" / "data.bin", game / "romfs" / "a" / "data.bin"))
     check("an unchanged module is not copied again", (rt / packs.RENDERER).stat().st_ino == renderer_ino)
     check("the caches play grew are kept", (rt / "cache" / "longshot_programs.bin").read_bytes() == b"grown in play")
-    check("the logs, saves and settings are kept", (rt / "logs" / "longshot_log.txt").exists() and
-          (rt / "user" / "save0.bin").exists() and (rt / "longshot_options.ini").read_bytes() == b"[menu]")
+    check("the logs, saves and settings are kept", (rt / "logs" / "lyra_log.txt").exists() and
+          (rt / "user" / "save0.bin").exists() and (rt / "lyra_options.ini").read_bytes() == b"[menu]")
     made = json.loads((rt / "dev_packs.json").read_text())
     check("dev_packs.json names the runtime's files and layout", made.get("layout") == packs.RT_LAYOUT and
           packs.GAME in made["files"] and "romfs/new.bin" not in made["files"] and made["packs"] == [])
@@ -449,7 +449,7 @@ def test_resolves_inside(d):
     if os.path.exists(upper) and os.path.samefile(upper, rt / "romfs"):   # (a case-insensitive folder: the usual one on Windows)
         check("a path written in another case is the same folder (compared by identity, not by name)",
               packs.resolves_inside(str(rt), upper))
-    for rel, ok in (("romfs/a.bin", True), ("longshot.exe", True), ("..", False), ("a/../b", False), ("a\\..\\b", False),
+    for rel, ok in (("romfs/a.bin", True), ("lyra.exe", True), ("..", False), ("a/../b", False), ("a\\..\\b", False),
                     (".", False), ("", False), ("/x", False), ("romfs/foo:evil", False), ("romfs/foo::$DATA", False)):
         check("in_runtime(%r) is %s" % (rel, ok), packs.in_runtime(str(rt), rel) == ok)
 
@@ -571,7 +571,7 @@ def test_seed(d):
     and nothing else"""
     seed = d / "seed"
     for name, data in (("longshot_vk_pipelines.bin", b"p"), ("longshot_vk_pipelines_play_4.bin", b"play"),
-                       ("longshot_vk_pipelines.stamp", b"stamp"), ("longshot_log.txt", b"not a cache")):
+                       ("longshot_vk_pipelines.stamp", b"stamp"), ("lyra_log.txt", b"not a cache")):
         write(seed / "cache" / name, data)
     for name, data in (("longshot_programs.bin", b"loose beside the game: not a cache of this layout"), ("image.bin", b"game")):
         write(seed / name, data)
@@ -592,7 +592,7 @@ def test_seed(d):
     game = d / "b" / "game"
     for name in ("longshot_vk_pipelines.bin", "longshot_vk_pipelines_play_4.bin", "longshot_vk_pipelines.stamp"):
         check("the seed's cache/%s is copied into cache/" % name, (game / "cache" / name).exists())
-    for name in ("longshot_programs.bin", "image.bin", "cache/longshot_log.txt"):
+    for name in ("longshot_programs.bin", "image.bin", "cache/lyra_log.txt"):
         check("the seed's %s is not" % name, not (game / name).exists())
 
 
@@ -605,15 +605,15 @@ def test_warm(d):
                     "open(os.path.join(rt, 'cache', 'longshot_programs.bin'), 'ab').write(b' and more')\n"
                     "open(os.path.join(rt, 'cache', 'longshot_vk_pipelines_play_1.bin'), 'wb').write(b'played')\n"
                     "os.makedirs(os.path.join(rt, 'logs'), exist_ok=True)\n"
-                    "open(os.path.join(rt, 'logs', 'longshot_log.txt'), 'w').write('a log')\n"
-                    "open(os.path.join(rt, 'cache', 'longshot_log.txt'), 'w').write('not a cache either')\n"
+                    "open(os.path.join(rt, 'logs', 'lyra_log.txt'), 'w').write('a log')\n"
+                    "open(os.path.join(rt, 'cache', 'lyra_log.txt'), 'w').write('not a cache either')\n"
                     "open(os.path.join(rt, %r), 'wb').write(b'not a cache')\n" % packs.GAME)
     cmd = '"%s" -I "%s" "{runtime}"' % (sys.executable.replace("\\", "/"), str(play).replace("\\", "/"))
     packs_main(["warm", str(base_dir), "--run", cmd])
     check("a grown cache comes back", (game / "cache" / "longshot_programs.bin").read_bytes() == b"programs and more")
     check("a new play file comes back", (game / "cache" / "longshot_vk_pipelines_play_1.bin").read_bytes() == b"played")
     check("an unchanged cache stays", (game / "cache" / "longshot_vk_pipelines.bin").read_bytes() == b"pipelines")
-    check("a log is not a cache", not (game / "logs").exists() and not (game / "cache" / "longshot_log.txt").exists())
+    check("a log is not a cache", not (game / "logs").exists() and not (game / "cache" / "lyra_log.txt").exists())
     check("a module is never copied back", (game / packs.GAME).read_bytes() == b"base game")
     check("the warm-up's runtime is gone", not (base_dir / "warm-runtime").exists())
     b = json.loads((base_dir / "base.json").read_text())

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 /// What the game and the player write in a game folder, by its name there (a file, or a folder and all in it):
 /// `verify` never checks, repairs nor counts it as extra. The saves (`user/`), the mods (`mods/`, `mods.json`, the
-/// mods' own cache), the settings (`longshot_options.ini`, `language.txt`, `longshot_env.txt`, the mouse's), the
+/// mods' own cache), the settings (`lyra_options.ini`, `language.txt`, `lyra_env.txt`, the mouse's), the
 /// caches and logs the game makes (`cache/`, `logs/`, its bug reports), the performance statistics.
 pub const USER_DATA: [&str; 17] = [
     "config",
@@ -33,8 +33,8 @@ pub const USER_DATA: [&str; 17] = [
     "perf_pending",
     "perf_sent",
     "longshot_perf.ini",
-    "longshot_options.ini",
-    "longshot_env.txt",
+    "lyra_options.ini",
+    "lyra_env.txt",
     "language.txt",
     "mouse_sens.txt",
     "saves-moved.txt",
@@ -250,20 +250,20 @@ mod tests {
     fn built(name: &str) -> (PathBuf, PathBuf) {
         let d = crate::scratch(name);
         let (src, out, work) = (d.join("src"), d.join("game"), d.join("work"));
-        for (rel, bytes) in [("longshot", &b"the game"[..]), ("texts/en.txt", b"words"), ("libSDL2-2.0.so.0", b"sdl")] {
+        for (rel, bytes) in [("lyra", &b"the game"[..]), ("texts/en.txt", b"words"), ("libSDL2-2.0.so.0", b"sdl")] {
             std::fs::create_dir_all(src.join(rel).parent().unwrap()).unwrap();
             std::fs::write(src.join(rel), bytes).unwrap();
         }
         let files: Vec<(PathBuf, PathBuf)> =
-            ["longshot", "texts/en.txt", "libSDL2-2.0.so.0"].iter().map(|r| (src.join(r), out.join(r))).collect();
+            ["lyra", "texts/en.txt", "libSDL2-2.0.so.0"].iter().map(|r| (src.join(r), out.join(r))).collect();
         folder::install(&out, &files, &[], &[]).unwrap();
         Record::new("v1", &crate::GameSource::Nup(d.join("g.nup")), &[]).write(&out).unwrap();
         // (the player's: a save, the settings, the game's caches and logs)
         for (rel, bytes) in [
             ("user/save/slot0.bin", &b"save"[..]),
-            ("longshot_options.ini", b"[video]"),
+            ("lyra_options.ini", b"[video]"),
             ("cache/longshot_programs.bin", b"programs"),
-            ("logs/longshot_log.txt", b"log"),
+            ("logs/lyra_log.txt", b"log"),
             ("language.txt", b"fr\n"),
             ("mods/a/mod.json", b"{}"),
         ] {
@@ -278,7 +278,7 @@ mod tests {
     }
 
     fn user_files(out: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
-        ["user/save/slot0.bin", "longshot_options.ini", "cache/longshot_programs.bin", "logs/longshot_log.txt"]
+        ["user/save/slot0.bin", "lyra_options.ini", "cache/longshot_programs.bin", "logs/lyra_log.txt"]
             .iter()
             .map(|r| {
                 let p = out.join(r);
@@ -295,7 +295,7 @@ mod tests {
         assert!(v.intact(), "{v:?}");
         assert_eq!(v.checked, 3);
         assert!(v.extra.is_empty(), "{v:?}");
-        assert_eq!(v.excluded, ["cache/", "language.txt", "logs/", "longshot_options.ini", "mods/", "user/"]);
+        assert_eq!(v.excluded, ["cache/", "language.txt", "logs/", "lyra_options.ini", "mods/", "user/"]);
     }
 
     #[test]
@@ -303,13 +303,13 @@ mod tests {
         let (out, _) = built("verify-damaged");
         std::fs::write(out.join("texts/en.txt"), b"wordz").unwrap(); // (the same size: the hash says it)
         std::fs::write(out.join("libSDL2-2.0.so.0"), b"a longer library").unwrap();
-        std::fs::remove_file(out.join("longshot")).unwrap();
+        std::fs::remove_file(out.join("lyra")).unwrap();
         std::fs::write(out.join("reshade.ini"), b"x").unwrap();
         // (the player's data changed: none of the builder's business)
         std::fs::write(out.join("user/save/slot0.bin"), b"another save").unwrap();
         let v = verify(&out, 2).unwrap();
         assert!(!v.intact());
-        assert_eq!(v.missing, ["longshot"]);
+        assert_eq!(v.missing, ["lyra"]);
         assert_eq!(v.changed, ["libSDL2-2.0.so.0", "texts/en.txt"]);
         assert_eq!(v.extra, ["reshade.ini"]);
         let lines = say_lines(&v);
@@ -339,19 +339,19 @@ mod tests {
         let (out, work) = built("verify-repair");
         let before = user_files(&out);
         std::fs::write(out.join("texts/en.txt"), b"wordz").unwrap();
-        std::fs::remove_file(out.join("longshot")).unwrap();
+        std::fs::remove_file(out.join("lyra")).unwrap();
         std::fs::write(out.join("libSDL2-2.0.so.0"), b"x").unwrap(); // (no copy of it in the work folder)
         std::fs::write(out.join("reshade.ini"), b"x").unwrap();
         let v = verify(&out, 4).unwrap();
         let r = Reporter::to(build_core::report::Format::Json, Box::new(std::io::sink()));
         let mut repaired = repair(&out, &work, &v, &r).unwrap();
         repaired.sort();
-        assert_eq!(repaired, ["longshot", "texts/en.txt"]);
-        assert_eq!(std::fs::read(out.join("longshot")).unwrap(), b"the game");
+        assert_eq!(repaired, ["lyra", "texts/en.txt"]);
+        assert_eq!(std::fs::read(out.join("lyra")).unwrap(), b"the game");
         let after = verify(&out, 4).unwrap();
         assert_eq!((after.missing.len(), after.changed.clone()), (0, vec!["libSDL2-2.0.so.0".to_string()]));
         // (an update after keeps what was put back: the note has its stat)
-        assert!(folder::ours(&out, &out.join("longshot")));
+        assert!(folder::ours(&out, &out.join("lyra")));
         assert_eq!(user_files(&out), before, "the player's files as they were");
         assert_eq!(std::fs::read(out.join("reshade.ini")).unwrap(), b"x", "an extra file left as it is");
         assert!(!out.join("longshot.new").exists());
@@ -360,12 +360,12 @@ mod tests {
     #[test]
     fn a_copy_in_the_work_folder_that_is_not_the_noted_one_is_not_put_back() {
         let (out, work) = built("verify-stale");
-        std::fs::remove_file(out.join("longshot")).unwrap();
+        std::fs::remove_file(out.join("lyra")).unwrap();
         std::fs::write(work.join("build/longshot"), b"a newer game").unwrap();
         let v = verify(&out, 1).unwrap();
         let r = Reporter::to(build_core::report::Format::Json, Box::new(std::io::sink()));
         assert!(repair(&out, &work, &v, &r).unwrap().is_empty());
-        assert!(!out.join("longshot").exists(), "left for an update");
+        assert!(!out.join("lyra").exists(), "left for an update");
     }
 
     #[test]

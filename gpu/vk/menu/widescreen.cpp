@@ -26,7 +26,7 @@ const char* hn_hud_layout(int v, int variant) {
     static const char* const t[] = {"The hearts, the buttons and the minimap at the screen's own edges and corners.",
                                     "The HUD where it is at 16:9, in the middle (fitted to the width on a narrower screen).",
                                     "Move and resize the hearts, buttons and minimap from their usual places."};
-    static const char* const held = "Set by HOS_WIDE_UI (longshot_env.txt or the environment): remove that line to choose here.";
+    static const char* const held = "Set by HOS_WIDE_UI (lyra_env.txt or the environment): remove that line to choose here.";
     const char* env = getenv("HOS_WIDE_UI");
     if (variant < 0) return env && *env ? held : t[std::clamp(v, 0, 2)];
     return variant == 0 ? t[std::clamp(v, 0, 2)] : variant == 1 && env && *env ? held : nullptr;

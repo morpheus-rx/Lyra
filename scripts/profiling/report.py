@@ -338,7 +338,7 @@ def run(a):
         w("## CPU")
         w("")
         w("Per thread (worker pools as one row), the functions it was running in: **self** the leaf (the function executing, "
-          "the system's or driver's included), **ours** the innermost frame of Longshot's code (who asked for the work). Share "
+          "the system's or driver's included), **ours** the innermost frame of Lyra's code (who asked for the work). Share "
           "of that thread's samples.")
         w("")
         busy = sorted(self_fn, key=lambda g: -sum(self_fn[g].values()))

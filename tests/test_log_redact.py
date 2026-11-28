@@ -133,15 +133,15 @@ CASES = [
     ("C:\\Users\\John Smith\\Games\\x\n", "C:\\Users\\John Smith", "John Smith", 1, "%USERPROFILE%\\Games\\x\n"),
     ("c:/users/john smith/Games\n", "C:\\Users\\John Smith", "John Smith", 1, "%USERPROFILE%/Games\n"),
     ("D:\\Users\\JOHN SMITH\\x\n", "C:\\Users\\John Smith", "John Smith", 1, "D:\\Users\\<user>\\x\n"),
-    ("C:\\Users\\Mary Jane Watson\\OneDrive\\Documents\\Longshot\\logs\n", "C:\\Users\\Mary Jane Watson", "Mary Jane Watson", 1,
-     "%USERPROFILE%\\OneDrive\\Documents\\Longshot\\logs\n"),
+    ("C:\\Users\\Mary Jane Watson\\OneDrive\\Documents\\Lyra\\logs\n", "C:\\Users\\Mary Jane Watson", "Mary Jane Watson", 1,
+     "%USERPROFILE%\\OneDrive\\Documents\\Lyra\\logs\n"),
     ("C:\\Users\\Seán O'Brien\\AppData\\Local\\Temp\\x.tmp and E:\\Users\\Seán O'Brien\\Games\n",
      "C:\\Users\\Seán O'Brien", "Seán O'Brien", 1,
      "%USERPROFILE%\\AppData\\Local\\Temp\\x.tmp and E:\\Users\\<user>\\Games\n"),
-    ("/home/jörg/Spiele/Longshot/logs/longshot_log.txt\n", "/home/jörg", "jörg", 0, "~/Spiele/Longshot/logs/longshot_log.txt\n"),
+    ("/home/jörg/Spiele/Lyra/logs/lyra_log.txt\n", "/home/jörg", "jörg", 0, "~/Spiele/Lyra/logs/lyra_log.txt\n"),
     ("vk: device 0: NVIDIA GeForce RTX 4090, no path here\n", "/home/al", "al", 0,
      "vk: device 0: NVIDIA GeForce RTX 4090, no path here\n"),
-    ("Games\\Longshot\\cache and ./logs/x relative\n", "C:\\Users\\al", "al", 1, "Games\\Longshot\\cache and ./logs/x relative\n"),
+    ("Games\\Lyra\\cache and ./logs/x relative\n", "C:\\Users\\al", "al", 1, "Games\\Lyra\\cache and ./logs/x relative\n"),
     ("max played; C:\\Users\\max\\x\n", "C:\\Users\\max", "max", 1, "max played; %USERPROFILE%\\x\n"),
     ("nothing here\n", "", "", 0, "nothing here\n"),
 ]
@@ -234,8 +234,8 @@ def here_checks(exe, tmp):
             print("  (this drive makes no 8.3 names: the short name's case not checked)")
     else:
         env = env_for("/home/al", "al")
-        got = run(exe, ["line"], "[hos Main] saves in /home/al/.local/share/longshot and /run/media/al/SD\n", env)
-        assert got == "[hos Main] saves in ~/.local/share/longshot and /run/media/<user>/SD\n", got
+        got = run(exe, ["line"], "[hos Main] saves in /home/al/.local/share/lyra and /run/media/al/SD\n", env)
+        assert got == "[hos Main] saves in ~/.local/share/lyra and /run/media/<user>/SD\n", got
 
 
 def file_checks(exe, tmp):
@@ -248,7 +248,7 @@ def file_checks(exe, tmp):
            "loader: layer manifest " + home + sep + "AppData" + sep + "x.json\n"
            "a line with no path\n" + home + sep + "y\nno newline at the end " + home)
     want = raw.replace(home, w)
-    log = tmp / "longshot_log.txt"
+    log = tmp / "lyra_log.txt"
     log.write_bytes(raw.encode("utf-8"))
     assert run(exe, ["file", str(log), "ffffffff"], "", env).strip() == "0"   # (another run's: left alone)
     assert log.read_bytes() == raw.encode("utf-8")

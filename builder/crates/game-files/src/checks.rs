@@ -27,7 +27,7 @@ pub fn check_modules(exefs: &Path) -> Result<()> {
                 "not_a_module",
                 format!(
                     "The file {name} in this dump is not a game module (it starts {}). Try another dump of the game, or send \
-                     this message to the Longshot developers.",
+                     this message to the Lyra developers.",
                     build_core::key::to_hex(&head[..n])
                 ),
             ));
@@ -38,7 +38,7 @@ pub fn check_modules(exefs: &Path) -> Result<()> {
 
 /// The words for another build than the supported one.
 fn other_build(id: &str) -> String {
-    format!("This is build {}. Longshot supports build {SUPPORTED_BUILD}.", &id[..id.len().min(8)])
+    format!("This is build {}. Lyra supports build {SUPPORTED_BUILD}.", &id[..id.len().min(8)])
 }
 
 /// main's build id, or the player told the dump has no game executable.
@@ -48,7 +48,7 @@ pub fn main_build_id(exefs: &Path) -> Result<String> {
         .ok_or_else(|| Error::player("not_a_module", format!("{} is not a game executable.", main.display())))
 }
 
-/// main is the build Longshot supports.
+/// main is the build Lyra supports.
 pub fn check_supported_build(exefs: &Path) -> Result<()> {
     check_build_in(exefs, &[SUPPORTED_BUILD])
 }
@@ -101,7 +101,7 @@ pub fn check(nup: Option<&Path>, exefs: Option<&Path>) -> Result<(bool, String, 
     };
     let short = id[..8.min(id.len())].to_string();
     Ok(if id.starts_with(SUPPORTED_BUILD) {
-        (true, short.clone(), format!("This is the version Longshot supports (build {short})."))
+        (true, short.clone(), format!("This is the version Lyra supports (build {short})."))
     } else {
         (false, short, other_build(&id))
     })
@@ -249,7 +249,7 @@ pub fn check_writable(game: &Path) -> Result<()> {
     } else {
         ""
     };
-    let example = if cfg!(windows) { r"C:\Games\Longshot" } else { "~/Games/Longshot" };
+    let example = if cfg!(windows) { r"C:\Games\Lyra" } else { "~/Games/Lyra" };
     Err(Error::player(
         "game_folder_not_writable",
         format!(
@@ -319,7 +319,7 @@ mod tests {
         // (the synthetic main's id is e0 and zeros: not the supported build)
         let e = check_supported_build(&d).unwrap_err();
         assert_eq!(e.code(), "unsupported_build");
-        assert_eq!(e.to_string(), "This is build e0000000. Longshot supports build e0f3ccfa.");
+        assert_eq!(e.to_string(), "This is build e0000000. Lyra supports build e0f3ccfa.");
         assert_eq!(exefs_problem(&d).as_deref(), Some("another build of the game"));
         check_build_in(&d, &["e000"]).unwrap();
         assert_eq!(check_build_in(&d, &["e0f3", "e1"]).unwrap_err().code(), "unsupported_build");

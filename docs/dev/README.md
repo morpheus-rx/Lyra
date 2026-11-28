@@ -1,6 +1,6 @@
 # Developer docs
 
-How to set up, build, test and ship a change to Longshot, the rules it meets, and how each part works. Player
+How to set up, build, test and ship a change to Lyra, the rules it meets, and how each part works. Player
 documentation is in [../user](../user) and is published on the website. Start with [CONTRIBUTING.md](../../CONTRIBUTING.md);
 agents also read [AGENTS.md](../../AGENTS.md).
 
@@ -32,5 +32,5 @@ Features: [crash window](reference/crash-window.md) · [fullscreen monitor](refe
 [input](reference/input.md) · [mods](reference/mods.md) · [NFC tags](reference/nfc.md) · [profiles](reference/profiles.md) ·
 [saves](reference/saves.md) · [upscalers and frame generation](reference/upscalers.md)
 
-The game's code as Longshot changes it: [hook sites](reference/hooks.md) and the [parity gates](reference/parity-gates.md)
+The game's code as Lyra changes it: [hook sites](reference/hooks.md) and the [parity gates](reference/parity-gates.md)
 that check a refactor of it against `main`.

@@ -360,7 +360,7 @@ static void hold_background_case(void) {
 
 /* One of the game's menus takes the mouse: its capture ends, and the left, right and middle buttons are that menu's
    clicks (host/display.c game_menu_press). The side buttons are no menu's, so they stay their controls' there, as a
-   key does: Mouse 4 on A confirms a choice of the text box (Longshot #1306). Through the real read_input. */
+   key does: Mouse 4 on A confirms a choice of the text box (Lyra #1306). Through the real read_input. */
 static void menu_side_case(void) {
     const uint64_t a = 1ULL << B_A;
     const int tilt = 32767 * 35 / 100;
@@ -465,7 +465,7 @@ static void deck_motion_case(void) {
 /* The player's input hides the game menus' cursor until the mouse moves (host/display.c gm_cursor_shown), so an input
    counts when it goes down, not at every read while it stays down: the ocarina's song sheet is open while ZL is held,
    and a ZL held on a pad or the Z key counted at every read, so the cursor the mouse had just shown was hidden again
-   before the menu used it and its hover failed (Longshot #1253). Through the real read_input. */
+   before the menu used it and its hover failed (Lyra #1253). Through the real read_input. */
 static void held_input_case(void) {
     const uint64_t zl = 1ULL << B_ZL, l = 1ULL << B_L;
     front = controls_case = 1;

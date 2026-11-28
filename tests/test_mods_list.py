@@ -49,7 +49,7 @@ RUN_ALL_ARGS = ["--cc", "gcc", "--cargo", "{cargo}"]
 ROOT = Path(__file__).resolve().parents[1]
 
 WINDOWS = sys.platform == "win32"
-EXE = "longshot.exe" if WINDOWS else "longshot"
+EXE = "lyra.exe" if WINDOWS else "longshot"
 
 LIST_MAX = 1 << int(re.search(r"MODS_LIST_MAX = 1 << (\d+)", (ROOT / "game" / "mods_list.h").read_text(encoding="utf-8")).group(1))
 

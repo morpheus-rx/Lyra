@@ -1,5 +1,5 @@
 /* (longshot) The game's RomFS read in place from the player's .nup, through the index the builder wrote into the game
-   folder (longshot_romfs.idx: builder/crates/game-files/src/romfs.rs has the format). The builder no longer unpacks the
+   folder (lyra_romfs.idx: builder/crates/game-files/src/romfs.rs has the format). The builder no longer unpacks the
    26 GB: each file is read from the .nup at its offset, as it is, or (a file the .nup keeps as a zstd frame) its frame
    read whole and decoded by the caller (romfs.c, when the file is opened).
 

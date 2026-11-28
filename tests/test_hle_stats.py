@@ -368,7 +368,7 @@ def check_windows(report, folder):
         raise AssertionError("legacy counters without clock boundaries were normalized")
     (folder / "game.log").write_text(log)
     stack = "# t0_ns %d\n" % origin + "".join(
-        "%d MainThread|longshot.exe+%s\n" % (ms, "2000" if 15000 <= ms <= 30000 else "2100")
+        "%d MainThread|lyra.exe+%s\n" % (ms, "2000" if 15000 <= ms <= 30000 else "2100")
         for ms in range(0, 35001, 500))
     (folder / "all.txt").write_text(stack)
 
@@ -377,7 +377,7 @@ def check_windows(report, folder):
 
         def of(self, frame):
             sym = name if frame.endswith("2000") else OVERLOAD_B
-            return "imp_" + sym, "nn_os_sync.o", "longshot.exe", "os/sync"
+            return "imp_" + sym, "nn_os_sync.o", "lyra.exe", "os/sync"
 
         def blocked(self, _):
             return False
@@ -386,7 +386,7 @@ def check_windows(report, folder):
     assert set(costs) == {name} and abs(costs[name] - 15000000 / 900) < 1e-8, costs
     (folder / "all.txt").write_text(stack.replace("# t0_ns %d\n" % origin, ""))
     assert not report.hle_sampled_costs(str(folder), Names(), measured), "stacks with no clock origin were used"
-    (folder / "all.txt").write_text("# t0_ns %d\n0 MainThread|\n20000 MainThread|longshot.exe+2000\n"
+    (folder / "all.txt").write_text("# t0_ns %d\n0 MainThread|\n20000 MainThread|lyra.exe+2000\n"
                                    "35000 MainThread|\n" % origin)
     assert not report.hle_sampled_costs(str(folder), Names(), measured), "empty stacks supplied false clock coverage"
     (folder / "all.txt").write_text(stack)

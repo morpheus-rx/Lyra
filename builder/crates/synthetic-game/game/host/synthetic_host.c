@@ -5,7 +5,7 @@
    host/romfs_index.c, which the test copies in.
 
    It maps guest memory where the lift's a64_config.h says, loads image.bin (the game folder's) at the image's base,
-   opens the game folder's RomFS index (longshot_romfs.idx: the RomFS read in place from the .nup), calls nnMain with a
+   opens the game folder's RomFS index (lyra_romfs.idx: the RomFS read in place from the .nup), calls nnMain with a
    stack, and prints what came back. The program calls it two ways: an SVC (a64_svc) and an import
    (testhost_romfs_read, bound by the image to imp_testhost_romfs_read, as the game's nn:: imports are to host/'s). */
 #include "a64.h"
@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
            (unsigned long long)hos_image_end);
 
     char path[4200], why[512];
-    snprintf(path, sizeof path, "%s/longshot_romfs.idx", dir);
+    snprintf(path, sizeof path, "%s/lyra_romfs.idx", dir);
     hos_romfs_index = hos_romfs_index_open(path, why, sizeof why);
     if (!hos_romfs_index) {
         fprintf(stderr, "synthetic: %s\n", why);

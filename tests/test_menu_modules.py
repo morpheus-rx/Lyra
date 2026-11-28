@@ -77,7 +77,7 @@ int main() {
     const auto* preset = menu::find("reshade_preset");
     CHECK(preset && preset->hi == 26 && preset->choices.size() == 27);
     CHECK(value_of("graphics", "reshade_preset") == "User");
-    // (the numbers saved in longshot_options.ini, gpu/vk/reshade/fx_builtin.h: the Clarity looks from 7, the last at 26)
+    // (the numbers saved in lyra_options.ini, gpu/vk/reshade/fx_builtin.h: the Clarity looks from 7, the last at 26)
     opts.reshade = 4;
     CHECK(value_of("graphics", "reshade_preset") == "HDR Vibrance");
     opts.reshade = 7;

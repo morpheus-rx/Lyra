@@ -6,9 +6,9 @@ OS, and a first build from your own dump. The daily loop after that is in [devel
 **No game files are in this repository, and nothing built from your dump leaves your PC**: not a game folder, a base,
 a pack, a cache or a profile ([the rule with no exceptions](../../CONTRIBUTING.md#the-rule-with-no-exceptions)).
 Everything a build makes from the dump goes to its `--out` folder, its work folder and the stores: with `mise run
-build`, `work/` in your development folder (`~/.local/share/longshot-dev`, `%LOCALAPPDATA%\longshot-dev` on Windows;
+build`, `work/` in your development folder (`~/.local/share/lyra-dev`, `%LOCALAPPDATA%\longshot-dev` on Windows;
 [where dev data lives](reference/build.md#where-dev-data-lives)); with `longshot-builder` alone, the per-user cache
-(`~/.cache/longshot-builder`, `%LOCALAPPDATA%\Longshot\Builder`), or `--work`.
+(`~/.cache/longshot-builder`, `%LOCALAPPDATA%\Lyra\Builder`), or `--work`.
 
 ## 1. Get the code and set it up
 
@@ -36,7 +36,7 @@ build`, `work/` in your development folder (`~/.local/share/longshot-dev`, `%LOC
    | Build tools | Says whether `tools.lock`'s build tools are in the checkout's `tools/`, and `mise run tools` when they aren't |
 
 4. **Sign in** once, from this checkout: `python -I ../Tooling/scripts/forge.py login`. Click **Sign in with Discord**
-   and approve. The one sign-in covers git on every repository (the remote `forge` points at Longshot), the team chat
+   and approve. The one sign-in covers git on every repository (the remote `forge` points at Lyra), the team chat
    and Test Farm requests. Setup never signs in for you.
 5. **Set up pushing:** `python -I ../Tooling/scripts/forge.py fork` makes your fork and the remote `forge-fork`
    (`pr create` does it too if you haven't).
@@ -74,7 +74,7 @@ Tooling is a Claude Code plugin marketplace. Install it once per PC (`mise run s
 ```
 
 `claude plugin list` shows `magicbean@magicbean` once it is in; `/plugin marketplace update magicbean` updates it.
-Other agents read `../Tooling/skills/<name>/SKILL.md`. Longshot's own skills are in `.claude/skills/` and load by
+Other agents read `../Tooling/skills/<name>/SKILL.md`. Lyra's own skills are in `.claude/skills/` and load by
 themselves in this checkout.
 
 | Skill | Use it to |
@@ -83,13 +83,13 @@ themselves in this checkout.
 | `/magicbean:review` | Review a pull request, a ranked pass over the open ones, or your own branch cold |
 | `/magicbean:release` | Cut a stable ([releases](reference/releases.md)) |
 | `/magicbean:farm-run` | Queue a Test Farm comparison of two commits or nightlies (BigBeans) |
-| `prior-work` (Longshot) | Find pull requests, issues, claims and Hookshot changes that already do what you plan |
-| `fix-with-test` (Longshot) | Fix a bug as a game-free test that fails on `main`, then the fix |
-| `measure` (Longshot) | Measure a change or a switch in the game against `main` and write up the numbers |
+| `prior-work` (Lyra) | Find pull requests, issues, claims and Hookshot changes that already do what you plan |
+| `fix-with-test` (Lyra) | Fix a bug as a game-free test that fails on `main`, then the fix |
+| `measure` (Lyra) | Measure a change or a switch in the game against `main` and write up the numbers |
 
 ## 3. Set up the compiler
 
-The build makes two modules: the game (`longshot.exe`, `longshot` on Linux) and the Vulkan renderer (`longshot_vk.dll`,
+The build makes two modules: the game (`lyra.exe`, `longshot` on Linux) and the Vulkan renderer (`longshot_vk.dll`,
 `longshot_vk.so`). Every build compiles the renderer, so its headers and clang++ are always needed. The builder itself,
 `longshot-builder`, is Rust 1.99.1, which `mise install` puts in (pinned in `mise.toml`, with rustfmt, clippy and the Windows
 target, `x86_64-pc-windows-gnullvm`, for `cargo clippy --target`). `dev.py`'s builds and `mise run build` compile it
@@ -164,7 +164,7 @@ Windows `cpm` and `sdl` from `cargo run --release -p longshot-builder -- dev too
 
 ### Upscaler SDKs (optional)
 
-Longshot never commits or ships vendor SDKs. `scripts/fetch.py` downloads each from its vendor at one pinned commit,
+Lyra never commits or ships vendor SDKs. `scripts/fetch.py` downloads each from its vendor at one pinned commit,
 checks every file's SHA-256, and asks you to accept the vendor's license first (`--help` has every option):
 
 | Command | Gives you |
@@ -179,8 +179,8 @@ Each takes another folder as its last argument. A player's build needs none of t
 
 Never share a game folder built with the DLSS SDK. On Windows, never put NGX's core (`_nvngx.dll`) beside the game.
 A change to the pinned DLSS release updates `scripts/fetch.py` (`DLSS_COMMIT` and its table), `tests/test_ngx_sdk.py`
-and the release named in the Longshot Launcher's license text (`App/ViewModels/SettingsStepViewModel.cs` in
-MagicBeanDev/LongshotLauncher).
+and the release named in the Lyra Launcher's license text (`App/ViewModels/SettingsStepViewModel.cs` in
+MagicBeanDev/LyraLauncher).
 
 ## 4. Build a game folder from your dump
 
@@ -209,7 +209,7 @@ Once you have one build, don't build whole game folders to try a change: build i
 
 ## A release's longshot-builder
 
-Players build through the [Longshot Launcher](https://longshot.magicbean.dev/download) only. To try a release's builder
+Players build through the [Lyra Launcher](https://longshot.magicbean.dev/download) only. To try a release's builder
 yourself, take its file for your platform from [the releases](https://git.magicbean.dev/MagicBeanDev/Longshot/releases)
 (`longshot-builder-<v>-linux-x64`, `longshot-builder-<v>-windows-x64.exe`), check it against `SHA256SUMS`, and run it as
 above; it needs nothing else, and unpacks what it carries into its cache at the first use (about 2 s).

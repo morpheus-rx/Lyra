@@ -1,6 +1,6 @@
 # longshot-builder
 
-The builder's command: a player's own dump to a game folder. The Longshot Launcher runs `longshot-builder build --output json`;
+The builder's command: a player's own dump to a game folder. The Lyra Launcher runs `longshot-builder build --output json`;
 a release ships this program as one self-contained file per platform, carrying the tree and the build tools it builds
 with. It parses the command line and hands the work to `build-driver`.
 
@@ -17,10 +17,10 @@ with. It parses the command line and hands the work to `build-driver`.
   longshot-builder share <folder> [--out <dir>]              (the pipeline list's zip)
   longshot-builder sources | perf-report | stamps
   longshot-builder play [--game <copy>] [game arguments]     (the folder beside it updated, then the game; by the name
-                                                             Longshot.exe or Longshot.x86_64 with no command: src/play.rs;
+                                                             Lyra.exe or Lyra.x86_64 with no command: src/play.rs;
                                                              one game per profile: src/single.rs)
   longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove]   (a Steam tile: src/steam_cmd.rs)
-  longshot-builder doctor [--profile <dir>]                  (what could stop Longshot here, with fixes: src/doctor.rs)
+  longshot-builder doctor [--profile <dir>]                  (what could stop Lyra here, with fixes: src/doctor.rs)
   longshot-builder dev discover | sites | lift | profile | site-hooks | words | decode ...   (the lifter's own)
   longshot-builder dev tools check | install | add | make    (tools.lock: developers, CI)
   ```
@@ -54,7 +54,7 @@ with. It parses the command line and hands the work to `build-driver`.
 ## Used by / uses
 
 Used by nothing in the workspace (it is the program); `tests/test_lifter_semantics.py` runs `dev words`, the site tests
-(`tests/sitehooks.py`) `dev site-hooks`; CI, tools-check.yml and Release's Longshot tools workflow run `dev tools`. Uses `build-driver`,
+(`tests/sitehooks.py`) `dev site-hooks`; CI, tools-check.yml and Release's Lyra tools workflow run `dev tools`. Uses `build-driver`,
 `build-core`, `build-assets` (`share`), `steam` (`steam-shortcut`) and `game-files` (`doctor`'s disk); `dev` uses `a64`, `cfg`, `edits`, `image`, `lift`, `llvm`, `mir`, `passes`,
 `profile` and `sites`.
 

@@ -1,24 +1,24 @@
-"""Copy Ocarina of Time saves between Longshot, Hookshot and the emulators and ports that run the game: they all keep the
+"""Copy Ocarina of Time saves between Lyra, Hookshot and the emulators and ports that run the game: they all keep the
 same files, so a copy is all it takes.
 
     python -I scripts/longshot_saves.py list
     python -I scripts/longshot_saves.py import <name>  [--profile ID] [--keep-settings] [--dry-run] [--force]
     python -I scripts/longshot_saves.py export <name>  [--profile ID] [--keep-settings] [--dry-run] [--force]
-    python -I scripts/longshot_saves.py import --from DIR   (a save from any folder into Longshot)
-    python -I scripts/longshot_saves.py export --to DIR     (Longshot's save into any folder)
+    python -I scripts/longshot_saves.py import --from DIR   (a save from any folder into Lyra)
+    python -I scripts/longshot_saves.py export --to DIR     (Lyra's save into any folder)
     python -I scripts/longshot_saves.py scrub SRC --slot NN --out assets/saves/<name> [--name FARM]
     python -I scripts/longshot_saves.py check-repo-saves [DIR]   (every save in assets/saves, CONTRIBUTING.md)
 
-import copies into Longshot, export copies out of it. <name> is hookshot or one of EMULATORS below: lichii, frizti,
+import copies into Lyra, export copies out of it. <name> is hookshot or one of EMULATORS below: lichii, frizti,
 orchid, pokedinner, eden, eglantine or nx2navi. --from/--to name the other side's folder instead of where it is looked
 for: the save folder itself (the one with account.sav and slot_*), or a folder above it (an emulator's data folder, a
 portable user folder, a game folder), which is searched for the game's saves. --longshot DIR does the same for
-Longshot's side, --hookshot DIR for Hookshot's. Longshot's and Hookshot's saves are in their data folder on Linux
-($XDG_DATA_HOME/longshot or /hookshot, default ~/.local/share/...). On Windows Longshot's are in the launcher's folder,
-%APPDATA%\\Longshot\\save (the old game folder %USERPROFILE%\\Games\\Longshot\\user\\save is still found, and said), and
+Lyra's side, --hookshot DIR for Hookshot's. Lyra's and Hookshot's saves are in their data folder on Linux
+($XDG_DATA_HOME/longshot or /hookshot, default ~/.local/share/...). On Windows Lyra's are in the launcher's folder,
+%APPDATA%\\Lyra\\save (the old game folder %USERPROFILE%\\Games\\Lyra\\user\\save is still found, and said), and
 Hookshot's in the game folder's user\\save (default %USERPROFILE%\\Games\\Hookshot). The side being overwritten is copied first to
 <backup>/<import or export>-<name>-<YYYYmmdd-HHMMSS> (Linux: $XDG_DATA_HOME/longshot/save-backup, beside the saves, where the
-launcher keeps its backups; Windows: %LOCALAPPDATA%\\Longshot\\oot-save-backups; --backup-dir changes it). Backups an older
+launcher keeps its backups; Windows: %LOCALAPPDATA%\\Lyra\\oot-save-backups; --backup-dir changes it). Backups an older
 script made on Linux stay in $XDG_DATA_HOME/oot-save-backups. Close every game first: --force skips that check.
 scrub makes a save in the repository (assets/saves) from one slot: its picture made mid-grey and its saved date set
 to 2026-01-01 00:00:00 (there is no player's name in these saves); check-repo-saves checks them all.
@@ -44,10 +44,10 @@ WINDOWS = os.name == "nt"
 # ---- Where things are: every folder this script looks in or writes to, per OS ----
 # {data} = $XDG_DATA_HOME or ~/.local/share, {appdata} = %APPDATA%, {localappdata} = %LOCALAPPDATA%, {home} = the home
 # folder; a * at the end matches any folder there. The sources are in docs/user/saves.md.
-# Longshot: its data folder on Linux. On Windows the launcher's folder, which it starts every build with as --user (saves in
+# Lyra: its data folder on Linux. On Windows the launcher's folder, which it starts every build with as --user (saves in
 # its save\<id>), then the game folder of before the launcher, the builder's and a build started on its own (saves in its
 # user\save\<id>)
-LONGSHOT_FOLDERS = {"linux": ["{data}/longshot"], "windows": ["{appdata}/Longshot", "{home}/Games/Longshot"]}
+LONGSHOT_FOLDERS = {"linux": ["{data}/longshot"], "windows": ["{appdata}/Lyra", "{home}/Games/Lyra"]}
 HOOKSHOT_FOLDERS = {"linux": ["{data}/hookshot"], "windows": ["{home}/Games/Hookshot", "{home}/Games/Hookshot/*"]}
 EDEN_FOLDERS = {"linux": ["{data}/eden"], "windows": ["{appdata}/eden"]}
 # (Lichii has a data folder of its own since its build 150, 2026-11-10; a build from before keeps its saves in Eden's)
@@ -55,9 +55,9 @@ LICHII_FOLDERS = {"linux": ["{data}/lichii"] + EDEN_FOLDERS["linux"], "windows":
 EGLANTINE_FOLDERS = {"linux": ["{data}/eglantine"], "windows": ["{appdata}/eglantine"]}
 NX2NAVI_FOLDERS = {"linux": ["{home}/Games/Ocarina"], "windows": ["{localappdata}/Programs/NX2navi/game", "C:/Games/Ocarina"]}
 # Where a copy's backup of the side it overwrites goes: the launcher's backups folder, so the launcher finds the script's
-# backups with its own (Linux: beside Longshot's saves)
-BACKUP_FOLDER = {"linux": "{data}/longshot/save-backup", "windows": "{localappdata}/Longshot/oot-save-backups"}
-# Longshot's and Hookshot's saves under their data folder: SAVE_DIR/<user id>, or GAME_SAVE_DIR/<user id> in a Windows game
+# backups with its own (Linux: beside Lyra's saves)
+BACKUP_FOLDER = {"linux": "{data}/longshot/save-backup", "windows": "{localappdata}/Lyra/oot-save-backups"}
+# Lyra's and Hookshot's saves under their data folder: SAVE_DIR/<user id>, or GAME_SAVE_DIR/<user id> in a Windows game
 # folder. The one user they play as is host/nn_applet.c's user_uid (host/nn_fs.c names its save folder after it): a save
 # copied into either when it has none yet goes in a folder of that name
 SAVE_DIR = "save"
@@ -69,7 +69,7 @@ LAYOUTS = (
     ("nand", "user", "save", "account", "<id>", TITLE, "0"),   # Eden's newer layout: used first when it exists
     ("nand", "user", "save", NO_ACCOUNT, "<id>", TITLE),        # Eden and its forks (Lichii, Eglantine, ...)
     ("profile", "save", "<id>"),                                 # NX2navi's game folder
-    tuple(GAME_SAVE_DIR.split(os.sep)) + ("<id>",),              # Longshot's and Hookshot's game folder on Windows
+    tuple(GAME_SAVE_DIR.split(os.sep)) + ("<id>",),              # Lyra's and Hookshot's game folder on Windows
     (SAVE_DIR, "<id>"),                                          # their data folder on Linux, the launcher's on Windows
 )
 
@@ -85,7 +85,7 @@ EMULATORS = [
     Program("eglantine", "Eglantine", EGLANTINE_FOLDERS, ["eglantine"], []),
     Program("nx2navi", "NX2navi", NX2NAVI_FOLDERS, ["nx2navi", "ocarina"], []),
 ]
-LONGSHOT = Program("longshot", "Longshot", LONGSHOT_FOLDERS, ["longshot"], [])
+LONGSHOT = Program("longshot", "Lyra", LONGSHOT_FOLDERS, ["longshot"], [])
 HOOKSHOT = Program("hookshot", "Hookshot", HOOKSHOT_FOLDERS, ["hookshot"], [])
 OTHERS = [HOOKSHOT] + EMULATORS
 FOLDER = Program("folder", "the folder", {"linux": [], "windows": []}, [], [])
@@ -206,14 +206,14 @@ def locate(program, override, flag):
 
 
 def old_folder_note(program, override, used):
-    """What to say about Windows' two default folders for Longshot (the launcher's and the old game folder), when the save is
+    """What to say about Windows' two default folders for Lyra (the launcher's and the old game folder), when the save is
     in the old one or both have one; None otherwise (and for any other program or folder)."""
     if not WINDOWS or program is not LONGSHOT or override is not None:
         return None
     launcher, old = folders(program)[:2]
     where = os.path.join(launcher, SAVE_DIR)
     if used != launcher:
-        return ("note: Longshot's save is in %s, the old game folder (where Longshot kept it before the launcher). The launcher "
+        return ("note: Lyra's save is in %s, the old game folder (where Lyra kept it before the launcher). The launcher "
                 "keeps it in %s and moves an old one in when it opens (docs/user/saves.md)" % (used, where))
     if os.path.isdir(old) and find_saves(old):
         return ("note: %s, the old game folder, also holds a save (the launcher moves it into %s when it opens); this uses the "
@@ -222,8 +222,8 @@ def old_folder_note(program, override, used):
 
 
 def new_save_folder(program, override):
-    """Where a save copied into Longshot or Hookshot goes when it has none yet: save/USER_ID in its data folder on Linux; on
-    Windows Longshot's goes to save/USER_ID in the launcher's folder (made, as on Linux) and Hookshot's to user/save/USER_ID in
+    """Where a save copied into Lyra or Hookshot goes when it has none yet: save/USER_ID in its data folder on Linux; on
+    Windows Lyra's goes to save/USER_ID in the launcher's folder (made, as on Linux) and Hookshot's to user/save/USER_ID in
     its game folder (which has to be there: no save is made where nothing was built). A folder named with --longshot or
     --hookshot on Windows is a game folder (user/save/USER_ID), or the folder a game was started with --user when it has a
     save folder and no user folder (save/USER_ID). None for the others: their profile ids are their own."""
@@ -251,7 +251,7 @@ def pick(found, name, flag, wanted=None):
 
 
 def side(program, override, flag, wanted, target):
-    """The save folder of one side. The target of a copy into Longshot or Hookshot may have no save yet: new_save_folder."""
+    """The save folder of one side. The target of a copy into Lyra or Hookshot may have no save yet: new_save_folder."""
     try:
         located = locate(program, override, flag)
         found = located[1]
@@ -289,7 +289,7 @@ def process_names():
 
 
 def running_games():
-    """What is running among Longshot, Hookshot and the emulators."""
+    """What is running among Lyra, Hookshot and the emulators."""
     known = process_names()
     names = set()
     if WINDOWS:
@@ -564,7 +564,7 @@ GAME_MADE = ("account.sav", "option.sav")
 # whose picture is a real one (about 38 KB), does not pass)
 REPO_CAPS = {"progress.sav": 512 << 10, "caption.sav": 16 << 10, "README.md": 16 << 10}
 
-# caption.sav, as host/control.c's caption_json reads it and as every caption.sav looked at so far (Longshot's and
+# caption.sav, as host/control.c's caption_json reads it and as every caption.sav looked at so far (Lyra's and
 # Hookshot's, 12 files) has it: the magic 04 03 02 01; the scene's and the map's names at 684 and 748 (up to 64
 # printable characters, NUL-ended); a 32-bit little-endian 1392 at 540 (the offset of the field that follows, it seems:
 # the same in every file, so it is checked and kept); at 1392 the JPEG's length, 32-bit little-endian; the JPEG at 1396,
@@ -1223,11 +1223,11 @@ def main(argv=None):
     if argv and argv[0] in ("scrub", "check-repo-saves"):
         return repo_main(argv)
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], prog="longshot_saves.py")
-    p.add_argument("command", choices=["list", "import", "export"], help="import: into Longshot; export: out of Longshot")
+    p.add_argument("command", choices=["list", "import", "export"], help="import: into Lyra; export: out of Lyra")
     p.add_argument("name", nargs="?", help="where from or to: %s" % ", ".join(e.name for e in OTHERS))
     p.add_argument("--from", dest="from_dir", metavar="DIR", help="import from this folder (a save, or one to search)")
     p.add_argument("--to", dest="to_dir", metavar="DIR", help="export to this folder (a save, or one to search)")
-    p.add_argument("--longshot", metavar="DIR", help="Longshot's data folder (Windows: the launcher's %%APPDATA%%\\Longshot, "
+    p.add_argument("--longshot", metavar="DIR", help="Lyra's data folder (Windows: the launcher's %%APPDATA%%\\Lyra, "
                    "a portable launcher's user folder, or a game folder)")
     p.add_argument("--hookshot", metavar="DIR", help="Hookshot's data folder (Windows: the game folder)")
     p.add_argument("--profile", metavar="ID", help="the emulator's profile, when several have saves")

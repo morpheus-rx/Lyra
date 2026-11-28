@@ -25,7 +25,7 @@ the `busy` sent to a client over the limit).
 |---|---|
 | `HOS_CONTROL` | The socket path (Linux) or pipe name (Windows: `\\.\pipe\<name>`; a bare name gets the prefix). Off when unset |
 | `HOS_CONTROL_MEM` | Guest memory access: `ro` (aliases `r`, `read`) or `rw` (alias `readwrite`), any case. Unset or any other value: off |
-| `HOS_CONTROL_PEER_SID` | Windows only: one more user account allowed into the pipe. Environment only, never from `longshot_env.txt` |
+| `HOS_CONTROL_PEER_SID` | Windows only: one more user account allowed into the pipe. Environment only, never from `lyra_env.txt` |
 
 ```sh
 HOS_CONTROL=$XDG_RUNTIME_DIR/longshot/control.sock ./longshot
@@ -246,13 +246,13 @@ written under another name and renamed, so the reply's path is complete.
 
 ### option_get and option_set
 
-A `name` is the row's key in `longshot_options.ini` (`text_speed`) or its displayed name (`"Text speed"`), any case,
+A `name` is the row's key in `lyra_options.ini` (`text_speed`) or its displayed name (`"Text speed"`), any case,
 with space or `-` read as `_`. The rows are those the menu shows on this PC with a value: no headings, no Debug tab
 tools. Each row is `{key, name, tab, value, min, max, step, restart, fixed, text}`; `restart` means it applies at the
 next start, `fixed` means there is nothing to choose on this PC.
 
 `option_set` goes through the menu's own setter, as Left and Right do: clamped to the range, Quality preset turned to
-Custom where the menu would, a restart noted, saved to `longshot_options.ini`. Rows with their own step list (Upscaler,
+Custom where the menu would, a restart noted, saved to `lyra_options.ini`. Rows with their own step list (Upscaler,
 Render resolution, output resolution) are stepped until they reach `value`; if no step does, nothing changes and the
 reply is `failed`. A `fixed` row also replies `failed`. For Render resolution, `value` is the saved scale choice and
 `text` the active upscaler's supported size.
@@ -378,7 +378,7 @@ bad usage, 3 a timeout. `python -I scripts/longshot_ctl.py --help` lists everyth
 
 ```sh
 CTL="python -I scripts/longshot_ctl.py"
-export HOS_CONTROL=$($CTL launch ~/Games/Longshot --data /tmp/oot-data --headless)
+export HOS_CONTROL=$($CTL launch ~/Games/Lyra --data /tmp/oot-data --headless)
 $CTL wait frame --frame 1 --timeout 900        # a first start prepares shaders before the first frame
 until [ "$($CTL --json status | jq -r .state)" = play ]; do
     $CTL press A --frames 8; $CTL wait present --frames 60
@@ -416,7 +416,7 @@ $CTL quit
 ### Launching
 
 `launch GAME_DIR` starts the game with the bridge on, waits for it, and prints the socket path. It runs
-`bin/longshot` (`bin/longshot.exe` on Windows), and refuses a folder whose `bin/` lacks the game rather than run the
+`bin/longshot` (`bin/lyra.exe` on Windows), and refuses a folder whose `bin/` lacks the game rather than run the
 top-level launcher; a folder with no `bin/` at all (a source build) runs its top-level `longshot`. Each launch also creates a run folder (see [Runs](#runs)).
 
 | Option | Effect |
@@ -425,12 +425,12 @@ top-level launcher; a folder with no `bin/` at all (a source build) runs its top
 | `--image FILE`, `--romfs DIR`, `--user DIR` | Passed to the game as its own arguments (`--user`: its recordings and the mouse's sensitivity, never its saves or settings, which are its profile's) |
 | `--cwd DIR` | Working and cache folder; needs `--image` |
 | `--data DIR` | `XDG_DATA_HOME` for the run, so it has its own user folder (Linux) |
-| `--options FILE` | The run's settings (`longshot_options.ini`'s lines), copied as its profile's `settings.ini` |
+| `--options FILE` | The run's settings (`lyra_options.ini`'s lines), copied as its profile's `settings.ini` |
 | `--headless` | `HOS_HEADLESS=1` |
 | `--env NAME=VALUE` | Any extra switch (repeatable) |
 | `--save FOLDER [--slot NN]` | Copies a save folder (or one slot, `03` or `slot_03`) into the run's profile before start. The source is only read; a destination that already has saves is refused |
 | `--repo-save NAME [--repo DIR]` | Copies `assets/saves/NAME/slot_00` from the repository ([assets/saves](../../../assets/saves/README.md)) into the run's profile as slot 00; the game creates `account.sav` and `option.sav` itself |
-| `--profile test` | `HOS_HEADLESS=1`, `HOS_AUDIO=0`, `--user <run>/user`, and `HOS_ENV_FILE` pointing to an empty file so `longshot_env.txt` is not read. Overrides conflicting `--env`; refuses `--data` and `--user`. Inputs sent through the run default to `exclusive` |
+| `--profile test` | `HOS_HEADLESS=1`, `HOS_AUDIO=0`, `--user <run>/user`, and `HOS_ENV_FILE` pointing to an empty file so `lyra_env.txt` is not read. Overrides conflicting `--env`; refuses `--data` and `--user`. Inputs sent through the run default to `exclusive` |
 | `--ready bridge\|present\|play` | Wait for a `status` reply (default), a first present, or `play` with `stalled`, `game.event` and `game.loading` false. `play` does not press through the title for you |
 | `--timeout SECS` | Readiness timeout (default 600). On failure the game is stopped and the run marked failed |
 | `--run DIR`, `--root DIR` | A new or empty run folder, or the parent for a unique one (default `runs/control` in the [development folder](build.md#where-dev-data-lives)) |

@@ -173,16 +173,16 @@ void idx_write(const std::string& path, uint64_t stamp, const std::vector<std::p
 // last preparation of this translator made (program_cache_publish), the start of a game folder that has none of its own
 // (disk_init), so that a new folder, or a new build of an unchanged translator, translates nothing again. Named under the
 // store's own files (spirv.pack.*, spirv.idx.*) so that the launcher's Free up space and its count of the store take them
-// with it (LongshotLauncher ShaderCaches.StoreFiles), and a store made again leaves no copy naming its old blobs: a copy of
+// with it (LyraLauncher ShaderCaches.StoreFiles), and a store made again leaves no copy naming its old blobs: a copy of
 // another store is dropped by disk_init's own check of the file's head anyway. A copy is written beside its place and put
-// there whole (rename): a Longshot reading the old one keeps it, and the folder's own file is never shared between two
-// Longshots (its lock below)
+// there whole (rename): a Lyra reading the old one keeps it, and the folder's own file is never shared between two
+// Lyras (its lock below)
 std::string seed_path(bool idx, uint64_t stamp) {
     char name[64];
     snprintf(name, sizeof name, "%s.programs-%016llx", idx ? "spirv.idx" : "spirv.pack", (unsigned long long)stamp);
     return (std::filesystem::path(store.folder()) / name).string();
 }
-/// path opened to read, another program free to rename a file over it meanwhile (Windows: FILE_SHARE_DELETE, so a Longshot
+/// path opened to read, another program free to rename a file over it meanwhile (Windows: FILE_SHARE_DELETE, so a Lyra
 /// publishing a new copy under the store's lock is not refused while this one copies the old one out): nullptr when it can't be
 FILE* open_shared(const std::string& path) {
 #ifdef _WIN32
@@ -201,7 +201,7 @@ FILE* open_shared(const std::string& path) {
     return fopen(path.c_str(), "rb");
 #endif
 }
-/// The name a copy is written under before it is renamed to its place: this process's own, so two Longshots copying at once
+/// The name a copy is written under before it is renamed to its place: this process's own, so two Lyras copying at once
 /// never write one file; the store's prune takes such a name only once it is an hour old (spirv_pack::prune_program_copies)
 std::string fresh_name(const std::string& to) { return to + ".new-" + std::to_string((unsigned long)GetCurrentProcessId()); }
 /// Everything `from` holds, from its start, written to fresh: true when all of it was
@@ -242,15 +242,15 @@ void disk_init() {
         // without this switch never reads it. SPIR-V compresses about 7.7x at zstd's level 3.
         disk_zstd = env_on("RX_VK_PROGRAM_CACHE_ZSTD");
         const std::string path = cache_path(disk_zstd ? "longshot_programs.zst.bin" : "longshot_programs.bin");   // (vk_paths.h)
-        // (one Longshot at a time on a cache: a second one, started while the first wrote, took the record being written for one
+        // (one Lyra at a time on a cache: a second one, started while the first wrote, took the record being written for one
         // cut short and cut the file there, under the first, whose list of records then named bytes written over since. A lock on
         // a file beside the cache, cache/longshot_programs.bin.lock, held until the process ends, when the system lets it go.
-        // On Windows too: a named mutex there was the session's (Local\), so a Longshot of another user or session, or a
+        // On Windows too: a named mutex there was the session's (Local\), so a Lyra of another user or session, or a
         // second spelling of one folder (a share, a junction), took the same cache under the first)
         {
 #ifdef _WIN32
             // (no FILE_SHARE_DELETE: the lock's file can't be deleted or renamed away while held, which would let a second
-            // Longshot make a new one and lock that. A lock file that can't be opened at all counts as free, as on Linux)
+            // Lyra make a new one and lock that. A lock file that can't be opened at all counts as free, as on Linux)
             const HANDLE held = CreateFileA((path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
                                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL,
                                             nullptr);
@@ -263,7 +263,7 @@ void disk_init() {
             const bool taken = fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0;
 #endif
             if (taken) {
-                logf("vk: program cache %s: another Longshot is using it: this one runs without it", path.c_str());
+                logf("vk: program cache %s: another Lyra is using it: this one runs without it", path.c_str());
                 return;
             }
         }
@@ -283,9 +283,9 @@ void disk_init() {
         const std::string idx_path = path.substr(0, path.size() - 4) + ".idx";
         // (a folder with no program cache of this translator: the store's copy, when a preparation left one. Under the store's
         // lock, as program_cache_publish writes it: the copy and its index both of one preparation, never one of another
-        // Longshot's that replaced them between the two)
+        // Lyra's that replaced them between the two)
         // (only the opens under the lock: the copy, hundreds of MB, is made from the files opened there, outside it, so
-        // another Longshot's start or publish does not wait for it; what it reads is still the pair that was there together)
+        // another Lyra's start or publish does not wait for it; what it reads is still the pair that was there together)
         if (store_on && !cache_of_stamp(path, magic, stamp)) {
             FILE *seed = nullptr, *seed_idx = nullptr;
             store.with_lock([&] {
@@ -1020,7 +1020,7 @@ void program_cache_publish() {
     if (disk_idx) fflush(disk_idx);
     const uint64_t stamp = program_cache_stamp();
     const std::string idx_path = disk_path.substr(0, disk_path.size() - 4) + ".idx";
-    // (copied beside their places outside the store's lock (this folder's files are this Longshot's alone: their lock); under
+    // (copied beside their places outside the store's lock (this folder's files are this Lyra's alone: their lock); under
     // it only the two renames, so disk_init opens the copy and its index as one pair, and the prune)
     const std::string fresh = fresh_name(seed_path(false, stamp)), fresh_idx = fresh_name(seed_path(true, stamp));
     bool ok = false;

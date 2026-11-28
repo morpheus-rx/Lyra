@@ -170,7 +170,7 @@ def sources():
         raise SystemExit("the longest line is not the same on both sides")
     main = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
     if '"LONGSHOT_BUILDER_CHANNEL"' not in main:
-        raise SystemExit("hos_main.c: longshot_env.txt may set LONGSHOT_BUILDER_CHANNEL (it must refuse it)")
+        raise SystemExit("hos_main.c: lyra_env.txt may set LONGSHOT_BUILDER_CHANNEL (it must refuse it)")
 
 
 def main():

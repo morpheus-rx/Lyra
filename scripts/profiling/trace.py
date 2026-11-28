@@ -42,7 +42,7 @@ def write(run, names):
             ev.append({"ph": "M", "name": "thread_sort_index", "pid": 1, "tid": tids[name], "args": {"sort_index": tids[name]}})
         return tids[name]
 
-    ev.append({"ph": "M", "name": "process_name", "pid": 1, "args": {"name": "Longshot (%s)" % os.path.basename(d)}})
+    ev.append({"ph": "M", "name": "process_name", "pid": 1, "args": {"name": "Lyra (%s)" % os.path.basename(d)}})
     tid("Frames")
     tid("Virtual-core waits")
 

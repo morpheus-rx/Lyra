@@ -18,7 +18,7 @@ All nine changed files in the recorded dependency set were reviewed:
 |---|---|
 | `gpu/vk/vk_menu.cpp` | Adds the **Intel shader compiles** row, hints, environment override and accessor. The row belongs to **Debug**, and `intel_compiler_row()` only enables it on Windows with Intel graphics. It does not change the pictured Graphics rows, their values, selected help or navigation. |
 | `gpu/vk/vk_menu.h` | Adds `Options::intel_compiles = 0`. The fixture accesses members by name; pictured option defaults are unchanged. |
-| `gpu/vk/vk_paths.h` | Adds `game_folder_path`, `game_sub_path`, `cache_path` and `log_path`: generated caches/logs now have dedicated subfolders. No path is shown in the picture. The guide's `longshot_options.ini` location remains the game folder; the existing `game_module_path` rule is unchanged. The drawing fixture does not initialize persistence or resolve game directories. |
+| `gpu/vk/vk_paths.h` | Adds `game_folder_path`, `game_sub_path`, `cache_path` and `log_path`: generated caches/logs now have dedicated subfolders. No path is shown in the picture. The guide's `lyra_options.ini` location remains the game folder; the existing `game_module_path` rule is unchanged. The drawing fixture does not initialize persistence or resolve game directories. |
 | `gpu/vk/pipeline_share.h` | Changes the missing-pipeline-list error to say **cache folder**. That error is not displayed in the pictured Graphics view. |
 | `gpu/vk/vk_bug_report.h` | Clarifies in an input comment that logs live under `logs/`; report folders remain under the game folder. No pictured control or text changes. |
 | `gpu/vk/vk_draw.h` | Adds guarded driver compilation and fault-tracking declarations; no menu drawing changes. |

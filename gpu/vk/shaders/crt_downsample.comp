@@ -1,5 +1,5 @@
 #version 450
-// Longshot's virtual CRT raster: an area-weighted box over the finished SDR picture.
+// Lyra's virtual CRT raster: an area-weighted box over the finished SDR picture.
 // Unlike a few bilinear taps, every covered source texel contributes its actual overlap.
 // This also handles magnification on either axis: a footprint may be smaller than one source texel.
 layout(local_size_x = 8, local_size_y = 8) in;

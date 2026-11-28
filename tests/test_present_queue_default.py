@@ -10,7 +10,7 @@ v2.0.9 had turned it off after an RTX 4090 on 621.14 had a black screen with it 
 
 The behaviour (gpu/vk/vk_main.cpp create_device's queue choice, cut out and compiled, its Windows branch included on any
 host): with the switch unset and no row saved no family is chosen, for NVIDIA's driver 621.24 and newer too; the row's
-present_queue=1 in longshot_options.ini (read at the start, as robust_buffers=) chooses the first compute family without
+present_queue=1 in lyra_options.ini (read at the start, as robust_buffers=) chooses the first compute family without
 graphics, =0 none; RX_VK_PRESENT_QUEUE over the row either way (1 or any on value: chosen; 0, false, off, no: none; empty:
 the row); with no such family none. The row: on the Debug tab, On or Off, applied after a restart, its key present_queue.
 The text checks: the device-lost message names the switch while the queue is in use, DLSS Frame Gen's exit wait bounds
@@ -47,7 +47,7 @@ FIXTURE = r"""
 static VkDriverId driver_id = VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 static struct { VkPhysicalDevice physical = nullptr; VkPhysicalDeviceProperties props{}; } dev;
 static void logf(const char*, ...) {}
-static std::string ini;   // (longshot_options.ini as the fixture writes it; empty: no file)
+static std::string ini;   // (lyra_options.ini as the fixture writes it; empty: no file)
 static std::string options_path() { return ini; }
 static void vkGetPhysicalDeviceProperties2(VkPhysicalDevice, VkPhysicalDeviceProperties2* p) {
     auto* d = static_cast<VkPhysicalDeviceDriverProperties*>(p->pNext);
@@ -162,7 +162,7 @@ def main():
     assert rule.startswith("5. ") and "`RX_VK_PRESENT_QUEUE`" in rule and "off by default on every PC" in rule, \
         "docs/dev/reference/architecture.md: frame generation's rule 5 names RX_VK_PRESENT_QUEUE and its default"
     sw = (ROOT / "gpu" / "vk" / "switches.def").read_text(encoding="utf-8")
-    assert "SW(RX_VK_PRESENT_QUEUE, player, bool, \"follows present_queue= in longshot_options.ini" in sw, \
+    assert "SW(RX_VK_PRESENT_QUEUE, player, bool, \"follows present_queue= in lyra_options.ini" in sw, \
         "gpu/vk/switches.def: a player's switch over the Present queue row, off on every PC"
     replay = (ROOT / "gpu" / "vk" / "vk_replay.cpp").read_text(encoding="utf-8")
     lost = between(replay, "[[noreturn]] void device_lost(const char* why) {", "\n}\n", where="gpu/vk/vk_replay.cpp")

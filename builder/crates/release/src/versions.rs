@@ -1,4 +1,4 @@
-//! The channels and the version order (docs/dev/reference/releases.md, "Versions"; the Longshot Launcher's
+//! The channels and the version order (docs/dev/reference/releases.md, "Versions"; the Lyra Launcher's
 //! Core/Versions.cs, ported): a stable is `vX.Y.Z` from `v3.0.0` on, a nightly `nightly-<commit count>-<commit>`.
 //! A nightly and a stable are never ordered against each other; a name that is neither is on no channel.
 
@@ -45,7 +45,7 @@ impl Channel {
     }
 }
 
-/// Longshot's first major version: a lower `vX.Y.Z` is Hookshot's, no version of Longshot.
+/// Lyra's first major version: a lower `vX.Y.Z` is Hookshot's, no version of Lyra.
 pub const FIRST_MAJOR: u64 = 3;
 
 /// A name a version folder may have and the forge's API is asked by: `[0-9A-Za-z._+-]{1,128}`, not `.` or `..`.

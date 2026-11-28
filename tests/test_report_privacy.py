@@ -31,7 +31,7 @@ int main(void) {
         hos_report_privacy_redact(&p, b, sizeof b, bad[i], strlen(bad[i]));
         assert(!strcmp(b, "redacted"));
     }
-    const char *good[] = {"longshot.exe", "libc.so.6", "nvoglv64.dll", "Presentation Thread", "v2.1.0-gabc123",
+    const char *good[] = {"lyra.exe", "libc.so.6", "nvoglv64.dll", "Presentation Thread", "v2.1.0-gabc123",
         "sead::MainThread", "sead::TaskMgr::Worker_2"};
     for (size_t i = 0; i < sizeof good / sizeof good[0]; ++i) {
         hos_report_privacy_redact(&p, b, sizeof b, good[i], strlen(good[i]));

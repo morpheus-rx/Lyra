@@ -225,7 +225,7 @@ pub fn romfs_made_here(out: &Path) -> bool {
 /// `.longshot_romfs*` but the index's note.
 const BIN_FILES: [&str; 12] = [
     "longshot",
-    "longshot.exe",
+    "lyra.exe",
     "longshot_vk.so",
     "longshot_vk.dll",
     "libSDL2-2.0.so.0",
@@ -460,7 +460,7 @@ fn locked(dst: &Path, e: &std::io::Error) -> Error {
     Error::player(
         "game_running",
         format!(
-            "Could not replace or remove {} ({e}). Close any running copy of Longshot from this folder, then build \
+            "Could not replace or remove {} ({e}). Close any running copy of Lyra from this folder, then build \
              again. The game folder is as it was before this build.",
             dst.display()
         ),
@@ -648,12 +648,12 @@ pub fn language_text(code: &str) -> String {
     s
 }
 
-/// The game folder's `longshot_options.ini`, which the game's menu also writes.
+/// The game folder's `lyra_options.ini`, which the game's menu also writes.
 pub fn options_path(out: &Path) -> PathBuf {
     if build_core::game_layout::organized(out) {
         out.join("config/build.ini")
     } else {
-        out.join("longshot_options.ini")
+        out.join("lyra_options.ini")
     }
 }
 
@@ -668,7 +668,7 @@ pub fn folder_compile_shaders(out: &Path) -> Option<CompileShaders> {
     })
 }
 
-/// `compile_shaders=<n>` into the folder's `longshot_options.ini`, its other lines as they are. A file with only this
+/// `compile_shaders=<n>` into the folder's `lyra_options.ini`, its other lines as they are. A file with only this
 /// line still makes the game's first start a first start (gpu/vk/vk_menu.cpp menu_init).
 pub fn write_compile_shaders(out: &Path, level: CompileShaders) -> Result<()> {
     let path = options_path(out);
@@ -844,7 +844,7 @@ mod tests {
         std::fs::create_dir_all(d.join("dump/romfs")).unwrap();
         std::os::unix::fs::symlink(d.join("dump"), d.join("link")).unwrap();
         let game = GameSource::Folder { romfs: d.join("dump/romfs"), exefs: d.join("dump/exefs") };
-        let out = d.join("link/romfs/Longshot"); // (not there: the build would make it, in the dump)
+        let out = d.join("link/romfs/Lyra"); // (not there: the build would make it, in the dump)
         let e = check_places(&out, &d.join("work"), &[], &game).unwrap_err();
         assert!(matches!(e, Error::Player { code: "game_files_overlap", .. }), "{e}");
         assert_eq!(compared(&d.join("link/a/../b")), compared(&d.join("dump")).join("b"));
@@ -1049,10 +1049,10 @@ mod tests {
         std::fs::create_dir_all(out.join("bin")).unwrap();
         std::fs::create_dir_all(out.join(".longshot_exefs/main")).unwrap();
         for f in [
-            "bin/longshot.exe",
+            "bin/lyra.exe",
             "bin/SDL2.dll",
             "longshot_damaged_files.txt",
-            ".longshot_romfs.idx",
+            ".lyra_romfs.idx",
             ".longshot_romfs.json",
         ] {
             std::fs::write(out.join(f), b"old").unwrap();
@@ -1063,10 +1063,10 @@ mod tests {
             gone,
             [
                 ".longshot_exefs",
-                ".longshot_romfs.idx",
+                ".lyra_romfs.idx",
                 "bin/",
                 "bin/SDL2.dll",
-                "bin/longshot.exe",
+                "bin/lyra.exe",
                 "longshot_damaged_files.txt"
             ]
         );
@@ -1189,7 +1189,7 @@ mod tests {
         assert!(check_places(&d.join("tree/build-linux/game"), &work, &[(TOOLS, &d.join("tree"))], &nup).is_ok());
         assert!(check_places(&d, &work, &[(TOOLS, &d.join("tree"))], &nup).is_err());
         // (a .nup beside the game folder is fine; inside the game folder or the work folder it is not)
-        assert!(check_places(&d.join("dl/Longshot"), &work, &[], &nup).is_ok());
+        assert!(check_places(&d.join("dl/Lyra"), &work, &[], &nup).is_ok());
         assert!(check_places(&d.join("dl"), &work, &[], &nup).is_err());
         assert!(check_places(&game, &d.join("dl"), &[], &nup).is_err());
         // (a dump: either way round, the game folder or the work folder)

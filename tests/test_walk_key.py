@@ -3,7 +3,7 @@ the Walk control's key is held (Caps Lock by default), or with the Controls tab'
 it to the next, they tilt it to the Walk speed row's share of the way instead.
 
 host/nn_hid.c's read_input, its binding table and the walk helpers are compiled alone, against fake key states, a fake
-window, pad and mouse, and a fake longshot_options.ini: Caps Lock walks by default; the tilt is the row's percent
+window, pad and mouse, and a fake lyra_options.ini: Caps Lock walks by default; the tilt is the row's percent
 (15 to 90, anything else its default), a diagonal by its length; the camera keys, the pads and the mouse keep theirs;
 Toggle switches on a press, not while the Insert menu has the keys or the window is behind another one, and a key held
 as they come back counts after its release; the key can be rebound (a mouse button too) and taken by another control;
@@ -104,13 +104,13 @@ static const char *ini_dir;
 #else
 #define EXE_SEP "/"
 #endif
-static DWORD GetModuleFileNameA(void *m, char *b, DWORD n) { (void)m; return (DWORD)snprintf(b, n, "%s" EXE_SEP "longshot.exe", ini_dir); }
+static DWORD GetModuleFileNameA(void *m, char *b, DWORD n) { (void)m; return (DWORD)snprintf(b, n, "%s" EXE_SEP "lyra.exe", ini_dir); }
 #define hos_game_path_a(b,n) GetModuleFileNameA(0,b,n)
 static const char *hos_options_file(void) {   /* (host/options_path.c: here, beside the exe) */
     static char p[600];
     DWORD n = GetModuleFileNameA(0, p, 560);
     while (n && p[n - 1] != 92 && p[n - 1] != 47) n--;
-    snprintf(p + n, sizeof p - n, "longshot_options.ini");
+    snprintf(p + n, sizeof p - n, "lyra_options.ini");
     return p;
 }
 /* the keys held, the Insert menu (option 1), the Walk mode and Walk speed rows, the window in front */
@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "taken")) {   /* key_x=20: Caps Lock is X's, and the file has no key_walk */
         binds_load();
         CHECK(hos_binding(HOS_BIND_KEY, HOS_SW_X, 0) == VK_CAPITAL && hos_binding(HOS_BIND_KEY, HOS_KEY_WALK, 0) == 0);
-        CHECK(logged("hid: no Walk key: longshot_options.ini gives its default key (20) to another control"));
+        CHECK(logged("hid: no Walk key: lyra_options.ini gives its default key (20) to another control"));
         release(), held['W'] = held[VK_CAPITAL] = 1, poll();
         CHECK(st[1] == 32767 && (buttons >> HOS_SW_X & 1));
     } else if (!strcmp(mode, "named")) {   /* key_x=20 and key_walk=86: both as the file says */
@@ -362,7 +362,7 @@ class WalkKeyTests(unittest.TestCase):
                 folder = tmp / mode
                 folder.mkdir()
                 if ini is not None:
-                    (folder / "longshot_options.ini").write_text(ini, encoding="utf-8")
+                    (folder / "lyra_options.ini").write_text(ini, encoding="utf-8")
                 run = subprocess.run([str(binary), mode, str(folder)], text=True, capture_output=True, timeout=30, env=env)
                 self.assertEqual(run.returncode, 0, mode + ": " + run.stdout + run.stderr)
 

@@ -135,7 +135,7 @@ def sources():
          "the frame trace does not read the main thread's times")
     need('"HOS_SLOW_FRAMES"' in block((ROOT / "host/hos_main.c").read_text(encoding="utf-8"),
                                       "static int env_line_allowed(const char *name, const char *value)"),
-         "longshot_env.txt takes HOS_SLOW_FRAMES, a path")
+         "lyra_env.txt takes HOS_SLOW_FRAMES, a path")
 
 
 def compiled():

@@ -1,6 +1,6 @@
 """While one of the game's menus has the mouse, host/display.c says so to the game's thread (hos_mouse_in_game_menu),
 where the mouse's side buttons then stay their controls' (host/nn_hid.c mouse_buttons_arm): Mouse 4 on A confirmed
-nothing in the text box's choices, as the capture a mouse button needed had gone to the menu (Longshot #1306).
+nothing in the text box's choices, as the capture a mouse button needed had gone to the menu (Lyra #1306).
 
 display.c's menus_mouse, the one place the two menus' states change, is compiled with stand-ins for the window's calls
 and run: a game menu opening, the Insert menu over it and gone again, the game menu closing, and the Insert menu alone.

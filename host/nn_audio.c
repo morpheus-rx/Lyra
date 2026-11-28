@@ -34,7 +34,7 @@
 #else
 #include "hos_sdl.h"
 #endif
-#include "options_path.h"   /* (longshot_options.ini, au_menu_output) */
+#include "options_path.h"   /* (lyra_options.ini, au_menu_output) */
 #include "audio_output_devices.h"
 #include "audio_source.h"   /* (the sounds' classes, for the controller speaker: host/audio_source.c) */
 #include "pad_speaker.h"    /* (the DualSense's speaker: the classes the player sends there) */
@@ -953,7 +953,7 @@ static int au_device_channels(void) {
 #else
 static int au_device_channels(void) { return hos_sdl_audio_channels(); }
 #endif
-/* (longshot) The Insert menu's Audio output (gpu/vk/menu/audio.cpp): audio_output= in longshot_options.ini (host/options_path.c),
+/* (longshot) The Insert menu's Audio output (gpu/vk/menu/audio.cpp): audio_output= in lyra_options.ini (host/options_path.c),
    0 Auto, 1 Stereo, 2 5.1, 3 Mono (stereo with a live final average). A number past them is the nearest, as the menu reads
    it. Read from the file, as host/nn_applet.c reads the Handheld profile: the game asks for its speakers only once,
    at its start */

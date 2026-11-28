@@ -43,10 +43,26 @@ inline ImU32 kInk = rgba(240, 232, 214), kInkBright = rgba(255, 250, 240), kSoft
              kStartBg = rgba(14, 10, 6), kStartGlow = rgba(46, 33, 18, 4), kWordmark = rgba(246, 232, 204);   // (the start-up screen)   // (the selection's ring)
 inline float kRound = 0;   // (cells' and boxes' corners, points: square in Classic)
 constexpr int kDimAlpha = 185;   // (the game behind the menu)
-enum Theme { kModernDark = 0, kClassic = 1 };
+enum Theme { kModernDark = 0, kClassic = 1, kLyra = 2 };
 /// The Menu theme's palette (opts.menu_theme): Modern dark, slate greys with a soft blue for the selection; Classic, the game's
-/// own pause menu's tan and gold. Each text keeps its 4.5:1 on its background in both
+/// own pause menu's tan and gold; Lyra, a midnight-indigo night sky with starlight gold. Each text keeps its 4.5:1 on its background in all
 inline void set_theme(int theme) {
+    if (theme == kLyra) {   // (Lyra) midnight indigo, starlight gold selection, violet accents
+        kInk = rgba(234, 236, 250), kInkBright = rgba(255, 255, 255), kSoft = rgba(200, 204, 230), kDim = rgba(148, 152, 186);
+        kGold = rgba(238, 196, 92), kGoldHi = rgba(250, 214, 120), kGoldInk = rgba(30, 22, 6), kAccent = rgba(178, 166, 255);
+        kEdge = rgba(255, 255, 255, 26), kCellDark = rgba(16, 15, 30, 246), kCellName = rgba(26, 24, 46, 240);
+        kCellNameSel = rgba(54, 46, 92, 248), kBronze = rgba(60, 54, 96), kColumn = rgba(13, 12, 24, 232);
+        kBannerTop = rgba(36, 30, 66, 250), kBanner = rgba(24, 20, 46, 250), kBannerInk = rgba(214, 210, 240);
+        kBannerEdge = rgba(10, 8, 20), kTabInset = rgba(60, 50, 106, 250), kBox = rgba(22, 19, 40, 250);
+        kBoxEdge = rgba(178, 166, 255, 60), kBar = rgba(12, 11, 22, 238), kListen = rgba(122, 98, 224);
+        kSelStart = rgba(88, 68, 152, 250), kTabEdge = rgba(178, 166, 255, 36), kBannerHi = rgba(202, 192, 255, 18);
+        kShade = rgba(6, 5, 12, kDimAlpha), kKeyInk = rgba(18, 14, 36), kKeyDim = rgba(142, 138, 172);
+        kFrame = rgba(178, 166, 255, 26), kFrameSel = rgba(30, 22, 6, 50), kTrackSel = rgba(30, 22, 6, 90);
+        kPanel = rgba(14, 12, 26, 240), kOutline = rgba(240, 230, 255), kRound = 6;
+        kKeyCap = rgba(52, 44, 88), kKeyCapHi = rgba(74, 62, 124, 250);
+        kStartBg = rgba(8, 6, 16), kStartGlow = rgba(44, 34, 88, 2), kWordmark = rgba(242, 238, 252);
+        return;
+    }
     if (theme == kClassic) {
         kInk = rgba(240, 232, 214), kInkBright = rgba(255, 250, 240), kSoft = rgba(214, 204, 184), kDim = rgba(168, 156, 136);
         kGold = rgba(222, 152, 40), kGoldHi = rgba(238, 168, 52), kGoldInk = rgba(36, 24, 8), kAccent = rgba(214, 170, 96);

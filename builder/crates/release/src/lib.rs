@@ -1,5 +1,5 @@
-//! Longshot's releases as a player's builder installs them (docs/dev/reference/releases.md): `longshot-builder fetch`
-//! and `self-update`. The Longshot Launcher did this in C# (Core/LongshotBuildRelease.cs, Releases.cs,
+//! Lyra's releases as a player's builder installs them (docs/dev/reference/releases.md): `longshot-builder fetch`
+//! and `self-update`. The Lyra Launcher did this in C# (Core/LyraBuildRelease.cs, Releases.cs,
 //! ReleaseTrust.cs, CdnFetcher.cs, SelfUpdate.cs, App/ZstdPatcher.cs); it now asks the builder.
 //!
 //! - [`versions`]: the channels and the version order.
@@ -119,11 +119,11 @@ pub fn platform() -> &'static str {
     if cfg!(windows) { "windows-x64" } else { "linux-x64" }
 }
 
-/// The program's name in a version folder for a platform: `Longshot.exe` (windowed) or `Longshot.x86_64` (play.rs's
+/// The program's name in a version folder for a platform: `Lyra.exe` (windowed) or `Lyra.x86_64` (play.rs's
 /// names).
 #[must_use]
 pub fn program_name(platform: &str) -> &'static str {
-    if platform == "windows-x64" { "Longshot.exe" } else { "Longshot.x86_64" }
+    if platform == "windows-x64" { "Lyra.exe" } else { "Lyra.x86_64" }
 }
 
 #[cfg(test)]

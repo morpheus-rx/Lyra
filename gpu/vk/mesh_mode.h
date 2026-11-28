@@ -3,7 +3,7 @@
 // them, the compute fallback where not, and for the task + mesh draws of the GPUs task_mesh_fallback_default names on
 // Windows), 1 Native (no fallback where there are mesh shaders), 2 Compute (the fallback on every GPU). A launch switch,
 // RX_VK_MESH_SHADERS, not a menu row: changing it translates every shader again and drops the pipeline caches for no gain
-// a player could see. A mesh_shaders= line in longshot_options.ini does not choose. Nothing of Vulkan here: tests/test_mesh_mode_switch.py, tests/test_task_mesh_fallback_devices.py.
+// a player could see. A mesh_shaders= line in lyra_options.ini does not choose. Nothing of Vulkan here: tests/test_mesh_mode_switch.py, tests/test_task_mesh_fallback_devices.py.
 #pragma once
 #include <cctype>
 #include <cstdint>
@@ -47,7 +47,7 @@ inline const char* device_note(bool offered, bool used, int mode, bool radv) {
     return "offered by the driver but not used";
 }
 
-/// A line of longshot_options.ini: the old row's mesh_shaders= with Native (1) or Compute (2), which is no longer
+/// A line of lyra_options.ini: the old row's mesh_shaders= with Native (1) or Compute (2), which is no longer
 /// read (the log says so once, and the menu's next save drops the line). *value: what it held
 inline bool old_ini_choice(const char* line, int* value) {
     if (std::strncmp(line, "mesh_shaders=", 13)) return false;

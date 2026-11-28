@@ -40,7 +40,7 @@ const char* hn_threaded(int v, int variant) {
 /// (the Present queue row's line while RX_VK_PRESENT_QUEUE holds it, as RX_VK_ASTC_RGBA8 the ASTC row)
 const char* hn_present_queue(int, int variant) {
     const char* e = getenv("RX_VK_PRESENT_QUEUE");
-    return variant <= 0 && e && *e ? "Set by RX_VK_PRESENT_QUEUE (longshot_env.txt or the environment): remove that line to choose here."
+    return variant <= 0 && e && *e ? "Set by RX_VK_PRESENT_QUEUE (lyra_env.txt or the environment): remove that line to choose here."
                                    : nullptr;
 }
 } // namespace

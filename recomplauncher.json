@@ -1,7 +1,7 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Longshot",
+  "name": "Lyra",
   "inputs": [
     {
       "id": "game",
@@ -22,25 +22,25 @@
   ],
   "start": {
     "program": [
-      "Longshot.exe",
-      "Longshot.x86_64"
+      "Lyra.exe",
+      "Lyra.x86_64"
     ],
     "args": [
       "--profile",
-      "{config}/Longshot"
+      "{config}/Lyra"
     ]
   },
   "prepare": {
     "program": [
-      "Longshot.exe",
-      "Longshot.x86_64"
+      "Lyra.exe",
+      "Lyra.x86_64"
     ],
     "args": [
       "build",
       "--game",
       "{input:game}",
       "--profile",
-      "{config}/Longshot",
+      "{config}/Lyra",
       "--output",
       "recomplauncher"
     ],
@@ -90,9 +90,9 @@
     ]
   },
   "exit_codes": {
-    "120": "Longshot isn't built yet. Set it up with Easy Setup on the game's page, which builds it from your copy of the game.",
-    "121": "Longshot couldn't build or update the game, or start it. The reason is in builds/default/logs/longshot_update.log in the game's folder.",
-    "123": "Longshot is already running for this profile. Close the game, or wait for its build to end, then start it again."
+    "120": "Lyra isn't built yet. Set it up with Easy Setup on the game's page, which builds it from your copy of the game.",
+    "121": "Lyra couldn't build or update the game, or start it. The reason is in builds/default/logs/longshot_update.log in the game's folder.",
+    "123": "Lyra is already running for this profile. Close the game, or wait for its build to end, then start it again."
   },
   "config": [
     {
@@ -100,34 +100,34 @@
       "format": "ini",
       "file": [
         {
-          "path": "{config}/Longshot/settings.ini"
+          "path": "{config}/Lyra/settings.ini"
         }
       ]
     }
   ],
   "saves": [
-    "{config}/Longshot/saves/save",
+    "{config}/Lyra/saves/save",
     "{local}/longshot/save",
     "{local}/longshot/mouse_sens.txt",
-    "{config}/Longshot/save",
-    "{config}/Longshot/mouse_sens.txt"
+    "{config}/Lyra/save",
+    "{config}/Lyra/mouse_sens.txt"
   ],
   "folders": {
     "saves": [
       {
-        "path": "{config}/Longshot/saves/save",
-        "if": "{config}/Longshot/saves/save"
+        "path": "{config}/Lyra/saves/save",
+        "if": "{config}/Lyra/saves/save"
       },
       {
         "path": "{local}/longshot/save",
         "if": "{local}/longshot/save"
       },
       {
-        "path": "{config}/Longshot/save",
-        "if": "{config}/Longshot/save"
+        "path": "{config}/Lyra/save",
+        "if": "{config}/Lyra/save"
       },
       {
-        "path": "{config}/Longshot/saves"
+        "path": "{config}/Lyra/saves"
       }
     ],
     "game": [

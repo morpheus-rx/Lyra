@@ -270,7 +270,7 @@ fn finished_files(
     let build = &p.work.build;
     // (the game is the folder's own exe, its libraries beside it)
     let game_dir = p.out.clone();
-    let exe_name = if windows { "longshot.exe" } else { "longshot" };
+    let exe_name = if windows { "lyra.exe" } else { "lyra" };
     let mut files = Vec::new();
     let exe = built.game.clone().ok_or_else(|| Error::format("the compile", "no game linked"))?;
     files.push((exe, game_dir.join(exe_name)));
@@ -485,7 +485,7 @@ pub fn build(o: &BuildOptions, p: &Places, st: &Stages, r: &Reporter) -> Result<
     let windows = compile_opts.settings.windows;
     if windows {
         // (the game's own name, as the read stage kept it, as the name Windows shows for the exe: the compile links
-        // `<work>/longshot_game.res` beside Longshot's icon; none, and the exe is named Longshot)
+        // `<work>/longshot_game.res` beside Lyra's icon; none, and the exe is named Lyra)
         let (title, _) = crate::read::title_of(&p.work.finish(), &p.out);
         build_assets::title_res(&p.work.dir.join("longshot_game.res"), title.as_deref())?;
     }
@@ -969,7 +969,7 @@ pub fn compile_only(
                 return Err(Error::player(
                     "tools_incomplete",
                     format!(
-                        "Longshot's tools are incomplete: {} files the compile reads are missing, {} among them.",
+                        "Lyra's tools are incomplete: {} files the compile reads are missing, {} among them.",
                         missing.len(),
                         first.display()
                     ),

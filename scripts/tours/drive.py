@@ -321,9 +321,9 @@ def start_game(game, run_dir, data, env, prefix=(), timeout=900):
     user = os.path.join(data, "user")   # (the run's own user folder, whatever the folder's user/ is or links to)
     os.makedirs(user, exist_ok=True)
     # (the profile the game plays, the run's own: its saves (none: a new game) and its settings (none: the game copies
-    # the game folder's longshot_options.ini into it at its start), host/longshot_profile.h)
+    # the game folder's lyra_options.ini into it at its start), host/longshot_profile.h)
     profile = longshot_bridge.make_profile(os.path.join(data, "profile"), "tour")
-    no_env = os.path.join(run_dir, "empty-env.txt")   # (HOS_ENV_FILE: not the folder's longshot_env.txt, as longshot_bridge's test profile)
+    no_env = os.path.join(run_dir, "empty-env.txt")   # (HOS_ENV_FILE: not the folder's lyra_env.txt, as longshot_bridge's test profile)
     open(no_env, "w").close()
     full = run_environ(os.environ, env)
     full.update({"XDG_DATA_HOME": data, "HOS_INPUT_LIVE": live, "HOS_CONTROL": sock, "HOS_ENV_FILE": no_env,
@@ -353,7 +353,7 @@ def start_game(game, run_dir, data, env, prefix=(), timeout=900):
 
 
 def run_environ(current, env):
-    """The game's environment: this one's without its own Longshot switches (a player's RX_VK_NO_STATE_LIST=1 in the shell would
+    """The game's environment: this one's without its own Lyra switches (a player's RX_VK_NO_STATE_LIST=1 in the shell would
     change the list unsaid), then the run's (env, which report.json records)"""
     full = {k: v for k, v in current.items() if not k.startswith(("HOS_", "RX_", "A64_", "OOT_"))}
     full.update(env)

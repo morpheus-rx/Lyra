@@ -13,10 +13,10 @@ saved preset and user file.
 
 ## Clarity for Zelda
 
-Clarity is a collection of looks from the community Breath of the Wild graphics pack. Longshot adapts the grades to
+Clarity is a collection of looks from the community Breath of the Wild graphics pack. Lyra adapts the grades to
 Ocarina of Time's already tone-mapped SDR image. Exposure, levels, gamma, color balance, contrast and sharpening are
 tuned for that input. The Cemu profiles also affect earlier stages such as bloom and tone mapping, so their look
-varies in Longshot. Clarity Base uses the published starting values for the user-defined profile.
+varies in Lyra. Clarity Base uses the published starting values for the user-defined profile.
 
 Try **Serfrost (Recommended)** for a balanced grade, **t3nka Neutral+** for a lighter change, or **Filmic** for softer
 color with a stronger midtone curve. The Serfrost display variants and the two Survival of the Wild variants offer
@@ -27,19 +27,19 @@ The original profiles are by the named Clarity preset authors and the Cemu graph
 The upstream names and settings are published under [CC0 1.0](https://github.com/cemu-project/cemu_graphic_packs/blob/496df20311147cfd22523445eea71961115602ab/LICENSE.md).
 The [preset list](https://github.com/cemu-project/cemu_graphic_packs/blob/496df20311147cfd22523445eea71961115602ab/src/BreathOfTheWild/Enhancements/rules.txt)
 and [Clarity settings](https://github.com/cemu-project/cemu_graphic_packs/blob/496df20311147cfd22523445eea71961115602ab/src/BreathOfTheWild/Enhancements/37040a485a29d54e_00000000000003c9_ps.txt)
-record the original values. Longshot supplies its own ReShade FX shader. The shader, the other built-in presets and
-the TintedHighlights example are covered by Longshot's GPL-3.0-or-later license. The FX compiler is BSD-3-Clause and
+record the original values. Lyra supplies its own ReShade FX shader. The shader, the other built-in presets and
+the TintedHighlights example are covered by Lyra's GPL-3.0-or-later license. The FX compiler is BSD-3-Clause and
 the PNG decoder uses stb_image's MIT license. Their licenses and provenance are included in the builder and the
 generated game's `licenses` directory. Imported presets, shaders and textures are supplied by the player.
 
 ## Import a preset
 
-Select User and activate **Rescan ReShade presets** to create the folders beside the active `longshot_options.ini`.
+Select User and activate **Rescan ReShade presets** to create the folders beside the active `lyra_options.ini`.
 Place the original INI in `reshade/presets`, FX and FXH files in `reshade/shaders`, and PNG textures in
 `reshade/textures`. Rescan again and select the file on **User preset file**. The file name is saved separately so
 adding a new preset preserves the selection. Rescan also reloads the selected user preset after an edit.
 
-Longshot reads `Techniques`, `TechniqueSorting`, global and per-effect `PreprocessorDefinitions`, and numeric
+Lyra reads `Techniques`, `TechniqueSorting`, global and per-effect `PreprocessorDefinitions`, and numeric
 uniform values under each `[shader.fx]` section. This INI selects the upstream Daltonize shader.
 
 ```ini
@@ -68,20 +68,20 @@ dynamic uniform sources such as timers and input are outside the supported subse
 
 **Depth View** shows the gameplay depth buffer and **Depth Haze** applies a distance tint. Imported effects see
 the game's normalized depth, from 0 at the near plane to 1 at the far plane. Effects that need linear depth handle
-linearization in their own shader. When a matching depth attachment is unavailable, Longshot leaves the gameplay
+linearization in their own shader. When a matching depth attachment is unavailable, Lyra leaves the gameplay
 scene untouched for that frame.
 
-**Expanded HDR** uses SDR presets before Longshot's HDR expansion. **Native HDR** supports the included presets.
+**Expanded HDR** uses SDR presets before Lyra's HDR expansion. **Native HDR** supports the included presets.
 Warm, Cool, Clarity and Depth Haze apply their grade in a bounded color range and restore HDR brightness in
 linear light. **HDR Vibrance** is designed specifically for Native HDR.
 
 Imported SDR presets use Expanded HDR. For an imported effect designed for a linear HDR scene, add
-`LongshotColorSpace=LinearHDR` to the global section of its INI. Native HDR uses RGBA16F scene intermediates and
+`LyraColorSpace=LinearHDR` to the global section of its INI. Native HDR uses RGBA16F scene intermediates and
 allows values above 1.0. Imported Native HDR scene passes use linear samplers and output. The display and driver
-must expose an HDR10 surface to Longshot for Native HDR to activate.
+must expose an HDR10 surface to Lyra for Native HDR to activate.
 
 Effects run after the gameplay upscaler, before the HUD and before frame generation consumes the scene. The
-available frame-generation modes follow Longshot's support for the platform, driver and active settings.
+available frame-generation modes follow Lyra's support for the platform, driver and active settings.
 Menus and movies have no gameplay scene on which to run the effect.
 
 The FX compiler rereads includes and definitions at each reload. An in-process cache reuses identical preprocessed

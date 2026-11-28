@@ -84,7 +84,7 @@ static DWORD WINAPI av1_notice(LPVOID unused) {
     (void)unused;
     if (MessageBoxA(NULL, "The game's movies need Microsoft's free \"AV1 Video Extension\", which this PC doesn't have, so they "
                           "show black (the sound plays).\n\nOpen its page in the Microsoft Store now? Install it, then start the game again.",
-                    "Longshot", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES)
+                    "Lyra", MB_YESNO | MB_ICONINFORMATION | MB_SETFOREGROUND) == IDYES)
         ShellExecuteA(NULL, "open", "ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V", NULL, NULL, SW_SHOWNORMAL);
     return 0;
 }
@@ -567,7 +567,7 @@ void hos_movie_stats(int64_t out[5]) {
 void hos_movie_fallback(void) { __atomic_add_fetch(&movie_totals[4], 1, __ATOMIC_RELAXED); }
 /* (longshot) one line when a movie stops: its decoder, the time it took for each submission against the time
    between the movie's pictures, and the pictures the catch-up skipped. A decoder slower than the movie leaves the picture
-   behind the sound, whatever the catch-up does: the line says which it was in a report's longshot_log.txt */
+   behind the sound, whatever the catch-up does: the line says which it was in a report's lyra_log.txt */
 static void movie_report(Dec *d) {
     if (d->decoded > 1) {
         const double each = (double)d->decode_ns / d->decoded / 1e6,

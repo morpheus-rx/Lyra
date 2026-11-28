@@ -1,6 +1,6 @@
 # Mods
 
-Longshot loads mods that replace or add the game's files: textures, models, texts, sounds and other data. Mods that
+Lyra loads mods that replace or add the game's files: textures, models, texts, sounds and other data. Mods that
 change the game's code with patch files work too, once the game has been built again with them
 ([below](#mods-that-change-the-games-code)). This page covers installing mods, turning them off, their order and
 checking that they loaded.
@@ -8,7 +8,7 @@ checking that they loaded.
 ## Before you start
 
 - **Back up your saves.** A mod can change what gets saved, and removing it later doesn't undo progress made with it.
-  See [where Longshot keeps them](saves.md#where-longshot-keeps-them).
+  See [where Lyra keeps them](saves.md#where-longshot-keeps-them).
 - **Stop the game.** Mods are found once, when the game starts: add, remove, rename or edit them with the game
   closed, then start it again.
 
@@ -39,7 +39,7 @@ of its own.
 
 ## Turn a mod off
 
-Open Longshot's menu in the game (<kbd>F1</kbd>) and go to the **Mods** tab (it is there when you have mods). It
+Open Lyra's menu in the game (<kbd>F1</kbd>) and go to the **Mods** tab (it is there when you have mods). It
 lists your mods, each On or Off: Left and Right switch the selected one. The change applies at the next start, and
 closing the menu offers the restart.
 
@@ -47,7 +47,7 @@ With the game closed you can also rename a mod's folder so that it starts with `
 `_02-new-music`. Everything inside it is then left out, and the mod is not on the tab. Remove the `_` to bring it
 back. Delete the folder to remove the mod for good.
 
-The tab's switches and order are kept in `mods.json`, beside your settings file (`longshot_options.ini`),
+The tab's switches and order are kept in `mods.json`, beside your settings file (`lyra_options.ini`),
 so an update of the game keeps them.
 
 `longshot_mods.txt`, where much older builds kept the list, is no longer read. If your game folder still has one and
@@ -69,14 +69,14 @@ The game sets aside a fixed amount of memory for each of its files, in a resourc
 textures, ships that table with its entries grown. Without it the game leaves the mod's file out, or a loading screen
 waits forever.
 
-You don't have to combine tables yourself. At each start Longshot makes one table from the game's and every enabled
+You don't have to combine tables yourself. At each start Lyra makes one table from the game's and every enabled
 mod's (the larger entry wins), and raises the entry of any mod file that is bigger than its entry says, so mods that
 each make files bigger load together. The button prompts' sizes are in it too, so your controller's icons keep
 working. The first start after you add large mods can take a few seconds longer while their files are measured.
 
 ## Check that a mod loaded
 
-Open `longshot_log.txt` in the game folder's `logs` folder after a start:
+Open `lyra_log.txt` in the game folder's `logs` folder after a start:
 
 | The log says | It means |
 |---|---|
@@ -96,17 +96,17 @@ No `mods:` lines at all means there is no `mods` folder in this version's game f
 ## Mods that change the game's code
 
 Some mods have an `exefs` folder with patch files (`.ips`, `.pchtxt`): a new menu page, a gameplay change, a frame
-rate patch. Longshot builds the game's code ahead of time, so such a patch is not read at a start: it goes in when the
-game is built, and only from a Longshot mod (a folder with `mod.json` in your profile's `mods` folder). A mod made for
-emulators is imported once, which makes it a Longshot mod:
+rate patch. Lyra builds the game's code ahead of time, so such a patch is not read at a start: it goes in when the
+game is built, and only from a Lyra mod (a folder with `mod.json` in your profile's `mods` folder). A mod made for
+emulators is imported once, which makes it a Lyra mod:
 
 ```text
-Longshot.exe mod import <the mod's folder>
+Lyra.exe mod import <the mod's folder>
 ```
 
 1. **Import the mod.** A mod left in an emulator's layout in your profile's `mods` folder (`romfs`, `exefs` or
-   `cheats` folders and no `mod.json`) is left out: Longshot says so at each start, naming it, until it is imported.
-2. **Start Longshot.** It builds the patches of the mods that are on into the game. Only the game code the patches
+   `cheats` folders and no `mod.json`) is left out: Lyra says so at each start, naming it, until it is imported.
+2. **Start Lyra.** It builds the patches of the mods that are on into the game. Only the game code the patches
    change is rebuilt, so this takes seconds to a minute or two.
 3. The Mods tab says for each mod whether its patches are built into the game.
 
@@ -125,7 +125,7 @@ switched there, at once. Cheats that change the game's code are not supported an
 - **Installers.** Nothing downloads or unpacks mods for you: you put them in the `mods` folder, and the Mods tab
   switches and orders what is there.
 
-Longshot rewords one of the game's texts for a PC (a hint that names the console's built-in microphone). A mod that
+Lyra rewords one of the game's texts for a PC (a hint that names the console's built-in microphone). A mod that
 has its own copy of that text file wins over the rewording.
 
 ## For mod authors
@@ -138,6 +138,6 @@ disabling and what the loader does not provide, with an example checked without 
   Bytes a patch writes into a word the game's loader relocates are left out, and that file says how many.
 - **Cheats** run as Atmosphere runs them, every frame (opcodes 0 to A and C0 to C3), from
   `mods/<name>/cheats/E0F3CCFAF50065AE.txt`. `{Master}` codes are always on.
-- **The size table** Longshot makes at each start is written to `modcache/rsizetable.zs` in the game folder.
-- **Elsewhere:** `HOS_MODS=<folder>` in `longshot_env.txt` names the folder that holds the mods, not one mod's
+- **The size table** Lyra makes at each start is written to `modcache/rsizetable.zs` in the game folder.
+- **Elsewhere:** `HOS_MODS=<folder>` in `lyra_env.txt` names the folder that holds the mods, not one mod's
   `romfs`. `HOS_TEXTS=0` shows the game's own texts instead of the ones reworded for a PC.

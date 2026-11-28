@@ -4545,7 +4545,7 @@ uint64_t vk_retirement_value() {
                       : "the GPU device was lost (VK_ERROR_DEVICE_LOST): the driver stopped or reset the GPU, and nothing sent "
                         "to it runs any more (on Linux, dmesg or journalctl -k around this time names the reset)",
                   dev.present_queue_supported ? ". The presents were on a queue of their own: RX_VK_PRESENT_QUEUE=0 in "
-                                                "longshot_env.txt turns that off; please report your GPU and driver" : "");
+                                                "lyra_env.txt turns that off; please report your GPU and driver" : "");
     replay_fatal(lost);
 }
 
@@ -5614,7 +5614,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
             }
         }
         shot_ask_record(r.cmd, headless_fx ? headless_fx : src, headless_fx ? kShotW : sw, headless_fx ? kShotH : sh,
-                        headless_fx ? nullptr : crop, value);   // the bridge captures the same CRT output, without Longshot overlays
+                        headless_fx ? nullptr : crop, value);   // the bridge captures the same CRT output, without Lyra overlays
         memory_end_submission(r.cmd, r.part);
         full_barrier(r.cmd);
         submit_recording(r);   // (nothing is stopped at a present: drain)

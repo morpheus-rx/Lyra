@@ -3,16 +3,16 @@
 // A game folder's longshot_programs.bin held each stage's SPIR-V itself: 7.5 GB a build, half of it the same SPIR-V again
 // (programs sharing a vertex or a fragment stage), and the same again in every other build. Two builds a player kept, stable
 // v3.0.0 and nightly-486, with different translator stamps: 47,592 of their 47,798 programs translated to byte-identical
-// SPIR-V, 14.7 GB stored for 3.5 GB distinct (Longshot #1649, #1759). So the SPIR-V goes here, once, and a record says where.
+// SPIR-V, 14.7 GB stored for 3.5 GB distinct (Lyra #1649, #1759). So the SPIR-V goes here, once, and a record says where.
 //
-// Where: %LOCALAPPDATA%\Longshot\shaders\ (Windows), $XDG_CACHE_HOME/longshot/shaders/ else ~/.cache/longshot/shaders/
+// Where: %LOCALAPPDATA%\Lyra\shaders\ (Windows), $XDG_CACHE_HOME/longshot/shaders/ else ~/.cache/longshot/shaders/
 // (Linux); LONGSHOT_SHADER_STORE names another folder, or 0 for none (each record keeps its SPIR-V, as before the store).
 //
 //   spirv.pack  a 16-byte head ('LSPK', version, the store's id), then blobs: [hash a u64][hash b u64][words u64][words]
 //   spirv.idx   a 16-byte head ('LSPI', version, the same id), then 32 bytes a blob: [hash a][hash b][at i64][words u64]
 //
-// Only ever appended to. Several Longshots may write at once (a build preparing while another plays): an append takes the
-// store's lock (a lock on spirv.lock, which the system lets go when a Longshot ends), first reads what the others added to the
+// Only ever appended to. Several Lyras may write at once (a build preparing while another plays): an append takes the
+// store's lock (a lock on spirv.lock, which the system lets go when a Lyra ends), first reads what the others added to the
 // index since, and writes the blob, then its index entry. A blob is read by its place (the words' offset in spirv.pack) and
 // the hash the record naming it keeps: only when its head has that hash and the words as read hash to it. So whatever lies
 // at a place now (a blob cut short, zeros where a crash left the disk's blocks unwritten, another blob where a pack cut short
@@ -22,7 +22,7 @@
 //
 // The id: a store made again (deleted, by the player or the launcher's Free up space; or one of its files damaged) has
 // another, and a game folder's cache written for the old one starts over (vk_progcache.cpp disk_init) rather than name blobs
-// that are gone. It is made as new files put in the old ones' place, never the old ones cut short: a Longshot reading them
+// that are gone. It is made as new files put in the old ones' place, never the old ones cut short: a Lyra reading them
 // keeps them (Linux), and while one has them open they are not replaced (Windows: this run goes without the store). A store
 // that cannot be read this run (a file held by another program) is not made again either.
 #pragma once
@@ -93,7 +93,7 @@ inline Hash hash_words(const uint32_t* w, size_t n) {
 inline std::string default_dir() {
     if (const char* s = std::getenv("LONGSHOT_SHADER_STORE"); s && *s) return std::strcmp(s, "0") == 0 ? std::string() : std::string(s);
 #ifdef _WIN32
-    if (const char* l = std::getenv("LOCALAPPDATA"); l && *l) return std::string(l) + "\\Longshot\\shaders";
+    if (const char* l = std::getenv("LOCALAPPDATA"); l && *l) return std::string(l) + "\\Lyra\\shaders";
     return {};
 #else
     if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x == '/') return std::string(x) + "/longshot/shaders";
@@ -105,8 +105,8 @@ inline std::string default_dir() {
 /// The copies of prepared program caches beside the store (vk_progcache.cpp seed_path: spirv.pack.programs-<stamp> and
 /// spirv.idx.programs-<stamp>, one pair per translator, several hundred MB each): `stamp`'s pair kept, and the `others` newest
 /// pairs of other stamps by when their pack was written; every older pair removed, and every copy's temporary
-/// (`*.programs-*.new*`, vk_progcache.cpp fresh_name) an hour old, which a Longshot stopped while copying left. Run under the
-/// store's lock (Store::with_lock), so no Longshot is opening one meanwhile. How many pairs were removed.
+/// (`*.programs-*.new*`, vk_progcache.cpp fresh_name) an hour old, which a Lyra stopped while copying left. Run under the
+/// store's lock (Store::with_lock), so no Lyra is opening one meanwhile. How many pairs were removed.
 /// TODO: spirv.pack itself only grows: the blobs no program cache names any more stay. Compacting it needs every game folder's
 /// cache, whose records name blobs by their place in it, so it is not done here
 inline int prune_program_copies(const std::string& folder, uint64_t stamp, size_t others) {
@@ -120,7 +120,7 @@ inline int prune_program_copies(const std::string& folder, uint64_t stamp, size_
     const auto hour_ago = fs::file_time_type::clock::now() - std::chrono::hours(1);
     for (fs::directory_iterator it(fs::path(folder), ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = it->path().filename().string();
-        // (a copy's temporary: one being written now is younger than an hour, one a stopped Longshot left is not)
+        // (a copy's temporary: one being written now is younger than an hour, one a stopped Lyra left is not)
         if ((!name.compare(0, pack.size(), pack) || !name.compare(0, idx.size(), idx)) && name.find(".new") != std::string::npos) {
             std::error_code t, gone;
             const auto when = fs::last_write_time(it->path(), t);
@@ -167,12 +167,12 @@ public:
         bool good = false;
         {
             Held held(*this);
-            good = held.ok && open_held();   // (not held a minute after another Longshot took it: none this run)
+            good = held.ok && open_held();   // (not held a minute after another Lyra took it: none this run)
         }
         if (!good) return fail();
         return true;
     }
-    /// f() run under the store's lock (this process's threads and the other Longshots'), for files kept beside the store's
+    /// f() run under the store's lock (this process's threads and the other Lyras'), for files kept beside the store's
     /// own that two of them must not write and read at once (vk_progcache.cpp's copy of a prepared program cache). false,
     /// f not run: the lock not had within a minute
     template <class F>
@@ -359,7 +359,7 @@ private:
         id = h[2];
         return Head::ok;
     }
-    /// The file made new, a head alone: written beside it, then put in its place. Never the old file cut short: a Longshot
+    /// The file made new, a head alone: written beside it, then put in its place. Never the old file cut short: a Lyra
     /// still reading it keeps it (Linux), and while one has it open it is not replaced (Windows: false)
     static bool write_head(const std::string& path, uint32_t magic, uint32_t id) {
         const std::string fresh = path + ".new";
@@ -452,7 +452,7 @@ private:
         }
     };
     // (the lock: on spirv.lock, the store's own file, so two spellings of one folder are one lock, and the system lets it go
-    // when the Longshot holding it ends. Waited for a minute at most: then that put keeps its SPIR-V in its record)
+    // when the Lyra holding it ends. Waited for a minute at most: then that put keeps its SPIR-V in its record)
     static constexpr int kLockWaitMs = 60000;
 #ifdef _WIN32
     bool lock_init() {

@@ -3,7 +3,7 @@
 Offline, standard library only; never builds or runs the game or downloads sources.
 Default: validate manifest paths, PNG signature/IHDR dimensions and SHA-256.
 --review-sources: compare the recorded review hashes with the working source files;
-Longshot uses --root, LongshotLauncher uses --launcher-source when supplied.
+Lyra uses --root, LyraLauncher uses --launcher-source when supplied.
 A missing external checkout is explicitly NOT CHECKED, not a passed source review.
 This check never updates capture provenance or stamps a human review automatically.
 """
@@ -146,9 +146,9 @@ def check(root, review_sources=False, launcher_source=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=ROOT, help='Longshot checkout (default: this script\'s checkout)')
+    parser.add_argument('--root', type=Path, default=ROOT, help='Lyra checkout (default: this script\'s checkout)')
     parser.add_argument('--review-sources', action='store_true', help='flag changed UI/fixture files for human review')
-    parser.add_argument('--launcher-source', type=Path, help='local LongshotLauncher checkout to review; never downloaded')
+    parser.add_argument('--launcher-source', type=Path, help='local LyraLauncher checkout to review; never downloaded')
     args = parser.parse_args()
     if args.launcher_source is not None and not args.review_sources:
         parser.error('--launcher-source requires --review-sources')

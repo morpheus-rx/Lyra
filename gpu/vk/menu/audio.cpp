@@ -95,7 +95,7 @@ size_t text_char_start(const std::string& text, size_t at) {
 }
 std::string mic_key(const char* name) {
     std::string k(name ? name : "");
-    for (char& c : k)   // (a device's name goes into longshot_options.ini: a line break in it would add lines there)
+    for (char& c : k)   // (a device's name goes into lyra_options.ini: a line break in it would add lines there)
         if ((unsigned char)c < 0x20 || c == 0x7f) c = ' ';
     if (k.size() > kMicNameKept) k = k.substr(0, text_char_start(k, kMicNameKept));
     // (and no spaces at the end: a saved line's end, made one above, and those an older build saved with the name)
@@ -280,7 +280,7 @@ MENU_MODULE(audio) {
               .on_change = MENU_HOOK([](int) { if (can_mic()) mic_chosen(); })})
         .row({.key = "microphone_gain",
               .label = "Microphone gain",
-              .help = "Adjust capture for Longshot only; system volume is unchanged. Use the microphone test to see live levels "
+              .help = "Adjust capture for Lyra only; system volume is unchanged. Use the microphone test to see live levels "
                       "while adjusting gain. Changes apply to new samples.",
               .kind = menu::Kind::Slider,
               .value = &opts.microphone_gain,

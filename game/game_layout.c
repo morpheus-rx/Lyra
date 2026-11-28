@@ -3,15 +3,15 @@
      play files, the prepare's record, the driver's faults) and the button prompts made from the player's controls (cache/prompts,
      host/prompts.c). Made for this build and this GPU, several GB: its name says it can be deleted, and the next start makes it
      again;
-   - logs/: longshot_log.txt and the runs before it, and the other logs and traces a run writes.
+   - logs/: lyra_log.txt and the runs before it, and the other logs and traces a run writes.
    Both are made at the start, before anything writes there; the renderer finds them by gpu/vk/vk_paths.h's cache_path and
    log_path. What a build from before left loose beside the game is moved into them once: renames in the same folder, never over
    a file already there (one that cannot move stays, and the log says so). The Vulkan pipeline cache is renamed on the way, from
    mkw-recomp's mkw_vk_pipelines*.bin to longshot_vk_pipelines*.bin, and what a write of it cut short left (a .tmp) is deleted;
    the button prompts an older build made in prompts/ are deleted, as they are made again in cache/prompts. The build's own files
    stay where the build put them (image.bin, romfs, longshot_shaders.bin, the shipped pipeline list, prompts/<face>/, texts/, language.txt),
-   and so do the settings (longshot_options.ini; in the user folder when --user names one: host/options_path.c),
-   longshot_env.txt and the saves (user/). */
+   and so do the settings (lyra_options.ini; in the user folder when --user names one: host/options_path.c),
+   lyra_env.txt and the saves (user/). */
 #include "game_host.h"   /* (what the host gives the game: host/game_host.h) */
 #include <stdio.h>
 #include <string.h>
@@ -27,7 +27,7 @@ void hos_log(const char *fmt, ...);   /* (hos.h; declared here so tests/test_gam
 
 /* The logs into logs/, the caches into cache/ */
 static const char *const to_logs[] = {
-    "longshot_log.txt", "longshot_log.1.txt", "longshot_log.2.txt", "longshot_log.3.txt", "longshot_log.4.txt",
+    "lyra_log.txt", "longshot_log.1.txt", "longshot_log.2.txt", "longshot_log.3.txt", "longshot_log.4.txt",
     "longshot_startup.log", "longshot_frames.csv",
 };
 static const char *const to_cache[] = {

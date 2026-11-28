@@ -119,7 +119,7 @@ std::string options_path() {
         const char* p = host->options_path();
         return p ? p : "";
     }
-    return game_folder_path() + "longshot_options.ini";
+    return game_folder_path() + "lyra_options.ini";
 }
 int64_t prof_ns[PROF_COUNT];
 Device dev;
@@ -296,7 +296,7 @@ bool pick_device() {
     vkEnumeratePhysicalDevices(dev.instance, &n, all.data());
     if (!n) {   // (longshot) no device at all: no Vulkan driver lists a GPU. Why, where the PC says (NVIDIA's driver not loaded, a
                 // real-time kernel): the window after the start reads this line (builder/crates/crash/src/facts.rs)
-        LongshotNoGpu why;
+        LyraNoGpu why;
 #ifdef _WIN32
         longshot_no_gpu_probe(nullptr, &why);
 #else
@@ -407,7 +407,7 @@ bool create_device() {
     }
     // (how task and mesh programs run, mesh_mode.h: RX_VK_MESH_SHADERS=native or compute, a launch switch; unset,
     // Automatic. RX_VK_FORCE_MESH_FALLBACK=1, a test, is Compute over it: mesh shaders not used where they are, so the no-mesh
-    // fallback the GTX 10xx and RX 5000 cards run can be tried on any GPU. A mesh_shaders= line in longshot_options.ini
+    // fallback the GTX 10xx and RX 5000 cards run can be tried on any GPU. A mesh_shaders= line in lyra_options.ini
     // does not choose: it is only told of in the log)
     static const mesh_rule::Choice mesh_choice = [] {
         if (FILE* fl = fopen(options_path().c_str(), "r")) {   // (vk_paths.h)
@@ -415,8 +415,8 @@ bool create_device() {
             int old = 0;
             while (fgets(line, sizeof line, fl))
                 if (mesh_rule::old_ini_choice(line, &old)) {
-                    logf("vk: mesh_shaders=%d in longshot_options.ini is no longer read (the Mesh shaders row left the menu): "
-                         "set RX_VK_MESH_SHADERS=native or compute in longshot_env.txt to choose", old);
+                    logf("vk: mesh_shaders=%d in lyra_options.ini is no longer read (the Mesh shaders row left the menu): "
+                         "set RX_VK_MESH_SHADERS=native or compute in lyra_env.txt to choose", old);
                     break;
                 }
             fclose(fl);
@@ -534,7 +534,7 @@ bool create_device() {
     // family that cannot present to the window leaves it off.
     // Off by default: it loses the GPU on some NVIDIA cards (RTX 4090, RTX 5080) seconds after frame generation starts, a
     // fault never placed; RX_VK_PRESENT_QUEUE=0 stops it.
-    // The Debug tab's Present queue row chooses (present_queue= in longshot_options.ini, read here at the start as
+    // The Debug tab's Present queue row chooses (present_queue= in lyra_options.ini, read here at the start as
     // robust_buffers= below: the menu's options are not loaded yet); RX_VK_PRESENT_QUEUE over it, by the switches' yes/no rule.
     uint32_t compute_family = UINT32_MAX;
     {
@@ -671,7 +671,7 @@ bool create_device() {
     // (bounds-checked buffer access: an out-of-range access dropped instead of faulting the device. On by default: the GPU
     // culling pass 53caac5f can fault the device while a save loads, and the scene's lighting reads garbage for single frames
     // (black flashes); with it, neither, at the same GPU time.
-    // The 'Robust buffers' row of longshot_options.ini chooses (0 Auto: on, on every vendor; 1 Off; 2 On); RX_VK_ROBUST=0 or 1
+    // The 'Robust buffers' row of lyra_options.ini chooses (0 Auto: on, on every vendor; 1 Off; 2 On); RX_VK_ROBUST=0 or 1
     // over it. Off is null descriptors only: some NVIDIA cards run slower with it on)
     static const bool robust = []() -> bool {
         if (const char* e = getenv("RX_VK_ROBUST")) return atoi(e) != 0;
@@ -718,7 +718,7 @@ bool create_device() {
     dev.vk13 = f13;
     {   // (longshot, after TotK Recomp's vk_caps.c) NVN's programs are written for 32 lanes: the translator is told 32, and the lane
         // shuffles of OoT's networks and the lane masks of its mesh programs depend on it. NVIDIA's GPUs have no other size; AMD's
-        // default to 64 where they like, and the networks' output came out as coloured noise (Longshot issues 10 and 14)
+        // default to 64 where they like, and the networks' output came out as coloured noise (Lyra issues 10 and 14)
         VkPhysicalDeviceFloatControlsProperties fc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES};
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         drv.pNext = &fc;
@@ -1842,7 +1842,7 @@ bool started_up() {
                         CloseHandle(input);
                     }
 #endif
-                    SetConsoleTitleA("Longshot");
+                    SetConsoleTitleA("Lyra");
                     console = CreateFileA("CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
                     if (console == INVALID_HANDLE_VALUE) console = nullptr;
                 }
@@ -2216,10 +2216,10 @@ static const MkwVkRenderer* init_body(const MkwVkHost* h) {
 #ifdef _WIN32
         std::thread([name = std::string(dev.props.deviceName)] {
             const std::string text = "Your graphics card (" + name + ") or its driver has no mesh shader support, which Ocarina of Time "
-                "uses for foliage, grass and many effects, so parts of the picture will be missing or broken.\n\nLongshot needs a GPU "
+                "uses for foliage, grass and many effects, so parts of the picture will be missing or broken.\n\nLyra needs a GPU "
                 "with mesh shaders: NVIDIA GeForce RTX 20 series or newer, AMD Radeon RX 6000 series or newer, or Intel Arc. If your "
                 "card is one of those, update its driver.";
-            MessageBoxA(nullptr, text.c_str(), "Longshot: graphics card", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+            MessageBoxA(nullptr, text.c_str(), "Lyra: graphics card", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         }).detach();
 #endif
     }

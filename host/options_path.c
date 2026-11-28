@@ -1,4 +1,4 @@
-/* The player's settings, longshot_options.ini's lines (options_path.h). Where they are:
+/* The player's settings, lyra_options.ini's lines (options_path.h). Where they are:
    - the profile's settings.ini (LONGSHOT_PROFILE, which longshot-builder's play sets: host/longshot_profile.h), the file
      every build the profile plays reads, so an update, a new build or another channel keeps the Insert menu's choices
      and the controls. The profile is the one place: no switch and no command line names another file (a developer's or a
@@ -26,7 +26,7 @@
 
 void hos_log(const char *fmt, ...);   /* (hos.h; declared here so a test builds this file alone) */
 
-static const char options_name[] = "longshot_options.ini";
+static const char options_name[] = "lyra_options.ini";
 static char file[HOS_PATH_CAP];
 static int chosen;
 

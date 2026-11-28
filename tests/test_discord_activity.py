@@ -6,7 +6,7 @@ in English, and spells out one it does not know. game/discord_activity.c reads t
 discord_image_text= lines of the options file and fills the status's template: its fields ({location}, {age}, {map},
 {version}, {build}, {commit}, {release}), {break} between its two lines, {name|text} only when name is not empty
 (nesting), {{ }} braces; what an empty part leaves ("[]", spaces, a dash) taken off; a line cut to Discord's 128 bytes at
-a whole letter and left out under 2. Longshot's version in parts, from git describe's forms. The activity's JSON is
+a whole letter and left out under 2. Lyra's version in parts, from git describe's forms. The activity's JSON is
 parsed here (quotes, backslashes and control characters in the player's text). The in-map rule: a known map and Link
 seen within 90 s. game/discord_rpc.c is checked in its source for using them and for sending a change within 15 s.
 
@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
     {   /* (a nightly has no version number: its commit is shown, on the line and in the hover text) */
         const DiscordFields nightly = {"", "", "", "", "N486", "09a20cd6", "nightly-486-09a20cd6", "", "", "", "", ""};
         const DiscordFields nightly_play = {"Kokiri Forest", "KokiriForest_Child", "Child", "", "N486", "09a20cd6", "nightly-486-09a20cd6", "3", "3", "0", "", ""};
-        CHECK(lines(s.status, &nightly, "N486 09a20cd6", "") && lines(s.image_text, &nightly, "Longshot N486 09a20cd6", ""));
+        CHECK(lines(s.status, &nightly, "N486 09a20cd6", "") && lines(s.image_text, &nightly, "Lyra N486 09a20cd6", ""));
         CHECK(lines(s.status, &nightly_play, "Kokiri Forest - Child", "\xe2\x9d\xa4\xef\xb8\x8f 3/3"));
     }   /* (no location: the first part left out) */
     CHECK(lines(s.status, &release, "Kakariko Village - Adult", ""));
@@ -115,15 +115,15 @@ int main(int argc, char **argv) {
         discord_hearts_text(80, h, sizeof h); CHECK(!strcmp(h, "20"));
         discord_hearts_text(-1, h, sizeof h); CHECK(!h[0]);
     }
-    CHECK(lines(s.image_text, &release, "Longshot v3.0.0", "") && lines(s.image_text, &play, "Longshot v3.0.0 RC7", ""));
-    CHECK(lines("{location} - {age}{break}Longshot {version} {build} [{commit}]", &title, "", "Longshot v3.0.0 RC7 [25-g7a029028]"));
+    CHECK(lines(s.image_text, &release, "Lyra v3.0.0", "") && lines(s.image_text, &play, "Lyra v3.0.0 RC7", ""));
+    CHECK(lines("{location} - {age}{break}Lyra {version} {build} [{commit}]", &title, "", "Lyra v3.0.0 RC7 [25-g7a029028]"));
     CHECK(lines("{location|At {location}{age| as {age} Link}}", &play, "At Kakariko Village as Adult Link", ""));   /* (nesting) */
     CHECK(lines("{location|At {location}{age| as {age} Link}}", &title, "", ""));
     CHECK(lines("{{location}} {map} {release}", &play, "{location} KakarikoVillage_Adult v3.0.0-rc.7-25-g7a029028", ""));
     CHECK(lines("{unknown} {unknown|x} {location", &play, "{unknown} {unknown|x} {location", ""));   /* (not fields: text) */
     CHECK(lines("{location|{{a|b}", &play, "{a|b", "") && lines("}} {{", &play, "} {", ""));
     CHECK(lines("one{break}two{break}three", &play, "one", "two three"));   /* (two lines: a later break is a space) */
-    CHECK(lines("Longshot {version} ({build})  x", &release, "Longshot v3.0.0 x", ""));
+    CHECK(lines("Lyra {version} ({build})  x", &release, "Lyra v3.0.0 x", ""));
     CHECK(lines("[x] (y) [ ]", &play, "[x] (y)", ""));
     CHECK(lines("{age} - {location}", &title, "", "") && lines("Spirit-Temple - x-y", &play, "Spirit-Temple - x-y", ""));
     CHECK(lines("   {location}   ", &none, "", "") && lines(NULL, &play, "", ""));
@@ -249,9 +249,9 @@ def main():
     stamp = {"start": 1700000000}
     want = {
         "play": {"details": "Kakariko Village - Adult", "timestamps": stamp,
-                 "assets": {"large_image": "longshot", "large_text": "Longshot v3.0.0 RC7"}},
+                 "assets": {"large_image": "longshot", "large_text": "Lyra v3.0.0 RC7"}},
         "title": {"details": "v3.0.0 RC7", "timestamps": stamp,
-                  "assets": {"large_image": "longshot", "large_text": "Longshot v3.0.0 RC7"}},
+                  "assets": {"large_image": "longshot", "large_text": "Lyra v3.0.0 RC7"}},
         "custom": {"details": "\"quoted\" \\ back slash Kakariko Village", "timestamps": stamp,
                    "assets": {"large_image": "https://example.org/pic.png"}},
         "bare": {"timestamps": stamp, "assets": {"large_image": "longshot"}},

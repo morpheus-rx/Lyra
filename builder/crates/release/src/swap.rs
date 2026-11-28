@@ -1,4 +1,4 @@
-//! A program replaced by a newer one while it may be running (`longshot-builder self-update`; the Longshot Launcher's
+//! A program replaced by a newer one while it may be running (`longshot-builder self-update`; the Lyra Launcher's
 //! Core/SelfUpdate.cs Swap, Recover and WhileHeld, ported), and a Windows program made a windowed one.
 //!
 //! Linux lets a running program's file be replaced: the new one is renamed over it, one rename, so there is never a
@@ -152,7 +152,7 @@ pub(crate) mod tests {
 
     fn run(windows: bool) {
         let d = crate::tests::scratch(&format!("swap-{windows}"));
-        let (cur, new) = (d.join("Longshot.x86_64"), d.join("staged"));
+        let (cur, new) = (d.join("Lyra.x86_64"), d.join("staged"));
         std::fs::write(&cur, b"old").unwrap();
         std::fs::write(&new, b"new").unwrap();
         swap(&cur, &new, windows, &|_| {}).unwrap();

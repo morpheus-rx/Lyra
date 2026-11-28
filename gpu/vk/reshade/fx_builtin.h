@@ -6,7 +6,7 @@
 
 namespace mkwvk::reshade {
 
-// The numbers are reshade_preset's in longshot_options.ini, so a number once given never changes. The Clarity looks are
+// The numbers are reshade_preset's in lyra_options.ini, so a number once given never changes. The Clarity looks are
 // the last block: a look appended to clarity_presets takes the next number and moves none
 inline constexpr int user_preset = 3;
 inline constexpr int hdr_preset = 4;
@@ -60,15 +60,15 @@ float4 Grade(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     return color;
 }
 
-technique LongshotColor
+technique LyraColor
 {
     pass { VertexShader = Fullscreen; PixelShader = Grade; }
 }
 )FX";
 
 inline constexpr const char* color_presets[] = {
-    "Techniques=LongshotColor@LongshotColor.fx\n[LongshotColor.fx]\nTint=1.04,1.0,0.94\nSaturation=1.12\n",
-    "Techniques=LongshotColor@LongshotColor.fx\n[LongshotColor.fx]\nTint=0.95,1.0,1.04\nSaturation=0.88\n",
+    "Techniques=LyraColor@LyraColor.fx\n[LyraColor.fx]\nTint=1.04,1.0,0.94\nSaturation=1.12\n",
+    "Techniques=LyraColor@LyraColor.fx\n[LyraColor.fx]\nTint=0.95,1.0,1.04\nSaturation=0.88\n",
 };
 
 inline constexpr const char* hdr_fx = R"FX(
@@ -91,7 +91,7 @@ float4 Grade(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     return color;
 }
 
-technique LongshotHDRVibrance
+technique LyraHDRVibrance
 {
     pass { VertexShader = Fullscreen; PixelShader = Grade; }
 }
@@ -125,8 +125,8 @@ float4 DepthHaze(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Targ
     return scene;
 }
 
-technique LongshotDepthView { pass { VertexShader = Fullscreen; PixelShader = DepthView; } }
-technique LongshotDepthHaze { pass { VertexShader = Fullscreen; PixelShader = DepthHaze; } }
+technique LyraDepthView { pass { VertexShader = Fullscreen; PixelShader = DepthView; } }
+technique LyraDepthHaze { pass { VertexShader = Fullscreen; PixelShader = DepthHaze; } }
 )FX";
 
 struct BuiltinPreset {
@@ -141,12 +141,12 @@ inline constexpr bool supports_color_space(bool native_hdr, bool linear_hdr, boo
 
 inline BuiltinPreset builtin_preset(int choice) {
     if (choice == 1 || choice == 2) return {color_fx, color_presets[choice - 1]};
-    if (choice == hdr_preset) return {hdr_fx, "LongshotColorSpace=LinearHDR\nTechniques=LongshotHDRVibrance@LongshotHDR.fx\n"};
-    if (choice == depth_view_preset) return {depth_fx, "Techniques=LongshotDepthView@LongshotDepth.fx\n"};
-    if (choice == depth_haze_preset) return {depth_fx, "Techniques=LongshotDepthHaze@LongshotDepth.fx\n"};
+    if (choice == hdr_preset) return {hdr_fx, "LyraColorSpace=LinearHDR\nTechniques=LyraHDRVibrance@LyraHDR.fx\n"};
+    if (choice == depth_view_preset) return {depth_fx, "Techniques=LyraDepthView@LyraDepth.fx\n"};
+    if (choice == depth_haze_preset) return {depth_fx, "Techniques=LyraDepthHaze@LyraDepth.fx\n"};
     if (choice < first_clarity_preset || choice > last_builtin_preset) return {nullptr, {}};
     const auto& preset = clarity_presets[choice - first_clarity_preset];
-    return {clarity_fx, std::string("Techniques=LongshotClarity@LongshotClarity.fx\n[LongshotClarity.fx]\n") + preset.settings};
+    return {clarity_fx, std::string("Techniques=LyraClarity@LyraClarity.fx\n[LyraClarity.fx]\n") + preset.settings};
 }
 
 }  // namespace mkwvk::reshade

@@ -27,7 +27,7 @@ fn faults() -> Vec<(i32, &'static str)> {
 
 #[test]
 fn a_drive_fault_is_the_drive_s_with_its_repair() {
-    let path = if cfg!(windows) { r"D:\Games\Longshot\work\romfs\Tex" } else { "/games/Longshot/work/romfs/Tex" };
+    let path = if cfg!(windows) { r"D:\Games\Lyra\work\romfs\Tex" } else { "/games/Lyra/work/romfs/Tex" };
     let fix = if cfg!(windows) {
         "open a terminal as administrator and run \"chkdsk D: /f\""
     } else {
@@ -40,7 +40,7 @@ fn a_drive_fault_is_the_drive_s_with_its_repair() {
             e.to_string(),
             format!(
                 "Your drive could not read {path}: {reason}. This is a fault of the drive or its file system, not of \
-                 Longshot or your game files. To repair it, {fix}, then build again. If it keeps happening the drive \
+                 Lyra or your game files. To repair it, {fix}, then build again. If it keeps happening the drive \
                  may be failing: build on another drive."
             )
         );

@@ -36,7 +36,7 @@ static const char* mock_perf(char* out, int size, int64_t[5], float[5], int* has
 static MkwVkHost mock;
 const MkwVkHost* host = &mock;
 std::string options_path() {
-    const auto path = (fixture / "longshot_options.ini").u8string();
+    const auto path = (fixture / "lyra_options.ini").u8string();
     return {reinterpret_cast<const char*>(path.data()), path.size()};
 }
 void logf(const char*, ...) {}

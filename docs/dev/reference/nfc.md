@@ -1,6 +1,6 @@
 # NFC tags
 
-The game reads figures' NFC tags through `nn::nfp`. Longshot implements it over tag dumps of the player's own, kept as
+The game reads figures' NFC tags through `nn::nfp`. Lyra implements it over tag dumps of the player's own, kept as
 files, and, on Windows, over the reader of a Switch 2 Pro Controller plugged in by USB. All of it is in
 [`host/nn_nfp.c`](../../../host/nn_nfp.c); the Insert menu's NFC tab (`gpu/vk/menu/nfc.cpp`) is its front.
 
@@ -10,11 +10,11 @@ files, and, on Windows, over the reader of a Switch 2 Pro Controller plugged in 
 
 | Platform | Folder |
 |---|---|
-| Windows | `%LOCALAPPDATA%\Longshot\nfc` |
-| Linux | `$XDG_DATA_HOME/longshot/nfc` (`~/.local/share/longshot/nfc`) |
+| Windows | `%LOCALAPPDATA%\Lyra\nfc` |
+| Linux | `$XDG_DATA_HOME/longshot/nfc` (`~/.local/share/lyra/nfc`) |
 | Any | `LONGSHOT_NFC_DIR=<folder>` instead |
 
-Every build and the Longshot Launcher share it. One file per tag, directly in the folder. The file name without its
+Every build and the Lyra Launcher share it. One file per tag, directly in the folder. The file name without its
 extension is the tag's name in the menu. Names are listed in order, ignoring case, and only the first 256 are kept.
 Files starting with `key_` are skipped.
 

@@ -1,7 +1,7 @@
 """A restart on Linux (host/hos_relaunch.c, the Insert menu's Restart now and the bridge's relaunch) and the game's log.
 
 A game started with no stderr of its own (from its icon, Steam, the launcher: /dev/null or the journal's socket) opens its
-longshot_log.txt as stderr (host/hos_main.c), after moving the run before's to longshot_log.1.txt. The restart becomes the
+lyra_log.txt as stderr (host/hos_main.c), after moving the run before's to longshot_log.1.txt. The restart becomes the
 game again by execve, which keeps fd 2: the new run found a regular file there, took it for a stderr it was given, and
 neither moved the log nor named it for the crash window. Its lines went on after the first run's, and a crash in it showed
 the window without the run's log (the crash window, now the builder's, finds a run's log by its "run_id: <run>" line:
@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
     (void)argc;
     out = dup(STDERR_FILENO);
     char log[1024], given[1024];
-    snprintf(log, sizeof log, "%s/longshot_log.txt", argv[1]);
+    snprintf(log, sizeof log, "%s/lyra_log.txt", argv[1]);
     snprintf(given, sizeof given, "%s/run.log", argv[1]);
 
     /* 1. started with no stderr (/dev/null, as from its icon or Steam): the game's log becomes its stderr (hos_main.c) */
@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
     relaunch();
     if (execs != 1) fail("the restart did not exec the game");
     if (exec_err_regular)
-        fail("a game given no stderr starts again with its own longshot_log.txt as stderr: the new run takes it for a stderr it "
+        fail("a game given no stderr starts again with its own lyra_log.txt as stderr: the new run takes it for a stderr it "
              "was given, appends to it unrotated, and the crash window does not find the run's log");
     struct stat st;
     if (fstat(STDERR_FILENO, &st) || st.st_ino != ino_of(log))
@@ -156,7 +156,7 @@ def main_keeps():
     linux_main = hos_main[hos_main.rindex("int main(int argc, char **argv) {"):]
     if "hos_relaunch_keep_env();" not in linux_main[:linux_main.index("load_longshot_env();")]:
         raise SystemExit("hos_main.c: the Linux main does not keep what stderr the game was given (hos_relaunch_keep_env) "
-                         "before longshot_env.txt and the log")
+                         "before lyra_env.txt and the log")
 
 
 def main():

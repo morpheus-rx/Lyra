@@ -1,4 +1,4 @@
-//! The upscalers' vendor files a build uses and the game folder gets, which Longshot never commits or ships: NVIDIA's
+//! The upscalers' vendor files a build uses and the game folder gets, which Lyra never commits or ships: NVIDIA's
 //! DLSS SDK (the headers and library DLSS's build reads, and DLSS's and DLSS Frame Generation's runtimes, which go in
 //! the game folder's `ngx/`), AMD's FSR 4 runtime for Vulkan and Intel's XeSS library (Windows: beside the game). Each
 //! file comes from its vendor's GitHub repository at one pinned commit, checked against its SHA-256, and is kept in the
@@ -7,7 +7,7 @@
 //! terms [`Vendor::notice`] names). A build for a profile keeps what was accepted in its profile.json (`"licenses"`:
 //! each vendor's name and the pin it was accepted for, crate::play::Profile); a build for no profile takes them for
 //! that run only. A pin that moves asks again. The pins are the ones the launchers show the licenses of
-//! (LongshotLauncher's SettingsStepViewModel.cs names the same commits).
+//! (LyraLauncher's SettingsStepViewModel.cs names the same commits).
 //!
 //! A developer's `LONGSHOT_NGX_SDK` is used as it is, and nothing of NVIDIA's is downloaded. FSR 4 on Linux needs no
 //! download: the player's own Vulkan FSR 4 library is loaded (gpu/vk/vk_fsr4.cpp); Intel publishes no XeSS library for
@@ -107,7 +107,7 @@ impl Vendor {
             }
         };
         format!(
-            "{what}: {}. The files are the vendor's, not Longshot's; they stay on this PC, in the builder's cache and the \
+            "{what}: {}. The files are the vendor's, not Lyra's; they stay on this PC, in the builder's cache and the \
              game folder. Never share a game folder built with them.",
             self.license_url()
         )

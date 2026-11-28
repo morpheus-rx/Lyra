@@ -103,7 +103,7 @@ int main(int argc,char** argv) {
     std::string requested;
     if(argc==3 && std::strcmp(argv[1],"--device")==0 && argv[2][0]) requested=lower(argv[2]);
     else if(argc!=1) { std::fprintf(stderr,"usage: %s [--device NAME_SUBSTRING]\n",argv[0]); return 2; }
-    VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.pApplicationName="Longshot F01 synthetic presentation";
+    VkApplicationInfo app{};app.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;app.pApplicationName="Lyra F01 synthetic presentation";
     app.apiVersion=VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{};ici.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;ici.pApplicationInfo=&app;
     VkInstance instance{};OK(vkCreateInstance(&ici,nullptr,&instance));

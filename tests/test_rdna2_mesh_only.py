@@ -1,4 +1,4 @@
-"""Exercise Longshot's Windows RDNA 2 mesh routing and program-cache stamp.
+"""Exercise Lyra's Windows RDNA 2 mesh routing and program-cache stamp.
 
 Compile the actual device setup, shader cache key and per-program selector.
 Simulate both platform branches without needing a Vulkan device or a game.

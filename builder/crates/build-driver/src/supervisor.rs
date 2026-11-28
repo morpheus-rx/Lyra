@@ -55,7 +55,7 @@ const VK_PIPELINE_COMPILE_REQUIRED: i64 = 1_000_297_000;
 /// A fault the in-process guard caught (vk_draw.cpp kDriverFault).
 const DRIVER_FAULT: i64 = -77;
 
-const FAULTS_HEAD: &str = "# Longshot: programs the graphics driver's compiler faulted on, not asked of it again on that \
+const FAULTS_HEAD: &str = "# Lyra: programs the graphics driver's compiler faulted on, not asked of it again on that \
                            driver\n# (gpu/vk/driver_faults.h). <vendor> <driver version> <program key>. Delete this file \
                            to try them again.\n";
 
@@ -412,7 +412,7 @@ pub fn results_text(journal: &mut Journal, culprits: &[(Entry, &'static str)], e
         }
     }
     let mut out = vec![
-        "# Longshot: what the last shader preparation at a build did with each call into the GPU driver's compiler"
+        "# Lyra: what the last shader preparation at a build did with each call into the GPU driver's compiler"
             .to_string(),
         "# (builder/crates/build-driver/src/supervisor.rs, docs/dev/reference/shader-preparation.md). Made on this PC \
          for this driver; safe to delete."

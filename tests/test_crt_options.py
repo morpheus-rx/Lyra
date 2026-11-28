@@ -485,7 +485,7 @@ def main():
             command = [args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-D_CRT_SECURE_NO_WARNINGS",
                        "-I", includes, str(cpp), "-o", str(exe)]
         subprocess.run(command, cwd=tmp, check=True)
-        subprocess.run([str(exe), str(Path(tmp) / "longshot_options.ini")], cwd=tmp, check=True)
+        subprocess.run([str(exe), str(Path(tmp) / "lyra_options.ini")], cwd=tmp, check=True)
 
 
 if __name__ == "__main__":

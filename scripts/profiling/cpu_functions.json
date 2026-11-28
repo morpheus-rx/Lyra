@@ -1018,7 +1018,7 @@
   "source": "read"
  },
  "mkwvk::taau_key": {
-  "does": "Whether a shader program is the one Longshot replaces with its own upscale (shaders/taau_upscale.comp).",
+  "does": "Whether a shader program is the one Lyra replaces with its own upscale (shaders/taau_upscale.comp).",
   "source": "read"
  },
  "mkwvk::taau_stand_in": {

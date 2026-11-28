@@ -1,7 +1,7 @@
 # Advanced setup
 
 What the [settings](graphics-and-controls.md) don't cover: the build's options, the upscalers whose files come from
-their makers, switches in `longshot_env.txt`, and the game and the builder from the command line.
+their makers, switches in `lyra_env.txt`, and the game and the builder from the command line.
 
 ## Build options
 
@@ -10,7 +10,7 @@ These are in the launcher's build settings.
 - **Compile shaders:** what the build prepares at its end. **Most** (the default) prepares every shader and the
   pipelines the game is known to use; **All** adds about 50,000 predicted pipelines that play almost never uses, for
   about 40% more preparation time. A preparation the game runs at a start (after an update or a new graphics driver)
-  follows the same choice, kept as `compile_shaders` in `longshot_options.ini` (0 Most, 1 All).
+  follows the same choice, kept as `compile_shaders` in `lyra_options.ini` (0 Most, 1 All).
 - **Prepare shaders now:** off, the first start prepares them instead. A build whose preparation stopped ("the GPU driver
   stopped responding") leaves `longshot_prepare_skipped` in the game folder's `cache` folder, and the game then builds
   each shader when it is first drawn, with stutter, until you delete that file or build again.
@@ -18,21 +18,21 @@ These are in the launcher's build settings.
   changed: a new version that changes little takes seconds to build. The builder keeps its files within 12 GB by
   itself, the ones used longest ago let go first. The launcher keeps them in its own folder; its **Storage** page shows them and **Remove**
   deletes them. A build from the command line keeps them in `~/.cache/longshot-builder` (Linux) or
-  `%LOCALAPPDATA%\Longshot\Builder` (Windows), or the folder a launcher gives `--cache`. Deleting them is safe: the next build then takes as
+  `%LOCALAPPDATA%\Lyra\Builder` (Windows), or the folder a launcher gives `--cache`. Deleting them is safe: the next build then takes as
   long as the first.
 
 ## Optional upscalers
 
 AMD FSR 3.1 is in every build. NVIDIA DLSS, AMD FSR 4 and Intel XeSS run their makers' own files, under their makers'
-licenses: Longshot never includes them, and you never share a game folder built with them. Choose them in the
+licenses: Lyra never includes them, and you never share a game folder built with them. Choose them in the
 **Upscaler** row once they are there; the log's `vk: NVIDIA DLSS:`, `vk: AMD FSR 4:` and `vk: Intel XeSS:` lines say
 whether each started, and why not.
 
 - **NVIDIA DLSS** (RTX cards): turn on **DLSS** in the launcher's build settings. It shows NVIDIA's license first; the
   build then downloads NVIDIA's SDK and puts DLSS's and DLSS Frame Generation's runtimes in the game folder's `ngx`
   folder. An update keeps them. On Linux, NVIDIA's library loads them only from a folder whose whole path is plain
-  ASCII: for a game folder such as `~/Games/Longshot-Café`, the menu says so; copy `libnvidia-ngx-dlss*.so.*` from its
-  `ngx` folder into `~/.local/share/longshot/ngx`.
+  ASCII: for a game folder such as `~/Games/Lyra-Café`, the menu says so; copy `libnvidia-ngx-dlss*.so.*` from its
+  `ngx` folder into `~/.local/share/lyra/ngx`.
 - **AMD FSR 4** (Windows): turn on **FSR 4** in the launcher's build settings. It shows AMD's license first, then
   fetches AMD's two DLLs into the game folder. On Linux, put a Vulkan FSR 4 library (`amd_fidelityfx_upscaler_vk.so`)
   beside the game yourself: AMD publishes none for Linux.
@@ -46,19 +46,19 @@ whether each started, and why not.
   cannot force it, so Auto is used.
 - **Intel XeSS** (Windows): turn on **XeSS** in the launcher's build settings. It shows Intel's license first, then
   fetches Intel's `libxess.dll` into the game folder; a newer one from a recent
-  [Intel XeSS SDK](https://github.com/intel/xess/releases) release, put beside `longshot.exe` by hand, is kept. It
+  [Intel XeSS SDK](https://github.com/intel/xess/releases) release, put beside `lyra.exe` by hand, is kept. It
   runs on Intel Arc and Iris Xe GPUs, and on other GPUs whose Vulkan driver has what XeSS needs. There is no XeSS for
   Linux.
 
-## Switches: longshot_env.txt
+## Switches: lyra_env.txt
 
-To apply a workaround to every build you play with a profile, create `longshot_env.txt` next to its `profile.json`.
-Put one `NAME=VALUE` switch on each line and restart the game. If the profile has no such file, Longshot reads
-`config/longshot_env.txt` in the build folder. Older builds keep the file at the root of that folder. An empty
+To apply a workaround to every build you play with a profile, create `lyra_env.txt` next to its `profile.json`.
+Put one `NAME=VALUE` switch on each line and restart the game. If the profile has no such file, Lyra reads
+`config/lyra_env.txt` in the build folder. Older builds keep the file at the root of that folder. An empty
 profile file skips all build-specific switches. The file takes only the game's own switches (names starting `RX_`, `HOS_`, `LONGSHOT_`, `EDEN_`,
 `NVN_` or `SDL_`) and no paths; the log names any line it left out. A switch that stands in for a menu row wins over
 it while the line is there, and the profile's `settings.ini` keeps your menu choice. Delete the line to undo it. On Windows, check
-that the file isn't really called `longshot_env.txt.txt` (File Explorer: **View → Show → File name extensions**).
+that the file isn't really called `lyra_env.txt.txt` (File Explorer: **View → Show → File name extensions**).
 
 The switches worth knowing as a player are on the pages that need them ([common problems](common-issues.md),
 [the Steam Deck](steam-deck-playbook.md), [slow performance](performance-report.md)). The full list is for developers:
@@ -66,20 +66,20 @@ The switches worth knowing as a player are on the pages that need them ([common 
 
 ## Start the game from the command line
 
-The game itself is `longshot.exe` on Windows and `longshot` on Linux, in the game folder (in its `bin` folder, if an
-older version's builder made the folder). In Longshot's own folder (`builds/default/` beside `Longshot.exe`), starting
-the game hands over to `Longshot.exe`, which checks the game is up to date and starts it with your profile: start
-`Longshot.exe` there, with the game's arguments after `--` (`Longshot.exe -- --romfs D:\romfs`). When the game needs a build (a mod with code was turned on), it asks `Longshot.exe` to build it again and `Longshot.exe` starts it again ([updates and saves](updates-and-saves.md#the-folder-you-start-longshot-from)).
+The game itself is `lyra.exe` on Windows and `longshot` on Linux, in the game folder (in its `bin` folder, if an
+older version's builder made the folder). In Lyra's own folder (`builds/default/` beside `Lyra.exe`), starting
+the game hands over to `Lyra.exe`, which checks the game is up to date and starts it with your profile: start
+`Lyra.exe` there, with the game's arguments after `--` (`Lyra.exe -- --romfs D:\romfs`). When the game needs a build (a mod with code was turned on), it asks `Lyra.exe` to build it again and `Lyra.exe` starts it again ([updates and saves](updates-and-saves.md#the-folder-you-start-longshot-from)).
 
 | Argument | What it does |
 |---|---|
-| `--user <folder>` | Where the game keeps your recordings, the mouse's sensitivity and its temporary files. Default: `%APPDATA%\Longshot` on Windows, `~/.local/share/longshot` on Linux (an old `user` folder in the game folder is moved there once). Your saves and settings are your profile's, wherever `--user` points |
+| `--user <folder>` | Where the game keeps your recordings, the mouse's sensitivity and its temporary files. Default: `%APPDATA%\Lyra` on Windows, `~/.local/share/lyra` on Linux (an old `user` folder in the game folder is moved there once). Your saves and settings are your profile's, wherever `--user` points |
 | `--romfs <folder>` | A folder of the game's files (an unpacked RomFS) to read instead of your `.nup` |
 | `--prepare-shaders` | Prepare the shaders as the first start does, then exit |
 | `--compile-shaders all` or `most` | What this run's preparation builds ([build options](#build-options)) |
 
 ```sh
-cd ~/Games/Longshot
+cd ~/Games/Lyra
 ./longshot --user "$HOME/longshot-data"
 ```
 
@@ -91,8 +91,8 @@ command line, over SSH or in a script: each version's (`longshot-builder-<versio
 It needs nothing else: what it builds with is inside, unpacked into its cache the first time (about 2 s).
 
 ```sh
-./longshot-builder-<version>-linux-x64 build --game ~/your-game.nup --out ~/Games/Longshot   # build
-./longshot-builder-<version>-linux-x64 update ~/Games/Longshot                              # build again with this version
+./longshot-builder-<version>-linux-x64 build --game ~/your-game.nup --out ~/Games/Lyra   # build
+./longshot-builder-<version>-linux-x64 update ~/Games/Lyra                              # build again with this version
 ./longshot-builder-<version>-linux-x64 check --game ~/your-game.nup                         # only check your game's version
 ```
 
@@ -106,8 +106,8 @@ while it builds. Keep the `.nup` where it was when you built: the game reads its
 
 ## Linux: faster GPU memory (/dev/udmabuf)
 
-Longshot imports GPU memory fastest through the kernel's `udmabuf` device. Without access to it the game warns, on
-stderr and in `longshot_log.txt`, and imports more slowly, much more on AMD (RADV). On NVIDIA's driver you can ignore the
+Lyra imports GPU memory fastest through the kernel's `udmabuf` device. Without access to it the game warns, on
+stderr and in `lyra_log.txt`, and imports more slowly, much more on AMD (RADV). On NVIDIA's driver you can ignore the
 warning.
 
 Check with `ls -l /dev/udmabuf` and `id`. If the device is missing, load it with `sudo modprobe udmabuf`. Then give

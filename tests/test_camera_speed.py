@@ -94,7 +94,7 @@ def source_checks():
     for fn in ("bool is_slider(", "bool stops_at_ends("):
         line = menu[menu.index(fn):menu.index("\n", menu.index(fn))]
         check("menu::Kind::Slider" in line, "%s does not take a module's slider: a scale" % fn.split("(")[0])
-    # (its line in longshot_options.ini: the row's own key, camera_speed, and no other row that key)
+    # (its line in lyra_options.ini: the row's own key, camera_speed, and no other row that key)
     ini_key = block(menu, "const char* ini_key(const Row& r) {")
     check('"camera_speed"' not in ini_key and menu.count('.key = "camera_speed"') == 1, "the row is not saved as camera_speed")
     settings = (ROOT / "docs" / "user" / "graphics-and-controls.md").read_text(encoding="utf-8")

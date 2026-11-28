@@ -13,7 +13,7 @@
    The choice's rules are here (header-only, for the tests); the run's choice is kept by host/nn_fs.c, chosen once at
    the start, which keeps its saves under hos_saves_root(); the control bridge's save paths come from there
    (hos_fs_save_root), and so does the skip title's newest save (host/oot_autoload.c). Only the real environment sets
-   the profile: longshot_env.txt cannot (hos_main.c env_line_allowed), as a run's saves are the builder's choice.
+   the profile: lyra_env.txt cannot (hos_main.c env_line_allowed), as a run's saves are the builder's choice.
    Docs: docs/dev/reference/profiles.md. */
 #pragma once
 #include <stddef.h>

@@ -1,6 +1,6 @@
 ---
 name: measure
-description: Measure a Longshot change or a switch in the game against main - fps, frame time, GPU time, memory, a log line - and write the numbers up for the pull request's Measurements. Use when the user asks to measure, benchmark or A/B a change or a switch, when a perf, fix or feat pull request needs its before and after, or before marking such a pull request ready.
+description: Measure a Lyra change or a switch in the game against main - fps, frame time, GPU time, memory, a log line - and write the numbers up for the pull request's Measurements. Use when the user asks to measure, benchmark or A/B a change or a switch, when a perf, fix or feat pull request needs its before and after, or before marking such a pull request ready.
 ---
 
 # Measure a change against main

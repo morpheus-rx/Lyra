@@ -21,7 +21,7 @@ def run(args, **kwargs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source', type=Path, default=ROOT, help='Longshot checkout whose maintained menu to render')
+    parser.add_argument('--source', type=Path, default=ROOT, help='Lyra checkout whose maintained menu to render')
     parser.add_argument('--vulkan-headers', type=Path, default=Path('/usr/include'), help='include directory containing vulkan/vulkan.h')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--cxx', default='clang++')

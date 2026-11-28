@@ -9,7 +9,7 @@ driver_env_choose out of hos_main.c and runs it:
  - RX_VK_HALF_RATE_SHADING=1 keeps it (and says so); 0 or unset drops it;
  - a name with no file there, an empty value, or no variable: nothing changes, nothing is said;
  - RADV_FORCE_VRS (a rate set by hand) and Mesa's cache variables are never touched;
-and checks it runs after longshot_env.txt is read and before the window (SDL) may load Vulkan, that game_main says it again
+and checks it runs after lyra_env.txt is read and before the window (SDL) may load Vulkan, that game_main says it again
 once its log is open, and the switch's row in gpu/vk/switches.def.
 python -I -B tests/test_driver_env_choose.py [--cxx c++]
 """
@@ -70,7 +70,7 @@ def main():
     if "driver_env_choose();" not in main_fn:
         problems.append("the Linux main does not call driver_env_choose")
     elif not (main_fn.index("load_longshot_env();") < main_fn.index("driver_env_choose();") < main_fn.index("hos_display_init()")):
-        problems.append("driver_env_choose runs before longshot_env.txt is read or after the window may have loaded Vulkan")
+        problems.append("driver_env_choose runs before lyra_env.txt is read or after the window may have loaded Vulkan")
     game = function(src, "static int game_main(int argc, char **argv) {")
     if "driver_env_log();" not in game or game.index("driver_env_log();") < game.index("freopen(path"):
         problems.append("game_main does not say what driver_env_choose did once its log is open")

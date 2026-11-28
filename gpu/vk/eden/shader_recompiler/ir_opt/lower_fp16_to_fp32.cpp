@@ -139,7 +139,7 @@ void LowerFp16ToFp32(IR::Program& program) {
     }
     // (longshot) A half's bits and a half, now held in 32-bit floats: converted, not reinterpreted. Left as bitcasts they took a
     // 32-bit float's bits for a half's, and Switch 2 shaders that move halves through integers drew noise on cards without f16
-    // shaders (GTX 10xx, Longshot issue 98). After the loop above, so every float they meet is 32 bits already
+    // shaders (GTX 10xx, Lyra issue 98). After the loop above, so every float they meet is 32 bits already
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (inst.GetOpcode() == IR::Opcode::BitCastU16F16) {

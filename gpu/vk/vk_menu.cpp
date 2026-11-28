@@ -964,7 +964,7 @@ bool stops_at_ends(const Row& r) { return r.setting && ((r.setting->kind == menu
 int rumble_step(int v) { return (std::min(std::max(v, 25), 200) + 12) / 25 * 25; }
 // (longshot) A run's environment over a saved row (RX_VK_PACE=1, HOS_OUTPUT_RES=...): for that run only. save() writes the
 // player's own value while the row still holds the environment's; once the player changes the row, theirs is kept. (These
-// were copied into the row and the next save wrote them into longshot_options.ini, so a test run's switch stayed for good)
+// were copied into the row and the next save wrote them into lyra_options.ini, so a test run's switch stayed for good)
 struct EnvOverride {
     int* value;
     int saved, forced;
@@ -1007,7 +1007,7 @@ bool env_holds(const int* value) {
 }
 Out player_custom_output{0, 0};   // (the player's own Output resolution size when HOS_OUTPUT_RES names another of its own)
 std::string ini_path() { return options_path(); }   // (the user folder's when --user names one: vk_paths.h)
-/// A row's line in longshot_options.ini (and its key over the control bridge, option_get and option_set). (longshot, #1633)
+/// A row's line in lyra_options.ini (and its key over the control bridge, option_get and option_set). (longshot, #1633)
 /// Every saved row is a module's, its key its own (Setting.key), as players' files hold it: tests/test_menu_ini_keys.py
 /// keeps them as they are, so renaming a row never moves its setting. A row with none (a check's own rows) gets the key
 /// made from its label, as before.
@@ -1456,7 +1456,7 @@ static void unavailable_native_preview() {
 
 // ---- (longshot) the rows that are text fields (text_edit): their fields, what Enter on each sets, the one being edited ----
 /// Custom output size: the Output resolution's size of the player's own (custom_output), typed, as output_res= in
-/// longshot_options.ini sets it (parse_output: the same rules)
+/// lyra_options.ini sets it (parse_output: the same rules)
 bool output_size_char(char c) { return (c >= '0' && c <= '9') || c == 'x' || c == 'X'; }
 const char* output_pad_chars(const TextField& f) {
     // (one separator, after 1 to 5 width digits; partial text is fine until Done)
@@ -2657,13 +2657,13 @@ void draw_options(ui::Ctx& c) {
         hits.add(x, 0, x + tw[i], hh, menu_hit::kTab, i);
         x += tw[i];
     }
-    {   // (the banner's left: the Longshot logo and its name, a little larger than the tabs' ink; at Small and Medium smaller
+    {   // (the banner's left: the Lyra logo and its name, a little larger than the tabs' ink; at Small and Medium smaller
         // until it fits, at Large at its size or not at all, as the version)
         const float room = (c.w - total) * 0.5f - 60 * s - c.safe, px = 24 * s;
         float aspect = 1;
         ImTextureData* logo = ui::logo(&aspect);
         const auto width = [&](float p) {
-            return (logo ? p * 1.25f * aspect + 10 * s : 0) + ui::size_of(c.f.heading, p, "Longshot").x;
+            return (logo ? p * 1.25f * aspect + 10 * s : 0) + ui::size_of(c.f.heading, p, "Lyra").x;
         };
         const float fit = ui::fit_px(px, opts.menu_size == 3 ? px : 14 * s, 0.5f * s, room, width);
         if (fit > 0) {
@@ -2673,7 +2673,7 @@ void draw_options(ui::Ctx& c) {
                 c.d->AddImage(logo->GetTexRef(), ImVec2(lx, ty - lh * 0.5f), ImVec2(lx + lh * aspect, ty + lh * 0.5f));
                 lx += lh * aspect + 10 * s;
             }
-            ui::text_mid(c, c.f.heading, fit, lx, ty, ui::kBannerInk, "Longshot");
+            ui::text_mid(c, c.f.heading, fit, lx, ty, ui::kBannerInk, "Lyra");
         }
     }
     {   // (which build, at the banner's right, so a report can say it without opening the log: as players see it, version_text,
@@ -3735,7 +3735,7 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     if (foot) {   // (the footer, at the column's foot: the version, as the banner says it; at Dev the CPU, the GPU, its driver. A line
         // too long for the column's width loses its end)
         static std::string cpu, gpu, drv, fit[6], fit_lines[2];
-        static const std::string ver = std::string("Longshot ") + version_text(LONGSHOT_VERSION);
+        static const std::string ver = std::string("Lyra ") + version_text(LONGSHOT_VERSION);
         static float fit_w = 0;
         if (gpu.empty()) cpu = hardware_cpu_name(bug_report::cpu_name()), gpu = hardware_gpu_name(device_name_text()), drv = driver_text(), fit_w = 0;
         const auto shorten = [&](std::string t, float room) {
@@ -4733,7 +4733,7 @@ void menu_option_set(int id, int value) {
 
 // ---- (longshot) the control bridge's option_get and option_set (host/control.c, docs/dev/reference/control-bridge.md) ----
 // The settings rows (a value, not a heading or a debug tool, shown on this PC: row_shown), found by their key in
-// longshot_options.ini (ini_key), which stays the same while rows come and go or are renamed. The bridge calls these from
+// lyra_options.ini (ini_key), which stays the same while rows come and go or are renamed. The bridge calls these from
 // its own thread: menu_mu keeps them apart from menu_tick (the present's thread) and from menu_option_set (the game's)
 bool bridge_row(int i) { return rows[i].value && !rows[i].heading && rows[i].cheat < 0 && (row_shown(i) || rows[i].value == &opts.resolution); }
 void bridge_fill(int i, MkwVkSetting* out) {

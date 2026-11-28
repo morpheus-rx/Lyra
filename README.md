@@ -1,11 +1,11 @@
 <h1 align="center">
   <br>
   <a>
-  <img src="assets/longshot.png" alt="Longshot" width="200">
+  <img src="assets/longshot.png" alt="Lyra" width="200">
 </a>
 
   <br>
-  <b>Longshot</b>
+  <b>Lyra</b>
   <br>
 </h1>
 
@@ -13,9 +13,6 @@
 </h4>
 
 <p align="center">
-  <a href="https://longshot.magicbean.dev/"><b>Website</b></a> |
-  <a href="https://longshot.magicbean.dev/download"><b>Download</b></a> |
-  <a href="https://discord.gg/magicbean"><b>Discord</b></a> |
   <a href="#features">Features</a> |
   <a href="#install-and-play">Install and play</a> |
   <a href="#help">Help</a> |
@@ -23,20 +20,19 @@
   <a href="#license">License + Credits</a>
 </p>
 
-<p align="center">This website is our Git hosting, similar to GitHub.</p>
+<p align="center"><b>Made with love by Dr Mohammed</b></p>
 
-Longshot is a static recompilation tool. It translates a supported console game's code to LLVM IR and compiles it into
+Lyra is a static recompilation tool. It translates a supported console game's code to LLVM IR and compiles it into
 a native Windows or Linux program, with the graphics rebuilt on Vulkan and the console's system software reimplemented.
 All of this happens **on your PC, from your own copy of the game**.
 
-Longshot is a continuation of [Hookshot](https://github.com/NotRexed/Hookshot). The top maintainers have moved to this
-project.
-
-**[Join us on Discord](https://discord.gg/magicbean)!**
+Lyra is a fork of [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) by Team MagicBean, itself a continuation
+of [Hookshot](https://github.com/NotRexed/Hookshot), and tracks Longshot's updates. Longshot is free software under
+the GPL-3.0-or-later; see <a href="#license">License + Credits</a>.
 
 > [!IMPORTANT]
 > This repository **does not contain the game, keys or an executable**, and it does not explain how to get them. You
-> need your own copy. Everything the build creates (`longshot.exe`, the generated code, the shader caches and your
+> need your own copy. Everything the build creates (`lyra.exe`, the generated code, the shader caches and your
 > saves) comes from your game and stays on your PC. Never share those files.
 
 ## Install and play
@@ -48,7 +44,7 @@ project.
 Windows without installing: choose **Run portable** on the first start (the 1.x launcher also has a
 [portable zip](https://longshot.magicbean.dev/download/launcher/windows-portable)) · Not sure? [longshot.magicbean.dev/download](https://longshot.magicbean.dev/download) picks for your computer.
 
-Longshot doesn't come ready to play: the **Longshot Launcher** builds it on your PC, from your own copy of the game, and
+Lyra doesn't come ready to play: the **Lyra Launcher** builds it on your PC, from your own copy of the game, and
 keeps it up to date. Download the launcher, not the builder: the files on
 [Longshot's releases](https://git.magicbean.dev/MagicBeanDev/Longshot/releases) are what the launcher installs for you.
 
@@ -65,14 +61,14 @@ The player guide, also at [longshot.magicbean.dev](https://longshot.magicbean.de
 | [System requirements](docs/user/requirements.md) | The game version, the PC, drivers and memory |
 | [Playing on the Steam Deck](docs/user/steam-deck-playbook.md) | The build, the settings and the switches that help on the Deck |
 | [Settings](docs/user/graphics-and-controls.md) | The in-game menu: every row, and the controls |
-| [Advanced setup](docs/user/advanced.md) | Build options, DLSS, FSR 4 and XeSS, `longshot_env.txt`, the command line |
-| [Updates and saves](docs/user/updates-and-saves.md) | Updates, channels, where the files go, what Longshot connects to |
+| [Advanced setup](docs/user/advanced.md) | Build options, DLSS, FSR 4 and XeSS, `lyra_env.txt`, the command line |
+| [Updates and saves](docs/user/updates-and-saves.md) | Updates, channels, where the files go, what Lyra connects to |
 | [Moving your saves](docs/user/saves.md) | Saves from and to emulators, Hookshot and other builds |
 | [Mods](docs/user/using-mods.md) | Installing, ordering and checking mods |
 
 ## Features
 
-- **Native on Windows and Linux**, including the Steam Deck: no emulator, built on your PC by the Longshot Launcher,
+- **Native on Windows and Linux**, including the Steam Deck: no emulator, built on your PC by the Lyra Launcher,
   which keeps the game and itself up to date (stable and nightly channels).
 - **Modern graphics:** Vulkan, any resolution, ultrawide and 4:3 with the HUD kept in place, frame rates above 60, and
   upscaling and frame generation with NVIDIA DLSS, AMD FSR 3.1 and FSR 4, and Intel XeSS.
@@ -104,31 +100,32 @@ Testing on other graphics cards, playing further into the game than anyone has, 
 [sending your pipeline list](docs/user/reporting-and-contributing.md#send-your-pipeline-list) all help.
 [CONTRIBUTING.md](CONTRIBUTING.md) is the way in for code and docs: it points to the [developer docs](docs/dev/README.md),
 which cover building from source, the [setup](docs/dev/setup.md), the [daily loop](docs/dev/developing.md) and
-[how Longshot works](docs/dev/reference/architecture.md).
+[how Lyra works](docs/dev/reference/architecture.md).
 
 ## License
 
-Longshot is free software under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later).
-It is a modified version of Hookshot, which NotRexed released under the same license; the changes made since the fork
-are Longshot's.
+Lyra is free software under the [GNU General Public License, version 3 or later](LICENSE) (GPL-3.0-or-later).
+It is a modified version of [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) by Team MagicBean, which is a
+continuation of Hookshot, released under the same license; the changes made since the fork are Lyra's.
 
     Hookshot: Copyright (C) 2026 NotRexed and the Hookshot contributors
-    Longshot: Copyright (C) 2026 the Longshot contributors
+    Longshot: Copyright (C) 2026 Team MagicBean and the Longshot contributors
+    Lyra modifications: Copyright (C) 2026 Dr Mohammed
 
 It includes code from Eden and suyu, which are under the GPL too. Third-party parts under other licenses that
 work with the GPL (Sirit, the Vulkan Memory Allocator, SDL, Opus, Dear ImGui, zstd, the Libertinus fonts and zbic) keep
 their own notices in their folders; TOTKPort's notice for the parts after a64-kit (host/, builder/rt) is
 host/NOTICE.TOTKPort.md.
 
-Longshot is an unofficial fan project, not affiliated with or endorsed by Nintendo. The Legend of Zelda and Ocarina of
+Lyra is an unofficial fan project, not affiliated with or endorsed by Nintendo. The Legend of Zelda and Ocarina of
 Time are trademarks of Nintendo.
 
 ## Credits
 
-Longshot is a fork of NotRexed's [Hookshot](https://github.com/NotRexed/Hookshot), and exists thanks to the work of many
+Lyra is a fork of NotRexed's [Hookshot](https://github.com/NotRexed/Hookshot), and exists thanks to the work of many
 people:
 
-- **NotRexed**: [Hookshot](https://github.com/NotRexed/Hookshot), which Longshot is a fork of, BlueShell (Mario Kart World),
+- **NotRexed**: [Hookshot](https://github.com/NotRexed/Hookshot), which Lyra is a fork of, BlueShell (Mario Kart World),
   Skybound (Tears of the Kingdom) and the a64-kit tools (host/ and the lifter's runtime are after them).
 - **[Eden](https://git.eden-emu.dev/eden-emu/eden)** and **Eglantine**: the shader recompiler and Switch 2 shader work.
 - **suyu**: the graphics decoders and the AArch64 translator.

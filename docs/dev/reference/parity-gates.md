@@ -1,6 +1,6 @@
 # The parity gates
 
-A refactor of how Longshot changes the game's code ([the hook sites](hooks.md), game services and frame phases) must
+A refactor of how Lyra changes the game's code ([the hook sites](hooks.md), game services and frame phases) must
 leave the game playing exactly as before. The parity gates are how a pull request proves it.
 
 | Gate | What | How |

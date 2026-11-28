@@ -105,7 +105,7 @@ struct Library {
     bool probed = false;
     xess_context_handle_t query = nullptr;   // (a context never initialised: the presets' input ranges are asked of it)
 };
-// (lib() and st() are never destroyed: Longshot leaves through ExitProcess / exit() with the device alive, and a destructor
+// (lib() and st() are never destroyed: Lyra leaves through ExitProcess / exit() with the device alive, and a destructor
 // then would call into Intel's library after its DLL_PROCESS_DETACH)
 Library& lib() {
     static Library& l = *new Library;

@@ -94,7 +94,7 @@ class Names:
     def __init__(self, maps_dir, readobj=None, game_detail=False):
         self.game_detail = game_detail   # (False: every lifted function is one row, LIFTED; no guest address is printed)
         self.syms = {}
-        for mod, mp in (("longshot.exe", "longshot.map"), ("longshot_vk.dll", "longshot_vk.map")):
+        for mod, mp in (("lyra.exe", "longshot.map"), ("longshot_vk.dll", "longshot_vk.map")):
             p = os.path.join(maps_dir, mp)
             if os.path.exists(p):
                 self.syms[mod] = load_map(p)
@@ -194,7 +194,7 @@ def nn_name(sym):
 
 
 def disp(sym):
-    """a function as the tables print it: the HLE entries Longshot implements by their SDK name (nn::os::LockMutex)"""
+    """a function as the tables print it: the HLE entries Lyra implements by their SDK name (nn::os::LockMutex)"""
     return nn_name(sym) if sym.startswith(("imp__ZN", "_ZN")) else sym
 
 
@@ -376,7 +376,7 @@ def machine(folder):
                                                               "RX_VK_PACE", "HOS_DYNRES", "HOS_OUTPUT_RES", "HOS_HANDHELD"))}
         if rendering:
             info["switches"] += " " + " ".join("%s=%s" % kv for kv in sorted(rendering.items()))
-    ini = read_text(os.path.join(folder, "longshot_options.ini"))   # (a runner may copy the game folder's options into the run)
+    ini = read_text(os.path.join(folder, "lyra_options.ini"))   # (a runner may copy the game folder's options into the run)
     if ini:
         opts = dict(l.strip().split("=", 1) for l in ini.splitlines() if "=" in l)
         info["menu"] = " ".join("%s=%s" % (k, opts[k]) for k in ("quality_preset", "frame_generation", "vsync", "dlss",
@@ -634,7 +634,7 @@ class Page:
         w("The frame rate and CPU numbers of the scene. Sampling costs some frame rate, so these come from runs without it; "
           "the shares below come from the sampled runs.\n")
         if info.get("version") or info.get("gpu"):
-            w("- Longshot %s; GPU %s" % (info.get("version", "?"), info.get("gpu", "?")))
+            w("- Lyra %s; GPU %s" % (info.get("version", "?"), info.get("gpu", "?")))
         if info.get("switches"):
             w("- Switches: `%s`" % info["switches"])
         if info.get("options"):
@@ -880,7 +880,7 @@ class Page:
                 x["risk"], x["evidence"]))
         w("")
         if cdata.get("game_own"):
-            w("Large costs that are the game's own work (not Longshot's to remove; for scale):\n")
+            w("Large costs that are the game's own work (not Lyra's to remove; for scale):\n")
             w("| what | % of a core | ms a frame | note |")
             w("|---|---|---|---|")
             for x in cdata["game_own"]:
@@ -977,7 +977,7 @@ def run(a):
     if not runs:
         raise SystemExit("no runs")
     if not any(m in names.syms and names.syms[m][0] for m in OUR_MODULES):
-        raise SystemExit("no linker map of longshot.exe or longshot_vk.dll in --maps: `perf.py cpu` reads Windows captures "
+        raise SystemExit("no linker map of lyra.exe or longshot_vk.dll in --maps: `perf.py cpu` reads Windows captures "
                          "with lld-link maps only")
     calls = read_calls(a.calls, names) if a.calls else None
     page = Page(runs, names, a)

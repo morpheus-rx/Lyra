@@ -1,6 +1,6 @@
 # edits
 
-Every change Longshot makes to the game's functions, as edits of the mid IR: each hook site's code by its form, the
+Every change Lyra makes to the game's functions, as edits of the mid IR: each hook site's code by its form, the
 supported build's own patches, and the host's entry hooks of the SDK's functions. It takes the placed sites
 (`sites`), the image, the plan and the host's sources' hooks, and gives each function's `FunctionEdits`, which the
 function builder (`lift`) writes in as it builds the function.

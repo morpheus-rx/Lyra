@@ -1,4 +1,4 @@
-//! What Longshot changes in the game's functions, as edits of the mid IR: every hook site of the tables
+//! What Lyra changes in the game's functions, as edits of the mid IR: every hook site of the tables
 //! (docs/dev/reference/hooks.md), the supported build's own patches ([`patches`]), and the host's entry hooks of the
 //! SDK's functions ([`entry_hooks`]). Nothing here is C text, and nothing matches lifted text: each change is data,
 //! [`code::Stmt`]s at a place of a function, and the function builder (the `lift` crate) writes them into the

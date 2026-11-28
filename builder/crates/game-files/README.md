@@ -3,7 +3,7 @@
 The player's game files, as the builder's read stage reads them: the .nup (a decrypted Switch 2 dump) listed,
 verified, its exefs unpacked and its romfs indexed for the game to read in place; the code modules loaded; the dump
 checked; the mods' ExeFS patches; the game's title and icon; the disk. It takes a .nup or a dump folder and gives the
-exefs, `longshot_romfs.idx` and the checks' answers to `build-driver` and `image`.
+exefs, `lyra_romfs.idx` and the checks' answers to `build-driver` and `image`.
 
 ## Main parts
 
@@ -19,7 +19,7 @@ exefs, `longshot_romfs.idx` and the checks' answers to `build-driver` and `image
   mods the Mod API's layer gives, in their order, and applied (one that clashes with a hook site is refused by
   `build-driver`'s `clashes.rs`, which reads the sites' tables).
 - [`src/mod_layout.rs`](src/mod_layout.rs): the mods in a profile left in the emulators' layout (bare `romfs`, `exefs`,
-  `cheats`, no `mod.json`), which `Longshot.exe mod import` turns into manifest mods: the `mod_needs_import` warning.
+  `cheats`, no `mod.json`), which `Lyra.exe mod import` turns into manifest mods: the `mod_needs_import` warning.
 - [`src/title.rs`](src/title.rs): the game's name and icon from its .nup; [`src/disk.rs`](src/disk.rs): free space,
   the file system, whether a folder is on a hard drive.
 - [`src/le.rs`](src/le.rs): little-endian fields read without trusting their place.

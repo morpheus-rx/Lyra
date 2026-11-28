@@ -1,7 +1,7 @@
 [
-    ("/home/alice/Games/Longshot/logs/longshot_log.txt", "/home/alice", "alice", false, "~/Games/Longshot/logs/longshot_log.txt"),
+    ("/home/alice/Games/Lyra/logs/lyra_log.txt", "/home/alice", "alice", false, "~/Games/Lyra/logs/lyra_log.txt"),
     ("[hos host] vk: pipeline cache /home/alice/x.bin (1 KB)", "/home/alice", "alice", false, "[hos host] vk: pipeline cache ~/x.bin (1 KB)"),
-    ("/run/media/alice/Disk/Longshot", "/home/alice", "alice", false, "/run/media/<user>/Disk/Longshot"),
+    ("/run/media/alice/Disk/Lyra", "/home/alice", "alice", false, "/run/media/<user>/Disk/Lyra"),
     ("/home/alice2/other", "/home/alice", "alice", false, "/home/alice2/other"),
     ("x/home/alice/y", "/home/alice", "alice", false, "x/home/<user>/y"),
     ("/home/alice", "/home/alice", "alice", false, "~"),

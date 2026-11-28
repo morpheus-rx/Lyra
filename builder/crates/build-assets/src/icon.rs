@@ -3,7 +3,7 @@
 //! taskbar show).
 //!
 //! The window's icon is the game's own (the .nup's JPEG, which the game-files stage reads), fitted in a 256-pixel
-//! transparent square; without it, Longshot's (`assets/longshot.png`). An `.ico` here holds PNG images, as Windows
+//! transparent square; without it, Lyra's (`assets/longshot.png`). An `.ico` here holds PNG images, as Windows
 //! Vista and later read them.
 
 use crate::raster::{Filter, Image};
@@ -12,7 +12,7 @@ use build_core::{Error, Result, res};
 /// The sizes an `.ico` holds.
 pub const SIZES: [usize; 7] = [16, 24, 32, 48, 64, 128, 256];
 /// The window icon's file, in the game folder.
-pub const WINDOW_ICON: &str = "longshot.png";
+pub const WINDOW_ICON: &str = "lyra.png";
 
 /// A picture's bytes (PNG or JPEG) as RGBA. `what` names it in an error.
 pub fn decode(bytes: &[u8], what: &str) -> Result<Image> {
@@ -51,7 +51,7 @@ pub fn square(im: &Image, size: usize) -> Image {
     out
 }
 
-/// The window's icon: the game's picture when there is one that reads, else `fallback` (Longshot's PNG), as it is.
+/// The window's icon: the game's picture when there is one that reads, else `fallback` (Lyra's PNG), as it is.
 /// `None`: neither (the game has no icon).
 pub fn window_icon(game: Option<&[u8]>, fallback: Option<&[u8]>) -> Option<Vec<u8>> {
     if let Some(im) = game.and_then(|b| decode(b, "the game's icon").ok()) {
@@ -82,15 +82,15 @@ pub fn res_of(images: &[(u32, Vec<u8>)], strings: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// The version strings of a game named `title`: the exe's name in Windows (its icon stays Longshot's).
+/// The version strings of a game named `title`: the exe's name in Windows (its icon stays Lyra's).
 pub fn title_res(title: &str) -> Vec<u8> {
     res_of(
         &[],
         &[
             ("FileDescription", title),
             ("ProductName", title),
-            ("InternalName", "longshot"),
-            ("OriginalFilename", "longshot.exe"),
+            ("InternalName", "lyra"),
+            ("OriginalFilename", "lyra.exe"),
         ],
     )
 }

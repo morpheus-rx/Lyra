@@ -9,7 +9,7 @@
 //! - [`options`]: what a build is asked (the game, the folder, the player's choices);
 //! - [`layout`]: the per-user cache, a work folder per game folder, the stores every work folder shares;
 //! - [`folder`]: the game folder's checks, the files swapped in, its own files and its record for `update`;
-//! - [`play`]: the version folder players start Longshot from, a profile's profile.json, the fast check and play;
+//! - [`play`]: the version folder players start Lyra from, a profile's profile.json, the fast check and play;
 //! - [`verify`]: a game folder checked against what the builder put there, and repaired;
 //! - [`times`], [`log`]: the builds' times and the run log.
 //!

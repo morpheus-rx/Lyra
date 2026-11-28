@@ -50,7 +50,7 @@ pub const SWITCH: [u32; 16] = [
     0xE063, 0xE061,
 ];
 
-/// Longshot's default pad input for each Switch button (`host/nn_hid.c pad_default`: by position, A the right face
+/// Lyra's default pad input for each Switch button (`host/nn_hid.c pad_default`: by position, A the right face
 /// button).
 pub const DEFAULT: [&str; 16] = [
     "east",

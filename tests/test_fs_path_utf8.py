@@ -2,7 +2,7 @@
 
 A long path with a doubled separator opens too: the game asks for its streamed voices as Voice/Resource//Stream/...,
 and Windows tidies a doubled separator only in a path without the extended-length prefix, which fs_wide adds from 240
-characters. In a game folder deep enough the voices' files were "not found" and the cutscenes silent (Longshot #1298).
+characters. In a game folder deep enough the voices' files were "not found" and the cutscenes silent (Lyra #1298).
 The fixture makes a real folder past 240 characters and opens a file in it both ways.
 
     python -I -B tests/test_fs_path_utf8.py [--cc <Windows clang>]

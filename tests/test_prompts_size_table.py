@@ -68,7 +68,7 @@ def case(exe, tmp, name, romfs, opens, stale=None, blarc=None, game_font=GAME_FO
     top = tmp / name
     game = top / "game"
     (game / "prompts/xbox").mkdir(parents=True)
-    (game / "longshot_options.ini").write_text("button_prompts=2\n")   # (Xbox: no controller asked for)
+    (game / "lyra_options.ini").write_text("button_prompts=2\n")   # (Xbox: no controller asked for)
     (game / "prompts/External.bfotf").write_bytes(OUR_FONT)
     if stale is not None:
         (game / "prompts/rsizetable.zs").write_bytes(fixture.frame(stale))

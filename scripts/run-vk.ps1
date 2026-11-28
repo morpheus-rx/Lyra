@@ -1,11 +1,11 @@
 # A test run of a built game folder (-Game, default build-windows\game: `dev.py game`'s; longshot-builder's layout, the
-# RomFS read in place from the .nup through the folder's longshot_romfs.idx, beside image.bin): the Vulkan back end
+# RomFS read in place from the .nup through the folder's lyra_romfs.idx, beside image.bin): the Vulkan back end
 # (the only renderer), headless unless -Window (then it never takes focus), High priority (-Priority), muted unless
 # -Sound, screenshots every -ShotEvery presents into work\runs\<name>\shots. Extra environment: -Env "A=1;B=2".
 # -BuildName "what this tests": shown under the version in the menu and on the start-up screen (LONGSHOT_BUILD_NAME).
 #
 # Guards (the PC is the user's, and one game runs at a time): no run while Rainbow Six Siege is open, nor while
-# another session's mkw.exe or longshot.exe runs (-Force overrides both); the game is stopped when its working set passes
+# another session's mkw.exe or lyra.exe runs (-Force overrides both); the game is stopped when its working set passes
 # -MaxGB. Delete work\runs\<name>\shots once the shots are looked at: they reach gigabytes.
 # -Graceful requires -Window: at the time limit ask the game to close, wait 10 s, and force only as a last resort.
 # A forced stop or a game's nonzero exit makes a graceful run fail; without -Graceful, existing stop behavior stays.
@@ -24,8 +24,8 @@ if (-not $Force) {
 }
 if (-not $Game) { $Game = Join-Path $root "build-windows\game" }
 # (a launcher's layout keeps the game in bin\ beside image.bin; a checkout's build has it in the folder itself)
-$exe = Join-Path $Game "bin\longshot.exe"
-if (-not (Test-Path $exe)) { $exe = Join-Path $Game "longshot.exe" }
+$exe = Join-Path $Game "bin\lyra.exe"
+if (-not (Test-Path $exe)) { $exe = Join-Path $Game "lyra.exe" }
 $image = Join-Path $Game "image.bin"
 if (-not (Test-Path $image)) { "no built game in $Game (python -I scripts/dev.py game, or -Game <folder>)"; exit 2 }
 $user = Join-Path $root "work\user"

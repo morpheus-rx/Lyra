@@ -275,7 +275,7 @@ class GamePaths(unittest.TestCase):
         m = client_module()
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
-            name = "longshot.exe" if WINDOWS else "longshot"
+            name = "lyra.exe" if WINDOWS else "longshot"
             (game / name).touch()
             self.assertEqual(m.game_exe(tmp), str(game / name))
             (game / "bin").mkdir()
@@ -1034,7 +1034,7 @@ class RepoSaves(unittest.TestCase):
         cases = [
             ("extra in slot", lambda: (save / "slot_00" / "x.bin").write_bytes(b"x"), "not expected: x.bin"),
             ("second slot", lambda: shutil.copytree(save / "slot_00", save / "slot_01"), "not expected: slot_01"),
-            ("settings", lambda: (save / "longshot_options.ini").write_text("x"), "not expected: longshot_options.ini"),
+            ("settings", lambda: (save / "lyra_options.ini").write_text("x"), "not expected: lyra_options.ini"),
             ("account in slot", lambda: (save / "slot_00" / "account.sav").write_bytes(b"x"), "not expected: account.sav"),
             ("option in save", lambda: (save / "option.sav").write_bytes(b"x"), "not expected: option.sav"),
             ("old profile", old_profile, "_profile is not shipped any more"),
@@ -1081,7 +1081,7 @@ class RepoSaves(unittest.TestCase):
         self.assertIn("no game at", r.stderr)
 
 
-class LongshotCtl(unittest.TestCase):
+class LyraCtl(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="ctl-", dir=None if WINDOWS or not os.path.isdir("/tmp") else "/tmp")
@@ -1094,7 +1094,7 @@ class LongshotCtl(unittest.TestCase):
             f.write(b"\x04\x03\x02\x01" + bytes(1392) + b"\xff\xd8\xff\xd9")
         os.environ["FAKE_SAVES"] = cls.saves
         if WINDOWS:
-            # (launch starts a game folder's longshot.exe, which a script cannot stand in for: the stand-in is started
+            # (launch starts a game folder's lyra.exe, which a script cannot stand in for: the stand-in is started
             # here, on a pipe of its own; launch is tested on Linux)
             fake = os.path.join(cls.dir, "fake.py")
             with open(fake, "w") as f:
@@ -1137,7 +1137,7 @@ class LongshotCtl(unittest.TestCase):
             reqs = [json.loads(line) for line in f]
         return [r for r in reqs if r["cmd"] == cmd][-1]
 
-    @unittest.skipIf(WINDOWS, "launch starts a game folder's longshot.exe")
+    @unittest.skipIf(WINDOWS, "launch starts a game folder's lyra.exe")
     def test_launch(self):
         self.assertLess(len(os.fsencode(self.sock)), 108)
         self.assertEqual(os.stat(os.path.dirname(self.sock)).st_mode & 0o777, 0o700)

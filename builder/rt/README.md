@@ -17,7 +17,7 @@ into the game (at `-O2` by default), and the host's C (`host/`, `gpu/`) includes
   `a64_unimplemented`.
 - [`a64_fp.c`](a64_fp.c): the exact single-precision helpers host code calls in place of guest instructions
   (`recomp_fpe_fma32`, `recomp_fpe_div32`), under the lifter's float model.
-- [`PROVENANCE.md`](PROVENANCE.md): where it comes from (a64-kit's `rt/`, with Hookshot's and Longshot's changes).
+- [`PROVENANCE.md`](PROVENANCE.md): where it comes from (a64-kit's `rt/`, with Hookshot's and Lyra's changes).
 
 ## Used by / uses
 

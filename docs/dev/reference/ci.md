@@ -134,7 +134,7 @@ a version of the Worker with the alias `pr-<number>`, and the link is posted on 
 is MagicBeanAdmin/Release's [`longshot-website-preview.yml`](https://git.magicbean.dev/MagicBeanAdmin/Release/src/branch/main/.forgejo/workflows/longshot-website-preview.yml):
 Release's workflows never run on a pull request, so MagicBeanDev/Infra's `release-trigger` starts it from the pull
 request's webhook, with its number and head commit, once that artifact is kept. It is for a pull request from a branch
-of Longshot on every push, or for a fork's when a maintainer adds the label `preview` after reading it (the label approves
+of Lyra on every push, or for a fork's when a maintainer adds the label `preview` after reading it (the label approves
 the commit the pull request is at, and comes off after the run, so a later push needs it again). Release asks the forge
 for the pull request as it is then (open, to main, that commit, changing what the site reads, the label), takes only the
 artifact of `ci.yml`'s `pull_request` run at that commit, as files (a link, an absolute name or `..` is refused, the

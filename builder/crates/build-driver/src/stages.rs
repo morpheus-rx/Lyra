@@ -18,7 +18,7 @@ use std::sync::Arc;
 /// A game check's answer (`longshot-builder check`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
-    /// It is the build Longshot supports.
+    /// It is the build Lyra supports.
     pub ok: bool,
     /// main's build id, short.
     pub build: String,
@@ -138,7 +138,7 @@ pub trait Assets: Sync {
     /// The pipeline lists shipped with the tools (`out/cache/longshot_pipelines.bin`,
     /// `out/longshot_pipeline_states_shipped.bin`): hashes and states, no game code.
     fn pipelines(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()>;
-    /// The window's icon (`out/longshot.png`, Linux): the game's own (kept by the read stage), else Longshot's.
+    /// The window's icon (`out/longshot.png`, Linux): the game's own (kept by the read stage), else Lyra's.
     fn window_icon(&self, at: &AssetPlaces<'_>, r: &Reporter) -> Result<()>;
 }
 

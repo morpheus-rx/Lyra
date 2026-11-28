@@ -11,7 +11,7 @@
 
    The sites and what each does come from NX2navi's recomp/patches-v111.txt, where they are credited to Ivan0xFF (MIT,
    "The matrix-update, UI and movie sites: Copyright (c) 2026 Ivan0xFF"); the picture and scene size sites are the same
-   constants that file names; the save picture's site is Longshot's own. Each is C after the original instruction instead
+   constants that file names; the save picture's site is Lyra's own. Each is C after the original instruction instead
    of a replacement of it. The HUD's layout sites are from https://github.com/NotRexed/Hookshot/pull/2843. */
 #include "game_host.h"   /* (what the host gives the game: host/game_host.h) */
 #include "sites.h"

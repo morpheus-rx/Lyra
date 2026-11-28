@@ -1,5 +1,5 @@
 """The sticks' dead zone is the player's: the Insert menu's "Stick dead zone" row (stick_dead_zone in
-longshot_options.ini), issue 752.
+lyra_options.ini), issue 752.
 
 SDL and XInput share a circular dead zone so diagonal stick inputs retain their direction (#1480).
 The filter and the menu's row, labels and ini parsing are compiled alone (gcc, g++).

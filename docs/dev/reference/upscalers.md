@@ -1,6 +1,6 @@
 # Upscalers and frame generation
 
-The game draws its 3D scene smaller than the output and upscales it with its own network. Longshot can replace that one
+The game draws its 3D scene smaller than the output and upscales it with its own network. Lyra can replace that one
 dispatch with a temporal upscaler (DLSS, FSR 3.1, FSR 4, XeSS), with a plain stretch (Off), or leave the network to run.
 Separately, frame generation makes frames between the game's at the present. This page covers what each part is given and
 the rules it keeps. Player settings are in [Settings](../../user/graphics-and-controls.md). How frame generation's sets
@@ -20,7 +20,7 @@ so new engines are added at the end.
 | 6 | Off | `temporal_off` in [`vk_temporal.cpp`](../../../gpu/vk/vk_temporal.cpp) | Nothing. The network is skipped and its input is stretched with a linear filter |
 | 7, 8 | Intel XeSS, its Native AA | [`vk_xess.cpp`](../../../gpu/vk/vk_xess.cpp) | Windows, and Intel's `libxess.dll` beside the game |
 
-No vendor library ships with Longshot. Each engine reports why it cannot run (`dlss_why`, `fsr4_why`, `xess_why`), and
+No vendor library ships with Lyra. Each engine reports why it cannot run (`dlss_why`, `fsr4_why`, `xess_why`), and
 the menu offers only the engines that can.
 
 Eligible AMD FSR 4 passes with constant weight tables are unrolled subject to headroom and size limits. On FSR 4.1.2, the
@@ -50,7 +50,7 @@ files for a developer ([setup](../setup.md#upscaler-sdks-optional)). How players
 
 | Engine | `--upscaler` | What the build puts in the game folder | The game looks in, in order |
 |---|---|---|---|
-| DLSS | `dlss`: DLSS v310.9.16; built in from NVIDIA's SDK (`LONGSHOT_NGX_SDK` overrides it, and nothing of NVIDIA's is downloaded) | `nvngx_dlss`, `nvngx_dlssg` in `ngx/` | `RX_VK_DLSS_DIR`, the game folder's `ngx`, then `%LOCALAPPDATA%\Longshot\ngx` (Windows) or `$XDG_DATA_HOME/longshot/ngx`, else `~/.local/share/longshot/ngx` (Linux). NGX takes the newest runtime it finds across them |
+| DLSS | `dlss`: DLSS v310.9.16; built in from NVIDIA's SDK (`LONGSHOT_NGX_SDK` overrides it, and nothing of NVIDIA's is downloaded) | `nvngx_dlss`, `nvngx_dlssg` in `ngx/` | `RX_VK_DLSS_DIR`, the game folder's `ngx`, then `%LOCALAPPDATA%\Lyra\ngx` (Windows) or `$XDG_DATA_HOME/longshot/ngx`, else `~/.local/share/lyra/ngx` (Linux). NGX takes the newest runtime it finds across them |
 | FSR 4 | `fsr4`: built in from AMD's MIT headers in `third_party/fidelityfx` | Windows: FSR SDK v2.4.0 (FSR 4.1.2), `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll`, with `LICENSE-AMD-FSR-SDK.md`, beside the game | `RX_VK_FSR_DIR`, the executable's folder (`bin`), then the game folder |
 | XeSS | `xess` (in every Windows build) | Windows: `libxess.dll` 2.0.2.68 (78 MB), with Intel's license and notices, beside the game | `RX_VK_XESS_DIR`, the executable's folder, then the game folder |
 
@@ -60,8 +60,8 @@ files for a developer ([setup](../setup.md#upscaler-sdks-optional)). How players
   them out).
 - On Linux AMD publishes no FSR 4 runtime (a Vulkan `amd_fidelityfx_upscaler_vk.so` put beside the game stands in),
   and there is no XeSS for Linux.
-- `RX_VK_FSR_DIR` and `RX_VK_XESS_DIR` are paths, which `longshot_env.txt` leaves out: set them in the environment or a
-  `HOS_ENV_FILE` file. `RX_VK_DLSS_DIR` is the one path `longshot_env.txt` takes ([switches](switches.md#longshot_envtxt)).
+- `RX_VK_FSR_DIR` and `RX_VK_XESS_DIR` are paths, which `lyra_env.txt` leaves out: set them in the environment or a
+  `HOS_ENV_FILE` file. `RX_VK_DLSS_DIR` is the one path `lyra_env.txt` takes ([switches](switches.md#longshot_envtxt)).
 - Never put NGX's core, `_nvngx.dll`, beside the game: it comes with NVIDIA's driver. Without `nvngx_dlssg.dll` in a
   folder above, frame generation takes the driver's own copy, which may be older (one that makes 1 frame at most, or
   refuses every set).
@@ -138,7 +138,7 @@ shaders run (the tuned passes are measured on AMD's pick), and the log says `INT
 NGX starts on demand: when the menu asks whether DLSS can run (`dlss_probe`), at the first DLSS evaluation, or at
 DLSS frame generation's first set. A log from the title screen may have no NGX lines yet.
 
-`RX_VK_DLSS_LOG=1` sends NGX's own lines into `longshot_log.txt` as `ngx:` (instead of NGX's log files in the game
+`RX_VK_DLSS_LOG=1` sends NGX's own lines into `lyra_log.txt` as `ngx:` (instead of NGX's log files in the game
 folder's `ngx`). Two kinds look like errors and are not:
 
 - `failed to load NGXCore: 126`, twice: NGX looking for `_nvngx.dll` and `nvngx.dll` beside the game, which are not there

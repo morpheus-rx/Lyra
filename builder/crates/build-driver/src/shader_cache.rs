@@ -21,7 +21,7 @@ fn store_dir(get: &impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         return (value != "0").then(|| PathBuf::from(value));
     }
     if cfg!(windows) {
-        return get("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|p| Path::new(&p).join("Longshot/shaders"));
+        return get("LOCALAPPDATA").filter(|v| !v.is_empty()).map(|p| Path::new(&p).join("Lyra/shaders"));
     }
     get("XDG_CACHE_HOME")
         .map(PathBuf::from)

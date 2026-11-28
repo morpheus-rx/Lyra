@@ -1,4 +1,4 @@
-"""The sticks' range is the player's: the Insert menu's "Stick range" row (stick_range in longshot_options.ini), issue 88.
+"""The sticks' range is the player's: the Insert menu's "Stick range" row (stick_range in lyra_options.ini), issue 88.
 
 A pad's driver need not report the whole way on an ordinary full push (SDL's Switch driver maps the largest value an
 axis has reported to 32767), and the game needs the whole way for some moves: Link rolls only from a full tilt. The row

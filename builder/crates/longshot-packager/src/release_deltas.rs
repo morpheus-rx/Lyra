@@ -33,14 +33,14 @@ pub const DELTA: &str = "longshot-builder-{from}-to-{v}-{p}.zst-patch";
 pub const MANIFEST: &str = "longshot-builder-{v}-{p}.json";
 /// How many earlier releases of the channel a release has deltas from.
 pub const KEEP: usize = 5;
-/// The delta's window log: 1 GB, past any full file (LongshotLauncher's LongshotBuildRelease.DeltaWindowLog).
+/// The delta's window log: 1 GB, past any full file (LyraLauncher's LyraBuildRelease.DeltaWindowLog).
 pub const LONG: u32 = 30;
 /// The platforms and their full file's extension.
 pub const PLATFORMS: [(&str, &str); 2] = [("linux-x64", ""), ("windows-x64", ".exe")];
 /// The release API's default server and repository.
 pub const API: &str = "https://git.magicbean.dev/api/v1";
 /// The repository whose releases are read.
-pub const REPO: &str = "MagicBeanDev/Longshot";
+pub const REPO: &str = "MagicBeanDev/Lyra";
 
 fn ext(platform: &str) -> &'static str {
     PLATFORMS.iter().find(|(p, _)| *p == platform).map_or("", |(_, e)| e)
@@ -817,7 +817,7 @@ mod tests {
         assert_eq!(
             through("https://git.magicbean.dev/MagicBeanDev/Longshot/releases/download/v1/f", public, mirror)
                 .as_deref(),
-            Some("http://10.0.0.2:3000/MagicBeanDev/Longshot/releases/download/v1/f")
+            Some("http://10.0.0.2:3000/MagicBeanDev/Lyra/releases/download/v1/f")
         );
         assert_eq!(through("https://elsewhere.example/f", public, mirror), None, "only the public server's");
         assert_eq!(through("not a url", public, mirror), None);

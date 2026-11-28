@@ -1,6 +1,6 @@
 # Getting started
 
-Longshot is built on your PC, from your own copy of the game, by the Longshot Launcher. It takes three steps.
+Lyra is built on your PC, from your own copy of the game, by the Lyra Launcher. It takes three steps.
 **We do not host, store, or distribute game files, ROMs, game dumps, or decryption keys.**
 
 ## 1. Check your PC
@@ -17,16 +17,16 @@ build ([system requirements](requirements.md)).
 
 **Windows:** run the download. It asks once: **Install** (for you, no administrator rights, with a Start menu shortcut)
 or **Run portable**, which keeps the launcher's data beside it, so it can live on an external SSD. The nightly launcher
-has only this one download. The 1.x launcher also has a portable zip: unzip it and run `LongshotLauncher.exe`; it keeps
-its data in `LongshotLauncher-data` beside it. Windows may flag the launcher, which isn't code-signed yet: see
+has only this one download. The 1.x launcher also has a portable zip: unzip it and run `LyraLauncher.exe`; it keeps
+its data in `LyraLauncher-data` beside it. Windows may flag the launcher, which isn't code-signed yet: see
 [antivirus warnings](https://longshot.magicbean.dev/help/antivirus/).
 
 **Linux and SteamOS:** before opening the `.AppImage`, open its **Properties** in your file manager and enable
 **Allow executing file as program** (the wording differs between desktops), or run
-`chmod +x LongshotLauncher-*-x86_64.AppImage`. **On a Steam Deck,** read [Playing on the Steam Deck](steam-deck-playbook.md)
+`chmod +x LyraLauncher-*-x86_64.AppImage`. **On a Steam Deck,** read [Playing on the Steam Deck](steam-deck-playbook.md)
 before your first build.
 
-Download the launcher, not the builder: the files on Longshot's releases page are what the launcher installs for you.
+Download the launcher, not the builder: the files on Lyra's releases page are what the launcher installs for you.
 
 ## 3. Build and play
 
@@ -34,7 +34,7 @@ Press **Build** on the launcher's welcome screen and choose the **Stable** chann
 
 <a href="images/guide/launcher-home.png">
 
-![Longshot Launcher welcome screen with the Build button and selected build version.](images/guide/launcher-home.png)
+![Lyra Launcher welcome screen with the Build button and selected build version.](images/guide/launcher-home.png)
 
 </a>
 
@@ -54,7 +54,7 @@ message with the [supported version](requirements.md).
 
 *Same Launcher example, with illustrative requirements and tools-ready results. Your PC is checked when you use the launcher.*
 
-Choose where the game goes (`Games\Longshot` in your user folder on Windows, `~/Games/Longshot` on Linux, by
+Choose where the game goes (`Games\Lyra` in your user folder on Windows, `~/Games/Lyra` on Linux, by
 default), its language and the options ([build options](advanced.md#build-options)). The launcher downloads this
 version's builder (one file, with everything it builds with inside), checks it against the release's signed
 checksums, and builds the game: about 3 minutes

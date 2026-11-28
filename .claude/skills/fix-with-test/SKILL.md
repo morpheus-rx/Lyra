@@ -1,6 +1,6 @@
 ---
 name: fix-with-test
-description: Fix a Longshot bug as two commits - a game-free test that fails on main for the bug's reason, then the fix - and check the test and the fix the way a reviewer will. Use when fixing a bug, a regression or a crash, when adding or changing a check under tests/, or when a pull request needs its "game-free test, failing on main and passing here".
+description: Fix a Lyra bug as two commits - a game-free test that fails on main for the bug's reason, then the fix - and check the test and the fix the way a reviewer will. Use when fixing a bug, a regression or a crash, when adding or changing a check under tests/, or when a pull request needs its "game-free test, failing on main and passing here".
 ---
 
 # A fix and its game-free test

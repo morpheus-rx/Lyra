@@ -33,7 +33,7 @@ def die(who, text):
 
 def dev_home():
     """This PC's development data, apart from the player's (LAYOUT lists it): LONGSHOT_DEV_HOME, else
-    $XDG_DATA_HOME/longshot-dev (~/.local/share/longshot-dev; Windows %LOCALAPPDATA%\\longshot-dev). Data, not a cache: its
+    $XDG_DATA_HOME/longshot-dev (~/.local/share/lyra-dev; Windows %LOCALAPPDATA%\\longshot-dev). Data, not a cache: its
     bases and stores take hours to make again"""
     h = os.environ.get("LONGSHOT_DEV_HOME")
     if not h and WINDOWS:
@@ -67,8 +67,8 @@ def old_places():
     dev_home(), and until then dev_path reads it there. The old development folder (bases/, builder/) only while
     LONGSHOT_DEV_HOME is unset: when set, it was and is that folder"""
     if WINDOWS:
-        local = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Longshot")
-        conf = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Longshot")
+        local = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Lyra")
+        conf = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "Lyra")
         old = {"": os.path.join(local, "dev"), "queue": os.path.join(local, "queue")}
     else:
         cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
@@ -117,7 +117,7 @@ def old_data():
     found = [(os.path.join(home, "builder"), "the build tools before tools-store/"),
              (os.path.join(home, "stores"), "the compiled objects and lifts before store/")]
     if WINDOWS:
-        local = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Longshot")
+        local = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Lyra")
         found += [(os.path.join(local, "objects"), "the compiled objects of dev.py before the development folder"),
                   (os.path.join(local, "lifts"), "the lifts of dev.py before the development folder")]
     else:

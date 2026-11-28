@@ -125,9 +125,9 @@ impl FakeForge {
 /// A version folder with release `tag`'s program `bytes` and its record.
 fn installed(dir: &Path, tag: &str, bytes: &[u8]) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("Longshot.x86_64"), bytes).unwrap();
+    std::fs::write(dir.join("Lyra.x86_64"), bytes).unwrap();
     let rec = json!({"v": 1, "version": tag, "channel": "nightly", "platform": P,
-        "full": {"name": "x", "size": bytes.len(), "sha256": crate::sha256_hex(bytes)}, "program": "Longshot.x86_64"});
+        "full": {"name": "x", "size": bytes.len(), "sha256": crate::sha256_hex(bytes)}, "program": "Lyra.x86_64"});
     std::fs::write(dir.join(RECORD), rec.to_string()).unwrap();
     dir.to_path_buf()
 }
@@ -208,14 +208,14 @@ fn a_real_single_delta_and_a_real_two_hop_chain() {
     let r = run(&f, &nightly(2), &d.join("v2"), std::slice::from_ref(&have), &real_patch);
     let got = ok(&r);
     assert_eq!((got.how, got.from.as_deref()), (How::Delta, Some(nightly(1).as_str())));
-    assert!(std::fs::read(d.join("v2/Longshot.x86_64")).unwrap() == b);
+    assert!(std::fs::read(d.join("v2/Lyra.x86_64")).unwrap() == b);
     assert_eq!(Record::read(&d.join("v2")).unwrap().version, nightly(2));
     assert!(!d.join("v2").join(STAGING).exists(), "the intermediates cleaned up");
     // (two hops: nightly 3 from 1, through 2)
     let r = run(&f, "nightly", &d.join("v3"), &[have], &real_patch);
     let got = ok(&r);
     assert_eq!((got.how, got.through.clone()), (How::Chain, vec![nightly(2)]));
-    assert!(std::fs::read(d.join("v3/Longshot.x86_64")).unwrap() == c);
+    assert!(std::fs::read(d.join("v3/Lyra.x86_64")).unwrap() == c);
     assert!(
         f.asked.borrow().iter().all(|u| !u.ends_with(&format!("longshot-builder-{}-{P}", nightly(3)))),
         "no full file"
@@ -236,7 +236,7 @@ fn five_hops_and_never_six() {
     assert!(r.steps.iter().any(|s| s.step == "delta" && s.hop == 5 && s.hops == 5));
     let r = run(&f, &nightly(27), &d.join("v27"), &[have], &fake_patch);
     assert_eq!(ok(&r).how, How::Full, "6 hops refused: the full file");
-    assert!(std::fs::read(d.join("v27/Longshot.x86_64")).unwrap() == full(27));
+    assert!(std::fs::read(d.join("v27/Lyra.x86_64")).unwrap() == full(27));
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -264,7 +264,7 @@ fn a_broken_middle_hop_falls_back_to_the_full_file() {
     let r = run(&f, &nightly(11), &d.join("v11"), &[have], &fake_patch);
     assert_eq!(ok(&r).how, How::Full);
     assert!(r.said.iter().any(|s| s.contains("did not apply")), "{:?}", r.said);
-    assert!(std::fs::read(d.join("v11/Longshot.x86_64")).unwrap() == full(11));
+    assert!(std::fs::read(d.join("v11/Lyra.x86_64")).unwrap() == full(11));
     assert!(!d.join("v11").join(STAGING).exists());
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -298,7 +298,7 @@ fn a_result_of_another_sha256_falls_back() {
     assert!(r.said.iter().any(|s| s.contains("not the file the release names")), "{:?}", r.said);
     // (a kept program changed since its record: no base, the full file)
     let have = installed(&d.join("v2b"), &nightly(2), &full(2));
-    std::fs::write(have.join("Longshot.x86_64"), b"changed").unwrap();
+    std::fs::write(have.join("Lyra.x86_64"), b"changed").unwrap();
     let r = run(&f, &nightly(3), &d.join("v3b"), &[have], &fake_patch);
     assert_eq!(ok(&r).how, How::Full);
     std::fs::remove_dir_all(&d).unwrap();
@@ -347,7 +347,7 @@ fn a_stable_into_a_nightly() {
 fn a_make_game_release_is_refused_clearly() {
     let d = scratch("makegame");
     let mut f = FakeForge::default();
-    f.publish(&nightly(9), vec![("Longshot-nightly-9-x86_64.AppImage".into(), b"appimage".to_vec())]);
+    f.publish(&nightly(9), vec![("Lyra-nightly-9-x86_64.AppImage".into(), b"appimage".to_vec())]);
     let r = run(&f, "nightly", &d.join("v"), &[], &fake_patch);
     let e = r.result.unwrap_err();
     assert_eq!(e.code, "no_builder_in_release");
@@ -371,12 +371,12 @@ fn a_kept_program_with_no_record_is_hashed_and_a_windowed_one_read_as_released()
     let mut f = FakeForge::default();
     f.release(&nightly(1), &console, &[]);
     f.release(&nightly(2), &next, &[(&nightly(1), &console, fake_delta(&console, &next))]);
-    // (a standalone copy: its Longshot.x86_64 windowed, no record)
+    // (a standalone copy: its Lyra.x86_64 windowed, no record)
     let dir = d.join("old");
     std::fs::create_dir_all(&dir).unwrap();
     let mut windowed = console.clone();
     crate::swap::set_subsystem(&mut windowed, 2).unwrap();
-    std::fs::write(dir.join("Longshot.x86_64"), &windowed).unwrap();
+    std::fs::write(dir.join("Lyra.x86_64"), &windowed).unwrap();
     let b = bases(std::slice::from_ref(&dir), P);
     assert_eq!(b[0].sha256, crate::sha256_hex(&console), "the full file it was made from");
     let r = run(&f, &nightly(2), &d.join("new"), &[dir], &fake_patch);

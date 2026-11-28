@@ -2,7 +2,7 @@
    once. Buttons map by position (the Xbox bottom face button is the Switch's bottom one, B).
 
    (longshot) What presses each button, on a gamepad and on the keyboard, is the player's: the Insert menu's Controls
-   page (gpu/vk/vk_menu.cpp) changes it, kept in longshot_options.ini (binds_load). The defaults:
+   page (gpu/vk/vk_menu.cpp) changes it, kept in lyra_options.ini (binds_load). The defaults:
    Keyboard (totk-pc-recomp's layout): WASD left stick, arrows or IJKL right stick (camera), Space X (jump), E A
    (action), Shift B (run/cancel), Q L (abilities), R R, Z ZL, X or F ZR (bow), Ctrl left-stick click (crouch), C
    right-stick click (first person), Tab Plus (not Enter: controller software sends Enter for a pad's A, #1992), M Minus
@@ -545,7 +545,7 @@ static void stick_max(int32_t stick[4], const int32_t v[4]) {
 }
 
 /* ---- (longshot) the controls: the gamepad inputs (by position) and the keys that press each Switch button, from
-   longshot_options.ini in the user folder (host/options_path.c) when it has them: pad_<button>=<position>[,<position>] (HOS_PAD_*, -1 none) and
+   lyra_options.ini in the user folder (host/options_path.c) when it has them: pad_<button>=<position>[,<position>] (HOS_PAD_*, -1 none) and
    key_<button>=<key code>,<key code> (Windows key codes, 0 none), <button> one of bind_names. Read once, at the
    first use; what the file leaves out keeps its default. Keys only, after the Switch's buttons (HOS_KEY_*): the left
    stick's and the camera's directions, and Walk; the ocarina's five note controls take a gamepad input too, and so does
@@ -691,7 +691,7 @@ static void binds_load(void) {
                 for (int k = 0; k < 2; k++) taken |= i != HOS_KEY_WALK && key_bind[i][k] == key_default[HOS_KEY_WALK][0];
             if (taken) {
                 key_bind[HOS_KEY_WALK][0] = 0;
-                hos_log("hid: no Walk key: longshot_options.ini gives its default key (%d) to another control",
+                hos_log("hid: no Walk key: lyra_options.ini gives its default key (%d) to another control",
                         key_default[HOS_KEY_WALK][0]);
             }
         }
@@ -704,7 +704,7 @@ static void binds_load(void) {
                     "second key (#1992)");
         }
     }
-    if (changed) hos_log("hid: %d controls from longshot_options.ini", changed);
+    if (changed) hos_log("hid: %d controls from lyra_options.ini", changed);
     InterlockedExchange(&state, 2);
 }
 /* Validate saved provenance against the actual slots, including changes made by binding swaps. */
@@ -1527,11 +1527,11 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
             ps[3] > 12000 || ps[3] < -12000)
             player_used();
     }
-    binds_load();   /* (the keys: key_default's, or longshot_options.ini's; the mouse's buttons once its capture is known) */
+    binds_load();   /* (the keys: key_default's, or lyra_options.ini's; the mouse's buttons once its capture is known) */
     for (int i = 0; i < HOS_SW_N; i++)
         if (bound_down(i, 0)) *buttons |= 1ULL << i, down |= 1ULL << i;
     /* (a button or a key counts as the player's input when it goes down, not at every read while it stays down: held, as
-       ZL is for the ocarina's song sheet, it kept the game menus' cursor hidden, which the mouse shows by moving: Longshot
+       ZL is for the ocarina's song sheet, it kept the game menus' cursor hidden, which the mouse shows by moving: Lyra
        #1253) */
     static uint64_t down_was;
     if (down & ~down_was) player_used();

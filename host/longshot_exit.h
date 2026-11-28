@@ -19,9 +19,9 @@
 /* (LONGSHOT_PROFILE, the profile the builder gives the game, and its paths: host/longshot_profile.h) */
 #define LONGSHOT_BUILDS "builds"
 #ifdef _WIN32
-#define LONGSHOT_BUILDER_NAME "Longshot.exe"
+#define LONGSHOT_BUILDER_NAME "Lyra.exe"
 #else
-#define LONGSHOT_BUILDER_NAME "Longshot.x86_64"
+#define LONGSHOT_BUILDER_NAME "Lyra.x86_64"
 #endif
 
 static inline int longshot_is_sep(char c) { return c == '/' || c == '\\'; }

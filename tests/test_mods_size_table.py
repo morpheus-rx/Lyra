@@ -322,7 +322,7 @@ const char *hos_options_file(void) {   /* (host/options_path.c: beside the game,
     snprintf(p, sizeof p - 32, "%s", getenv("TEST_GAME_EXE"));
     size_t n = strlen(p);
     while (n && p[n - 1] != '/' && p[n - 1] != '\\') n--;
-    snprintf(p + n, sizeof p - n, "longshot_options.ini");
+    snprintf(p + n, sizeof p - n, "lyra_options.ini");
     return p;
 }
 void hos_mods_init(const char *image_path);
@@ -363,7 +363,7 @@ def routing_checks(cc, tmp, zstandard, host):
         top = tmp / name
         game = top / "game"
         (game / "prompts/xbox").mkdir(parents=True)
-        (game / "longshot_options.ini").write_text("button_prompts=2\n")   # (Xbox: no controller asked for)
+        (game / "lyra_options.ini").write_text("button_prompts=2\n")   # (Xbox: no controller asked for)
         (game / "romfs" / TABLE).parent.mkdir(parents=True)
         (game / "romfs" / TABLE).write_bytes(frame(game_table if game_table is not None else restbl(*GAME)))
         (game / "romfs" / FONT).parent.mkdir(parents=True)

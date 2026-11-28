@@ -1,7 +1,7 @@
 //! A commit's source: Forgejo's archive of that exact commit (`<repository's API>/archive/<40 hex>.tar.gz`: git archive's
 //! tar, gzipped, one folder holding the tracked files, the commit in its pax global header's `comment`), downloaded by
-//! its full hash with a size cap, or a file given, then checked and unpacked by the rules the Longshot Launcher read a
-//! pull request's source by (LongshotLauncher's Core/PullRequestSource.cs, `Files`): the archive must name the commit
+//! its full hash with a size cap, or a file given, then checked and unpacked by the rules the Lyra Launcher read a
+//! pull request's source by (LyraLauncher's Core/PullRequestSource.cs, `Files`): the archive must name the commit
 //! asked for; plain files and folders only (a link, a device, anything else refused); each path, its top folder taken
 //! off, relative and inside the folder (no `..`, `.` or empty part, no `\`, no drive). On top of those: no path twice,
 //! and no more than [`MAX_UNPACKED`] bytes unpacked.
@@ -11,12 +11,12 @@ use build_driver::tools::archive::Reader;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
-/// Longshot's repository on the forge, as its API names it: `--url`'s default (`<it>/archive/<commit>.tar.gz` is the
+/// Lyra's repository on the forge, as its API names it: `--url`'s default (`<it>/archive/<commit>.tar.gz` is the
 /// archive; the web page's own `/archive/` is not served for a commit).
 pub const DEFAULT_URL: &str = "https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot";
-/// The largest archive taken (the launcher's cap; Longshot's is about 20 MB).
+/// The largest archive taken (the launcher's cap; Lyra's is about 20 MB).
 pub const MAX_ARCHIVE: u64 = 128 << 20;
-/// The most an archive may unpack to (a gzip bomb stops here; Longshot's tree is about 150 MB).
+/// The most an archive may unpack to (a gzip bomb stops here; Lyra's tree is about 150 MB).
 pub const MAX_UNPACKED: u64 = 2 << 30;
 
 /// Whether `s` is a commit's full hash: 40 hex digits.

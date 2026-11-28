@@ -1,7 +1,7 @@
 """The load-at-create start's builds before the title are waited for with progress and a bound (gpu/vk/bounded_wait.h).
 
 On an RX 5600 XT and an RX 5700 XT (AMD's Windows driver 26.5.2 and 26.10.1, the mesh programs through the compute fallback)
-every start of rc.7 sat at 0%, "Loading the shader cache", until the window was closed (Longshot #1373, #1405), while
+every start of rc.7 sat at 0%, "Loading the shader cache", until the window was closed (Lyra #1373, #1405), while
 RX_VK_LOAD=start reached the title on the same install. Under RX_VK_LOAD=create (the default) vk_draw.cpp's
 precompile_at_create built every mesh fallback program's compute pipelines in the driver before the title, joined its
 threads with no bound, and told the start-up screen nothing; precompile_run, RX_VK_LOAD=start's, goes on after

@@ -37,14 +37,14 @@ VK_MAP = """ longshot_vk
 """
 # (one line a thread an instant: "<ms> <thread>|<leaf>;...;<root>", module+offset; offsets are relative to the image base)
 SAMPLES = [
-    "0 sead::MainThread|longshot.exe+1010;longshot.exe+2020",         # f_80001000 (game: core), under f_80900000
+    "0 sead::MainThread|lyra.exe+1010;lyra.exe+2020",         # f_80001000 (game: core), under f_80900000
     "0 Presentation_Thread|amdvlk64.dll+500;longshot_vk.dll+1010",    # driver leaf, owner draw_one (render)
-    "2 sead::MainThread|longshot.exe+3010;longshot.exe+1010",         # LockMutex (os/sync), called from game
+    "2 sead::MainThread|lyra.exe+3010;lyra.exe+1010",         # LockMutex (os/sync), called from game
     "2 Presentation_Thread|longshot_vk.dll+2010",                     # take_capture (render/capture)
-    "4 sead::MainThread|longshot.exe+1010",                           # game again
+    "4 sead::MainThread|lyra.exe+1010",                           # game again
     "4 Presentation_Thread|longshot_vk.dll+1010",                     # draw_one
-    "4 BaseProcExecutor3|longshot.exe+6010;longshot.exe+2020",        # zz_unknown.o: unclassified
-    "6 sead::MainThread|longshot.exe+4010;longshot.exe+1010",         # a64_lookup: runtime/indirect-calls
+    "4 BaseProcExecutor3|lyra.exe+6010;lyra.exe+2020",        # zz_unknown.o: unclassified
+    "6 sead::MainThread|lyra.exe+4010;lyra.exe+1010",         # a64_lookup: runtime/indirect-calls
     "6 Presentation_Thread|ntdll.dll+1010;longshot_vk.dll+1010",      # blocked in a wait: not CPU time
     # (the driver's wait on a GPU fence from the CPU, under vkWaitSemaphores / vkWaitForFences: blocked, not CPU time; the
     # submit beside it does work: CPU time, system/other)
@@ -168,7 +168,7 @@ def main():
         if not row(md2.split("## By category: who executes it")[0], "**unclassified**") or row(md2, "os/sync"):
             failures.append("CONTROL: with no rules, everything should be unclassified")
         # (what may be published: no guest map, so no guest address and no game subsystem; lifted code is one row)
-        pub = run(Path(t), guest=False, samples=SAMPLES + ["6 Thread_8000abcd|longshot.exe+1010"])   # (an unnamed thread)
+        pub = run(Path(t), guest=False, samples=SAMPLES + ["6 Thread_8000abcd|lyra.exe+1010"])   # (an unnamed thread)
         if re.search(r"Thread_[0-9a-fA-F]{8}", pub) or "unnamed thread" not in pub:
             failures.append("without --guest-map an unnamed thread's guest entry address must not be printed")
 # (a Linux capture names longshot / longshot_vk.so, whose maps are not read: refused, even with Windows maps present)

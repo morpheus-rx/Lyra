@@ -91,9 +91,9 @@ impl GameFiles for FakeGame {
     }
     fn romfs(&self, _: &GameSource, out: &Path, staging: &Path, _: &Reporter) -> Result<RomfsPlaced> {
         // (staged: nothing of the game folder changes before the swap)
-        assert!(!out.join("longshot_romfs.idx").exists() || out.join("longshot_build.json").is_file());
+        assert!(!out.join("lyra_romfs.idx").exists() || out.join("longshot_build.json").is_file());
         std::fs::create_dir_all(staging).unwrap();
-        std::fs::write(staging.join("longshot_romfs.idx"), b"LSRI").unwrap();
+        std::fs::write(staging.join("lyra_romfs.idx"), b"LSRI").unwrap();
         self.romfs_done.store(true, Ordering::SeqCst);
         Ok(RomfsPlaced { files: 1, bytes: 4, ..RomfsPlaced::default() })
     }
@@ -120,7 +120,7 @@ impl Compile for FakeCompile {
             }));
         }
         std::fs::create_dir_all(&o.build_dir).unwrap();
-        let exe = o.build_dir.join(if o.settings.windows { "longshot.exe" } else { "longshot" });
+        let exe = o.build_dir.join(if o.settings.windows { "lyra.exe" } else { "longshot" });
         let names: Vec<String> = units.iter().map(|u| u.0.clone()).collect();
         std::fs::write(&exe, names.join("\n")).unwrap();
         let vk = o.build_dir.join("longshot_vk.so");
@@ -165,7 +165,7 @@ fn a_build_an_update_and_a_failed_link() {
     let root = tree(&d);
     let nup = d.join("game.nup");
     std::fs::write(&nup, b"stand-in").unwrap();
-    let out = d.join("Longshot");
+    let out = d.join("Lyra");
     let mut o = BuildOptions::new(GameSource::Nup(nup.clone()), &out);
     (o.root, o.work, o.store, o.jobs) = (Some(root), Some(d.join("work")), Some(d.join("store")), Some(2));
     o.language = Some("de".into());
@@ -191,7 +191,7 @@ fn a_build_an_update_and_a_failed_link() {
     assert!(ev.iter().any(|e| e["type"] == "warning" && e["code"] == "low_disk_space"));
     assert!(game.romfs_done.load(Ordering::SeqCst));
     for f in
-        ["data/image.bin", "longshot_vk.so", "config/language.txt", "longshot_build.json", "data/longshot_romfs.idx"]
+        ["data/image.bin", "longshot_vk.so", "config/language.txt", "longshot_build.json", "data/lyra_romfs.idx"]
     {
         assert!(out.join(f).is_file(), "{f} in the game folder");
     }
@@ -278,7 +278,7 @@ fn a_build_into_the_dump_or_with_its_work_folder_in_it_is_refused_before_anythin
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
     let r = Reporter::to(Format::Json, Box::new(Buf::default()));
     let source = GameSource::from_path(&dump).unwrap();
-    for (out, work) in [(dump.clone(), d.join("work")), (d.join("Longshot"), dump.clone())] {
+    for (out, work) in [(dump.clone(), d.join("work")), (d.join("Lyra"), dump.clone())] {
         let mut o = BuildOptions::new(source.clone(), &out);
         (o.root, o.work, o.store, o.prepare_shaders) = (Some(root.clone()), Some(work), Some(d.join("store")), false);
         let p = Places::of(&o).unwrap();
@@ -300,7 +300,7 @@ fn a_second_build_into_the_same_game_folder_from_another_work_folder_is_refused(
     let compile = FakeCompile { fail: AtomicBool::new(false) };
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &PendingAssets };
-    let out = d.join("Longshot");
+    let out = d.join("Lyra");
     let held = build_core::lock::GameLock::take(&out).unwrap(); // (the other build, in its own work folder)
     let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), &out);
     (o.root, o.work, o.store, o.prepare_shaders) = (Some(root), Some(d.join("work2")), Some(d.join("store")), false);
@@ -331,7 +331,7 @@ fn index_takes_the_same_nup_moved_and_names_it_in_the_record() {
     std::fs::create_dir_all(d.join("moved")).unwrap();
     std::fs::copy(&old, &moved).unwrap();
     std::fs::write(&other, nup(b"another").build()).unwrap();
-    let out = d.join("Longshot");
+    let out = d.join("Lyra");
     std::fs::create_dir_all(&out).unwrap();
     {
         let n = game_files::nup::Nup::open(&old).unwrap();
@@ -399,7 +399,7 @@ fn a_build_whose_compile_fails_leaves_the_old_build_s_assets_in_the_game_folder(
     let assets = TextAssets(Mutex::new("the first build's"));
     let lift = build_driver::stages::LiftStage;
     let st = Stages { game: &game, lift: &lift, compile: &compile, assets: &assets };
-    let out = d.join("Longshot");
+    let out = d.join("Lyra");
     let mut o = BuildOptions::new(GameSource::Nup(d.join("game.nup")), &out);
     (o.root, o.work, o.store, o.prepare_shaders) = (Some(root), Some(d.join("work")), Some(d.join("store")), false);
     let p = Places::of(&o).unwrap();

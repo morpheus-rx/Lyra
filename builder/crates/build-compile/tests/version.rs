@@ -1,4 +1,4 @@
-//! Which Longshot a build is: where the release name comes from (`LONGSHOT_VERSION`, then a `VERSION` or
+//! Which Lyra a build is: where the release name comes from (`LONGSHOT_VERSION`, then a `VERSION` or
 //! `version.txt` file, then `git describe` of a version tag, else "unknown"), and a fingerprint of the sources that
 //! line ends, other files and build folders leave as it is.
 

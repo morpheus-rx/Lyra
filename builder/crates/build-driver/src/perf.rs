@@ -68,7 +68,7 @@ const BUSY_MOST: u64 = 86_400;
 const REFUSED: [u16; 4] = [400, 413, 415, 422];
 /// The game's logs, newest first: in `logs/`, else at the top of folders made before it moved there.
 const LOG_NAMES: [&str; 5] =
-    ["longshot_log.txt", "longshot_log.1.txt", "longshot_log.2.txt", "longshot_log.3.txt", "longshot_log.4.txt"];
+    ["lyra_log.txt", "longshot_log.1.txt", "longshot_log.2.txt", "longshot_log.3.txt", "longshot_log.4.txt"];
 
 /// Where a run stands (the `perf_report` event).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

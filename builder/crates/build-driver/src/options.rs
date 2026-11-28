@@ -99,7 +99,7 @@ impl Upscaler {
     }
 }
 
-/// What the shader preparation builds (`compile_shaders=` in the game folder's `longshot_options.ini`, which the
+/// What the shader preparation builds (`compile_shaders=` in the game folder's `lyra_options.ini`, which the
 /// game's own preparations at a start follow: gpu/vk/vk_draw.cpp compile_all).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

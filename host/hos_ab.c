@@ -4,7 +4,7 @@
    the 2-5 % a change is often worth. Here one run measures both sides: after the warm-up (20 s from the start of the process),
    the named switch alternates every period (3 s) between its normal value (side 0, first) and <value> (side 1), and each
    frame is counted for the side it ran on, so whatever drifts slower than a period cancels. The idea is the A/B blocks of
-   dkb-pc-recomp's runtime/perf.c (TOTK_AB); the code is Longshot's own.
+   dkb-pc-recomp's runtime/perf.c (TOTK_AB); the code is Lyra's own.
 
    A switch takes part when its reader asks hos_ab_value (host/hos.h) each time it is used, instead of only its value cached
    at the start: host/rx_backend.c's collect_in (HOS_COLLECT_WIDE) does, and tests/test_hos_ab.py lists every reader that

@@ -1,6 +1,6 @@
 // The Insert menu's Controller speaker (host/pad_speaker.c): on the Audio tab, the row that opens its page; on that page,
 // the speaker's volume, the sync between it and the TV, headphones in the controller's jack, and where each kind of the
-// game's sounds plays. The keys are longshot_options.ini's pad_speaker_* lines and the host's HOS_PAD_SPEAKER_* switches'
+// game's sounds plays. The keys are lyra_options.ini's pad_speaker_* lines and the host's HOS_PAD_SPEAKER_* switches'
 // names; the host reads the values by gpu/vk/vk_api.h's HOS_OPT_PAD_SPEAKER_* (gpu/vk/vk_replay.cpp).
 #include "menu_module.h"
 

@@ -220,7 +220,7 @@ def game_exe(game, exe=None):
     """A builder folder's root executable is the launcher, not the game; a source build has no bin folder"""
     if exe:
         return os.path.abspath(exe)
-    name = "longshot.exe" if WINDOWS else "longshot"
+    name = "lyra.exe" if WINDOWS else "longshot"
     nested = os.path.join(game, "bin", name)
     if os.path.isfile(nested) or os.path.isdir(os.path.join(game, "bin")):
         return nested   # (an incomplete builder folder must not fall back to its launcher)
@@ -977,7 +977,7 @@ PROFILE_FILE, PROFILE_SETTINGS, PROFILE_SAVES = "profile.json", "settings.ini", 
 def make_profile(folder, name="run", options=None):
     """A profile for one run at folder, the only place the game takes its settings, saves and start slot from
     (LONGSHOT_PROFILE): profile.json ({"v": 1, "name": name}) when it has none, settings.ini copied from options (a
-    longshot_options.ini's lines: the run's settings) when given, and saves/. A folder of the caller's own keeps what it
+    lyra_options.ini's lines: the run's settings) when given, and saves/. A folder of the caller's own keeps what it
     holds, but settings.ini is never written over. Returns the folder, whole"""
     import shutil
     folder = os.path.abspath(folder)

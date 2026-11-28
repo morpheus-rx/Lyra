@@ -1,6 +1,6 @@
 # Moving your saves
 
-Longshot uses the same save files as Hookshot and supported emulators. Use the **Longshot Launcher** to import or export saves.
+Lyra uses the same save files as Hookshot and supported emulators. Use the **Lyra Launcher** to import or export saves.
 Open **Manage saves** on the launcher's home page, under the default version.
 The pictures show Launcher **nightly-52-b1d9f7a9** on Linux with example data; older releases may look different.
 
@@ -13,7 +13,7 @@ The pictures show Launcher **nightly-52-b1d9f7a9** on Linux with example data; o
 <figcaption>UI-only example from Launcher nightly-52-b1d9f7a9 on Linux, with a synthetic registered build.</figcaption>
 </figure>
 
-The launcher **backs up existing saves before replacing them**. Close Longshot, Hookshot and any emulators first;
+The launcher **backs up existing saves before replacing them**. Close Lyra, Hookshot and any emulators first;
 the launcher won't copy while they are running. Copying replaces the destination's slots; it does not merge saves.
 
 ## Before you start
@@ -30,12 +30,12 @@ the launcher won't copy while they are running. Copying replaces the destination
 <figcaption>UI-only example from Launcher nightly-52-b1d9f7a9 on Linux, with no saves loaded.</figcaption>
 </figure>
 
-## Import a save into Longshot
+## Import a save into Lyra
 
 ### From an emulator
 
-1. Close Longshot and the emulator. With the pictured nightly Launcher, you can import before your first game launch.
-   If you use Launcher v1.0.0-rc.3, start Longshot once and save first, then quit it.
+1. Close Lyra and the emulator. With the pictured nightly Launcher, you can import before your first game launch.
+   If you use Launcher v1.0.0-rc.3, start Lyra once and save first, then quit it.
 2. On the **Saves** page, choose **From an emulator…**. The launcher lists the emulators whose saves it found on this
    PC (Lichii, Eden, Eglantine, Orchid, PokeDinner, Frizti and NX2navi), with their slots and save times.
 3. Pick the emulator and, if asked, the profile you play on. If it isn't listed (a portable install, a copy on another
@@ -63,22 +63,22 @@ the launcher won't copy while they are running. Copying replaces the destination
    </figure>
 
    When the source and destination are correct, press **Import**.
-5. Start Longshot and load your slot.
+5. Start Lyra and load your slot.
 
 ### From Hookshot
 
-Hookshot, the project Longshot continues, writes the same save files, so a Hookshot adventure carries on in Longshot.
+Hookshot, the project Lyra continues, writes the same save files, so a Hookshot adventure carries on in Lyra.
 
 1. On the **Saves** page, choose **From Hookshot…**. (When the launcher finds Hookshot saves, its home page also
    offers this once.)
 2. Pick the save. The launcher looks where Hookshot keeps them; for anywhere else, use **Choose a folder…**.
-3. If Longshot already has a save, the launcher asks before replacing it, backs it up whole, and tells you where.
+3. If Lyra already has a save, the launcher asks before replacing it, backs it up whole, and tells you where.
 
 Hookshot's own saves stay exactly as they were: nothing in its folders is moved or changed.
 
-## Export a save from Longshot
+## Export a save from Lyra
 
-1. Start the emulator you're going to, save once so its folders exist, then quit it. Close Longshot too.
+1. Start the emulator you're going to, save once so its folders exist, then quit it. Close Lyra too.
 2. On the **Saves** page, choose **Export saves…**, and pick the emulator, or **Another folder…** for anywhere else.
    Press **Continue** and choose a folder if asked.
 3. Check the source and destination on the confirmation screen, then press **Export**.
@@ -87,7 +87,7 @@ Hookshot's own saves stay exactly as they were: nothing in its folders is moved 
 The emulator's save is backed up before it's replaced. The launcher doesn't export to Hookshot; the
 [save script](#for-advanced-users-the-save-script) can.
 
-## Between Longshot builds
+## Between Lyra builds
 
 - **The pictured nightly Launcher:** builds started through it share saves on Windows, Linux and Steam Deck. There is
   nothing to copy between builds. On Windows it brings older builds' saves together, keeps the newest and backs up
@@ -96,23 +96,23 @@ The emulator's save is backed up before it's replaced. The launcher doesn't expo
   **From another version…**. A new build can take the default build's saves through **Move my saves** in the wizard.
 - **Linux and Steam Deck:** saves are shared in both versions.
 
-## Where Longshot keeps them
+## Where Lyra keeps them
 
 | Installation | Your saves | The launcher's backups |
 |---|---|---|
-| Windows, pictured nightly Launcher, installed | `%APPDATA%\Longshot\save\` (normally `%USERPROFILE%\AppData\Roaming\Longshot\save\`) | `%LOCALAPPDATA%\Longshot\oot-save-backups` |
-| Windows, pictured nightly Launcher, portable | `LongshotLauncher-data\user\save\` beside the launcher | `LongshotLauncher-data\save-backups\` beside the launcher |
-| Windows, Launcher v1.0.0-rc.3 | `<game folder>\user\save\` (the game folder is `%USERPROFILE%\Games\Longshot` unless you chose another) | `%LOCALAPPDATA%\Longshot\oot-save-backups`; a portable launcher's backups are in `LongshotLauncher-data\save-backups\` beside it |
-| Linux and Steam Deck | `~/.local/share/longshot/save/` | `~/.local/share/longshot/save-backup/`, also `scripts/longshot_saves.py`'s (older backups, from a launcher before [LongshotLauncher#80](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher/pulls/80) or the script before [LongshotLauncher#188](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher/issues/188), stay in `~/.local/share/oot-save-backups`) |
+| Windows, pictured nightly Launcher, installed | `%APPDATA%\Lyra\save\` (normally `%USERPROFILE%\AppData\Roaming\Lyra\save\`) | `%LOCALAPPDATA%\Lyra\oot-save-backups` |
+| Windows, pictured nightly Launcher, portable | `LyraLauncher-data\user\save\` beside the launcher | `LyraLauncher-data\save-backups\` beside the launcher |
+| Windows, Launcher v1.0.0-rc.3 | `<game folder>\user\save\` (the game folder is `%USERPROFILE%\Games\Lyra` unless you chose another) | `%LOCALAPPDATA%\Lyra\oot-save-backups`; a portable launcher's backups are in `LyraLauncher-data\save-backups\` beside it |
+| Linux and Steam Deck | `~/.local/share/lyra/save/` | `~/.local/share/lyra/save-backup/`, also `scripts/longshot_saves.py`'s (older backups, from a launcher before [LongshotLauncher#80](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher/pulls/80) or the script before [LongshotLauncher#188](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher/issues/188), stay in `~/.local/share/oot-save-backups`) |
 
-On Windows with the installed nightly Launcher, paste `%APPDATA%\Longshot\save\` into File Explorer's address bar
+On Windows with the installed nightly Launcher, paste `%APPDATA%\Lyra\save\` into File Explorer's address bar
 and press **Enter**. `%APPDATA%` is your **Roaming** folder; `%LOCALAPPDATA%` is **Local**, where the launcher keeps backups.
-Started from Longshot's own folder (`Longshot.exe`, RecompLauncher's way), your saves are in your profile's `saves\save\`
-(`profile\saves\save\` beside `Longshot.exe`, or `%APPDATA%\Longshot\saves\save\` for RecompLauncher's), and your
+Started from Lyra's own folder (`Lyra.exe`, RecompLauncher's way), your saves are in your profile's `saves\save\`
+(`profile\saves\save\` beside `Lyra.exe`, or `%APPDATA%\Lyra\saves\save\` for RecompLauncher's), and your
 settings in its `settings.ini`: its first start copies the saves you had (a game folder's `user`, or
-`%APPDATA%\Longshot\save\`) there, and your settings when the profile has none, and keeps them where they were ([the folder you start Longshot from](updates-and-saves.md#the-folder-you-start-longshot-from)). Starting a
-game folder's `longshot.exe` directly, outside such a folder and with no profile, uses `%APPDATA%\Longshot\save\` too: the first such start moves a
-`user` folder from the game folder there. When `%APPDATA%\Longshot` already has anything of the same name as something
+`%APPDATA%\Lyra\save\`) there, and your settings when the profile has none, and keeps them where they were ([the folder you start Lyra from](updates-and-saves.md#the-folder-you-start-longshot-from)). Starting a
+game folder's `lyra.exe` directly, outside such a folder and with no profile, uses `%APPDATA%\Lyra\save\` too: the first such start moves a
+`user` folder from the game folder there. When `%APPDATA%\Lyra` already has anything of the same name as something
 in the game folder's `user` (`save`, `temp`, a settings file, not only saves), or something in `user` can't be copied,
 it leaves the game folder's `user` where it is and keeps using it, so the two are never mixed. A start stopped part way
 through the move (the PC lost power) leaves the saves whole: the next start finishes the move or starts it again.
@@ -164,14 +164,14 @@ copying again and [ask on Discord](https://discord.gg/magicbean), without postin
 
 ## For advanced users: the save script
 
-Longshot has the same transfers on the command line: [`scripts/longshot_saves.py`](../../scripts/longshot_saves.py), which needs only
+Lyra has the same transfers on the command line: [`scripts/longshot_saves.py`](../../scripts/longshot_saves.py), which needs only
 Python 3. It also exports to Hookshot, handles custom folders, portable installs and several profiles, and previews a
 copy with `--dry-run`:
 
 ```sh
 python -I scripts/longshot_saves.py list              # every save it finds, its slots and when each was saved
-python -I scripts/longshot_saves.py import lichii     # Lichii -> Longshot
-python -I scripts/longshot_saves.py export lichii     # Longshot -> Lichii
+python -I scripts/longshot_saves.py import lichii     # Lichii -> Lyra
+python -I scripts/longshot_saves.py export lichii     # Lyra -> Lichii
 ```
 
 For a portable emulator or any other folder, name it with `--from` or `--to`. The developer page on

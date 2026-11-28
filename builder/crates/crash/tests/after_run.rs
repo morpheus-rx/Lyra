@@ -30,13 +30,13 @@ fn log(game: &Path, extra: &[&str]) {
         "[hos Main] map: Kokiri Forest".into(),
     ];
     lines.extend(extra.iter().map(|s| s.to_string()));
-    std::fs::write(game.join("logs/longshot_log.txt"), lines.join("\n") + "\n").unwrap();
+    std::fs::write(game.join("logs/lyra_log.txt"), lines.join("\n") + "\n").unwrap();
 }
 
 fn crash_record(game: &Path, pid: u32, started: i64) -> String {
     let name = format!("crash-{}.txt", names::utc(started + 5));
     let text = format!(
-        "Longshot crash record 1\nversion: v3.1.0\nrun_id: {RUN}\nwhen: {}\nuptime_s: 5\nreason: unhandled exception\n\
+        "Lyra crash record 1\nversion: v3.1.0\nrun_id: {RUN}\nwhen: {}\nuptime_s: 5\nreason: unhandled exception\n\
          module_offset: longshot+0x10\npid: {pid}\nstarted: {}\nexception: 0xc0000005\nrecord_complete: yes\n",
         names::utc(started + 5),
         names::utc(started)
@@ -48,12 +48,12 @@ fn crash_record(game: &Path, pid: u32, started: i64) -> String {
 /// A marker as hos_crash_record.c's Session writes it.
 fn marker(game: &Path, pid: u32, started: i64, quit: bool) {
     let mut b = vec![0u8; 4312];
-    b[..19].copy_from_slice(b"Longshot running 1\0");
+    b[..19].copy_from_slice(b"Lyra running 1\0");
     b[24..32].copy_from_slice(&u64::from(pid).to_le_bytes());
     b[32..40].copy_from_slice(&(started as u64).to_le_bytes());
     b[52..84].copy_from_slice(RUN.as_bytes());
     b[85..91].copy_from_slice(b"v3.1.0");
-    let log = game.join("logs/longshot_log.txt").display().to_string();
+    let log = game.join("logs/lyra_log.txt").display().to_string();
     b[214..214 + log.len()].copy_from_slice(log.as_bytes());
     if quit {
         b.extend_from_slice(b"quit\n");
@@ -111,7 +111,7 @@ fn a_crash_is_shown_reported_and_sent_once() {
     assert!(s.send_offered());
     let (json, shown) = s.build_report().unwrap();
     assert!(
-        json.contains("\"client\": \"Longshot\"")
+        json.contains("\"client\": \"Lyra\"")
             && json.contains("\"release\": true")
             && json.contains("at longshot+0x10")
     );
@@ -128,7 +128,7 @@ fn a_crash_is_shown_reported_and_sent_once() {
     assert!(posted.borrow()[0].starts_with("https://d.example/telemetry/crash\n{"));
     assert!(store::sent_already(&paths, &name), "its answer kept");
     assert!(
-        seen.borrow()[3].starts_with("Longshot closed unexpectedly|Report manually"),
+        seen.borrow()[3].starts_with("Lyra closed unexpectedly|Report manually"),
         "not offered again: {:?}",
         seen.borrow()
     );
@@ -152,7 +152,7 @@ fn send_1_sends_with_no_window() {
     assert!(ui.seen.borrow().is_empty(), "no window");
     assert!(game.join("bug-reports/sent").join(name.replace(".txt", ".json")).is_file(), "a copy of what went");
     assert!(
-        std::fs::read_to_string(game.join("logs/longshot_log.txt"))
+        std::fs::read_to_string(game.join("logs/lyra_log.txt"))
             .unwrap()
             .contains("sent on its own (longshot_crash.ini): Sent.")
     );
@@ -181,7 +181,7 @@ fn a_marker_left_is_an_unclean_end_and_a_quit_is_none() {
     assert_eq!((s.verdict, s.cause), (Verdict::Unclean, crash::Cause::Memory));
     let text = s.record.as_deref().unwrap();
     assert!(
-        text.starts_with("Longshot unclean record 1\n")
+        text.starts_with("Lyra unclean record 1\n")
             && text.contains("oom_kill: yes")
             && text.contains(&format!("run_id: {RUN}"))
     );
@@ -209,7 +209,7 @@ fn a_normal_exit_says_nothing() {
     assert!(crash::after_run(&paths, &Run { pid: 11, started, exit: Exit { code: Some(0) }, oom: false }).is_none());
     // (a start that failed and ended cleanly: no record, its log says why)
     std::fs::write(
-        game.join("logs/longshot_log.txt"),
+        game.join("logs/lyra_log.txt"),
         format!("[hos host] longshot v3.1.0\n[hos host] run_id: {RUN}\ncannot open /g/image.bin\n"),
     )
     .unwrap();
@@ -239,7 +239,7 @@ fn report_manually_saves_and_says_so() {
     let game = folder("manual");
     let started = store::now() - 60;
     log(&game, &["[hos Main] CRASH: exception 0xc0000005 (read 0x8) at longshot+0x10"]);
-    std::fs::write(game.join("longshot_options.ini"), "ultrawide=1\nkey_a=30\nmicrophone_device=My Mic\n").unwrap();
+    std::fs::write(game.join("lyra_options.ini"), "ultrawide=1\nkey_a=30\nmicrophone_device=My Mic\n").unwrap();
     std::fs::write(game.join("longshot_defaults.ini"), "ultrawide=0\n").unwrap();
     crash_record(&game, 8, started);
     let paths = Paths::of_game(&game);
@@ -256,7 +256,7 @@ fn report_manually_saves_and_says_so() {
             && !text.contains("key_a")
             && !text.contains("My Mic")
     );
-    assert!(seen.borrow()[1].starts_with("Longshot: report ready|Open the report,Done"));
+    assert!(seen.borrow()[1].starts_with("Lyra: report ready|Open the report,Done"));
     let diag = Rc::new(RefCell::new(Vec::new()));
     let mut ui = Script { press: vec![Some("Save diagnostics"), Some("Done"), None], seen: diag };
     flow::show(&s, &mut ui, &mut desk(Rc::new(RefCell::new(Vec::new())), 0));

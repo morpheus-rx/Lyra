@@ -77,7 +77,7 @@ def threads_table():
         pres = ["%d,%d,%d,0,0,0,0" % (i + 1, t0 + (i + 1) * 16_700_000, 16_700_000) for i in range(30)]
         (d / "presents.csv").write_text("frame,return_ns,interval_ns,present_begin_ns,renderer_begin_ns,renderer_end_ns,"
                                         "vcore_back_ns\n" + "\n".join(pres) + "\n", encoding="utf-8")
-        lines = ["# t0_ns %d" % t0, "s 1 longshot_vk.dll+10", "s 2 longshot.exe+20"]
+        lines = ["# t0_ns %d" % t0, "s 1 longshot_vk.dll+10", "s 2 lyra.exe+20"]
         for ms in range(18, 500, 2):
             lines += ["%d mkw_vk_replay|=1" % ms, "%d sead::MainThread|=2" % ms]
         (d / "all.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -137,9 +137,9 @@ int main(int argc, char **argv) {
     }
     if (list) fclose(list);
     char beside[64], spelled_late[256];   /* (the index beside image.bin: either separator, the last one; a path that does not fit refused) */
-    if (!hos_romfs_index_beside("C:\\Games\\Oot/x\\image.bin", beside, sizeof beside) || strcmp(beside, "C:\\Games\\Oot/x\\longshot_romfs.idx") ||
-        !hos_romfs_index_beside("/g/image.bin", beside, sizeof beside) || strcmp(beside, "/g/longshot_romfs.idx") ||
-        !hos_romfs_index_beside("image.bin", beside, sizeof beside) || strcmp(beside, "longshot_romfs.idx") ||
+    if (!hos_romfs_index_beside("C:\\Games\\Oot/x\\image.bin", beside, sizeof beside) || strcmp(beside, "C:\\Games\\Oot/x\\lyra_romfs.idx") ||
+        !hos_romfs_index_beside("/g/image.bin", beside, sizeof beside) || strcmp(beside, "/g/lyra_romfs.idx") ||
+        !hos_romfs_index_beside("image.bin", beside, sizeof beside) || strcmp(beside, "lyra_romfs.idx") ||
         hos_romfs_index_beside("/a/very/long/path/that/does/not/fit/in/sixty-four/bytes/image.bin", beside, sizeof beside))
         failed("the index beside the image", beside);
     if (!hos_romfs_dir_beside("C:\\Games\\Oot/x\\image.bin", beside, sizeof beside) || strcmp(beside, "C:\\Games\\Oot/x\\romfs") ||

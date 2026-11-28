@@ -1,6 +1,6 @@
 [package]
 name = "release"
-description = "Longshot's releases as a player's builder installs them: the forge's list, the signed SHA256SUMS, the manifest, deltas and chains of them (the Longshot Launcher's LongshotBuildRelease, Releases and ZstdPatcher, ported)"
+description = "Lyra's releases as a player's builder installs them: the forge's list, the signed SHA256SUMS, the manifest, deltas and chains of them (the Lyra Launcher's LyraBuildRelease, Releases and ZstdPatcher, ported)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -39,7 +39,7 @@ void hos_hle_counted(HleCount *h, void (*fn)(Ctx *c), Ctx *c);
 #endif
 /* ENTRY_HOOK(0x0xxxxxxx) { ... }: runs at the entry of the lifted guest function at that address (8 hex digits),
    with its arguments in c; return 1 when it handled the call (the function then returns at once, x0 is the result),
-   0 to run the function as usual. (mkw-recomp's build.py spliced these in; Longshot's lift does not, so one defined here
+   0 to run the function as usual. (mkw-recomp's build.py spliced these in; Lyra's lift does not, so one defined here
    would never run. ENTRY_HOOK_SYM below is spliced.) */
 #define ENTRY_HOOK(addr) int entry_##addr(Ctx *c)
 /* ENTRY_HOOK_SYM(sym) { ... }: the same at the entry of the SDK's definition of the symbol (found in the image's symbol table),
@@ -70,7 +70,7 @@ extern const char hos_main_build_id[];                 /* (gen/image.c: main's N
 /* (oot-recomp) MKW's own hooks at fixed guest addresses (its frame pacer in nvn_native.c / nn_vi.c, its idle loop in
    hos_thread.c) run only when the lifted main is Mario Kart World's: any other game has other code there */
 int hos_game_is_mkw(void);
-#define HOS_GAME_TITLE "Longshot"
+#define HOS_GAME_TITLE "Lyra"
 uint64_t hos_used_memory(uint64_t base);   /* (hos_mem.c) base + heap + the game's mapped pages: the used memory it is told */
 int hos_commit(uint64_t addr, uint64_t size);          /* (mkw_glue.c) guest pages made usable by host APIs: 1, or 0 if refused */
 /* (mkw_glue.c) host memory the game cannot go on without: never NULL (but for 0 bytes). At the commit limit a failed
@@ -159,7 +159,7 @@ void hos_ab_start(void);     /* (hos_main.c, before the game's threads) */
 void hos_ab_present(void);   /* (rx_nvn_present: the host's per-side sums) */
 void hos_ab_end(void);       /* (hos_close_finish: their line in the log) */
 /* (longshot) the profiling mode (host/profiling.c, HOS_PROFILE=1): its folder (NULL: off), its switches set (after
-   longshot_env.txt), its threads started (hos_prof_start), a timed event into its events.txt, and a sampler's line written
+   lyra_env.txt), its threads started (hos_prof_start), a timed event into its events.txt, and a sampler's line written
    (packed with HOS_SAMPLE_PACKED) */
 const char *hos_profiling_dir(void);
 void hos_profiling_env(void);

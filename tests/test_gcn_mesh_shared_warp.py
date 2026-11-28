@@ -5,7 +5,7 @@ On a GPU without mesh shaders the game's task and mesh programs run as compute s
 short warp path. GCN cannot: its subgroups are 64 lanes and nothing else (minSubgroupSize = maxSubgroupSize = 64, no stage in
 requiredSubgroupSizeStages), so every fallback stage with a ballot, a vote or a shuffle took the 64-lane emulation of the guest's
 warp (warp_size_potentially_larger_than_guest). On AMD's Windows driver 24.9.1 an RX 580 2048SP and a Radeon Pro 580 compiled
-each of those stages in 53 to 310 s, their draws left out meanwhile, and the foliage, hair and Link drew as specks (Longshot
+each of those stages in 53 to 310 s, their draws left out meanwhile, and the foliage, hair and Link drew as specks (Lyra
 #1204, #717, #1836). The translator can give such a stage a warp of its 32-invocation workgroup in workgroup memory
 (mma_layout.h mesh_fallback_shared_warp): its SPIR-V then has no subgroup instruction, and it gives the same answers at any
 lane count. Until now only Mesa's Intel driver had it by default. RADV on the same cards keeps the subgroup's warp: an RX 580

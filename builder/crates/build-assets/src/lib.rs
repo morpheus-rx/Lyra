@@ -114,7 +114,7 @@ impl<'a> Finish<'a> {
         Ok(())
     }
 
-    /// The window's icon (`longshot.png`): the game's own picture (`icon`, its JPEG), else Longshot's.
+    /// The window's icon (`longshot.png`): the game's own picture (`icon`, its JPEG), else Lyra's.
     pub fn window_icon(&self, icon: Option<&[u8]>) -> Result<()> {
         let fallback = std::fs::read(self.root.join("assets/longshot.png")).ok();
         if let Some(png) = icon::window_icon(icon, fallback.as_deref()) {
@@ -141,7 +141,7 @@ pub fn seed_pipelines_in(root: &Path, cache: &Path, game: Option<&Path>, r: &Rep
 }
 
 /// The name Windows shows for the exe, as a `.res` at `path`: the game's `title`; without one the file is removed
-/// (the exe is named Longshot). Whether it was written.
+/// (the exe is named Lyra). Whether it was written.
 pub fn title_res(path: &Path, title: Option<&str>) -> Result<bool> {
     match title {
         Some(t) => fsx::write_if_changed(path, &icon::title_res(t)),

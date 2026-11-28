@@ -60,9 +60,9 @@ def main():
             command += [str(shim), '-lpthread', '-ldl']
         subprocess.run(command + ['-o', str(executable)], check=True)
         (game/'image.bin').write_text('synthetic fixture marker', encoding='utf-8')
-        files = {game/'longshot_options.ini': 'audio_output_device_id=from-game\n',
+        files = {game/'lyra_options.ini': 'audio_output_device_id=from-game\n',
                  profile/'settings.ini': 'audio_output_device_id=from-profile\n',
-                 other/'longshot_options.ini': 'audio_output_device_id=from-user\n',
+                 other/'lyra_options.ini': 'audio_output_device_id=from-user\n',
                  temp/'override.ini': 'audio_output_device_id=from-override\n'}
         for path, text in files.items():
             path.write_text(text, encoding='utf-8')
@@ -78,7 +78,7 @@ def main():
         run('from-profile', '--user', other, LONGSHOT_PROFILE=str(profile))   # (--user names no settings file)
         run('from-profile', LONGSHOT_PROFILE=str(profile), HOS_OPTIONS_FILE=str(temp/'override.ini'))   # (a gone switch)
         run('', LONGSHOT_PROFILE=str(temp/'missing-profile'))
-        run('', LONGSHOT_PROFILE=str(other/'longshot_options.ini'))   # (a file, not a profile: its settings.ini is unreadable)
+        run('', LONGSHOT_PROFILE=str(other/'lyra_options.ini'))   # (a file, not a profile: its settings.ini is unreadable)
         run('', TEST_NO_PATH='1')
         run('from-game')
         run('from-game', '--user', other)

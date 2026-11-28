@@ -23,7 +23,7 @@ folder; `longshot-builder` is a thin command over it.
 - [`src/sources.rs`](src/sources.rs): the tree and tools a release carries: the pack's one writer (`write`,
   `tree_entries`, `tool_entries`, by `longshot-packager release sources`) and its reader, unpacked at first use;
   [`src/tools/`](src/tools/mod.rs): the build tools and the stamps (`longshot-builder stamps`); `tools.lock` read and
-  checked (`lock.rs`, its one reader), the tools' archives made and unpacked the same every time (`archive.rs`), Longshot's
+  checked (`lock.rs`, its one reader), the tools' archives made and unpacked the same every time (`archive.rs`), Lyra's
   store and the release API read with curl (`store.rs`), for `longshot-builder dev tools` and `longshot-packager` (their command line:
   `cli.rs`);
   [`src/runtimes.rs`](src/runtimes.rs): the upscalers' vendor runtimes, pinned by SHA-256.

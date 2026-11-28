@@ -39,8 +39,8 @@
 //! files <full file> --version <tag> --platform <p> --work <folder> [--runner <program>] [--api <url>] [--repo <o/n>]
 //!                      a release's stamps, deltas and manifest beside its full file (fetch-bases, then deltas)
 //! recomplauncher <full file> [--out <folder>] [--root <checkout>]
-//!                      RecompLauncher's release file: the full file as Longshot.exe (Windows, made a windowed program)
-//!                      or Longshot.x86_64 (Linux), the program players start (build-driver's play::NAMES), and the checkout's
+//!                      RecompLauncher's release file: the full file as Lyra.exe (Windows, made a windowed program)
+//!                      or Lyra.x86_64 (Linux), the program players start (build-driver's play::NAMES), and the checkout's
 //!                      recomplauncher.json, zipped, stored, the same files giving the same zip
 //! ```
 //!
@@ -480,7 +480,7 @@ pub fn stored_zip(files: &[(&str, &[u8], u32)]) -> Vec<u8> {
 }
 
 /// RecompLauncher's release file for the full file at `full`, into `out`: the program players start, named as
-/// longshot-builder plays by (`Longshot.exe`, made a windowed program by [`windowed`], or `Longshot.x86_64`), which
+/// longshot-builder plays by (`Lyra.exe`, made a windowed program by [`windowed`], or `Lyra.x86_64`), which
 /// recomplauncher.json's `start` and `prepare` both run, and `manifest` (recomplauncher.json) beside it, where
 /// RecompLauncher reads it.
 /// Stored, not compressed (the program is compressed inside already); on Linux the program is the full file byte for
@@ -757,7 +757,7 @@ mod tests {
             assert_eq!(std::fs::read(&out).unwrap(), first, "the same files make the same zip");
             let files = read_zip(&first);
             let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
-            let name = if exe.is_empty() { "Longshot.x86_64" } else { "Longshot.exe" };
+            let name = if exe.is_empty() { "Lyra.x86_64" } else { "Lyra.exe" };
             assert_eq!(names, [name, "recomplauncher.json"], "the program players start, not a builder");
             assert_eq!(files[0].1, if exe.is_empty() { program } else { fake_pe(2) }, "Windows': a windowed program");
             assert_eq!(files[1].1, std::fs::read(&manifest).unwrap());

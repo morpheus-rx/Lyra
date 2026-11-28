@@ -1,6 +1,6 @@
 # game/: Ocarina of Time
 
-Everything of Longshot's that is about the game, rather than the Switch it ran on. The host (`host/`) is the generic
+Everything of Lyra's that is about the game, rather than the Switch it ran on. The host (`host/`) is the generic
 Horizon OS layer: memory, threads, files, input, audio, video. The renderer (`gpu/`) is the generic NVN-to-Vulkan
 replay. Neither names the game's code: they reach it through `game/game.h`. This folder is the one that knows which
 game runs. (Some of the game's settings are still carried out host-side, by generic hooks the game sets: Text speed's

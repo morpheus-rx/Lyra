@@ -1,4 +1,4 @@
-"""Game-free checks that Longshot's Windows files are made on Linux (docs/dev/reference/ci.md: there is no Windows
+"""Game-free checks that Lyra's Windows files are made on Linux (docs/dev/reference/ci.md: there is no Windows
 runner): no workflow asks for one, which would queue forever; the Linux llvm-mingw that compiles them is tools.lock's
 release; the bundle's dav1d has its recipe; and the Vulkan back end's build check, which ships nothing, is ci.yml's
 (Linux and Windows, without and with AMD FSR 4, when a change touches the renderer).

@@ -14,7 +14,7 @@
 //! 6. **The builder**: `cargo build --profile dist -p longshot-builder` with the release's flags, at a low priority
 //!    and with as many jobs as the memory holds, the pack appended to it (build_driver::sources::attach; a source from
 //!    before the pack was appended embeds it as it compiles, `LONGSHOT_SOURCES`); checked to read its pack; then
-//!    `<out>/Longshot.x86_64` (`Longshot.exe`) and `<out>/source.json`, which says the commit and that it is unsigned.
+//!    `<out>/Lyra.x86_64` (`Lyra.exe`) and `<out>/source.json`, which says the commit and that it is unsigned.
 //!
 //! Every step says itself as build events (`stage`, `progress`, `log`), the last two `from_source` and `done`, or an
 //! `error`. Killed at any point, it leaves nothing half made in use: downloads and unpacks go through `.part` names,
@@ -50,7 +50,7 @@ pub struct Asked {
 
 /// The program players start in a version folder, on this system (play.rs's NAMES).
 pub fn program_name() -> &'static str {
-    if cfg!(windows) { "Longshot.exe" } else { "Longshot.x86_64" }
+    if cfg!(windows) { "Lyra.exe" } else { "Lyra.x86_64" }
 }
 
 /// The version folder's note of where its program came from.
@@ -635,7 +635,7 @@ fn check_reads_its_pack(program: &Path, version: &str) -> Result<()> {
         "pack_failed",
         format!(
             "The builder compiled from this source does not read the pack this builder made for it ({line:?}): the \
-             source changed what a builder carries. Build it with a newer Longshot."
+             source changed what a builder carries. Build it with a newer Lyra."
         ),
     ))
 }

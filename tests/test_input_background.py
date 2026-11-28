@@ -10,10 +10,10 @@ and Moonlight), or left running behind another window, ignored the pad. The Inse
 row, or HOS_INPUT_BACKGROUND=1, lets the pads through; the keyboard and mouse stay with the window in front.
 
 menu-side-buttons: while one of the game's menus has the mouse, its side buttons stay their controls' (Mouse 4 on A
-confirms a choice, Longshot #1306); the left button stays that menu's click.
+confirms a choice, Lyra #1306); the left button stays that menu's click.
 
 held-input: an input held down is the player's input (the game menus' cursor hides by it) when it goes down, not at every
-read while it stays down, so the mouse's hover works while ZL is held for the ocarina's song sheet (Longshot #1253).
+read while it stays down, so the mouse's hover works while ZL is held for the ocarina's song sheet (Lyra #1253).
 
 Every Npad state is checked to carry the buttons alone, with no stick direction bits (16-23) whatever the sticks: with
 them, the left stick pushed forward (bit 17) reached the game's controllers as a held D-pad bit, and A pressed while

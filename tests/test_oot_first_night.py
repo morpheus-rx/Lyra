@@ -5,7 +5,7 @@ The game holds the clock (at 20:00 on the reports) while quest Meet_DekuTree (0x
 Time sets the flag when Link becomes adult; only the arrival that plays when adult Link walks out of the Market's
 main gate onto the field clears it. So the lock belongs to the Temple and the ruined Market: reaching any other map
 as adult another way (a warp song, Farore's Wind, a teleport, a save made in the field with the flag still set)
-keeps it there for good (Longshot #1064, #2636).
+keeps it there for good (Lyra #1064, #2636).
 
 `oot_inventory_refresh` runs twice a second and already reads the map and Link's age, so the repair lives there: with
 no event running, clear the flag with the game's own setter (which queues the save's copy too: a write of the live

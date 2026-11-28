@@ -26,7 +26,7 @@ longshot-builder storage [--prune]                               # the cache by 
 longshot-builder perf-report <game folder> [--send | --tick on|off]   # the performance statistics (profiling.md)
 longshot-builder verify --out <game folder> [--repair]           # its files checked against what the build put there
 longshot-builder steam-shortcut [--profile <dir>] [--name <text>] [--remove] [--quit-steam]   # a Steam tile (below)
-longshot-builder doctor [--profile <dir>]                        # what could stop Longshot here, each with its fix (below)
+longshot-builder doctor [--profile <dir>]                        # what could stop Lyra here, each with its fix (below)
 longshot-builder from-source --commit <40 hex> --out <version>   # a version folder from any commit's source (below)
 longshot-builder fetch <tag|stable|nightly> --out <version folder> [--from <version folder> ...]   # a release installed (below)
 longshot-builder self-update [--channel stable|nightly]          # a copy no launcher manages updates itself (below)
@@ -53,7 +53,7 @@ from (`not_the_same_nup` otherwise: build again). See [the romfs, read in place]
 | `--language <code>` | The game's language (`en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `pt-BR`, `nl`, `pl`, `ru`, `ja`, `ko`, `zh-Hans`, `zh-Hant`). Default: the folder's, else the system's (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), else `en-US`. `update` keeps the folder's |
 | `--upscaler dlss,fsr4,xess\|none` | Upscalers built in and their vendors' runtimes put in the game folder ([below](#the-upscalers-runtimes)). `update` keeps the folder's unless given |
 | `--accept-licenses nvidia,amd,intel` | The vendors' licenses the player accepted: a runtime is downloaded only with its vendor's (`license_not_accepted` otherwise). With `--profile`, kept in its `profile.json` (`licenses`: each vendor's name and the pin it was accepted for, [below](#play-the-version-folder-and-the-profile)), so its updates and plays need no new answer; without one (a developer's `build --out`, `update <folder>`), for that run only. An update takes a license only when the profile accepted it at the builder's pin, and leaves out (`upscaler_dropped`, a warning) an upscaler whose license it can't take, rather than stop. `verify --repair` takes `--profile` or `--accept-licenses` for its update too |
-| `--compile-shaders most\|all` | What the shader preparation builds, written to `longshot_options.ini` (`compile_shaders=`): `most` (default), or `all`, the predicted pipelines too (about 40 % more time) |
+| `--compile-shaders most\|all` | What the shader preparation builds, written to `lyra_options.ini` (`compile_shaders=`): `most` (default), or `all`, the predicted pipelines too (about 40 % more time) |
 | `--no-prepare-shaders` | Leave the shader preparation to the game's first start |
 | `--log <file>` | A second copy of the log, beside the work folder's `build.log` |
 | `--profile <dir>` | (`build`, `update`) The [profile](#play-the-version-folder-and-the-profile) at `<dir>` in place of `--out` or a game folder: its `profile.json` written from `--game` and `--upscaler` (each kept from the file when not given; a new one needs `--game`), then its game folder beside the program (`builds/default/`) built or updated with its mods (its manifest mods; one in an emulator's layout in its `mods/` said, `mod_needs_import`, and left out), the stamp the fast check compares recorded |
@@ -75,7 +75,7 @@ the folder is written, not even its lock. Exit status 0 when every file is as th
 - **Extra**: a file neither the build's nor the game's or the player's data (a `<name>.old` a stopped swap left, a
   ReShade preset): listed, never touched.
 - **Excluded**: what the game and the player write there, never read nor touched: the saves (`user/`), the mods
-  (`mods/`, `mods.json`, `modcache/`), the settings (`longshot_options.ini`, `language.txt`, `longshot_env.txt`,
+  (`mods/`, `mods.json`, `modcache/`), the settings (`lyra_options.ini`, `language.txt`, `lyra_env.txt`,
   `mouse_sens.txt`), the caches and logs the game makes (`cache/`, `logs/`, `bug-reports/`, `saves-moved.txt`), the
   performance statistics (`longshot_perf.ini`, `perf_pending/`, `perf_sent/`), and any `<name>.hosnew`
   (`build_driver::verify::USER_DATA`).
@@ -116,7 +116,7 @@ names the exported folder.
 
 | `--output` | stdout | Windows |
 |---|---|---|
-| `json` | the [events](build-events.md) as JSON Lines and nothing else (a launcher: the Longshot Launcher, the Test Farm) | never |
+| `json` | the [events](build-events.md) as JSON Lines and nothing else (a launcher: the Lyra Launcher, the Test Farm) | never |
 | `recomplauncher` | `progress <0..1> <the step>` and `error <text>`, the rest as text ([RecompLauncher](releases.md#recomplauncher)'s `prepare`) | never |
 | `text` | text for a person; play's own lines on stderr | never |
 | `user` | as `text` | a person's view of the build (`UserUi`), and a message box for an error |
@@ -158,12 +158,12 @@ folder of the player's), given a **profile** (the player's folder: their copy of
 later their mods: [profiles](profiles.md)).
 
 ```text
-<version>/Longshot.exe | Longshot.x86_64   the builder (a release's longshot-builder): the program players start
+<version>/Lyra.exe | Lyra.x86_64   the builder (a release's longshot-builder): the program players start
 <version>/builds/default/                  the game folder it builds (its record, longshot_build.json, inside)
 <version>/builds/<stamp>/                  (the Mod API) the game folder of a profile's code mods, by their stamp
 <version>/profile/                         the existing portable profile, or the default on Windows
 <profile>/profile.json                     the profile (below)
-<profile>/settings.ini                     the game's settings (longshot_options.ini's lines)
+<profile>/settings.ini                     the game's settings (lyra_options.ini's lines)
 <profile>/saves/                           the saves alone: save/, save-work/
 ```
 
@@ -183,17 +183,17 @@ was written, in its place:
 | `licenses` | The vendors' licenses the player accepted, each for the pin of the files it covers: `{"nvidia": "<pin>"}` (`--accept-licenses` on `build --profile` or `update --profile` writes it). An update downloads a vendor's files only when the profile accepted them at the builder's pin: a pin that moves asks again, and without it the upscaler is left out of the update (`upscaler_dropped`) |
 
 A new profile the builder writes is `{"v":1,"name":"Default","game":...}`. A `v` above 1 is refused
-(`profile_unreadable`: update Longshot). The record (`longshot_build.json`) keeps no launcher and no user folder: the builder knows no
+(`profile_unreadable`: update Lyra). The record (`longshot_build.json`) keeps no launcher and no user folder: the builder knows no
 launcher, and the mods are the profile's (a build or an update without one takes none). A record an earlier builder wrote, with a `user` or a
 `launcher` key, still reads: the keys are ignored.
 
 ### Play
 
 Started with no arguments in a version folder (a `builds/` or `profile/` beside the program, by any name), as
-`longshot-builder play`, with `--profile <dir>` first, or as `Longshot.exe` or `Longshot.x86_64` with no builder
+`longshot-builder play`, with `--profile <dir>` first, or as `Lyra.exe` or `Lyra.x86_64` with no builder
 command first, the builder plays:
 
-1. The builder reads `profile.json` from `--profile <dir>` when supplied. On fresh Linux installations the default is `$XDG_DATA_HOME/longshot/profiles/default` (usually `~/.local/share/longshot/profiles/default`). Fresh Windows versions use `%LOCALAPPDATA%\Longshot\data\profiles\default`. A portable launcher's versions share the profile under its data directory. Previously populated per-version profiles stay in place when starting the standalone builder.
+1. The builder reads `profile.json` from `--profile <dir>` when supplied. On fresh Linux installations the default is `$XDG_DATA_HOME/longshot/profiles/default` (usually `~/.local/share/lyra/profiles/default`). Fresh Windows versions use `%LOCALAPPDATA%\Lyra\data\profiles\default`. A portable launcher's versions share the profile under its data directory. Previously populated per-version profiles stay in place when starting the standalone builder.
 2. **The fast check** (`build_driver::play::check`): the game folder's record keeps a stamp that each build or update
    for a profile writes (`stamp`: the builder's release and sources' hash, or a developer's build's version, size and
    time; the key of the profile's copy and upscalers; the copy's size, time and, on Linux, device and inode; the code
@@ -224,14 +224,14 @@ names another place (a developer's or a test's run plays a throwaway profile of 
 game cannot make or write after all is a plain fatal error of the game's. The
 shader and pipeline caches are in the builder's cache, shared by every build of the same shader translator on this
 PC's drivers ([where things are](#where-things-are)). The rest stays where it is without a profile: the logs in the
-game folder (`builds/<build>/logs/`), the recordings and the mouse's sensitivity in the per-user place (`%APPDATA%\Longshot`,
-`~/.local/share/longshot`).
+game folder (`builds/<build>/logs/`), the recordings and the mouse's sensitivity in the per-user place (`%APPDATA%\Lyra`,
+`~/.local/share/lyra`).
 
 The profile and its `saves/` are made when missing. The first play of a profile whose `saves/` is empty copies the
 player's earlier saves into it, once, and keeps them where they were: `save/` of the first that has a save of an
-earlier game folder's `user/` in the version folder (`Longshot/`, `game/`, `builds/default/`), then of the per-user
-place the game moved them to on its own (`%APPDATA%\Longshot`, `~/.local/share/longshot`), and its
-`longshot_options.ini` as the profile's `settings.ini` when the profile has none. A game started without a profile (a
+earlier game folder's `user/` in the version folder (`Lyra/`, `game/`, `builds/default/`), then of the per-user
+place the game moved them to on its own (`%APPDATA%\Lyra`, `~/.local/share/lyra`), and its
+`lyra_options.ini` as the profile's `settings.ini` when the profile has none. A game started without a profile (a
 developer's game folder) keeps its saves as before, moved once to the per-user place; the development tools and the
 Test Farm start it with a profile of their own.
 
@@ -258,7 +258,7 @@ second game writing the same saves (`longshot-builder/src/single.rs`):
 
 - `--output user`: the running game's window is brought to the front (Windows: the window of the process the holding
   builder started, restored if minimised; Linux: not done), then exit status 0. With no window to bring (the game is
-  still being built), a message box says Longshot is already running for that profile.
+  still being built), a message box says Lyra is already running for that profile.
 - `--output text`: said on stderr; `json` and `recomplauncher`: an `error` event, `profile_in_use`, too. Exit status
   **123** (recomplauncher.json's `exit_codes` explain it).
 
@@ -272,7 +272,7 @@ json|text|user]` adds this program (the version folder's builder, which plays) t
 library as a non-Steam game, the tile Steam's own **Add a Non-Steam Game** writes, so the Steam Deck's Gaming mode
 starts it. Its launch options are `--profile "<dir>"` (absolute) when `--profile` is given; a program that does not play
 with no arguments (a developer's `longshot-builder` out of a version folder) gets `play` first. `--name` names the tile
-(`Longshot` by default): two profiles in one library are two names. `--remove` takes the tile out. It is the Longshot
+(`Lyra` by default): two profiles in one library are two names. `--remove` takes the tile out. It is the Lyra
 Launcher's Steam tile (`Core/SteamShortcuts.cs`), ported to `builder/crates/steam`:
 
 - **Where**: Steam's folder: on Linux `$XDG_DATA_HOME/Steam` (`~/.local/share/Steam`, where the Deck's `~/.steam/steam`
@@ -284,16 +284,16 @@ Launcher's Steam tile (`Core/SteamShortcuts.cs`), ported to `builder/crates/stea
   the art, the controller layout and the play time key off it.
 - **Its tile only**: the tile whose id its Exe and name make and that still points there, or the one the note beside
   the library names (`shortcuts.vdf.longshot-builder`: a version folder that moved keeps its tile and id). A tile of
-  that name it did not make (the player's, the Longshot Launcher's, whose note is `shortcuts.vdf.longshot`) is left as
+  that name it did not make (the player's, the Lyra Launcher's, whose note is `shortcuts.vdf.longshot`) is left as
   it is: `steam_name_taken`. Run again, it adds nothing twice (`unchanged`), or changes its tile in place (`updated`).
 - **Never lost**: a library that doesn't read whole (a write cut short, a type it can't write back) is refused and left
   byte for byte (`steam_library_unreadable`); the library as it was before the first change is kept once
   (`shortcuts.vdf.bak-longshot`); a library that is a link is written through it; each write is whole or not at all.
-- **The icon**: Longshot's `assets/longshot.ico`, carried in the program, put in Steam's `grid/` folder beside the
+- **The icon**: Lyra's `assets/longshot.ico`, carried in the program, put in Steam's `grid/` folder beside the
   library as `<id>_icon.ico` (and under the 64-bit id the old Big Picture reads), only where that slot is empty; the
   tile's `icon` names it (Gaming mode draws an `.ico` there, and the blank default for a `.png`: the launcher's finding
   on a Deck). The launcher's capsule art (the landscape and portrait capsules, the hero, the logo) lives in the
-  LongshotLauncher repository alone (`App/Assets/steam/`), so the builder writes none: Steam shows its default capsule.
+  LyraLauncher repository alone (`App/Assets/steam/`), so the builder writes none: Steam shows its default capsule.
   A tile removed keeps its art (the grid folder is the player's library).
 - **Steam running** (`steam`, `steam.exe`, `steamrt`, `gamescope`) holds its library in memory and reads the file at
   its start: as the launcher does, the tile is written anyway and a `steam_running` warning says it shows once Steam
@@ -309,7 +309,7 @@ be allowed to read the version folder.
 
 ### Doctor
 
-`longshot-builder doctor [--profile <dir>] [--output text|json|user]` checks what on this PC could stop Longshot
+`longshot-builder doctor [--profile <dir>] [--output text|json|user]` checks what on this PC could stop Lyra
 building or running, for the version folder it is in and the profile (`--profile`, else the default profile above), and
 says a plain fix for each (`longshot-builder/src/doctor.rs`). It changes no setting; the folders' check makes one empty
 file in each folder and removes it. With `--output json` it is one `doctor` event ([events](build-events.md#the-events));
@@ -333,7 +333,7 @@ On this PC (Ryzen 9 7900X, RTX 3090, Linux) every check is `ok` with a profile n
 
 `longshot-builder fetch <tag | stable | nightly> --out <version folder> [--from <version folder> ...] [--platform
 linux-x64|windows-x64] [--output json|text|user]` installs a release's `longshot-builder` into a version folder, as
-`<out>/Longshot.x86_64` (Linux) or `<out>/Longshot.exe` (Windows, made a windowed program: play's names), with
+`<out>/Lyra.x86_64` (Linux) or `<out>/Lyra.exe` (Windows, made a windowed program: play's names), with
 `longshot_release.json` beside it (the release, its channel and platform, the full file's name, size and SHA-256, the
 manifest's stamps). The launcher calls it for every version it installs; the steps and the delta rules are
 [releases](releases.md#deltas-applied)'s:
@@ -404,7 +404,7 @@ started again. There is no exit code for it.
 
 ### The mod command
 
-`longshot-builder mod <anything...>` (and `Longshot.exe mod ...`, a play name's own command) is the one dispatch point
+`longshot-builder mod <anything...>` (and `Lyra.exe mod ...`, a play name's own command) is the one dispatch point
 of the mod tools: `build_driver::modhook::run(args, &BuilderCx) -> ExitCode`, the same kind of extension point as
 `build_driver::play::mods_stamp`. The Mod API's `modtool` crate fills it; **in this release it only says so**: `mod tooling
 not built in to this builder` (an `error` event with `--output json`, code `mod_tooling_missing`) and exit status **125**.
@@ -482,7 +482,7 @@ is dead (Linux) or older than 30 s (everywhere) is stale and taken by the next e
 
 ### The game started by itself
 
-`builds/<build>/longshot` (or `longshot.exe`) started directly, the builder (`Longshot.x86_64`, `Longshot.exe`) two
+`builds/<build>/longshot` (or `lyra.exe`) started directly, the builder (`Lyra.x86_64`, `Lyra.exe`) two
 folders up and no `LONGSHOT_BUILDER_CHANNEL` in its environment, hands over to the builder at its first line: `<builder>
 play -- <its arguments>` (Linux: `exec`; Windows: started, then the game exits), so the folder is checked and the
 default profile used. A game folder with no builder two folders up (a developer's, `dev.py`'s, the Test Farm's), a
@@ -492,7 +492,7 @@ default profile used. A game folder with no builder two folders up (a developer'
 ## A builder from source
 
 `longshot-builder from-source` makes a version folder on this PC from any commit's source: a pull request's head or
-main's newest commit, which have no release. The Longshot Launcher runs the newest nightly's builder for it (the
+main's newest commit, which have no release. The Lyra Launcher runs the newest nightly's builder for it (the
 player's PC compiles, not CI); what it makes is a version folder like a release's, so play, profiles, Steam and the
 rest work as they do for one.
 
@@ -507,7 +507,7 @@ longshot-builder from-source --archive <file.tar.gz> [--commit <40 hex>] --out <
 | `--commit <40 hex>` | The commit, by its full hash: its archive is downloaded from `<--url>/archive/<commit>.tar.gz`. With `--archive`, the commit the archive must name |
 | `--url <base>` | The repository, as Forgejo's API names it (https only). Default `https://git.magicbean.dev/api/v1/repos/MagicBeanDev/Longshot` (the web page's own `/archive/` is not served for a commit) |
 | `--archive <file>` | The commit's archive (git archive's `.tar.gz`, the commit in its pax header), given instead |
-| `--out <folder>` | The version folder: its `Longshot.x86_64` (Linux) or `Longshot.exe` (Windows, a windowed program) and `source.json`; anything else in it (`builds/`, `profile/`, `cache/`) is kept |
+| `--out <folder>` | The version folder: its `Lyra.x86_64` (Linux) or `Lyra.exe` (Windows, a windowed program) and `source.json`; anything else in it (`builds/`, `profile/`, `cache/`) is kept |
 | `--name <version>` | The version's name the program carries (`--version`, the game's version line, the fast check's stamp): 1 to 64 of `[A-Za-z0-9._-]`. Default `source-<commit's first 8>`; the launcher passes its own (`pr-<number>-<commit's first 8>`) |
 | `--jobs N`, `--cache`, `--output` | As for a build. `--cache` holds everything it keeps ([below](#what-it-keeps)) |
 
@@ -515,7 +515,7 @@ It goes as the release's builds do (MagicBeanAdmin/Release's `longshot.yml`,
 `scripts/longshot_builder.py`, `scripts/renhdrum.py`), with what the source pins (`builder/crates/longshot-builder/src/from_source/`):
 
 1. **The source** (`stage` `source`): the archive downloaded (at most 128 MB, curl), or the file given, then read by
-   the Longshot Launcher's rules for a pull request's source (its `Core/PullRequestSource.cs`): its pax `comment` names
+   the Lyra Launcher's rules for a pull request's source (its `Core/PullRequestSource.cs`): its pax `comment` names
    the commit asked for; plain files and folders only (a link refused); every path, its top folder taken off,
    relative and inside the folder; no path twice, and at most 2 GB unpacked. It is unpacked into the cache through a
    `.part` folder. A commit without `builder/crates/longshot-builder` (older than the Rust builder)
@@ -545,7 +545,7 @@ It goes as the release's builds do (MagicBeanAdmin/Release's `longshot.yml`,
    with the release's flags (no path of this PC in it; Linux: linked by the tools' clang against their sysroot, glibc 2.35, with lld; Windows: by their llvm-mingw, the C runtime linked in).
    Then the pack is appended to it (`sources::attach`, as a release's; a source from before the pack was appended
    embeds it as it compiles, `LONGSHOT_SOURCES`, and is taken as it is). Its `--version` must name the pack (`pack_failed` otherwise: a source whose pack format changed needs a newer
-   builder). Then `<out>/Longshot.x86_64` (`Longshot.exe`) through a `.new` file, and `source.json`.
+   builder). Then `<out>/Lyra.x86_64` (`Lyra.exe`) through a `.new` file, and `source.json`.
 
 Cargo and every compiler run at a low priority (nice 10; Windows' below-normal class), with as many cargo jobs as the
 memory free holds at about 1 GB each (`--jobs` the most: [the memory gate](#the-compiler-memory-gate)). None of the
@@ -560,7 +560,7 @@ running builder's own library goes in (`renhdrum_not_built`, a warning), or none
 ```json
 {"v": 1, "commit": "<40 hex>", "version": "<name>", "signed": false, "from": "<the archive's URL, or archive>",
  "archive_sha256": "...", "rust": "1.99.1", "built_by": "longshot-builder <the running builder's version>",
- "program": "Longshot.x86_64", "program_sha256": "...", "made": <Unix seconds>}
+ "program": "Lyra.x86_64", "program_sha256": "...", "made": <Unix seconds>}
 ```
 
 Run again for the same commit and name with the program still the bytes `source.json` names, it does nothing but its
@@ -614,12 +614,12 @@ carries them), cargo's target folder 2 GB, the tree 0.6 GB. The program is about
 
 This compiles code nobody reviewed and runs it with the player's rights: the builder that compiles it is the source's
 own (its `build.rs` files and proc macros run while it compiles, and the program is what the player then starts), so a
-pull request can do anything the player can. The Longshot Launcher says so before it starts one. What
+pull request can do anything the player can. The Lyra Launcher says so before it starts one. What
 `from-source` checks is that it builds what was asked: the archive is fetched by the commit's full hash over https and
 must name that commit; Rust's parts and the tools are checked by SHA-256, and the crates by Cargo.lock's, **but every
 one of those pins is the source's own**: a pull request that changes `scripts/renhdrum.py`, `tools.lock` or
 `Cargo.lock` gets what it pins (from the same hosts: the URLs are built, not read, for Rust and the archive; tools.lock's
-first two URLs must be Longshot's store). The result is not signed (`source.json`'s `signed: false`); nothing in it is
+first two URLs must be Lyra's store). The result is not signed (`source.json`'s `signed: false`); nothing in it is
 checked against a release.
 
 ## What builds again
@@ -659,7 +659,7 @@ test's override: the launcher sets none of them.
 | Switch | What it does |
 |---|---|
 | `LONGSHOT_CACHE_MB=<n>` | The [cache's budget](#the-caches-budget), in MB (12288; `0`: only what is held, used in the last hour or the newest of its kind). The least recently used of the whole cache goes first while it is over |
-| `--cache <dir>` (`LONGSHOT_CACHE`, for one release) | The per-user cache: the work folders and, by default, the stores. Default: `%LOCALAPPDATA%\Longshot\cache\longshot-builder` on fresh Windows installations, `$XDG_CACHE_HOME/longshot/longshot-builder` (else `~/.cache/longshot/longshot-builder`) on fresh Linux installations |
+| `--cache <dir>` (`LONGSHOT_CACHE`, for one release) | The per-user cache: the work folders and, by default, the stores. Default: `%LOCALAPPDATA%\Lyra\cache\longshot-builder` on fresh Windows installations, `$XDG_CACHE_HOME/longshot/longshot-builder` (else `~/.cache/longshot/longshot-builder`) on fresh Linux installations |
 | `LONGSHOT_STORE=<dir>` | The stores' folder (`--store` wins) |
 | `LONGSHOT_ROOT=<dir>` | The tree to build from (`--root` wins) |
 | `LONGSHOT_JOBS=<n>` | Workers (`--jobs` wins); `0` or empty: one per CPU thread but one. Not a whole number: `bad_jobs` |
@@ -769,13 +769,13 @@ instead, so the CPUs stay busy while a big one waits for room.
 The work folders, the stores, the runtimes and the unpacked sources and tools are in the builder's cache, apart from the
 game folder. An explicit `--cache` or `LONGSHOT_CACHE` selects the builder cache. On Linux a fresh installation uses
 `$XDG_CACHE_HOME/longshot/longshot-builder` (usually `~/.cache/longshot/longshot-builder`). Fresh Windows installs use
-`%LOCALAPPDATA%\Longshot\cache\longshot-builder`. A standalone release with an existing populated `cache/` beside its
+`%LOCALAPPDATA%\Lyra\cache\longshot-builder`. A standalone release with an existing populated `cache/` beside its
 program keeps using it. Older per-user caches with files are reused. A version under a marked portable launcher's
-`Longshot/data/versions` uses the sibling `Longshot/cache/longshot-builder`. Developer builds use the per-user cache
+`Lyra/data/versions` uses the sibling `Lyra/cache/longshot-builder`. Developer builds use the per-user cache
 unless overridden by `dev.py`.
 
 Preparation and play use `shader-store/` inside the builder cache. An existing per-user shader pack in
-`$XDG_CACHE_HOME/longshot/shaders` or `%LOCALAPPDATA%\Longshot\shaders` remains available to standalone builders
+`$XDG_CACHE_HOME/longshot/shaders` or `%LOCALAPPDATA%\Lyra\shaders` remains available to standalone builders
 using system defaults. Selecting a cache explicitly also selects its shader store. `LONGSHOT_SHADER_STORE` overrides
 either choice, including `0` to disable the store.
 
@@ -805,7 +805,7 @@ What the player owns is in their profile, never in the cache: the licenses they 
 Linux with its links resolved), so a launcher's `--out` through a link and `play` from the folder itself are one folder
 with one work folder.
 
-A launcher gives `--cache` a folder of its own (the Longshot Launcher: `longshot-builder` in its build files
+A launcher gives `--cache` a folder of its own (the Lyra Launcher: `longshot-builder` in its build files
 folder), so its Storage page covers the builder's files too.
 
 The layout and what each holds: [the builder](builder.md#the-stores-and-the-work-folder). A first build writes about
@@ -943,7 +943,7 @@ the build log, `build.log` in the work folder.
 | `game_running`, `stage_failed` | The new files could not replace the old (the game is running from there) or could not be written; the old game is untouched | Close the game, free room, build again |
 | `disk_full`, `drive_error` | No room, or the drive could not read its own files | Free room; repair the drive (`chkdsk <drive> /f` on Windows) |
 | `not_built_here` | `update` of a folder this builder did not build (no `longshot_build.json`) | `build` into it once |
-| `profile_unreadable` | A profile's `profile.json` that is not a JSON object or is of a newer format, or a profile with no copy where `--profile` needs one | Set the game up again from the launcher, update Longshot, or give `--game` |
+| `profile_unreadable` | A profile's `profile.json` that is not a JSON object or is of a newer format, or a profile with no copy where `--profile` needs one | Set the game up again from the launcher, update Lyra, or give `--game` |
 | `tools_incomplete`, `stage_not_ready` | The program carries no pack (a developer's build) and is not in a checkout, or a build tool is missing | `--root <checkout>`, or a release's `longshot-builder` |
 | `tool_failed` | A tool the build ran failed | Read `build.log` |
 | `license_not_accepted`, `bad_license` | An upscaler's vendor files are needed without its license in `--accept-licenses`, or a name there is not `nvidia`, `amd` or `intel` | Accept the license, or build without that upscaler |
@@ -965,7 +965,7 @@ site.
 ## Where dev data lives
 
 Everything the development tools keep goes in one **development folder**, apart from the player's data
-(`~/.local/share/longshot`, `%APPDATA%\Longshot`): `~/.local/share/longshot-dev` on Linux (`$XDG_DATA_HOME`),
+(`~/.local/share/lyra`, `%APPDATA%\Lyra`): `~/.local/share/lyra-dev` on Linux (`$XDG_DATA_HOME`),
 `%LOCALAPPDATA%\longshot-dev` on Windows, or `LONGSHOT_DEV_HOME`. `python -I scripts/dev.py paths` prints it and each
 part; `dev.py paths <part>` prints one, for scripts.
 
@@ -997,14 +997,14 @@ queues again, since its ticket could wait for a timed run that waits for the job
 runs, never while it waits for a slot. Every `packs run` command, not only a build, gets the development folder's
 `builder-cache/`.
 
-The queue's tickets are in `$XDG_RUNTIME_DIR/longshot-queue` (Windows: `%LOCALAPPDATA%\Longshot\queue\tickets`).
-Tooling's sign-in and chat files stay in `~/.config/longshot` (`%APPDATA%\Longshot`). A checkout keeps its own
+The queue's tickets are in `$XDG_RUNTIME_DIR/longshot-queue` (Windows: `%LOCALAPPDATA%\Lyra\queue\tickets`).
+Tooling's sign-in and chat files stay in `~/.config/longshot` (`%APPDATA%\Lyra`). A checkout keeps its own
 `build-linux/` (`build-windows\`: runtimes, `dev.py game`'s folders, `deps/`). On a PC set up before the development
 folder, run `python -I scripts/dev.py migrate` once, with no job in the queue (`--dry-run` says what would move). The
 development folder's `builder/` is the build tools' folder of the `dev.py` before `tools-store/`: `migrate` says when it
 is there, and you delete it once no checkout of yours is that old (it holds downloads only). `dev.py bases --prune` lists
 what nothing reads any more, with its size: an older `dev.py`'s bases, `builder/`, `stores/` (the objects and lifts
-before `store/`) and `~/.cache/longshot-objects` and `-lifts` (`%LOCALAPPDATA%\Longshot\objects`, `lifts`); `--prune
+before `store/`) and `~/.cache/longshot-objects` and `-lifts` (`%LOCALAPPDATA%\Lyra\objects`, `lifts`); `--prune
 --yes` removes them, with no job in the queue. A runtime made again over a build whose shader translator changed (its
 `translator_stamp`) drops its game caches and takes the base's; over a base that only moved, it keeps them. The Test Farm sets its stores
 and `HOME` itself.

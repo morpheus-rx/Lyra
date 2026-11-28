@@ -19,7 +19,7 @@ fn facts(lines: &[&str]) -> LogFacts {
 
 fn record(kind: &str, values: &[(&str, &str)]) -> Record {
     let mut lines = vec![
-        format!("Longshot {kind} record 1"),
+        format!("Lyra {kind} record 1"),
         "version: v3.1.0".into(),
         format!("run_id: {RUN}"),
         "when: 20261114T101112Z".into(),
@@ -113,7 +113,7 @@ fn report_automatically_addresses_offers_and_answers() {
     {
         assert_eq!(
             names::answer(201, body),
-            (true, "Sent. Thank you: the Longshot team has it. Only the team can read it.".into(), false)
+            (true, "Sent. Thank you: the Lyra team has it. Only the team can read it.".into(), false)
         );
     }
     assert!(names::answer(429, "{}").1.starts_with("Not sent: the crash server is busy") && names::answer(429, "").2);
@@ -146,8 +146,8 @@ fn the_crash_lines_as_the_relay_reads_them() {
             Some("CRASH: exception 0xc0000005 (read 0x8) at unknown+0x10"),
         ),
         (
-            "CRASH: host backtrace: C:\\G\\longshot.exe+0x1a ntdll.dll+0x33",
-            Some("CRASH: host backtrace: C:\\G\\longshot.exe+0x1a ntdll.dll+0x33"),
+            "CRASH: host backtrace: C:\\G\\lyra.exe+0x1a ntdll.dll+0x33",
+            Some("CRASH: host backtrace: C:\\G\\lyra.exe+0x1a ntdll.dll+0x33"),
         ),
         ("[x] CRASH:   x0 0000000000000001", None),
         ("[x] CRASH: [x19+0x10] 00 11 22", None),
@@ -250,7 +250,7 @@ fn the_log_says_the_stage_the_failures_and_the_gpu() {
         "[hos host] report: cpu Ryzen 7 (16 threads), 15 GB",
         "[hos host] report: renderer Vulkan",
         "[hos host] vk: start-up: shaders 1 of 2",
-        "[hos host] CRASH: exception 0xc0000005 (write 0x10, guest 0xfff) at ~/Games/Longshot/longshot+0x1a5b9928",
+        "[hos host] CRASH: exception 0xc0000005 (write 0x10, guest 0xfff) at ~/Games/Lyra/longshot+0x1a5b9928",
         "[hos host] CRASH: exception 0xc0000005 (read 0x0) at other+0x1",
     ]);
     assert_eq!(
@@ -368,21 +368,21 @@ fn crash_unclean_quit_clean_and_failed_starts() {
     let plain = facts(&[]);
     let crash = record(
         "crash",
-        &[("reason", "unhandled exception"), ("exception", "0xc0000005"), ("module_offset", "longshot.exe+0x1234")],
+        &[("reason", "unhandled exception"), ("exception", "0xc0000005"), ("module_offset", "lyra.exe+0x1234")],
     );
     assert_eq!(v(&crash, &plain, None), (Verdict::Crash, Cause::Unknown));
     let m = message(Verdict::Crash, Stage::Start, Cause::Unknown, false);
-    assert!(m.starts_with("Longshot closed unexpectedly during the start.") && m.contains("An unexpected error."));
-    assert!(m.contains("Report manually copies") && m.contains("Longshot itself sends nothing"));
+    assert!(m.starts_with("Lyra closed unexpectedly during the start.") && m.contains("An unexpected error."));
+    assert!(m.contains("Report manually copies") && m.contains("Lyra itself sends nothing"));
     let m = message(Verdict::Crash, Stage::Start, Cause::Unknown, true);
     assert!(
         m.contains("Report automatically shows you what would go") && m.contains("sends it only when you press Send")
     );
-    assert!(m.contains("Report manually itself sends nothing") && !m.contains("Longshot itself sends nothing"));
+    assert!(m.contains("Report manually itself sends nothing") && !m.contains("Lyra itself sends nothing"));
     assert!(message(Verdict::Crash, Stage::Play, Cause::Unknown, false).contains("while you were playing"));
     assert!(message(Verdict::Crash, Stage::Preparing, Cause::Unknown, false).contains("while it prepared the shaders"));
     assert!(
-        message(Verdict::Crash, Stage::Unknown, Cause::Unknown, false).starts_with("Longshot closed unexpectedly.\n"),
+        message(Verdict::Crash, Stage::Unknown, Cause::Unknown, false).starts_with("Lyra closed unexpectedly.\n"),
         "no log: nothing about when"
     );
     assert_eq!(v(&crash, &plain, Some(0)).0, Verdict::Crash, "a crash record shows whatever the exit code");
@@ -412,7 +412,7 @@ fn crash_unclean_quit_clean_and_failed_starts() {
     let no_vulkan =
         facts(&["[hos host] rx: RX_BACKEND=vulkan, but /g/bin/longshot_vk.so did not load (x): nothing is drawn"]);
     assert_eq!(v(&none, &no_vulkan, None), (Verdict::Start, Cause::Vulkan));
-    assert_eq!(title(Verdict::Start), "Longshot couldn't start");
+    assert_eq!(title(Verdict::Start), "Lyra couldn't start");
     assert!(Cause::Vulkan.text().contains("Vulkan 1.3"));
     assert_eq!(v(&quit, &no_vulkan, None).0, Verdict::Start, "a black window closed: still a start that failed");
     assert_eq!(v(&none, &facts(&["cannot open /g/image.bin"]), None), (Verdict::Start, Cause::Files));
@@ -467,11 +467,11 @@ fn a_normal_exit_is_no_crash() {
 #[test]
 fn the_issue_link_fits() {
     let url = names::issue_url(&IssueFields {
-        title: "Game: Longshot closed unexpectedly during the start",
+        title: "Game: Lyra closed unexpectedly during the start",
         version: "v3.1.0 (source 1234abcd)",
         gpu: "NVIDIA GeForce RTX 3090, NVIDIA 580.95.05",
         system: "Ryzen 7 7700 (16 threads), 32 GB, Windows 11 (build 26100)",
-        what: "Longshot closed unexpectedly during the start. An unexpected error.",
+        what: "Lyra closed unexpectedly during the start. An unexpected error.",
         ..IssueFields::default()
     });
     assert!(url.starts_with(&format!("{}&", names::ISSUE_FORM)) && url.len() <= 2000);

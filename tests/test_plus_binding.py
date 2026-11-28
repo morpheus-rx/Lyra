@@ -7,7 +7,7 @@ pad's bottom button is the Switch's B) and its Start is Plus; nothing in host/pa
 Plus.
 
 host/nn_hid.c's binding table, binds_load and bound_down are compiled with fakes for the options file and the key states
-(as tests/test_bound_keys.py compiles them), once per file: the reporter's longshot_options.ini, a file that chose
+(as tests/test_bound_keys.py compiles them), once per file: the reporter's lyra_options.ini, a file that chose
 Enter for Plus, and no file.
 
 python -I -B tests/test_plus_binding.py [--cc gcc]
@@ -86,7 +86,7 @@ static void hos_log(const char *f, ...) { (void)f; }
 static const char *ini_dir;
 static const char *hos_options_file(void) {   /* (host/options_path.c: here, beside the exe) */
     static char p[600];
-    snprintf(p, sizeof p, "%s/longshot_options.ini", ini_dir);
+    snprintf(p, sizeof p, "%s/lyra_options.ini", ini_dir);
     return p;
 }
 static int held[256];
@@ -159,7 +159,7 @@ def main():
         for name, text, case in (("reporter", REPORTER, ""), ("chosen", CHOSEN, "chosen")):
             folder = tmp / name
             folder.mkdir()
-            (folder / "longshot_options.ini").write_text(text, encoding="utf-8")
+            (folder / "lyra_options.ini").write_text(text, encoding="utf-8")
             subprocess.run([str(exe), str(folder)] + ([case] if case else []), check=True)
         # a fresh install, no file: the defaults must not have Enter on Plus either
         empty = tmp / "fresh"

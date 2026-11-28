@@ -108,7 +108,7 @@ class Run:
         path = os.path.join(self.d, "game.log")
         if not os.path.exists(path):
             game = os.path.dirname(os.path.dirname(self.d))
-            live, pj = os.path.join(game, "logs", "longshot_log.txt"), os.path.join(self.d, "process.json")
+            live, pj = os.path.join(game, "logs", "lyra_log.txt"), os.path.join(self.d, "process.json")
             if os.path.exists(live) and os.path.exists(pj) and os.path.getmtime(live) >= os.path.getmtime(pj):
                 later = [p for p in os.listdir(os.path.dirname(self.d)) if p.startswith("profile-") and p > os.path.basename(self.d)]
                 if not later and os.path.basename(self.d) in read_text(live):   # (its prof: line names the folder)

@@ -141,12 +141,12 @@ class Discovery(Case):
             with self.assertRaises(oot.Fail) as e:
                 oot.locate(oot.LONGSHOT, None, "--longshot")
             self.assertIn("--longshot", str(e.exception))
-            self.assertIn(str(self.home / "Games" / "Longshot"), str(e.exception))
-            game = self.tmp / "Longshot"
+            self.assertIn(str(self.home / "Games" / "Lyra"), str(e.exception))
+            game = self.tmp / "Lyra"
             make_save(game / "user" / "save" / UID, b"W")
             self.assertEqual(oot.locate(oot.LONGSHOT, str(game), "--longshot")[1], {UID: str(game / "user" / "save" / UID)})
             # (the builder's default game folder, when nothing is passed)
-            default = self.home / "Games" / "Longshot" / "user" / "save" / UID
+            default = self.home / "Games" / "Lyra" / "user" / "save" / UID
             make_save(default, b"D")
             self.assertEqual(oot.locate(oot.LONGSHOT, None, "--longshot")[1], {UID: str(default)})
 
@@ -275,7 +275,7 @@ class Discovery(Case):
             (self.hs / s).rmdir()
         code, out, err = self.run_main("list")
         self.assertEqual(code, 0, err)
-        self.assertIn("Longshot: no Longshot save found", out)
+        self.assertIn("Lyra: no Lyra save found", out)
         self.assertIn(PROFILE, out)
 
 
@@ -307,7 +307,7 @@ class Copy(Case):
         self.assertEqual(self.backup_dirs(), [])
 
     def test_import_into_a_longshot_without_a_save(self):
-        # (Longshot never started: the save goes where it will look, save/<its one user id>, and there is nothing to back up)
+        # (Lyra never started: the save goes where it will look, save/<its one user id>, and there is nothing to back up)
         shutil.rmtree(self.data / "longshot")
         code, out, err = self.run_main("import", "lichii")
         self.assertEqual(code, 0, err)
@@ -644,11 +644,11 @@ class NX2navi(Case):
 
 class Guard(Case):
     def test_refuses_while_running(self):
-        self.running.return_value = ["Longshot"]
+        self.running.return_value = ["Lyra"]
         before = (tree(self.hs), tree(self.li))
         code, out, err = self.run_main("export", "lichii")
         self.assertEqual(code, 1)
-        self.assertIn("Longshot", err)
+        self.assertIn("Lyra", err)
         self.assertEqual((tree(self.hs), tree(self.li)), before)
         self.assertEqual(self.backup_dirs(), [])
 
@@ -696,7 +696,7 @@ class Guard(Case):
 
 
 class Hookshot(Case):
-    """Hookshot, the project Longshot was forked from: the same files in the same layout under its own folders"""
+    """Hookshot, the project Lyra was forked from: the same files in the same layout under its own folders"""
 
     def setUp(self):
         super().setUp()
@@ -776,7 +776,7 @@ class Hookshot(Case):
         # (the launcher's folder is the default, WindowsDefault below; a game folder is named with --longshot: its user\save)
         hk = self.home / "Games" / "Hookshot" / "user" / "save" / oot.USER_ID
         make_save(hk, b"W")
-        game = self.tmp / "Longshot game"
+        game = self.tmp / "Lyra game"
         with mock.patch.object(oot, "WINDOWS", True):
             code, out, err = self.run_main("import", "hookshot", "--longshot", str(game))   # (no such folder: nowhere to put it)
             self.assertEqual(code, 1)
@@ -875,7 +875,7 @@ PROGRESS = PROGRESS[:NAME_AT] + b"PLAYER\0\0" + PROGRESS[NAME_AT + 8:]
 
 
 class BackupFolder(Case):
-    """Where a copy's backup goes with no --backup-dir: the launcher's backups folder (LongshotLauncher issue 188). On Linux
+    """Where a copy's backup goes with no --backup-dir: the launcher's backups folder (LyraLauncher issue 188). On Linux
     that is longshot/save-backup in the data folder, beside the saves; the script's backups from before stay where they are."""
 
     def run_default(self, *args):
@@ -896,7 +896,7 @@ class BackupFolder(Case):
 
     def test_windows_default_unchanged(self):
         with mock.patch.object(oot, "WINDOWS", True):
-            self.assertEqual(oot.default_backup_dir(), os.path.join(str(self.localappdata), "Longshot", "oot-save-backups"))
+            self.assertEqual(oot.default_backup_dir(), os.path.join(str(self.localappdata), "Lyra", "oot-save-backups"))
 
     def test_copy_backs_up_beside_the_saves_and_leaves_old_backups(self):
         old = self.data / "oot-save-backups" / "import-orchid-20260101-000000"
@@ -1122,9 +1122,9 @@ class RepoSaves(unittest.TestCase):
             ("extra in save", lambda: (save / "notes.txt").write_text("x"), "kokiri-start/notes.txt does not belong"),
             ("extra in slot", lambda: (save / "slot_00" / "x.bin").write_bytes(b"x"), "slot_00/x.bin does not belong"),
             ("second slot", lambda: shutil.copytree(save / "slot_00", save / "slot_01"), "slot_01 does not belong"),
-            ("settings", lambda: (save / "slot_00" / "longshot_options.ini").write_text("x"),
-             "longshot_options.ini does not belong"),
-            ("top level", lambda: (self.saves / "longshot_env.txt").write_text("x"), "longshot_env.txt does not belong"),
+            ("settings", lambda: (save / "slot_00" / "lyra_options.ini").write_text("x"),
+             "lyra_options.ini does not belong"),
+            ("top level", lambda: (self.saves / "lyra_env.txt").write_text("x"), "lyra_env.txt does not belong"),
             ("folder name", lambda: shutil.copytree(save, self.saves / "Bad Name"), "Bad Name does not belong"),
             ("gitkeep", lambda: (self.saves / ".gitkeep").write_text("x"), ".gitkeep does not belong"),
             ("profile", lambda: (self.saves / "_profile").mkdir() or (self.saves / "_profile" / "account.sav").write_bytes(
@@ -1179,31 +1179,31 @@ class RepoSaves(unittest.TestCase):
         self.assertEqual(oot.repo_save_problems(oot.REPO_SAVES), [])
 
 class WindowsDefault(Case):
-    """The Windows default for Longshot is the launcher's %APPDATA%\\Longshot\\save (docs/user/saves.md); the old game folder
-    (%USERPROFILE%\\Games\\Longshot\\user\\save, the 2.x Builder's and a build started on its own) is still found and said."""
+    """The Windows default for Lyra is the launcher's %APPDATA%\\Lyra\\save (docs/user/saves.md); the old game folder
+    (%USERPROFILE%\\Games\\Lyra\\user\\save, the 2.x Builder's and a build started on its own) is still found and said."""
 
     def setUp(self):
         super().setUp()
         patch = mock.patch.object(oot, "WINDOWS", True)
         patch.start()
         self.addCleanup(patch.stop)
-        self.launcher = self.appdata / "Longshot" / "save" / UID
-        self.fresh = self.appdata / "Longshot" / "save" / oot.USER_ID   # (where a save with none yet is made: the game's user)
-        self.old = self.home / "Games" / "Longshot" / "user" / "save" / UID
+        self.launcher = self.appdata / "Lyra" / "save" / UID
+        self.fresh = self.appdata / "Lyra" / "save" / oot.USER_ID   # (where a save with none yet is made: the game's user)
+        self.old = self.home / "Games" / "Lyra" / "user" / "save" / UID
         self.hk = self.home / "Games" / "Hookshot" / "user" / "save" / UID
 
     def test_the_launchers_folder_comes_first_then_the_old_game_folder(self):
-        self.assertEqual(oot.folders(oot.LONGSHOT), [str(self.appdata / "Longshot"), str(self.home / "Games" / "Longshot")])
+        self.assertEqual(oot.folders(oot.LONGSHOT), [str(self.appdata / "Lyra"), str(self.home / "Games" / "Lyra")])
         with mock.patch.object(oot, "WINDOWS", False):
             self.assertEqual(oot.folders(oot.LONGSHOT), [str(self.data / "longshot")])
 
     def test_the_launchers_save_is_found_and_nothing_is_said(self):
         make_save(self.launcher, b"R")
         self.assertEqual(oot.locate(oot.LONGSHOT, None, "--longshot"),
-                         (str(self.appdata / "Longshot"), {UID: str(self.launcher)}))
+                         (str(self.appdata / "Lyra"), {UID: str(self.launcher)}))
         code, out, err = self.run_main("list")
         self.assertEqual(code, 0, err)
-        self.assertIn("Longshot: %s" % (self.appdata / "Longshot"), out)
+        self.assertIn("Lyra: %s" % (self.appdata / "Lyra"), out)
         self.assertNotIn("old game folder", out)
         self.assertNotIn("old game folder", err)
 
@@ -1212,9 +1212,9 @@ class WindowsDefault(Case):
         self.assertEqual(oot.locate(oot.LONGSHOT, None, "--longshot")[1], {UID: str(self.old)})
         code, out, err = self.run_main("list")
         self.assertEqual(code, 0, err)
-        self.assertIn("Longshot: %s" % (self.home / "Games" / "Longshot"), out)
+        self.assertIn("Lyra: %s" % (self.home / "Games" / "Lyra"), out)
         self.assertIn("the old game folder", out)
-        self.assertIn(str(self.appdata / "Longshot" / "save"), out)         # (where the launcher keeps it)
+        self.assertIn(str(self.appdata / "Lyra" / "save"), out)         # (where the launcher keeps it)
         # (an export from it works and says it too)
         make_save(self.hk, b"H")
         code, out, err = self.run_main("export", "hookshot")
@@ -1227,9 +1227,9 @@ class WindowsDefault(Case):
         make_save(self.old, b"O")
         self.assertEqual(oot.locate(oot.LONGSHOT, None, "--longshot")[1], {UID: str(self.launcher)})
         code, out, err = self.run_main("list")
-        self.assertIn("Longshot: %s" % (self.appdata / "Longshot"), out)
+        self.assertIn("Lyra: %s" % (self.appdata / "Lyra"), out)
         self.assertIn("also holds a save", out)
-        self.assertIn(str(self.home / "Games" / "Longshot"), out)
+        self.assertIn(str(self.home / "Games" / "Lyra"), out)
         make_save(self.hk, b"H")
         code, out, err = self.run_main("export", "hookshot")
         self.assertEqual(code, 0, err)
@@ -1239,18 +1239,18 @@ class WindowsDefault(Case):
     def test_nothing_found_says_both_places(self):
         with self.assertRaises(oot.Fail) as e:
             oot.locate(oot.LONGSHOT, None, "--longshot")
-        for place in (self.appdata / "Longshot", self.home / "Games" / "Longshot"):
+        for place in (self.appdata / "Lyra", self.home / "Games" / "Lyra"):
             self.assertIn(str(place), str(e.exception))
         self.assertIn("--longshot", str(e.exception))
 
     def test_a_save_copied_in_with_none_goes_to_the_launchers_folder(self):
         make_save(self.hk, b"H")
-        (self.home / "Games" / "Longshot").mkdir(parents=True)   # (a 2.x game folder with no save of its own)
+        (self.home / "Games" / "Lyra").mkdir(parents=True)   # (a 2.x game folder with no save of its own)
         code, out, err = self.run_main("import", "hookshot")
         self.assertEqual(code, 0, err)
         self.assertEqual(tree(self.fresh), tree(self.hk))
-        self.assertFalse((self.home / "Games" / "Longshot" / "user").exists())
-        self.assertEqual(oot.default_backup_dir(), str(self.localappdata / "Longshot" / "oot-save-backups"))
+        self.assertFalse((self.home / "Games" / "Lyra" / "user").exists())
+        self.assertEqual(oot.default_backup_dir(), str(self.localappdata / "Lyra" / "oot-save-backups"))
 
     def test_a_save_copied_in_goes_where_the_save_already_is(self):
         make_save(self.old, b"O")
@@ -1280,7 +1280,7 @@ class WindowsDefault(Case):
         self.assertEqual(oot.locate(oot.LONGSHOT, str(user), "--longshot")[1], {oot.USER_ID: str(user / "save" / oot.USER_ID)})
 
     def test_hookshot_keeps_its_game_folder(self):
-        # (only Longshot's default moved: Hookshot's is still %USERPROFILE%\Games\Hookshot\user\save, made when that folder is there)
+        # (only Lyra's default moved: Hookshot's is still %USERPROFILE%\Games\Hookshot\user\save, made when that folder is there)
         make_save(self.launcher, b"R")
         code, out, err = self.run_main("export", "hookshot")
         self.assertEqual(code, 1)

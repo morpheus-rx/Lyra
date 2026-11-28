@@ -21,7 +21,7 @@
    modcache/rsizetable.zs in the game folder at each start that needs it (merge_sizes).
    (hookshot) ExeFS patches are applied when the game is built (builder/crates/game-files/src/patches.rs: the code is compiled ahead of time from
    the patched instructions, their data writes are in image.bin), and only a manifest mod's: the builder reads no mod in this
-   layout (docs/dev/reference/mods.md, "One mod format": `Longshot.exe mod import` makes one a manifest mod). The build lists
+   layout (docs/dev/reference/mods.md, "One mod format": `Lyra.exe mod import` makes one a manifest mod). The build lists
    what it applied in exefs_patches.txt in the game folder; a patch file the list does not have with the same contents is not
    in the game, and the menu says so.
    From Skybound's loader (NotRexed/SkyboundTotk a64-kit/hos/mods.c, MIT): its RomFS part. The list, its order and switches and
@@ -890,13 +890,13 @@ static void mod_text(Mod *m) {
     if (m->cheat_count) ADD("Cheats: %d. ", m->cheat_count);
     else if (m->cheats) ADD("Cheats: no file for this game version. ");
     if (k && d[k - 1] == ' ') d[--k] = 0;
-    if (!k) ADD("Nothing Longshot uses.");
+    if (!k) ADD("Nothing Lyra uses.");
     k = 0, d = m->note;
     if (m->overridden) ADD("%d of its files are taken by a mod lower in the list. ", m->overridden);
     if (m->exefs_waiting && !m->enabled)   /* (the build leaves out the patches of a mod that is off) */
         ADD("Its ExeFS patches are not applied while it is off. ");
     else if (m->exefs_waiting)
-        ADD("%d ExeFS patch file%s %s not in the game yet: build the game again (Longshot Builder) to apply %s. ", m->exefs_waiting,
+        ADD("%d ExeFS patch file%s %s not in the game yet: build the game again (Lyra Builder) to apply %s. ", m->exefs_waiting,
             m->exefs_waiting == 1 ? "" : "s", m->exefs_waiting == 1 ? "is" : "are", m->exefs_waiting == 1 ? "it" : "them");
     if (m->exefs_built && !m->enabled)
         ADD("Its ExeFS patches stay in the game until it is built again. ");

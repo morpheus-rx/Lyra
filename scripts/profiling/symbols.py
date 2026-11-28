@@ -9,13 +9,13 @@ import bisect, glob, os, re, shutil, subprocess
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build-windows" if os.name == "nt" else "build-linux", "dev-work", "build")   # (dev.py game's)
 
-# The modules whose frames are Longshot's own code (the game and the runtime, the renderer): Windows, then Linux
-GAME_MODS = ("longshot.exe", "longshot")
+# The modules whose frames are Lyra's own code (the game and the runtime, the renderer): Windows, then Linux
+GAME_MODS = ("lyra.exe", "longshot")
 VK_MODS = ("longshot_vk.dll", "longshot_vk.so")
 RUN_MODS = GAME_MODS + VK_MODS
-OURS = ("longshot:", "longshot_vk:", "longshot.exe:", "longshot_vk.dll:")   # (a frame of ours, named)
-# A sample whose leaf is outside Longshot is a wait only when a wait is on its stack: libc's memcpy and the driver's own
-# vkCmd* work are CPU time of the thread. These names (as the samples are named: Longshot's frames, leaf first) wait.
+OURS = ("longshot:", "longshot_vk:", "lyra.exe:", "longshot_vk.dll:")   # (a frame of ours, named)
+# A sample whose leaf is outside Lyra is a wait only when a wait is on its stack: libc's memcpy and the driver's own
+# vkCmd* work are CPU time of the thread. These names (as the samples are named: Lyra's frames, leaf first) wait.
 WAIT_FRAMES = ("SleepConditionVariableSRW", "WaitForSingleObject", "hos_cv_sleep", "condition_variable::wait",
                "hos_sleep_ns", "sleep_ns", "hos_thread_wait", "vc_acquire", "present_out", "vkWaitForFences",
                "vkWaitSemaphores", "wait_value", "vk_timeline_wait", "recording_wait", ":Sleep", ":SleepEx",
@@ -51,7 +51,7 @@ def load_map(path, base):
 def demangler():
     """A C++ demangler for the Itanium names of a Windows build's maps (llvm-mingw's, as on Linux): llvm-cxxfilt or c++filt
     on the PATH, else LONGSHOT_MINGW's, else the llvm-mingw of a build tools folder on this PC (scripts/dev.py's, the
-    Longshot Launcher's). None: there is none"""
+    Lyra Launcher's). None: there is none"""
     for name in ("llvm-cxxfilt", "c++filt"):
         p = shutil.which(name)
         if p:
@@ -60,7 +60,7 @@ def demangler():
     local = os.environ.get("LOCALAPPDATA")
     if local:
         # (a release's longshot-builder's tools, unpacked into its cache: build-driver's sources.rs)
-        cache = os.environ.get("LONGSHOT_CACHE") or os.path.join(local, "Longshot", "Builder")
+        cache = os.environ.get("LONGSHOT_CACHE") or os.path.join(local, "Lyra", "Builder")
         dirs += sorted(glob.glob(os.path.join(cache, "sources", "*", "tools", "llvm-mingw")),
                        key=os.path.getmtime, reverse=True)
     for d in dirs:
@@ -107,13 +107,13 @@ def bare(name):
 
 
 def waiting(leaf_module, names):
-    """whether a sample (its leaf's module, its frames named) waits: outside Longshot, under a wait"""
+    """whether a sample (its leaf's module, its frames named) waits: outside Lyra, under a wait"""
     if leaf_module in RUN_MODS:
         return False
     for n in names:
         if n.startswith(OURS):
             return bare(n).endswith(WAIT_FRAMES)   # (a C++ name as nm -C gives it: its parameters left out)
-    return True   # (no frame of Longshot's at all: a thread blocked outside it)
+    return True   # (no frame of Lyra's at all: a thread blocked outside it)
 
 
 def load_elf(path):
@@ -136,7 +136,7 @@ def load_symbols(folder=None):
     of the Windows build, the binaries of the Linux one"""
     folder = folder or os.environ.get("RX_MAPS", BUILD)
     maps = {}
-    for mod in ("longshot_vk.dll", "longshot.exe"):
+    for mod in ("longshot_vk.dll", "lyra.exe"):
         mp = os.path.join(folder, mod[:-4] + ".map")
         if os.path.exists(mp):
             maps[mod] = load_map(mp, 0x180000000 if mod.endswith(".dll") else 0x140000000)
@@ -202,7 +202,7 @@ class Names:
         return [self.frame(x) for x in stack.split(";") if x]
 
     def stack(self, st):
-        """(running, leaf, owner: the innermost frame of Longshot's, named frames)"""
+        """(running, leaf, owner: the innermost frame of Lyra's, named frames)"""
         r = self.stack_cache.get(st)
         if r is None:
             frames = [x for x in st.split(";") if x]

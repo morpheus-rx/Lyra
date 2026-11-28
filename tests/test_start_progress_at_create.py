@@ -1,4 +1,4 @@
-"""The start-up screen through the first start after a preparation (Longshot #1522). Under RX_VK_LOAD=create that start runs
+"""The start-up screen through the first start after a preparation (Lyra #1522). Under RX_VK_LOAD=create that start runs
 two passes on the bar's one part: precompile_warm (every noted pipeline into the pipeline cache) and then
 precompile_at_create (each mesh fallback program's compute pipelines, then the kept programs' noted pipelines: minutes on an
 integrated GPU, 91 s on a Steam Deck). The warm reported its own total and reached it, and the bar never goes back

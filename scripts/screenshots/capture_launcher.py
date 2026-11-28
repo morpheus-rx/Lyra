@@ -38,7 +38,7 @@ def run(args, **kwargs):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--source', required=True, type=Path, help='clean LongshotLauncher source checkout')
+    p.add_argument('--source', required=True, type=Path, help='clean LyraLauncher source checkout')
     p.add_argument('--version', required=True, help='Launcher release tag matching the source revision')
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--dotnet', default='dotnet', help='.NET 10 SDK executable')
@@ -81,7 +81,7 @@ def main():
         shutil.copyfile(package_lock, fixture / 'packages.lock.json')
         (fixture / 'Capture.csproj').write_text('''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../App/LongshotLauncher.csproj"/>
+  <ItemGroup><ProjectReference Include="../App/LyraLauncher.csproj"/>
     <PackageReference Include="Avalonia.Headless" Version="[12.1.6]"/>
   </ItemGroup>
 </Project>
@@ -92,10 +92,10 @@ def main():
         # Preserve both the Launcher's AvaloniaStats opt-out target and its feed
         # policy. Explicit config excludes ambient machine/user NuGet sources.
         restore_options = ['--locked-mode', '--configfile', str(stage / 'NuGet.Config')]
-        run([a.dotnet, 'restore', str(stage / 'App/LongshotLauncher.csproj'), *restore_options], env=env)
+        run([a.dotnet, 'restore', str(stage / 'App/LyraLauncher.csproj'), *restore_options], env=env)
         run([a.dotnet, 'restore', str(fixture / 'Capture.csproj'), *restore_options], env=env)
         shutil.copyfile(fixture / 'packages.lock.json', output / 'launcher-packages.lock.json')
-        run([a.dotnet, 'build', str(fixture / 'Capture.csproj'), '--no-restore', '-c', 'Release', '-p:LongshotTag=' + a.version], env=env)
+        run([a.dotnet, 'build', str(fixture / 'Capture.csproj'), '--no-restore', '-c', 'Release', '-p:LyraTag=' + a.version], env=env)
         with example_state(Path(tempfile.gettempdir()) / 'longshot-guide-example') as state:
             run([a.dotnet, str(fixture / 'bin/Release/net10.0/Capture.dll'), str(state), str(output)], env=env)
     metadata = {'source_revision': revision, 'launcher_version': a.version, 'source_files': hashes,

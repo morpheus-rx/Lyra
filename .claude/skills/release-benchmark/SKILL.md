@@ -11,7 +11,7 @@ release from before it), the way a player's launcher builds it, never a dev pack
 ## 1. The two builds
 
 1. The tags: the newest `v*` stable, and main's newest `nightly-<n>-<hash>` (on main's head, or say which commit).
-2. Download each release's builder, `longshot-builder-<tag>-linux-x64` (`Longshot-<tag>-x86_64.AppImage` for a release
+2. Download each release's builder, `longshot-builder-<tag>-linux-x64` (`Lyra-<tag>-x86_64.AppImage` for a release
    from before it), and `SHA256SUMS` into a folder of its own on a disk (never `/tmp`);
    `sha256sum -c --ignore-missing SHA256SUMS`.
 3. Build each through the queue. `longshot-builder` reads a .nup's romfs in place (keep the .nup where it is):

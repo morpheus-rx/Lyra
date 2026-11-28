@@ -1,5 +1,5 @@
 // The builder's windows (builder/crates/ui): a build's progress, a page (an error, the crash window and its pages),
-// and the first run's picker of the game's .nup. Plain and small, in the Longshot Launcher's brand look (LongshotLauncher's
+// and the first run's picker of the game's .nup. Plain and small, in the Lyra Launcher's brand look (LyraLauncher's
 // App/App.axaml: its dark palette and MagicBean's brand colours, Inter, Noto Sans Black headings, cards with 14 px
 // corners, 40 px buttons with 8 px corners, Go-green for the button that starts the build, the four brand stripes across
 // the window's top, the build page's bar), with a few shared parts every window uses: Card, PrimaryButton, GoButton,
@@ -198,7 +198,7 @@ export component ProgressWindow inherits Window {
     in property <string> step;
     in property <float> fraction;
     callback cancel();
-    title: "Longshot";
+    title: "Lyra";
     width: 560px;
     height: layout.preferred-height;
     background: Theme.page;
@@ -210,7 +210,7 @@ export component ProgressWindow inherits Window {
             spacing: 24px;
             Title {
                 text: "Getting the game ready";
-                sub: "Longshot starts the game by itself when it's done.";
+                sub: "Lyra starts the game by itself when it's done.";
             }
             Text {
                 text: floor(root.fraction * 100) + " %";
@@ -243,7 +243,7 @@ export component ProgressWindow inherits Window {
 // A page: what happened, a block shown as it is (a report), and its buttons, the first (primary) Enter's and the
 // last Escape's. What a button does is the caller's: pressed(index); key(0 Enter, 1 Escape, repeat).
 export component PageWindow inherits Window {
-    in property <string> window-title: "Longshot";
+    in property <string> window-title: "Lyra";
     in property <string> heading;
     in property <string> text;
     in property <string> block;
@@ -334,7 +334,7 @@ export component PickWindow inherits Window {
     in property <string> note;
     callback browse();
     callback done(bool);
-    title: "Longshot";
+    title: "Lyra";
     width: 640px;
     height: layout.preferred-height;
     background: Theme.page;
@@ -351,7 +351,7 @@ export component PickWindow inherits Window {
                 spacing: 14px;
                 Title {
                     text: "Pick your Ocarina of Time .nup";
-                    sub: "Longshot builds the game from your own copy of Ocarina of Time (Nintendo Switch 2): its .nup file. Nothing of it leaves this PC.";
+                    sub: "Lyra builds the game from your own copy of Ocarina of Time (Nintendo Switch 2): its .nup file. Nothing of it leaves this PC.";
                 }
                 HorizontalLayout {
                     spacing: 10px;

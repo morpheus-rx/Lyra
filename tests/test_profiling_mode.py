@@ -2,7 +2,7 @@
 hos_sample_write (cut out of profiling.c and compiled with a stub) reads back through scripts/profiling/samples.py as the
 plain format's lines, and scripts/perf.py report reads a made-up profile folder (presents, frame trace, packed samples, events,
 cpu.csv, a log) into a report that names the stutter, the main thread's hot function and the long wait for a virtual core.
-Then the source checks: the switch is read after longshot_env.txt in both mains, the old HOS_RECORD_STUTTERS says what took
+Then the source checks: the switch is read after lyra_env.txt in both mains, the old HOS_RECORD_STUTTERS says what took
 its place, both samplers write through hos_sample_write and start the mode, the renderer's frame trace goes into the folder
 with the host's clock, and a long wait for a virtual core is an event.
 
@@ -172,7 +172,7 @@ def sources():
     main = (ROOT / "host/hos_main.c").read_text(encoding="utf-8")
     # (right after the file, or after the profile's start slot, which follows the file too: host/hos_main.c profile_start_slot)
     need(len(re.findall(r"\n    load_longshot_env\(\);\n(?:    profile_start_slot\(\);[^\n]*\n)?    hos_profiling_env\(\);", main))
-         == 2, "HOS_PROFILE=1 is not read after longshot_env.txt in both mains")
+         == 2, "HOS_PROFILE=1 is not read after lyra_env.txt in both mains")
     # (a switch done with is a GONE row of the switches' table, #1309: what a run that still sets it is told)
     gone = (ROOT / "gpu/vk/switches.def").read_text(encoding="utf-8")
     need(re.search(r'^GONE\(HOS_RECORD_STUTTERS, "[^"]*", "[^"]*HOS_PROFILE=1', gone, re.M),

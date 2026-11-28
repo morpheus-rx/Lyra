@@ -3,7 +3,7 @@ control past the Switch's buttons with keys and gamepad inputs that sets the gam
 run after a roll, while held or from a press to the next with its Toggle. Off by default.
 
 The bindings: host/nn_hid.c's binding table is compiled alone (C), as tests/test_bound_keys.py does, and linked with the
-Sprint module's apply_sprint_layout cut out of gpu/vk/menu/sprint.cpp (C++), against a fake longshot_options.ini for each case. A new
+Sprint module's apply_sprint_layout cut out of gpu/vk/menu/sprint.cpp (C++), against a fake lyra_options.ini for each case. A new
 install's defaults are the ones from before Sprint (Shift B, the left stick's press LS) and give Sprint nothing; the row
 turned on gives it Shift and the press (B to V, LS keeping its other input) and turned off puts them back; a player who
 rebound B, Shift or the press, or whose V is taken, or who bound Sprint, keeps theirs. The sources are checked for the
@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
             hos_bind(HOS_BIND_KEY, S, 0, VK_SHIFT);
             hos_bind(HOS_BIND_PAD, S, 0, HOS_PAD_LSTICK);
         }
-        FILE *out = fopen("longshot_options.ini", "w");
+        FILE *out = fopen("lyra_options.ini", "w");
         CHECK(out != NULL);
         if (!out) return 1;
         fprintf(out, "sprint_auto_bind=%d\nkey_b=%d,0\nkey_sprint=%d,0\npad_ls=%d,%d\npad_sprint=%d\n",
@@ -282,7 +282,7 @@ class SprintTests(unittest.TestCase):
             prelude = test_bound_keys.PRELUDE
             start = prelude.index("static const char *hos_options_file(void)")
             end = prelude.index("static int held[256];", start)
-            prelude = prelude[:start] + 'static const char *hos_options_file(void) { return "longshot_options.ini"; }\n' + prelude[end:]
+            prelude = prelude[:start] + 'static const char *hos_options_file(void) { return "lyra_options.ini"; }\n' + prelude[end:]
             (tmp / "t.c").write_text(prelude + code + MAIN, encoding="utf-8")
             (tmp / "layout.cpp").write_text(LAYOUT % layout, encoding="utf-8")
             binary = tmp / ("t.exe" if sys.platform == "win32" else "t")
@@ -298,14 +298,14 @@ class SprintTests(unittest.TestCase):
                     folder = tmp / name
                     folder.mkdir()
                     if ini is not None:
-                        (folder / "longshot_options.ini").write_text(ini, encoding="utf-8")
+                        (folder / "lyra_options.ini").write_text(ini, encoding="utf-8")
                     run = subprocess.run([str(binary), name], cwd=folder, text=True, capture_output=True, timeout=30)
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             for case in ("auto", "user"):
                 with self.subTest(restart=case):
                     folder = tmp / case
                     folder.mkdir()
-                    (folder / "longshot_options.ini").write_text(CASES["ls-two"], encoding="utf-8")
+                    (folder / "lyra_options.ini").write_text(CASES["ls-two"], encoding="utf-8")
                     for action in ("save", "restore"):
                         run = subprocess.run([str(binary), f"{action}-{case}"], cwd=folder,
                                              text=True, capture_output=True, timeout=30)

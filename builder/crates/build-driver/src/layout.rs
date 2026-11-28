@@ -3,7 +3,7 @@
 //! ```text
 //! <cache>/                         LONGSHOT_CACHE, else the per-user builder cache:
 //!                                  Linux: ${XDG_CACHE_HOME:-~/.cache}/longshot/longshot-builder
-//!                                  Windows: %LOCALAPPDATA%\Longshot\cache\longshot-builder
+//!                                  Windows: %LOCALAPPDATA%\Lyra\cache\longshot-builder
 //!                                  Populated legacy caches are preserved.
 //!   work/<game folder's id>/       a game folder's work folder (--work names another)
 //!     longshot-builder.lock          one build at a time (build_core::lock)
@@ -55,8 +55,8 @@ pub(crate) fn cache_root_for<S: Into<std::ffi::OsString>>(windows: bool, get: im
             .or_else(|| set("USERPROFILE").filter(|p| p.is_absolute()).map(|h| h.join("AppData/Local")))
             .unwrap_or_else(|| PathBuf::from("."));
         return existing_or(
-            [base.join("LongshotLauncher/work/longshot-builder"), base.join("Longshot/Builder")],
-            base.join("Longshot/cache/longshot-builder"),
+            [base.join("LyraLauncher/work/longshot-builder"), base.join("Lyra/Builder")],
+            base.join("Lyra/cache/longshot-builder"),
         );
     }
     let base = set("XDG_CACHE_HOME")
@@ -126,13 +126,13 @@ pub fn portable_launcher_folders(version: &Path) -> Option<(&Path, PathBuf)> {
     let regular = |p: PathBuf| p.symlink_metadata().is_ok_and(|m| m.is_file());
     if data.file_name().is_some_and(|name| name == "data") {
         let container = data.parent()?;
-        if container.file_name().is_some_and(|name| name == "Longshot") && regular(container.join(".portable")) {
+        if container.file_name().is_some_and(|name| name == "Lyra") && regular(container.join(".portable")) {
             return Some((data, container.join("cache/longshot-builder")));
         }
     }
     let name = data.file_name()?;
-    let marked = (name == "Longshot" && regular(data.join(".portable")))
-        || (cfg!(windows) && name == "LongshotLauncher-data" && regular(data.parent()?.join("portable")))
+    let marked = (name == "Lyra" && regular(data.join(".portable")))
+        || (cfg!(windows) && name == "LyraLauncher-data" && regular(data.parent()?.join("portable")))
         || (cfg!(target_os = "linux")
             && data.extension().is_some_and(|ext| ext == "home")
             && regular(data.with_extension("")));
@@ -180,7 +180,7 @@ pub fn default_work(cache: &Path, out: &Path) -> PathBuf {
 
 /// [`default_work`], on Windows (`windows`) one name however the game folder's case is typed: its hash and its
 /// readable part both in lower case. The name is in every link's command, so a readable part as typed
-/// (`LONGSHOT-<hash>` for `c:\games\LONGSHOT`, `Longshot-<hash>` for `C:\Games\Longshot`: one folder there) changed
+/// (`LONGSHOT-<hash>` for `c:\games\LONGSHOT`, `Lyra-<hash>` for `C:\Games\Lyra`: one folder there) changed
 /// the link's key: both links ran again, the renderer came out with other bytes, and the shaders were prepared again.
 fn work_of(cache: &Path, out: &Path, windows: bool) -> PathBuf {
     let abs = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
@@ -243,12 +243,12 @@ pub const GONE: &str = ".gone-";
 /// What the builders before this one left in the per-user cache folders, by name only (nothing else is looked at):
 /// the Python builder's work beside the cache's own folders on Linux (`sa/`, `objcache/`, `exefs/`, `image/` in
 /// `cache`), its Windows builder's caches (`<cache's parent>/longshot-builder-windows` on Linux; `%LOCALAPPDATA%\
-/// LongshotBuilder` on Windows), removed: each one's place and size.
+/// LyraBuilder` on Windows), removed: each one's place and size.
 pub fn sweep_old_builders(cache: &Path, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(PathBuf, u64)> {
     let mut places: Vec<PathBuf> = ["sa", "objcache", "exefs", "image"].iter().map(|n| cache.join(n)).collect();
     if cfg!(windows) {
         if let Some(local) = get("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            places.push(PathBuf::from(local).join("LongshotBuilder"));
+            places.push(PathBuf::from(local).join("LyraBuilder"));
         }
     } else if let Some(parent) = cache.parent() {
         places.push(parent.join("longshot-builder-windows"));
@@ -358,7 +358,7 @@ pub fn tree_root(given: Option<&Path>, get: impl Fn(&str) -> Option<String>) -> 
         return Err(Error::player(
             "tools_incomplete",
             format!(
-                "{} is not Longshot's tools (no host/, game/, gpu/vk/, third_party/ and assets/ in it).",
+                "{} is not Lyra's tools (no host/, game/, gpu/vk/, third_party/ and assets/ in it).",
                 dir.display()
             ),
         ));
@@ -373,7 +373,7 @@ pub fn tree_root(given: Option<&Path>, get: impl Fn(&str) -> Option<String>) -> 
     }
     Err(Error::player(
         "tools_incomplete",
-        "This longshot-builder carries no sources (a developer's build): name a checkout of Longshot with --root or \
+        "This longshot-builder carries no sources (a developer's build): name a checkout of Lyra with --root or \
          LONGSHOT_ROOT, or get a release's longshot-builder.",
     ))
 }
@@ -386,8 +386,8 @@ mod tests {
     fn windows_installed_cache_preserves_populated_previous_locations() {
         let dir = crate::scratch("windows-cache-folders");
         let get = |key: &str| (key == "LOCALAPPDATA").then(|| dir.as_os_str().to_owned());
-        assert_eq!(cache_root_for(true, get), dir.join("Longshot/cache/longshot-builder"));
-        for old in [dir.join("Longshot/Builder"), dir.join("LongshotLauncher/work/longshot-builder")] {
+        assert_eq!(cache_root_for(true, get), dir.join("Lyra/cache/longshot-builder"));
+        for old in [dir.join("Lyra/Builder"), dir.join("LyraLauncher/work/longshot-builder")] {
             std::fs::create_dir_all(&old).unwrap();
             std::fs::write(old.join("existing"), b"keep").unwrap();
             assert_eq!(cache_root_for(true, get), old);
@@ -487,17 +487,17 @@ mod tests {
                 })
             );
         }
-        let a = default_work(&cache, Path::new("/games/Longshot"));
-        let b = default_work(&cache, Path::new("/games/Longshot2"));
+        let a = default_work(&cache, Path::new("/games/Lyra"));
+        let b = default_work(&cache, Path::new("/games/Lyra2"));
         assert_ne!(a, b);
-        assert_eq!(a, default_work(&cache, Path::new("/games/Longshot/")));
+        assert_eq!(a, default_work(&cache, Path::new("/games/Lyra/")));
         let name = a.file_name().unwrap().to_string_lossy().to_lowercase();
         assert!(a.starts_with(cache.join("work")) && name.starts_with("longshot-"));
         // (Windows: one folder however its case is typed, so the links' commands, which name it, are the same)
         let typed = |p: &str| work_of(&cache, Path::new(p), true);
-        assert_eq!(typed(r"C:\Games\Jösé\Longshot"), typed(r"c:\GAMES\Jösé\LONGSHOT"));
+        assert_eq!(typed(r"C:\Games\Jösé\Lyra"), typed(r"c:\GAMES\Jösé\LONGSHOT"));
         let unix = |p: &str| work_of(&cache, Path::new(p), false);
-        assert_ne!(unix("/games/Longshot"), unix("/games/LONGSHOT"), "two folders elsewhere");
+        assert_ne!(unix("/games/Lyra"), unix("/games/LONGSHOT"), "two folders elsewhere");
         assert_eq!(store_root(None, &cache, |_| None), cache.join("store"));
         assert_eq!(store_root(None, &cache, |_| Some("/s".into())), Path::new("/s"));
         assert_eq!(cache_root(|k| (k == "LONGSHOT_CACHE").then(|| "/c".to_string())), Path::new("/c"));

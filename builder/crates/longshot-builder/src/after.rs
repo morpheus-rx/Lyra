@@ -12,7 +12,7 @@
 //! showed is shown at play's start ([`at_start`]).
 //!
 //! A build that failed: the error window under `user` has Send report (its report shown in full first: crash's
-//! build_report, Longshot-api's telemetry/build), Open the log folder and Save diagnostics; under `json` a
+//! build_report, Lyra-api's telemetry/build), Open the log folder and Save diagnostics; under `json` a
 //! `build_report` event carries the report for a launcher. With `--send-build-statistics` (a launcher passes the
 //! player's yes; never on by default) every build's end is sent on its own, with no log.
 
@@ -328,7 +328,7 @@ pub fn error_window(text: &str) -> bool {
         if built { &["Send report", "Open the log folder", "Save diagnostics", "Close"] } else { &["Close"] };
     let who = crash::redact::Who::here();
     loop {
-        let hit = ui.page(&Page { title: "Longshot: the game could not be built", text, block: None, buttons });
+        let hit = ui.page(&Page { title: "Lyra: the game could not be built", text, block: None, buttons });
         let Ok(hit) = hit else { return false };
         match hit.map(|h| buttons[h]) {
             Some("Send report") => {
@@ -337,8 +337,8 @@ pub fn error_window(text: &str) -> bool {
                 let json =
                     report(br::FAILED, text, release.as_deref(), &builder, false).json(&who.home, &[who.user.as_str()]);
                 let sent = ui.page(&Page {
-                    title: "Longshot: send the report",
-                    text: "This is what goes to the Longshot team, and nothing else: the build's settings, how far it got, \
+                    title: "Lyra: send the report",
+                    text: "This is what goes to the Lyra team, and nothing else: the build's settings, how far it got, \
                            your PC's system and the end of its log, with your home folder and user name taken out.",
                     block: Some(&json),
                     buttons: &["Send", "Cancel"],
@@ -350,7 +350,7 @@ pub fn error_window(text: &str) -> bool {
                         br::ADDRESS,
                     );
                     let _ = ui.page(&Page {
-                        title: "Longshot: send the report",
+                        title: "Lyra: send the report",
                         text: &said,
                         block: None,
                         buttons: &["Done"],
@@ -378,7 +378,7 @@ pub fn error_window(text: &str) -> bool {
                     }
                     Err(e) => format!("The diagnostics could not be saved: {e}."),
                 };
-                let _ = ui.page(&Page { title: "Longshot: diagnostics", text: &said, block: None, buttons: &["Done"] });
+                let _ = ui.page(&Page { title: "Lyra: diagnostics", text: &said, block: None, buttons: &["Done"] });
             }
             _ => return true,
         }

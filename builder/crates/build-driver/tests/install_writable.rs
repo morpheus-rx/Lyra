@@ -49,8 +49,8 @@ fn a_read_only_source_is_installed_writable() {
     let src = dir("src");
     let out = dir("out");
     read_only(&src.join("icon.png"), "icon", false);
-    read_only(&src.join("Longshot"), "#!/bin/sh\n", true);
-    let files = vec![(src.join("icon.png"), out.join("icon.png")), (src.join("Longshot"), out.join("Longshot"))];
+    read_only(&src.join("Lyra"), "#!/bin/sh\n", true);
+    let files = vec![(src.join("icon.png"), out.join("icon.png")), (src.join("Lyra"), out.join("Lyra"))];
     assert_eq!(install(&out, &files, &[], &[]).unwrap().copied, 2);
     for (_, dst) in &files {
         let p = std::fs::metadata(dst).unwrap().permissions();
@@ -61,7 +61,7 @@ fn a_read_only_source_is_installed_writable() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = |f: &str| std::fs::metadata(out.join(f)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode("Longshot"), 0o755, "executable still, writable by its owner alone");
+        assert_eq!(mode("Lyra"), 0o755, "executable still, writable by its owner alone");
         assert_eq!(mode("icon.png"), 0o644);
     }
 

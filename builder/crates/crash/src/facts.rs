@@ -426,9 +426,9 @@ pub fn record_value(text: &str, key: &str) -> Option<String> {
 impl Record {
     /// A record's text.
     pub fn parse(text: &str) -> Record {
-        let kind = if text.starts_with("Longshot crash record 1\n") {
+        let kind = if text.starts_with("Lyra crash record 1\n") {
             Kind::Crash
-        } else if text.starts_with("Longshot unclean record 1\n") {
+        } else if text.starts_with("Lyra unclean record 1\n") {
             Kind::Unclean
         } else {
             return Record::default();
@@ -581,10 +581,10 @@ pub fn cause(v: Verdict, r: &Record, f: &LogFacts, exit: Exit) -> Cause {
 
 /// The window's title.
 pub fn title(v: Verdict) -> &'static str {
-    if v == Verdict::Start { "Longshot couldn't start" } else { "Longshot closed unexpectedly" }
+    if v == Verdict::Start { "Lyra couldn't start" } else { "Lyra closed unexpectedly" }
 }
 
-/// What happened and when, without its full stop: "Longshot closed unexpectedly while you were playing".
+/// What happened and when, without its full stop: "Lyra closed unexpectedly while you were playing".
 pub fn headline(what: &str, stage: Stage) -> String {
     let when = stage.text();
     if when.is_empty() { what.to_string() } else { format!("{what} {when}") }
@@ -595,15 +595,15 @@ impl Cause {
     pub fn text(self) -> &'static str {
         match self {
             Cause::Files => {
-                "Longshot's game files are missing or don't match each other. Build the game again with the Longshot Launcher."
+                "Lyra's game files are missing or don't match each other. Build the game again with the Lyra Launcher."
             }
             Cause::Vulkan => {
-                "Vulkan didn't start on your graphics card. Update your graphics driver: Longshot needs a graphics card and \
+                "Vulkan didn't start on your graphics card. Update your graphics driver: Lyra needs a graphics card and \
                  driver with Vulkan 1.3."
             }
             Cause::NoGpu => {
                 "Vulkan found no graphics card. Check that a Vulkan driver is installed and loaded, and that Vulkan loader \
-                 filters are not hiding your card. Install or update your graphics driver and restart your PC: Longshot needs \
+                 filters are not hiding your card. Install or update your graphics driver and restart your PC: Lyra needs \
                  a graphics card and driver with Vulkan 1.3."
             }
             Cause::NvidiaRt => {
@@ -619,16 +619,16 @@ impl Cause {
                 "NVIDIA's kernel module is loaded, but Vulkan found no graphics card. Check that a Vulkan driver is installed \
                  and loaded. NVIDIA's Vulkan files may be missing or mismatched; try restarting or reinstalling its driver."
             }
-            Cause::Window => "Longshot couldn't open its window. Restart your PC, and update your graphics driver.",
+            Cause::Window => "Lyra couldn't open its window. Restart your PC, and update your graphics driver.",
             Cause::Memory => {
-                "Your PC ran out of memory. Close other programs and try again; Longshot needs 16 GB of RAM, and on Windows a \
+                "Your PC ran out of memory. Close other programs and try again; Lyra needs 16 GB of RAM, and on Windows a \
                  page file Windows manages."
             }
             Cause::GpuDriver => {
                 "The graphics driver failed. Update your graphics driver, and turn off overlays and tools hooked into the game."
             }
             Cause::Ended => {
-                "Longshot ended without a crash report: it was closed from outside (Task Manager, a kill), or the system \
+                "Lyra ended without a crash report: it was closed from outside (Task Manager, a kill), or the system \
                  stopped it, often for running out of memory."
             }
             Cause::Unknown => "An unexpected error.",
@@ -640,18 +640,18 @@ impl Cause {
 /// does.
 pub fn message(v: Verdict, stage: Stage, cause: Cause, send: bool) -> String {
     let headline =
-        headline(if v == Verdict::Start { "Longshot stopped" } else { "Longshot closed unexpectedly" }, stage);
+        headline(if v == Verdict::Start { "Lyra stopped" } else { "Lyra closed unexpectedly" }, stage);
     format!(
         "{headline}.\n\nWhat went wrong: {}\n\n{}Report manually copies a report to your clipboard (the error, your PC's hardware \
-         and the end of the log, with your home folder and user name taken out) and opens Longshot's issue form in your \
+         and the end of the log, with your home folder and user name taken out) and opens Lyra's issue form in your \
          browser, for you to paste it into. {}",
         cause.text(),
         if send {
-            "Report automatically shows you what would go to the Longshot team, and sends it only when you press Send.\n\n"
+            "Report automatically shows you what would go to the Lyra team, and sends it only when you press Send.\n\n"
         } else {
             ""
         },
-        if send { "Report manually itself sends nothing." } else { "Longshot itself sends nothing." }
+        if send { "Report manually itself sends nothing." } else { "Lyra itself sends nothing." }
     )
 }
 

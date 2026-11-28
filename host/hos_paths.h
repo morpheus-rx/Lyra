@@ -1,6 +1,6 @@
 /* The game folder's path, for the files the game keeps there (image.bin, romfs, saves, settings, caches, logs).
-   On Windows the game is bin\longshot.exe since the launcher came: longshot.exe in the folder is its launcher (the builder's
-   setup, builder/setup/setup.c, which starts bin\longshot.exe), the game and its DLLs are in bin\, the game's files stay in the folder. hos_game_path_a/_w answer as
+   On Windows the game is bin\lyra.exe since the launcher came: lyra.exe in the folder is its launcher (the builder's
+   setup, builder/setup/setup.c, which starts bin\lyra.exe), the game and its DLLs are in bin\, the game's files stay in the folder. hos_game_path_a/_w answer as
    GetModuleFileName(NULL, ...) does, but with the folder's path when the exe is in a "bin" folder beside image.bin, so code that
    strips the exe's name and adds a file's finds the folder's file. Modules (DLLs) are still loaded from beside the exe itself. */
 #pragma once
@@ -95,7 +95,7 @@ static inline int hos_organized_build(void) {
     return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
 }
 
-/* (longshot) The window's title: the game's own name, "The Legend of Zelda: Ocarina of Time (Longshot)", the first line of
+/* (longshot) The window's title: the game's own name, "The Legend of Zelda: Ocarina of Time (Lyra)", the first line of
    longshot_title.txt in the game folder (UTF-8), which the builder writes from the game's .nup (builder/crates/game-files/src/title.rs); fallback
    when the folder has none (a build from an unpacked dump, a development build). Read once */
 #include <stdio.h>

@@ -19,7 +19,7 @@ constexpr const char* kIssueUrl = "https://git.magicbean.dev/MagicBeanDev/Longsh
 constexpr const char* kListName = "longshot_pipeline_states.bin";
 constexpr const char* kReportName = "longshot_pipeline_report.txt";
 // (the issue's template, its lines in its order: longshot-builder share FIELDS, the same)
-constexpr const char* kFields[] = {"Longshot version", "OS, GPU and driver", "Output resolution", "Upscaler + render resolution",
+constexpr const char* kFields[] = {"Lyra version", "OS, GPU and driver", "Output resolution", "Upscaler + render resolution",
                                    "Frame generation / HDR", "Mods or texture packs",
                                    "Where you played (areas, dungeons, age, night/rain, ...)", "Pipelines"};
 constexpr int kFieldCount = sizeof kFields / sizeof kFields[0];

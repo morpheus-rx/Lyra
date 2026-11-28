@@ -137,7 +137,7 @@ struct Library {
     uint64_t version_id = 0;
     VkDeviceContext device_context{};
 };
-// (lib() and st() are never destroyed: Longshot leaves through ExitProcess / exit() with the device alive, and a destructor
+// (lib() and st() are never destroyed: Lyra leaves through ExitProcess / exit() with the device alive, and a destructor
 // then would call into AMD's library after its DLL_PROCESS_DETACH, or under a render thread still recording with it)
 Library& lib() {
     static Library& l = *new Library;

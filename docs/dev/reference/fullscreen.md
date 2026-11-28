@@ -19,7 +19,7 @@ is a screen, not a GPU.
 
 ## Saved identity
 
-The choice is saved in `longshot_options.ini` as `fullscreen_monitor_id` (the identity) and `fullscreen_monitor_name`
+The choice is saved in `lyra_options.ini` as `fullscreen_monitor_id` (the identity) and `fullscreen_monitor_name`
 (the label, for the "not connected" text). List positions, monitor handles and SDL display ids are never saved.
 `HOS_FULLSCREEN` overrides the saved `fullscreen=` row at start.
 

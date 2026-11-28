@@ -104,7 +104,7 @@ pub trait Kind: Send + Sync {
 /// The kinds registered besides the builder's own ([`register`]).
 static REGISTERED: Mutex<Vec<Arc<dyn Kind>>> = Mutex::new(Vec::new());
 
-/// A kind of another part of Longshot (the Mod API's store of `<cache>/mods/`) put in the budget, with its own entries
+/// A kind of another part of Lyra (the Mod API's store of `<cache>/mods/`) put in the budget, with its own entries
 /// and its own answer to what is in use: in place of the builder's own of that name.
 pub fn register(kind: Arc<dyn Kind>) {
     let mut r = REGISTERED.lock().unwrap_or_else(|p| p.into_inner());

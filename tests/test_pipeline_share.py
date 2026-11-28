@@ -5,7 +5,7 @@ Synthetic data only, no game:
   - the zip holds exactly longshot_pipeline_states.bin (the bytes as the game wrote them) and longshot_pipeline_report.txt, and
     nothing else from the game folder (saves, caches, the options file and the log stay out);
   - the report is the issue's template filled in: every field in order, the version, the OS, the GPU and its driver from the
-    game's log, the output, the upscaler and the 3D's size, frame generation and HDR from longshot_options.ini, the mods the game
+    game's log, the output, the upscaler and the 3D's size, frame generation and HDR from lyra_options.ini, the mods the game
     loads (game/mods.c's rule), "where you played" left empty, and no path of the player's;
   - a list that is missing, not a list, cut short or empty is refused with the reason, and no zip is written;
   - the C++ and the builder's agree: the same fields and issue; the builder's names for the options are the menu's (share.rs's

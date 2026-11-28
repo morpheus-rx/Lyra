@@ -1,6 +1,6 @@
-# Contributing to Longshot
+# Contributing to Lyra
 
-Longshot is a static recompilation of a supported console game: the game's AArch64 code is lifted to LLVM IR and compiled, the Horizon OS
+Lyra is a static recompilation of a supported console game: the game's AArch64 code is lifted to LLVM IR and compiled, the Horizon OS
 and NVN2 are implemented natively, and the GPU work is replayed on Vulkan. No emulator is involved, and the game is
 built on your PC from your own copy.
 
@@ -14,11 +14,11 @@ This page has the rules that keep the project out of trouble and where to go nex
 will. That includes:
 
 - the `.nup`, `romfs`, `exefs`, `.nso`, `.nca`, `.nsp`, `.xci` or `.nsz`/`.xcz` files, and any title keys;
-- the builder's work folders and stores (`~/.cache/longshot-builder`, `%LOCALAPPDATA%\Longshot\Builder`, or the
-  folder `--cache` names: the game's code modules, `image.bin`, the lifted IR in `gen/`, the objects), `longshot_romfs.idx`,
+- the builder's work folders and stores (`~/.cache/longshot-builder`, `%LOCALAPPDATA%\Lyra\Builder`, or the
+  folder `--cache` names: the game's code modules, `image.bin`, the lifted IR in `gen/`, the objects), `lyra_romfs.idx`,
   `work/` and everything in it, and the development folder (`python -I scripts/dev.py paths`: bases, stores, runs and
   screenshots);
-- `longshot.exe`, `longshot_vk.dll` and other build output, development bases, packs and runtimes, run profiles
+- `lyra.exe`, `longshot_vk.dll` and other build output, development bases, packs and runtimes, run profiles
   (perf or Tracy captures), frame dumps, and the game folder's `cache/` (`longshot_programs.bin` and its `.idx`,
   `longshot_pipelines.bin`, `longshot_vk_pipelines.bin`). The play profiles in `assets/profiles/` (the guest profile and
   the renderer's profile) are not on this list: they hold no game code or data and are committed
@@ -26,14 +26,14 @@ will. That includes:
   `HOS_INPUT_ROUTE=1` that hold the input, Link's positions and the camera's angles as numbers, no guest words and no
   addresses, checked by `dev.py route check` ([their README](assets/routes/README.md)). Any other input recording
   (`HOS_INPUT_RECORD`, the Insert menu's Record input) holds the game's memory words and stays on your PC;
-- saves (`user/`), `longshot_options.ini`, `longshot_env.txt` and `language.txt`. The one exception: scrubbed saves
+- saves (`user/`), `lyra_options.ini`, `lyra_env.txt` and `language.txt`. The one exception: scrubbed saves
   under `assets/saves/` ([the rules](assets/saves/README.md)): one slot each (`progress.sav` and `caption.sav` only),
   its picture made grey and its date reset by `scripts/longshot_saves.py scrub`, passing `check-repo-saves`, made fresh
   for the farm (never someone's own adventure), and added through a pull request two maintainers approve.
-  `account.sav`, `option.sav`, `longshot_options.ini`, `longshot_env.txt` and the rest of `user/` stay banned.
+  `account.sav`, `option.sav`, `lyra_options.ini`, `lyra_env.txt` and the rest of `user/` stay banned.
 
 Don't ask in an issue, a pull request or the chat where to get the game, how to decrypt it, or for someone else's
-files. A screenshot, a video and `longshot_log.txt` are fine and often necessary: the log holds no game data.
+files. A screenshot, a video and `lyra_log.txt` are fine and often necessary: the log holds no game data.
 `.gitignore` covers most of this, but check `git status` (or `jj status`) before you commit. If you aren't sure whether
 a file is game data, leave it out.
 
@@ -64,7 +64,7 @@ Then claim something in the team room before you start on it ([claiming](docs/de
 |---|---|
 | **Test on other hardware** | NVIDIA cards are the most tested. Reports from AMD and Intel cards, other drivers, other distributions and SteamOS help even when everything works. Lend your PC to the [Test Farm](https://beanstalk.magicbean.dev/how): it tests approved pull requests on your hardware by itself. |
 | **Play further** | The tested area is the start of the game. Reaching new areas, cutscenes, menus and items finds problems nobody has seen. |
-| **Report what is broken** | Use the [issue forms](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new/choose): game problem, install or build problem, save problem or idea. Include the version, your hardware, where you were and `longshot_log.txt`. |
+| **Report what is broken** | Use the [issue forms](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new/choose): game problem, install or build problem, save problem or idea. Include the version, your hardware, where you were and `lyra_log.txt`. |
 | **Send a fix** | Branch, fix, test, open a pull request from your fork ([from claim to merge](docs/dev/developing.md#from-claim-to-merge)). Small, focused changes are the easiest to review. |
 | **Improve the docs** | The README, the player docs and the developer docs are part of the project. |
 
@@ -74,9 +74,9 @@ Then claim something in the team room before you start on it ([claiming](docs/de
 - Search the [open issues](https://git.magicbean.dev/MagicBeanDev/Longshot/issues). If yours is there, add your
   details instead of opening another.
 - English, please. One topic per issue or pull request.
-- Report the version you actually ran: the first line of `longshot_log.txt`.
+- Report the version you actually ran: the first line of `lyra_log.txt`.
 - For a graphics or performance problem, test without ReShade, shader-cache tools, overlays and frame-generation
-  injectors: they change what Longshot does.
+  injectors: they change what Lyra does.
 
 ## CI
 
@@ -86,7 +86,7 @@ and put the results in the pull request.
 
 ## Licensing
 
-Longshot is free software under the [GNU General Public License, version 3 or later](LICENSE). By submitting a change
+Lyra is free software under the [GNU General Public License, version 3 or later](LICENSE). By submitting a change
 you license it under those terms, so only send code you can license that way: nothing from a project with an
 incompatible license, and no decompiled game code or anything generated from the dump.
 

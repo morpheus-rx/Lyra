@@ -10,17 +10,17 @@ too.
 
 Open a [new report](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new) and include:
 
-- **The version:** the first line of `longshot_log.txt`, in the game folder's `logs` folder.
+- **The version:** the first line of `lyra_log.txt`, in the game folder's `logs` folder.
 - **Your PC:** the operating system, the graphics card and its driver version.
 - **What happened,** and where in the game, with the steps to make it happen again if you can.
-- **`longshot_log.txt`** from the run, and a screenshot or a short video.
+- **`lyra_log.txt`** from the run, and a screenshot or a short video.
 
 **Gameplay → Bug report** in the in-game menu gathers all of it in one press, into a new folder
 `bug-reports/<date>_<time>` in the game folder:
 
 - `report.txt`, with the report form's answers (the version, where you are, your graphics card and driver, CPU, RAM and
   system, the menu options and switches you changed) and a link that opens the form with them filled in;
-- `longshot_log.txt` (this run's log so far) and `longshot_log.1.txt` (the run before's, which has the crash if the game
+- `lyra_log.txt` (this run's log so far) and `longshot_log.1.txt` (the run before's, which has the crash if the game
   crashed last time);
 - `picture.png`, the game's picture without the menu.
 

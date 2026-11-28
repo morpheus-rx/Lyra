@@ -144,7 +144,7 @@ static int beside(const char *image, const char *name, char *out, size_t cap) {
     const int w = snprintf(out, cap, "%.*s%s", slash ? (int)(slash - image + 1) : 0, image, name);
     return w > 0 && (size_t)w < cap;
 }
-int hos_romfs_index_beside(const char *image, char *out, size_t cap) { return beside(image, "longshot_romfs.idx", out, cap); }
+int hos_romfs_index_beside(const char *image, char *out, size_t cap) { return beside(image, "lyra_romfs.idx", out, cap); }
 int hos_romfs_dir_beside(const char *image, char *out, size_t cap) { return beside(image, "romfs", out, cap); }
 
 int hos_romfs_ready(void) { return hos_romfs_index || (hos_romfs_dir && os_stat(hos_romfs_dir, NULL) == 2); }

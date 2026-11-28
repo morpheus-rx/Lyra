@@ -14,7 +14,7 @@
 //! header holds that hash, so the check reads 128 bytes): a .nup moved, deleted or replaced is said as that when the
 //! game starts, and building again (from the .nup where it now is) writes a new index.
 //!
-//! # The index (`longshot_romfs.idx`, version 1, little-endian)
+//! # The index (`lyra_romfs.idx`, version 1, little-endian)
 //!
 //! ```text
 //! 0x00  "LSRI"
@@ -44,7 +44,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 /// The index's file in the game folder.
-pub const INDEX_FILE: &str = "longshot_romfs.idx";
+pub const INDEX_FILE: &str = "lyra_romfs.idx";
 /// The most a zstd-stored file of the index may decode to (host/romfs_index.c's limit: such a file is decoded whole).
 pub const MAX_PACKED: u64 = 1 << 30;
 const MAGIC: &[u8; 4] = b"LSRI";
@@ -338,7 +338,7 @@ pub struct Indexed {
     pub stand_ins: Vec<StandIn>,
 }
 
-/// The title's romfs indexed into `game/longshot_romfs.idx` (written whole: an index is complete or not there). A
+/// The title's romfs indexed into `game/lyra_romfs.idx` (written whole: an index is complete or not there). A
 /// damaged file with no stand-in is the caller's to refuse (the index is still written: the game reads the stand-ins it
 /// has). `progress(0..1)`.
 pub fn index(nup: &Nup, t: &Title, game: &Path, progress: &mut dyn FnMut(f64)) -> Result<Indexed> {

@@ -23,7 +23,7 @@ enum class Kind {
 };
 enum class Input { Up, Down, Left, Right, Activate, Back };
 
-/// One row of the menu. key is its line in longshot_options.ini and its name over the control bridge: written down, never
+/// One row of the menu. key is its line in lyra_options.ini and its name over the control bridge: written down, never
 /// made from the label, so renaming a row never moves its setting. label, help, choices and a locked reason are text ids
 /// (today the English text), translated by the model, as hint()'s are; text() gives text already finished.
 struct Setting {

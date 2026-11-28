@@ -252,7 +252,7 @@ inline const int* fixed_steps(int upscaler, int& n) {
 }
 /// Whether Dynamic resolution (Auto scaling) is currently active: opts.resolution == 0 and not in a full-scale Native mode.
 inline bool dynamic_resolution_on(int upscaler, int res) { return !full_scale(upscaler) && percent(res) == 0; }
-/// Toggle Dynamic resolution on/off while preserving 100% longshot_options.ini compatibility (resolution=0 <-> On).
+/// Toggle Dynamic resolution on/off while preserving 100% lyra_options.ini compatibility (resolution=0 <-> On).
 /// Remembers last_fixed (defaulting to Quality 67% = 3) across On/Off toggles, and leaves Native mode when enabling dynamic.
 inline int toggle_dynamic_resolution(int upscaler, int res, bool enable, int* last_fixed, int* out_up) {
     const int e = engine(upscaler);

@@ -24,7 +24,7 @@ started without the builder writes its records with no window. Crash records and
    Vulkan.
 2. Once the game has ended, the crate's `after_run` finds the run's record in `bug-reports/pending/` by the game's pid
    and start time. A marker the game left in `bug-reports/running/` is made into an unclean record first. The run's log
-   is found by the record's `run_id`. It also reads `longshot_options.ini`, `longshot_defaults.ini` and
+   is found by the record's `run_id`. It also reads `lyra_options.ini`, `longshot_defaults.ini` and
    `longshot_version.txt`. It never reads the game's process.
 3. The verdict, the cause and the stage are decided as the game's own crash window decided them before, rule for rule.
    These are not crashes, and the builder says nothing for them: a normal exit (0) and a quit (the record's
@@ -77,7 +77,7 @@ Posting uses the system's `curl` (on Windows `%SystemRoot%\System32\curl.exe`): 
 | `options` | Every setting, changed ones first, up to 4000 characters |
 | `crash` | The `CRASH:` lines, up to 80; a library is named by its module, not its path |
 | `log_tail` | The 150 lines before the first `CRASH:` line, 300 characters each |
-| `client` | Always `"Longshot"` |
+| `client` | Always `"Lyra"` |
 
 **Never sent:** register and memory rows (they hold game memory), key and pad bindings, the microphone's name, hardware
 hashes, audio device names, any file. The user's name and home folder are replaced (`~`, `%USERPROFILE%`, `<user>`);
@@ -97,7 +97,7 @@ The OOM killer ends the game with SIGKILL, and systemd may then stop the game's 
 
 | Switch | Effect |
 |---|---|
-| `HOS_CRASH_TEST=start` or `=<seconds>` | Crashes the game on purpose (`host/hos_crash_test.c`); read from the environment only, not `longshot_env.txt` |
+| `HOS_CRASH_TEST=start` or `=<seconds>` | Crashes the game on purpose (`host/hos_crash_test.c`); read from the environment only, not `lyra_env.txt` |
 | `HOS_CRASH_MINIDUMP=1` | Windows: also writes a minidump |
 
 `HOS_CRASH_WATCH` is gone: the game has no helper to turn off. The game's `--crash-watch` and `--crash-show` went

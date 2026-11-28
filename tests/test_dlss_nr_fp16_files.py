@@ -1,6 +1,6 @@
 """Where DLSS 5's community FP16 file is looked for and how it is checked (vk_dlss.cpp nr_fp16_runtime, over runtime_dirs),
 with real folders and no game, GPU or NVIDIA file: <ngx folder>/fp16/nvngx_dlssnr.dll in the folders NGX searches, in its
-order (RX_VK_DLSS_DIR, the game's ngx folder, LOCALAPPDATA's Longshot/ngx); an empty file or a folder of that name is not
+order (RX_VK_DLSS_DIR, the game's ngx folder, LOCALAPPDATA's Lyra/ngx); an empty file or a folder of that name is not
 it; a file of another size is not even read, and one whose SHA-256 is not on the allow-list is said in the log and not
 used, and the next folder is looked in; the file taken stays open (the handle given back) so that no program can write,
 rename or delete it while the game runs (it is the file loaded later). The allow-list itself and the hash are
@@ -50,7 +50,7 @@ void logf(const char* fmt, ...) {
     va_end(a);
     logged += b, logged += "\n";
 }
-std::string known;   // (the SHA-256 and size the test's own "known" file has, standing for the FP16 file Longshot knows)
+std::string known;   // (the SHA-256 and size the test's own "known" file has, standing for the FP16 file Lyra knows)
 uint64_t known_size = 0;
 bool test_known(const std::string& hex) { return hex == known; }
 bool test_size_known(uint64_t size) { return size == known_size; }
@@ -89,7 +89,7 @@ int main(int, char** argv) {
 
     fresh(root, "empty");   // (an empty file, a folder of that name: not it)
     put(fp16(game / "ngx"), "");
-    fs::create_directories(fp16(local / "Longshot" / "ngx"));
+    fs::create_directories(fp16(local / "Lyra" / "ngx"));
     assert(nr_fp16_runtime().empty());
 
     fresh(root, "size");   // (another size: said, and not read)
@@ -119,14 +119,14 @@ int main(int, char** argv) {
 
     fresh(root, "order");   // (RX_VK_DLSS_DIR's other file is passed over; LOCALAPPDATA's known one taken)
     put(fp16(envdir), "not the model");
-    put(fp16(local / "Longshot" / "ngx"), model);
-    assert(nr_fp16_runtime() == fp16(local / "Longshot" / "ngx"));
+    put(fp16(local / "Lyra" / "ngx"), model);
+    assert(nr_fp16_runtime() == fp16(local / "Lyra" / "ngx"));
     assert(logged.find("is not the known FP16 file") != std::string::npos);
 
     fresh(root, "first");   // (known files in all three: RX_VK_DLSS_DIR's first, as NGX searches)
-    for (const fs::path& d : {envdir, game / "ngx", local / "Longshot" / "ngx"}) put(fp16(d), model);
+    for (const fs::path& d : {envdir, game / "ngx", local / "Lyra" / "ngx"}) put(fp16(d), model);
     assert(nr_fp16_runtime() == fp16(envdir));
-    assert(writable(fp16(game / "ngx")) && writable(fp16(local / "Longshot" / "ngx")));   // (only the one taken is held)
+    assert(writable(fp16(game / "ngx")) && writable(fp16(local / "Lyra" / "ngx")));   // (only the one taken is held)
 
     game = fs::path("relative");   // (no game folder: nothing)
     assert(nr_fp16_runtime().empty());

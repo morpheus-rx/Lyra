@@ -130,7 +130,7 @@ pub fn fonts_cpp(fonts: &Path) -> Result<String> {
 }
 
 /// ReShade's preprocessor (`third_party/reshade_fx/source/effect_preprocessor.cpp`) adapted to read and resolve its
-/// files through Longshot's asset reader: three text edits, each required to match once.
+/// files through Lyra's asset reader: three text edits, each required to match once.
 pub fn reshade_preprocessor(upstream: &Path) -> Result<String> {
     let source = upstream.join("effect_preprocessor.cpp");
     let mut text = std::fs::read_to_string(&source).at(&source)?;

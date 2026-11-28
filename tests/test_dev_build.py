@@ -285,10 +285,10 @@ class Linux(OnSystem):
         self.assertEqual(call.call_args.kwargs["env"]["LONGSHOT_JOB_NAME"], "grsp-v1")
 
     def test_a_work_folder_per_checkout(self):
-        a, b = os.path.join(self.tmp, "one", "Longshot"), os.path.join(self.tmp, "two", "Longshot")
+        a, b = os.path.join(self.tmp, "one", "Lyra"), os.path.join(self.tmp, "two", "Lyra")
         self.assertNotEqual(common.work_dir(a), common.work_dir(b))
         self.assertEqual(os.path.dirname(common.work_dir(a)), os.path.join(common.dev_home(), "work"))
-        self.assertTrue(os.path.basename(common.work_dir(a)).startswith("Longshot-"))
+        self.assertTrue(os.path.basename(common.work_dir(a)).startswith("Lyra-"))
         self.assertEqual(os.path.dirname(common.work_dir(a, windows=True)), os.path.join(common.dev_home(), "work-windows"))
         with open(os.path.join(db.ROOT, "scripts", "devtools", "packs.py"), encoding="utf-8") as f:
             src = f.read()
@@ -334,15 +334,15 @@ class Windows(OnSystem):
         self.assertEqual(packs.store(), os.path.join(home, "store"))
         self.assertEqual(jobqueue.state_dir(dict(jobqueue.DEFAULTS)), os.path.join(home, "queue"))
         self.assertEqual(common.config_file(db.CONFIG), os.path.join(home, "config", "dev_build.json"))
-        # (the old places, in %LOCALAPPDATA%\Longshot beside the player's and %APPDATA%\Longshot, until migrated)
-        os.makedirs(os.path.join(local, "Longshot", "dev", "bases"))
-        os.makedirs(os.path.join(self.tmp, "roaming", "Longshot"))
-        open(os.path.join(self.tmp, "roaming", "Longshot", db.CONFIG), "w").close()
-        self.assertEqual(db.base_dir("0123456789abcdef"), os.path.join(local, "Longshot", "dev", "bases", "0123456789ab"))
-        self.assertEqual(common.config_file(db.CONFIG), os.path.join(self.tmp, "roaming", "Longshot", "dev_build.json"))
+        # (the old places, in %LOCALAPPDATA%\Lyra beside the player's and %APPDATA%\Lyra, until migrated)
+        os.makedirs(os.path.join(local, "Lyra", "dev", "bases"))
+        os.makedirs(os.path.join(self.tmp, "roaming", "Lyra"))
+        open(os.path.join(self.tmp, "roaming", "Lyra", db.CONFIG), "w").close()
+        self.assertEqual(db.base_dir("0123456789abcdef"), os.path.join(local, "Lyra", "dev", "bases", "0123456789ab"))
+        self.assertEqual(common.config_file(db.CONFIG), os.path.join(self.tmp, "roaming", "Lyra", "dev_build.json"))
         self.assertEqual(db.own_dir(), os.path.join(db.ROOT, "build-windows"))
         self.assertEqual(db.renderer_name(), "longshot_vk.dll")
-        self.assertIn(os.path.expanduser(os.path.join("~", "Games", "Longshot")), db.game_roots())
+        self.assertIn(os.path.expanduser(os.path.join("~", "Games", "Lyra")), db.game_roots())
 
     def test_build_windows_ignored(self):
         with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as f:

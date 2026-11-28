@@ -1,6 +1,6 @@
 """The profile readers (scripts/perf.py; scripts/profiling/symbols.py names the frames) name frames from both builds.
 
-Windows samples name longshot.exe / longshot_vk.dll, read through the linker maps; Linux samples name longshot /
+Windows samples name lyra.exe / longshot_vk.dll, read through the linker maps; Linux samples name longshot /
 longshot_vk.so, read through the binaries' own symbols (nm). Before, the Linux names were unknown: the threads reader
 counted every Linux thread as never running (0.0%) and named nothing. A small position-independent executable called
 longshot prints its functions' offsets from its load address, as a sample has them; perf.py threads must
@@ -50,7 +50,7 @@ def check(cond, what):
 
 
 def windows_map(tmp):
-    """the linker-map path, unchanged: a frame in longshot.exe named from longshot.map"""
+    """the linker-map path, unchanged: a frame in lyra.exe named from longshot.map"""
     maps = tmp / "win"
     maps.mkdir()
     (maps / "longshot.map").write_text(
@@ -58,7 +58,7 @@ def windows_map(tmp):
         " 0001:00000000       f_80002000                 0000000140001000 f   code.obj\n"
         " 0001:00000100       f_80002400                 0000000140001100 f   code.obj\n")
     samples = tmp / "win_all.txt"
-    samples.write_text("".join("%d sead::MainThread|longshot.exe+1010;longshot.exe+1110\n" % (2 * i) for i in range(1, 6)))
+    samples.write_text("".join("%d sead::MainThread|lyra.exe+1010;lyra.exe+1110\n" % (2 * i) for i in range(1, 6)))
     out = run("threads", [str(samples)], maps)
     check("100.0%  sead::MainThread" in out, "threads: the Windows main thread runs in every sample\n" + out)
 

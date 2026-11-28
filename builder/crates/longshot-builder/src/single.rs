@@ -32,7 +32,7 @@ pub fn second(output: crate::output::Output) -> Second {
 /// The sentence for a second start of profile `profile`.
 pub fn in_use_text(profile: &Path) -> String {
     format!(
-        "Longshot is already running for the profile {}: close the game (or wait for its build to end) before starting \
+        "Lyra is already running for the profile {}: close the game (or wait for its build to end) before starting \
          it again.",
         profile.display()
     )

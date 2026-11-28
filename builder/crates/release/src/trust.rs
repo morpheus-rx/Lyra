@@ -1,4 +1,4 @@
-//! The release key and a release's signed `SHA256SUMS` (docs/dev/reference/releases.md, "Signing"; the Longshot
+//! The release key and a release's signed `SHA256SUMS` (docs/dev/reference/releases.md, "Signing"; the Lyra
 //! Launcher's Core/ReleaseTrust.cs, ported).
 //!
 //! CI signs `SHA256SUMS` (`<64 hex>  <name>` lines, sha256sum's format) with the release key, ECDSA P-256:

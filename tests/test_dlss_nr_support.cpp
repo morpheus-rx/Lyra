@@ -65,7 +65,7 @@ int main() {
     assert(std::strstr(message(Issue::unsupported_gpu), "RTX 50 only") && std::strstr(message(Issue::unsupported_gpu), "fp16"));
 #endif
     // (where the player puts NVIDIA's file: both folders said)
-    assert(std::strstr(message(Issue::missing_runtime), "ngx folder") && std::strstr(message(Issue::missing_runtime), "Longshot/ngx"));
+    assert(std::strstr(message(Issue::missing_runtime), "ngx folder") && std::strstr(message(Issue::missing_runtime), "Lyra/ngx"));
     assert(std::strlen(message(Issue::none)) == 0);
     std::puts("NR activation prerequisites, unsupported hardware, driver and recovery: PASS");
 }

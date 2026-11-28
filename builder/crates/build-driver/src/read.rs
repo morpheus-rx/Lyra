@@ -275,7 +275,7 @@ pub fn read_exefs_of(
     r.log(format!(
         "the game: build {}, named {}, {}",
         &read.build_id[..read.build_id.len().min(8)],
-        name.as_deref().unwrap_or("Longshot"),
+        name.as_deref().unwrap_or("Lyra"),
         if icon.is_some() { "with its icon" } else { "no icon" }
     ));
     Ok(read)

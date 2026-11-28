@@ -106,7 +106,7 @@ Row rows[] = {
 int monitor_pick; // Fullscreen selection is not exercised by this frame-generation fixture.
 /* INIKEY */
 int parse_output(const char*) { return 0; }
-void load(const char* text) {   // (one line of longshot_options.ini, through the menu's own loop)
+void load(const char* text) {   // (one line of lyra_options.ini, through the menu's own loop)
     char line[80];
     std::snprintf(line, sizeof line, "%s", text);
     char* eq = std::strchr(line, '=');
@@ -119,7 +119,7 @@ bool starts(const char* s, const char* with) { return s && !std::strncmp(s, with
 void reset_run() { unavailable = FG_SKIP_NONE, why_dlss = DLSS_OK, forced = false, maker = FgMaker::None, skip_now = FG_SKIP_NONE; }
 int main() {
     const Row& r = rows[0];
-    CHECK(std::strcmp(ini_key(r), "frame_generation_by") == 0, "the row's key in longshot_options.ini changed");
+    CHECK(std::strcmp(ini_key(r), "frame_generation_by") == 0, "the row's key in lyra_options.ini changed");
     CHECK(r.lo == 0 && r.hi == 2 && r.step == 1, "the row is not three choices, DLSS FG, Built-in FG and FSR 3.1 FG");
     CHECK(Options{}.framegen_by == 0, "the default is not DLSS FG (0, the old Auto's number)");
     // (no value reads Auto, wherever DLSS FG runs or not and whoever made the last frames)

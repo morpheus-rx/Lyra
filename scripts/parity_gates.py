@@ -1,4 +1,4 @@
-"""The parity gates 3, 4 and 5 (docs/dev/reference/parity-gates.md): a refactor of how Longshot changes the game's code is
+"""The parity gates 3, 4 and 5 (docs/dev/reference/parity-gates.md): a refactor of how Lyra changes the game's code is
 proven to change nothing a player could see by playing one fixed scripted run on two builds and comparing.
 
     python -I scripts/parity_gates.py ab --a main=GAME_A --b branch=GAME_B [--out DIR] [--no-aa] [--save NAME] [--boot-save]

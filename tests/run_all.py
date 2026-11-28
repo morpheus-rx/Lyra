@@ -7,7 +7,7 @@ Exits 1 when anything failed. On Linux a check that ends or times out takes ever
                                   [--list] [--junit FILE] [--exact] [name ...]
     python -I -B tests/run_all.py --container [any of these]   (Linux: in a container with CI's tools, scripts/linux/checks.sh)
     python -I -B tests/run_all.py --changed [BASE]   (only the checks that read files changed since BASE: main on the
-                                                     remote that points at Longshot, else origin/main)
+                                                     remote that points at Lyra, else origin/main)
 
 A name picks the checks whose path contains it (--exact: only a check whose path is exactly the name; with names given
 and none matching, nothing runs and it exits 2). --strict: a check that needs a tool this PC lacks (a compiler, the
@@ -571,7 +571,7 @@ LONGSHOT_REMOTE = "git.magicbean.dev/magicbeandev/longshot"   # (forge.py's HOST
 
 
 def default_base():
-    """--changed's base when none is named: main on the remote that points at Longshot (forge.py, from MagicBeanDev/Tooling,
+    """--changed's base when none is named: main on the remote that points at Lyra (forge.py, from MagicBeanDev/Tooling,
     adds one as forge unless one already does: Tooling's docs/forge.md: git rebase forge/main), else origin/main"""
     r = subprocess.run(["git", "-C", ROOT, "remote", "-v"], capture_output=True, text=True)
     for line in (r.stdout if r.returncode == 0 else "").splitlines():
@@ -717,7 +717,7 @@ def main():
                    help="a name must be a check's whole path, and with names given and none matching, run nothing")
     p.add_argument("--changed", nargs="?", const="", metavar="BASE",
                    help="only the checks that read a file changed since BASE's merge base (default main on the remote that "
-                        "points at Longshot, forge/main as forge.py adds it, else origin/main), or an untracked one")
+                        "points at Lyra, forge/main as forge.py adds it, else origin/main), or an untracked one")
     a = p.parse_args()
     if a.write_times and (a.names or a.shard):
         p.error("--write-times needs a full run: no names, no --shard")

@@ -106,7 +106,7 @@ constexpr uint64_t kMB = 1ull << 20, kGB = 1ull << 30;
 /// NVIDIA's driver; AMD's Windows driver on Radeon 860M/840M (0x1114) from 0x8001a0 (Adrenalin 26.10.1); Intel's Windows
 /// driver on Meteor Lake and Arrow Lake (0x7Dxx) from 101.9175, Battlemage (0xE2xx) from
 /// 101.9154, Panther Lake (0xB0xx) from 101.9150 and Lunar Lake (0x64xx: 0x6420, 0x64A0, 0x64B0) from 101.8991 (with the loop
-/// Arc 140Vs lost the device, at 499dbfd0 among other programs: Longshot issues 844, 878, 1027 and 1225). Intel's Windows driverVersion is
+/// Arc 140Vs lost the device, at 499dbfd0 among other programs: Lyra issues 844, 878, 1027 and 1225). Intel's Windows driverVersion is
 /// 101 << 14 | build on every family; Mesa's Intel driver numbers its versions otherwise and is never listed
 inline bool native_fadd_listed(VkDriverId driver, uint32_t device, uint32_t version, bool windows) {
     if (driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY) return true;
@@ -272,7 +272,7 @@ struct DevicePolicy {
     // checked on). Each has a switch that forces it on or off on any GPU, to test it where it is not needed, read by
     // device_policy_fixes_env.
     // Every GPU but NVIDIA's: out-of-bounds texel fetches answered with zero in the shader (emit_spirv_image.cpp
-    // EmitImageFetch). Vulkan leaves such a fetch undefined without robustImageAccess, which Longshot does not turn on;
+    // EmitImageFetch). Vulkan leaves such a fetch undefined without robustImageAccess, which Lyra does not turn on;
     // NVIDIA's GPUs (the Switch 2's among them) return zero (measured on an RTX 3090: every texture type, past each edge,
     // the last level and the last sample). The ground fog's shader reads depth at points projected off screen near the
     // edges, and on AMD (RX 9070) those pixels took the other branch: a pale stepped box at the left, right and top
@@ -424,7 +424,7 @@ struct DevicePolicy {
     // driver, where 32 lanes spilled (fallback_lanes.h); and AMD's Windows driver on a GPU whose compute stages cannot be
     // held to 32 lanes but run wider (GCN: RX 400/500 and Vega, 64 lanes only, sg32_stages without compute), where every
     // such stage otherwise takes the 64-lane emulation of NVN's 32-lane warp: on driver 24.9.1 an RX 580 compiled each
-    // fallback stage in 53 to 310 s, its draws left out meanwhile, and foliage, hair and Link drew as specks (Longshot
+    // fallback stage in 53 to 310 s, its draws left out meanwhile, and foliage, hair and Link drew as specks (Lyra
     // #1204, #1836). Not RADV on the same cards: an RX 580 there (Mesa 26.2.6) compiled them in seconds and drew them
     // right on the subgroup, and the shared warp gave the same answers and the same fps, so it would only cost a GCN RADV
     // player one translation of the fallback. RX_VK_MESH_SHARED_WARP, read at the site. Site (vk_coopmat.cpp

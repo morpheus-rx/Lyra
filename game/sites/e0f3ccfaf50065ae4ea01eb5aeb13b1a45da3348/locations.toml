@@ -1082,7 +1082,7 @@ signature = "3dc00126 91072389"   # (ldr q6, [x9]; add x9, x28, #0x1c8)
 
 # Widescreen and ultrawide (game/oot_wide_sites.c): C after a few of the game's instructions, each reading host values that
 # stay 0 for a 16:9 window. The sites and what each does come from NX2navi's recomp/patches-v111.txt, credited to Ivan0xFF
-# (MIT); the HUD's layout sites from NotRexed/Hookshot#2843; the save picture's is Longshot's own. Each is an after site at
+# (MIT); the HUD's layout sites from NotRexed/Hookshot#2843; the save picture's is Lyra's own. Each is an after site at
 # the instruction the C used to be spliced after (Lifter.after), its word part of the signature.
 [[site]]
 name = "wide.outSize"

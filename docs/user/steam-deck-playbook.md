@@ -1,6 +1,6 @@
 # Playing on the Steam Deck
 
-Longshot runs natively on the Steam Deck LCD and OLED (both use the same RDNA2 graphics; the OLED's memory is faster).
+Lyra runs natively on the Steam Deck LCD and OLED (both use the same RDNA2 graphics; the OLED's memory is faster).
 This page is the Deck's own install guide: where to build, how to put the game in your Steam library and play it from
 Game Mode, what the game already sets up for the Deck by itself, and what to expect. The general install guide for
 any PC is [getting started](getting-started.md).
@@ -24,7 +24,7 @@ any PC is [getting started](getting-started.md).
 1. Switch to Desktop mode: in Game Mode press the **Steam** button, then **Power > Switch to Desktop**. To come back,
    the desktop's **Return to Gaming Mode** icon.
 2. Download the launcher's `.AppImage`. Before opening it, enable **Allow executing file as program** in its
-   Properties, or run `chmod +x LongshotLauncher-*-x86_64.AppImage` in a terminal.
+   Properties, or run `chmod +x LyraLauncher-*-x86_64.AppImage` in a terminal.
 3. Open the launcher. Its welcome page names the version it will build, with a **Change** link beside that name:
    press **Build** for the version shown, or **Change** first if you want a different channel. Either way the
    launcher then walks you through turning your own copy of the game into a PC game, a few pages at a time. It
@@ -54,7 +54,7 @@ own command line ([what that is](advanced.md#the-builder-from-the-command-line),
 `RX_MARCH=x86-64-v3` in front of it:
 
 ```sh
-RX_MARCH=x86-64-v3 ./longshot-builder-<version>-linux-x64 build --game ~/your-game.nup --out ~/Games/Longshot
+RX_MARCH=x86-64-v3 ./longshot-builder-<version>-linux-x64 build --game ~/your-game.nup --out ~/Games/Lyra
 ```
 
 
@@ -63,7 +63,7 @@ copies over fine too; the line above takes the guesswork out.
 
 Two things the copy doesn't carry, so don't expect them to:
 
-- **Saves.** By default the game keeps them in `~/.local/share/longshot`, not in the game folder
+- **Saves.** By default the game keeps them in `~/.local/share/lyra`, not in the game folder
   ([where the files go](updates-and-saves.md#where-the-files-go)), so the Deck makes its own. To bring a save across,
   copy it with [the saves guide](saves.md).
 - **Finished shader work.** The shader caches in the folder are made for the GPU they were built on, and the rest of
@@ -93,9 +93,9 @@ Steam in Desktop mode and start it from Game Mode:
 
 3. Return to Game Mode. The entry sits in your library with your other games; start it there.
 
-A Longshot set up without the launcher (RecompLauncher's, or a release's `Longshot.x86_64` in a folder of your own) can
-add itself: in Desktop mode, quit Steam, then in Konsole run `./Longshot.x86_64 steam-shortcut` in its folder (add
-`--profile <folder>` to play another profile). It adds a **Longshot** entry with its icon and never touches an entry it
+A Lyra set up without the launcher (RecompLauncher's, or a release's `Lyra.x86_64` in a folder of your own) can
+add itself: in Desktop mode, quit Steam, then in Konsole run `./Lyra.x86_64 steam-shortcut` in its folder (add
+`--profile <folder>` to play another profile). It adds a **Lyra** entry with its icon and never touches an entry it
 didn't make; with Steam running it still adds it, and the entry shows after Steam starts again.
 
 Starting through Steam is how the Deck expects a game to run: Steam gives the game its controller settings, and the
@@ -119,13 +119,13 @@ more in busy outdoor views). Leave these alone:
 - **Threaded rendering on Auto:** on the Deck it measured the same or worse; it helps at high frame rates on desktop
   GPUs.
 
-You don't need any of the `longshot_env.txt` switches to play well. If a page or a report ever asks you for one line,
+You don't need any of the `lyra_env.txt` switches to play well. If a page or a report ever asks you for one line,
 it names the line exactly ([common problems](common-issues.md)).
 
 One thing a player can still raise, per game, is Steam's own GPU clock: Steam's per-game performance settings can take
 the clock past what the game's own hold keeps, and measured about 10% more in steady play at Steam's 1600 MHz ceiling.
 It keeps the fan up and costs battery, so don't leave it on in a bag or for a child, and put it back when you're done.
-Longshot reads the clock setting when it starts and leaves a clock you've chosen to you.
+Lyra reads the clock setting when it starts and leaves a clock you've chosen to you.
 
 ## What to expect
 

@@ -1,4 +1,4 @@
-"""The upscalers' vendor files for a developer's build or game folder, which Longshot never commits or ships: each fetched
+"""The upscalers' vendor files for a developer's build or game folder, which Lyra never commits or ships: each fetched
 from its vendor's GitHub repository at one pinned commit, each file checked against its SHA-256, once the vendor's license
 is accepted (its flag, or a typed yes when asked; nothing is downloaded without it).
 
@@ -14,7 +14,7 @@ is accepted (its flag, or a typed yes when asked; nothing is downloaded without 
           --game: the runtimes copied into <game folder>/ngx too, where the game looks first (longshot-builder does the same
                   for the folder it builds with DLSS)
           --runtime-dir: the runtimes copied into that folder instead (Linux: $XDG_DATA_HOME/longshot/ngx; Windows:
-                  %LOCALAPPDATA%\\Longshot\\ngx. RX_VK_DLSS_DIR names another when the game runs)
+                  %LOCALAPPDATA%\\Lyra\\ngx. RX_VK_DLSS_DIR names another when the game runs)
           --build-only: only what the build reads, not the runtimes (CI's link check)
         Then build with longshot-builder --ngx-sdk <sdk folder> (dev.py: LONGSHOT_NGX_SDK=<sdk folder>).
     python -I scripts/fetch.py fsr [--accept-amd-license] [--game <game folder>] [<folder>]
@@ -50,7 +50,7 @@ from helpers import ROOT, sha256_file as sha256  # noqa: E402
 TIMEOUT = 60   # (seconds without an answer, or between two reads, before a download gives up: a stalled one ends the build)
 TRIES = 3      # (a download cut off is made again, this many times in all)
 
-# (each vendor's pinned commit: changing one changes the license text the player accepts, here and in the Longshot
+# (each vendor's pinned commit: changing one changes the license text the player accepts, here and in the Lyra
 # Launcher's App/ViewModels/SettingsStepViewModel.cs, which names the same commits)
 DLSS_COMMIT = "9981c6350dc58c0ce21f024fd65e31e851c31689"   # (v310.9.16)
 FSR_COMMIT = "7539ae8b6568ad29ed78a753404351daf3b5cca7"    # (tag v2.4.0: FSR 4.1.2, FSR 3.1.6)
@@ -184,9 +184,9 @@ DLSS = Dlss(
     license_path="LICENSE.txt", default=None,
     notice="""\
 NVIDIA DLSS: this downloads NVIDIA's DLSS SDK (release v310.9.16) from github.com/NVIDIA/DLSS.
-NVIDIA's files are NVIDIA's, not Longshot's, and are under NVIDIA's own license, the NVIDIA RTX SDKs license:
+NVIDIA's files are NVIDIA's, not Lyra's, and are under NVIDIA's own license, the NVIDIA RTX SDKs license:
   %s
-(saved as LICENSE.txt beside the files). Using them means accepting it. Longshot never includes or redistributes them:
+(saved as LICENSE.txt beside the files). Using them means accepting it. Lyra never includes or redistributes them:
 they stay on this PC, in the SDK folder and the game folder's ngx folder. Never share a game folder built with them.""",
     common=[
         ("LICENSE.txt", "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0"),
@@ -286,7 +286,7 @@ FSR = Runtime(
     # reverse engineering)
     notice="""\
 AMD FSR 4: this downloads AMD's FSR runtime for Vulkan (FSR SDK v2.4.0: FSR 4.1.2) from
-github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK. AMD's files are AMD's, not Longshot's, signed by AMD and under AMD's
+github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK. AMD's files are AMD's, not Lyra's, signed by AMD and under AMD's
 FSR SDK license (saved as LICENSE-AMD-FSR-SDK.md beside them):
   %s""",
     files=[
@@ -305,7 +305,7 @@ XESS = Runtime(
     # reverse engineering)
     notice="""\
 Intel XeSS: this downloads Intel's XeSS Super Resolution library for Windows (libxess.dll 2.0.2.68, 78 MB) from
-github.com/intel/xess. Intel's files are Intel's, not Longshot's, signed by Intel and under the Intel Simplified Software
+github.com/intel/xess. Intel's files are Intel's, not Lyra's, signed by Intel and under the Intel Simplified Software
 License (saved as LICENSE-INTEL-XESS-SDK.txt beside them):
   %s""",
     files=[

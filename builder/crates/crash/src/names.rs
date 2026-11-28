@@ -4,9 +4,9 @@
 
 /// The game-problem form, as the Insert menu's Bug report links it (gpu/vk/vk_bug_report.cpp kForm).
 pub const ISSUE_FORM: &str =
-    "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new?template=.forgejo/ISSUE_TEMPLATE/1-game-problem.yml";
+    "https://github.com/morpheus-rx/Lyra/issues/new?template=.forgejo/ISSUE_TEMPLATE/1-game-problem.yml";
 /// The issue chooser.
-pub const ISSUES: &str = "https://git.magicbean.dev/MagicBeanDev/Longshot/issues/new/choose";
+pub const ISSUES: &str = "https://github.com/morpheus-rx/Lyra/issues/new/choose";
 /// The longest link the sign-in page's redirect keeps.
 pub const LINK_MAX: usize = 2000;
 
@@ -115,7 +115,7 @@ pub fn auto_send(ini: &str) -> bool {
 /// what the page says, and whether trying again could help.
 pub fn answer(status: u16, body: &str) -> (bool, String, bool) {
     match status {
-        200..=299 => (true, "Sent. Thank you: the Longshot team has it. Only the team can read it.".into(), false),
+        200..=299 => (true, "Sent. Thank you: the Lyra team has it. Only the team can read it.".into(), false),
         429 => (false, "Not sent: the crash server is busy. Nothing was sent: try again in a minute.".into(), true),
         400..=499 => {
             let said = json_field(body, "error").unwrap_or_default();
@@ -183,7 +183,7 @@ pub fn url_part(s: &str) -> String {
 pub struct IssueFields<'a> {
     /// The issue's title.
     pub title: &'a str,
-    /// Longshot's version.
+    /// Lyra's version.
     pub version: &'a str,
     /// The graphics card.
     pub gpu: &'a str,
@@ -248,9 +248,9 @@ pub fn ready_text(copied: Copied, opened: bool, saved: Option<&str>) -> String {
         (Copied::No, None) => "The report could not be put on the clipboard, nor saved. ",
     });
     if opened {
-        s.push_str("In the issue form that opened in your browser, paste it into the longshot_log.txt box, say what you were doing, and fill in the rest.");
+        s.push_str("In the issue form that opened in your browser, paste it into the lyra_log.txt box, say what you were doing, and fill in the rest.");
     } else {
-        s.push_str(&format!("Open {ISSUES}, choose Game problem, and paste it into the longshot_log.txt box."));
+        s.push_str(&format!("Open {ISSUES}, choose Game problem, and paste it into the lyra_log.txt box."));
     }
     if let Some(path) = saved {
         s.push_str(&format!("\n\nIt is saved as {path}."));

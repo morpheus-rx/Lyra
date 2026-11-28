@@ -90,7 +90,7 @@ pub fn running_programs() -> Vec<String> {
     imp::running_programs()
 }
 
-/// Windows: for a process that has no console (the version folder's `Longshot.exe`, a windowed program): its parent's,
+/// Windows: for a process that has no console (the version folder's `Lyra.exe`, a windowed program): its parent's,
 /// when it was started from one (a developer's terminal: what it says shows there, the handles it was given kept);
 /// else a hidden one (started by a launcher, a shortcut or Steam), so the console programs it starts (the compilers,
 /// the shader preparation) share it instead of each opening a window of its own. Its standard handles stay the ones it was given, so what it starts
@@ -455,7 +455,7 @@ mod imp {
         let ids = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
         // SAFETY: plain queries of this process's standard handles.
         let given = ids.map(|id| unsafe { GetStdHandle(id) });
-        // (started from a console (a developer's terminal running the windowed Longshot.exe): that one, so what it
+        // (started from a console (a developer's terminal running the windowed Lyra.exe): that one, so what it
         // says is seen there and what it starts shares it; the handles it was given (a launcher's pipes) kept, the
         // others the console's)
         // SAFETY: joins the parent's console, if it has one; nothing is kept past the call.

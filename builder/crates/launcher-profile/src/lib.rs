@@ -7,10 +7,10 @@
 //! <profile>/
 //!   profile.json         which profile it is: its name, colour, the version and the game copy it plays, its build's
 //!                        upscalers, the save slot it starts on ([`Profile`]); every key it does not know kept
-//!   settings.ini         the game's settings (longshot_options.ini's lines)
+//!   settings.ini         the game's settings (lyra_options.ini's lines)
 //!   saves/               the saves alone: save/<uid>/slot_NN/, save-work/
 //!   mods/                its mods, manifest mods alone (a folder with mod.json each; one in an emulator's layout is
-//!                        imported first: `Longshot.exe mod import`)
+//!                        imported first: `Lyra.exe mod import`)
 //! ```
 //!
 //! What is here: [`Profile`], `profile.json` read and written keeping every key it does not know as it is, in its

@@ -3,9 +3,9 @@
 using Avalonia;
 using Avalonia.Headless;
 using Avalonia.Threading;
-using LongshotLauncher;
-using LongshotLauncher.Core;
-using LongshotLauncher.ViewModels;
+using LyraLauncher;
+using LyraLauncher.Core;
+using LyraLauncher.ViewModels;
 using System.Security.Cryptography;
 
 static class LauncherCapture

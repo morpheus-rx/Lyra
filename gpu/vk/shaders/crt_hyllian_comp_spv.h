@@ -26,7 +26,7 @@
    THE SOFTWARE.
 */
 
-// Longshot compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
+// Lyra compute adapter of the pinned libretro source; see third_party/crt_shaders/PROVENANCE.md.
 // Source is the SDR virtual raster, sampled nearest with an opaque-black border.
 // The original vertex offset is applied below; the mask remains measured in output pixels.
 	// 1116.6.0

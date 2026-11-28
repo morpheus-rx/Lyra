@@ -10,7 +10,7 @@ environment a job gets.
   give every build its own keys, so no build took another's).
 - The RAM file system check takes the longest mount holding a path.
 - The queue's tickets are where every version of it looks (scripts/job_queue.py before dev.py): in
-  $XDG_RUNTIME_DIR/longshot-queue as <pid>.json under .lock (Windows: %LOCALAPPDATA%\\Longshot\\queue\\tickets, which
+  $XDG_RUNTIME_DIR/longshot-queue as <pid>.json under .lock (Windows: %LOCALAPPDATA%\\Lyra\\queue\\tickets, which
   `dev.py migrate` leaves in place); the history in the development folder's queue/, job_queue.json read from its old
   place, ~/.config/longshot, until it is moved.
 - Two exclusive jobs run one after the other, two shared ones together (a real queue in a temporary folder).
@@ -19,7 +19,7 @@ environment a job gets.
 - Linux: a cancelled job's processes end too, its command's and those that left its tree (a game whose supervisor a
   SIGTERM ended, one in a session of its own), never another job's; a command that ends by itself leaves what it started
   running.
-- Windows protects a player as Linux does: a longshot.exe with no LONGSHOT_JOB is someone playing (a timed job waits,
+- Windows protects a player as Linux does: a lyra.exe with no LONGSHOT_JOB is someone playing (a timed job waits,
   status names it), one under a job or preparing shaders is not, one whose memory can't be read counts as nobody's;
   a build outside the queue is a longshot-builder (LONGSHOT_QUEUE_HEAVY: a release's longshot-builder-<v>-<p> too), any
   case, or the cargo `dev.py packs run` marks with LONGSHOT_HEAVY, that is not a job's. Checked on a made-up
@@ -222,9 +222,9 @@ class Environment(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(common, "WINDOWS", True):
                 s = q.settings()
                 self.assertEqual(q.state_dir(s), os.path.join(d, "local", "longshot-dev", "queue"))
-                self.assertEqual(q.queue_dir(s), os.path.join(d, "local", "Longshot", "queue", "tickets"))
+                self.assertEqual(q.queue_dir(s), os.path.join(d, "local", "Lyra", "queue", "tickets"))
                 os.makedirs(os.path.join(d, "local", "longshot-dev", "queue"))   # (migrated: the tickets stay)
-                self.assertEqual(q.queue_dir(s), os.path.join(d, "local", "Longshot", "queue", "tickets"))
+                self.assertEqual(q.queue_dir(s), os.path.join(d, "local", "Lyra", "queue", "tickets"))
 
     def test_cpu_sets(self):
         s = dict(q.DEFAULTS)
@@ -382,14 +382,14 @@ class WindowsPlayers(unittest.TestCase):
     environment as its PEB holds them. Main returned "nobody" on Windows whatever ran"""
     PROCS = {   # (pid: (parent, program, command line, environment block; None: its memory can't be read))
         4: (0, "System", None, None),
-        40: (4, "longshot.exe", '"C:\\Games\\Longshot\\longshot.exe"', "=C:=C:\\Games\0PATH=C:\\x\0"),
-        41: (4, "Longshot.exe", "longshot.exe --x", "LONGSHOT_JOB=fps\0PATH=C:\\x\0"),
-        42: (4, "longshot.exe", "longshot.exe --prepare-shaders", "PATH=C:\\x\0"),
-        43: (4, "longshot.exe", None, None),
+        40: (4, "lyra.exe", '"C:\\Games\\Lyra\\lyra.exe"', "=C:=C:\\Games\0PATH=C:\\x\0"),
+        41: (4, "Lyra.exe", "lyra.exe --x", "LONGSHOT_JOB=fps\0PATH=C:\\x\0"),
+        42: (4, "lyra.exe", "lyra.exe --prepare-shaders", "PATH=C:\\x\0"),
+        43: (4, "lyra.exe", None, None),
         50: (4, "longshot-builder.exe", 'longshot-builder.exe build --game g.nup --out C:\\g', "PATH=C:\\x\0"),
         51: (4, "longshot-builder.exe", "longshot-builder.exe build", "LONGSHOT_JOB=b1\0"),
         52: (4, "python.exe", "python.exe -c pass", "PATH=C:\\x\0"),
-        53: (60, "Longshot-Builder.exe", "longshot-builder.exe compile", "PATH=C:\\x\0"),
+        53: (60, "Lyra-Builder.exe", "longshot-builder.exe compile", "PATH=C:\\x\0"),
         54: (4, "longshot-builder-nightly-80-ab12-windows-x64.exe", "x build", "PATH=C:\\x\0"),   # (a release's name)
         55: (4, "cargo.exe", "cargo build -p longshot-builder", "LONGSHOT_HEAVY=cargo\0"),   # (dev.py packs run's)
         56: (4, "cargo.exe", "cargo test", "PATH=C:\\x\0"),   # (anyone else's cargo: no build of ours)
@@ -430,7 +430,7 @@ class WindowsPlayers(unittest.TestCase):
 
     def test_playing(self):
         with mock.patch.object(q.time, "sleep"):
-            self.assertTrue(q.user_playing(self.s), "a longshot.exe of nobody's job: someone is playing")
+            self.assertTrue(q.user_playing(self.s), "a lyra.exe of nobody's job: someone is playing")
             del self.PROCS[40]
             self.assertFalse(q.user_playing(self.s), "a job's game, shader preparation, an unreadable one: nobody")
 
@@ -439,8 +439,8 @@ class WindowsPlayers(unittest.TestCase):
         with mock.patch.object(q, "read_tickets", lambda *a, **k: []), \
                 contextlib.redirect_stdout(out):
             q.status(self.s)
-        self.assertIn("playing: longshot.exe (pid 40)", out.getvalue())
-        self.assertIn("game: Longshot.exe pid 41 under job fps", out.getvalue())
+        self.assertIn("playing: lyra.exe (pid 40)", out.getvalue())
+        self.assertIn("game: Lyra.exe pid 41 under job fps", out.getvalue())
         self.assertIn("a build outside the queue: pid 50", out.getvalue())
 
     def test_builds_outside(self):
@@ -453,10 +453,10 @@ class WindowsPlayers(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "Windows' processes")
 class WindowsPlayersReal(unittest.TestCase):
-    """Real processes: a copy of ping.exe named longshot.exe, with and without LONGSHOT_JOB, read through Toolhelp and PEB"""
+    """Real processes: a copy of ping.exe named lyra.exe, with and without LONGSHOT_JOB, read through Toolhelp and PEB"""
     def setUp(self):
         self.d = tempfile.mkdtemp()
-        self.exe = os.path.join(self.d, "longshot.exe")
+        self.exe = os.path.join(self.d, "lyra.exe")
         shutil.copy(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "PING.EXE"), self.exe)
         self.procs = []
 

@@ -28,7 +28,7 @@ static int is_file(const char *p) {
     return 0;
 }
 static int handover(const char *game, const char *by, int argc, char **argv, char *builder) {
-    return longshot_handover(game, by, argc, argv, is_file, "Longshot.x86_64", builder, 4096);
+    return longshot_handover(game, by, argc, argv, is_file, "Lyra.x86_64", builder, 4096);
 }
 static const struct { const char *text; int got, slot; } slots[] = {
     {"{\"v\": 1, \"start_slot\": \"slot_07\"}", 1, 7},
@@ -64,9 +64,9 @@ static const struct { const char *text; int got, slot; } slots[] = {
 int main(void) {
     static char builder[4096];
     char *none[] = {"longshot", NULL}, *args[] = {"longshot", "--fullscreen", "", NULL};
-    files[0] = "/v/Longshot.x86_64";
+    files[0] = "/v/Lyra.x86_64";
     /* (a version folder's game folder, the builder two folders up, started by itself: handed over) */
-    assert(handover("/v/builds/default/longshot", NULL, 1, none, builder) && !strcmp(builder, "/v/Longshot.x86_64"));
+    assert(handover("/v/builds/default/longshot", NULL, 1, none, builder) && !strcmp(builder, "/v/Lyra.x86_64"));
     assert(handover("/v/builds/ab12/longshot", "", 1, none, builder));
     /* (started by the builder, or the build's own run: never) */
     assert(!handover("/v/builds/default/longshot", "builder", 1, none, builder));
@@ -79,19 +79,19 @@ int main(void) {
     assert(!handover("longshot", NULL, 1, none, builder) && !handover("/longshot", NULL, 1, none, builder));
     assert(!handover("/builds/default/longshot", NULL, 1, none, builder));
     /* (Windows' separators) */
-    files[1] = "C:\\v\\Longshot.x86_64";
-    assert(handover("C:\\v\\builds\\default\\longshot.exe", NULL, 1, none, builder) && !strcmp(builder, files[1]));
+    files[1] = "C:\\v\\Lyra.x86_64";
+    assert(handover("C:\\v\\builds\\default\\lyra.exe", NULL, 1, none, builder) && !strcmp(builder, files[1]));
     /* (a path too long for the buffer: not handed over) */
-    assert(!longshot_handover("/v/builds/default/longshot", NULL, 1, none, is_file, "Longshot.x86_64", builder, 8));
+    assert(!longshot_handover("/v/builds/default/longshot", NULL, 1, none, is_file, "Lyra.x86_64", builder, 8));
     /* (the builder's command line: play, then the game's arguments after --, an empty one kept) */
-    char **v = longshot_handover_argv("/v/Longshot.x86_64", 3, args);
-    assert(!strcmp(v[0], "/v/Longshot.x86_64") && !strcmp(v[1], "play") && !strcmp(v[2], "--") &&
+    char **v = longshot_handover_argv("/v/Lyra.x86_64", 3, args);
+    assert(!strcmp(v[0], "/v/Lyra.x86_64") && !strcmp(v[1], "play") && !strcmp(v[2], "--") &&
            !strcmp(v[3], "--fullscreen") && !strcmp(v[4], "") && !v[5]);
     free(v);
     /* (Windows: the command line's arguments after the program's name, as Windows splits it) */
-    assert(!wcscmp(longshot_cmdline_tail(L"\"C:\\a b\\longshot.exe\"  --x \"y z\""), L"--x \"y z\""));
-    assert(!wcscmp(longshot_cmdline_tail(L"longshot.exe\t-w"), L"-w"));
-    assert(!wcscmp(longshot_cmdline_tail(L"longshot.exe"), L""));
+    assert(!wcscmp(longshot_cmdline_tail(L"\"C:\\a b\\lyra.exe\"  --x \"y z\""), L"--x \"y z\""));
+    assert(!wcscmp(longshot_cmdline_tail(L"lyra.exe\t-w"), L"-w"));
+    assert(!wcscmp(longshot_cmdline_tail(L"lyra.exe"), L""));
     assert(!wcscmp(longshot_cmdline_tail(L"\"C:\\unclosed"), L""));
     /* (the profile's saves, settings and file: from LONGSHOT_PROFILE, a separator at its end left out) */
     static char saves[64];
@@ -133,7 +133,7 @@ def sources():
         raise SystemExit("build_driver::play still has the exit code or the variable the channel replaced")
     if '#define LONGSHOT_BUILDS "builds"' not in header or 'pub const BUILDS: &str = "builds";' not in play:
         raise SystemExit("the version folder's builds/ is not the same on both sides")
-    for name in ("Longshot.exe", "Longshot.x86_64"):
+    for name in ("Lyra.exe", "Lyra.x86_64"):
         if f'"{name}"' not in header or f'"{name}"' not in play:
             raise SystemExit(f"{name}: not a name both the game and the builder have")
     # (both starts hand over first, before anything of the game runs or is written: Windows after its paths' check,
@@ -151,7 +151,7 @@ def sources():
     if "execv(builder, v)" not in main or "CreateProcessW(wbuilder, cmd" not in main:
         raise SystemExit("hos_main.c: the hand-over starts no builder")
     # (the profile: its saves/ the save folder, never the user folder, whatever --user names; its settings.ini the
-    # settings file, nothing else naming one; its start slot handed on in both starts, after longshot_env.txt, one the
+    # settings file, nothing else naming one; its start slot handed on in both starts, after lyra_env.txt, one the
     # environment brought taken away first)
     nn_fs = (ROOT / "host" / "nn_fs.c").read_text(encoding="utf-8")
     if not re.search(r"if \(longshot_profile_saves\(getenv\(LONGSHOT_PROFILE\)", nn_fs) or "hos_user_named" in nn_fs:
@@ -159,7 +159,7 @@ def sources():
     if "hos_user_named" in main or "longshot_profile_saves" in main:
         raise SystemExit("hos_main.c: --user still says it was named, or the profile is still the user folder")
     if main.count("    load_longshot_env();\n    profile_start_slot();") != 2:
-        raise SystemExit("hos_main.c: the profile's start slot is not handed on right after longshot_env.txt in both starts")
+        raise SystemExit("hos_main.c: the profile's start slot is not handed on right after lyra_env.txt in both starts")
     slot = main[main.index("static void profile_start_slot(void) {"):]
     slot = slot[:slot.index("\n}\n")]
     if not slot.index('unsetenv("HOS_START_SLOT")') < slot.index("longshot_profile_file(profile"):

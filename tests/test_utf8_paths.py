@@ -3,11 +3,11 @@ MANIFEST), so a game folder named
 outside the system's ANSI code page (Japanese on a Western Windows, an emoji anywhere) opens; before, the game closed at start.
 
 Everywhere: the manifest, as the .res the builder writes (build-compile's manifest_res example: that exe_resources links it
-into longshot.exe is build-compile's own test, src/exe_resources_tests.rs), that host/hos_main.c checks at start,
+into lyra.exe is build-compile's own test, src/exe_resources_tests.rs), that host/hos_main.c checks at start,
 and that host/ and gpu/vk convert no text with the ANSI code page (CP_ACP and the like: UTF-8 is the one code page of the game's
 char strings). With a compiler for Windows: tests/utf8_paths_test.c (host/hos_main.c's narrow_paths_ok pasted in) built with the
 manifest, and once without it. On Windows both run from a folder named "ゲーム Zélda 🎮": with the manifest the A functions,
-fopen, argv, getenv and the log (stderr freopen'd, as longshot_log.txt) are UTF-8 and the paths round-trip; without it the
+fopen, argv, getenv and the log (stderr freopen'd, as lyra_log.txt) are UTF-8 and the paths round-trip; without it the
 start-up check refuses the folder (as the game used to fail).
 Elsewhere the build is checked to carry the manifest resource (LONGSHOT_MINGW=<llvm-mingw> on Linux).
 
@@ -153,7 +153,7 @@ def check_probe(cc_arg, manifest):
             copy = run_dir / exe.name
             shutil.copyfile(exe, copy)
             env = dict(os.environ, HOS_HEADLESS="1")
-            r = subprocess.run([str(copy), mode, "Longshot-DLSS ゼルダ Zélda"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+            r = subprocess.run([str(copy), mode, "Lyra-DLSS ゼルダ Zélda"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
                                cwd=str(run_dir))
             print(r.stdout.strip())
             assert r.returncode == 0, "%s %s: %s%s" % (exe.name, mode, r.stdout, r.stderr)

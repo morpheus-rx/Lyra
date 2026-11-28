@@ -33,7 +33,7 @@ fn the_windows_game_links_the_manifest_with_or_without_an_icon() {
     assert_eq!(exe_resources(&o, &l).unwrap(), vec![manifest.clone()], "no icon in the tree: the manifest alone");
     assert_eq!(std::fs::read(&manifest).unwrap(), generated::res::manifest_res());
 
-    // (an icon: Longshot's brand first, the manifest still last)
+    // (an icon: Lyra's brand first, the manifest still last)
     let png = b"\x89PNG\r\n\x1a\nxyz";
     let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
     ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
@@ -49,5 +49,5 @@ fn the_windows_game_links_the_manifest_with_or_without_an_icon() {
 fn the_linux_game_is_named_longshot() {
     // (NVIDIA's Linux driver files its shader cache by the program's file name alone: tests/test_driver_cache_folder.py)
     assert_eq!(game_exe_name(true), "longshot");
-    assert_eq!(game_exe_name(false), "longshot.exe");
+    assert_eq!(game_exe_name(false), "lyra.exe");
 }

@@ -3,11 +3,11 @@
 Built from the header as the game has it and run on a folder of its own (tests/spirv_pack_test.cpp):
 
 - the same words are one blob, read back by their place, and a read at another place or count is refused;
-- two Longshots on one store each find what the other wrote (each append reads the index the other wrote first);
+- two Lyras on one store each find what the other wrote (each append reads the index the other wrote first);
 - the next start finds the same blobs; a write cut short, or a pack cut short by hand, loses only what nothing names, and the
   next blob goes past every place an entry names;
 - words changed under a blob's head, or zeros where its head was, are not read nor given out again: written again;
-- an index entry cut short (a full disk) leaves the entries after it on their grid, for this Longshot and the others;
+- an index entry cut short (a full disk) leaves the entries after it on their grid, for this Lyra and the others;
 - a store file held by another program at the start (Windows): none this run, and the store kept rather than made again;
 - a deleted store comes back with another id and none of the old blobs, which is what makes a game folder's cache start over
   (vk_progcache.cpp disk_init);

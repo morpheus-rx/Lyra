@@ -30,7 +30,7 @@ pub(crate) use shader_receipt::{preparation_lease, preparation_lock_path};
 pub const SILENCE: Duration = Duration::from_secs(15 * 60);
 
 /// The variable the game is told its shader cache folder in (gpu/vk/vk_paths.h cache_path; the switch's row in
-/// gpu/vk/switches.def): set for the game play starts and for the preparation, never read from longshot_env.txt.
+/// gpu/vk/switches.def): set for the game play starts and for the preparation, never read from lyra_env.txt.
 pub const SHADER_CACHE_VAR: &str = "LONGSHOT_SHADER_CACHE";
 /// The shader cache folders' folder in the builder's cache: `<cache>/shaders/<translator stamp>/<driver>/`.
 pub const SHADERS: &str = "shaders";
@@ -104,7 +104,7 @@ fn shader_store(windows: bool, get: impl Fn(&str) -> Option<std::ffi::OsString>)
     let absolute = |key| get(key).map(PathBuf::from).filter(|p| p.is_absolute());
     if get("LONGSHOT_CACHE").is_none_or(|s| s.is_empty()) {
         let old = if windows {
-            absolute("LOCALAPPDATA").map(|p| p.join("Longshot/shaders"))
+            absolute("LOCALAPPDATA").map(|p| p.join("Lyra/shaders"))
         } else {
             absolute("XDG_CACHE_HOME")
                 .or_else(|| absolute("HOME").map(|p| p.join(".cache")))
@@ -205,7 +205,7 @@ fn supervised(
     let cache_unavailable = std::cell::Cell::new(false);
     let report = |stream, message: &str| {
         if message.contains("vk: program cache ")
-            && (message.contains("another Longshot is using it: this one runs without it")
+            && (message.contains("another Lyra is using it: this one runs without it")
                 || message.contains("did not open: this run without the cache"))
         {
             cache_unavailable.set(true);

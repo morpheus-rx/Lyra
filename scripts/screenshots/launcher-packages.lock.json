@@ -227,7 +227,7 @@
           "Avalonia.Desktop": "[12.1.6, 12.1.6]",
           "Avalonia.Themes.Fluent": "[12.1.6, 12.1.6]",
           "Avalonia.Wayland": "[12.1.6, 12.1.6]",
-          "LongshotLauncher.Core": "[1.0.0, )"
+          "LyraLauncher.Core": "[1.0.0, )"
         }
       },
       "longshotlauncher.core": {

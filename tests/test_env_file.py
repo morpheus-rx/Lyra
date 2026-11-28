@@ -1,7 +1,7 @@
-"""HOS_ENV_FILE names the switches file a run reads instead of longshot_env.txt beside the game.
+"""HOS_ENV_FILE names the switches file a run reads instead of lyra_env.txt beside the game.
 
-A scripted or A/B test run brings its own switches this way, and the player's longshot_env.txt is neither read nor
-changed. Unset or empty, the game reads longshot_env.txt as before. A named file that does not exist sets nothing: the
+A scripted or A/B test run brings its own switches this way, and the player's lyra_env.txt is neither read nor
+changed. Unset or empty, the game reads lyra_env.txt as before. A named file that does not exist sets nothing: the
 run does not fall back to the player's switches. A switch already in the environment the game was started with goes over
 the file's line for it. HOS_CONTROL_PEER_SID, which lets another account into the control bridge's pipe, is refused from
 the player's file and still read from the environment.
@@ -31,13 +31,13 @@ def main():
         game = tmp / "game"
         game.mkdir()
         # (the player's file sets the game's switches only: not the system's variables, HOS_ENV_FILE or paths)
-        (game / "longshot_env.txt").write_text(
+        (game / "lyra_env.txt").write_text(
             "HOS_T_BESIDE=1\nHOS_T_SHARED=beside\nVK_ADD_LAYER_PATH=/x\nLD_PRELOAD=/x.so\nPATH=C:\\x\nSDL_DYNAMIC_API=/x.so\n"
             "HOS_ENV_FILE=other.txt\nHOS_SAMPLE_FILE=/home/x/.bashrc\nRX_VK_DUMP_DIR=C:\\Users\\x\nRX_VK_SKIP_CODE=2c56,ab\n"
             "RX_VK_DLSS_DIR=/opt/ngx\nHOS_T_HOME=~\nSDL_VULKAN_LIBRARY=x.dll\nSDL_VIDEO_EGL_DRIVER=x.so\n"
             "SDL_AUDIODRIVER=pulseaudio\nHOS_T_UP=..\nHOS_SAMPLE_FILE=longshot_vk.dll\nRX_VK_FRAME_LOG=x.txt\n"
             "RX_VK_DUMP_DIR=dumps\nHOS_PRESENT_TRACE=t.txt\nRX_VK_DLSS_DIR=\\\\server\\share\n"
-            "HOS_AUDIO_DUMP=image.bin\nLONGSHOT_PROFILE=p\nLONGSHOT_SHADER_CACHE=c\nRX_VK_HANG_DUMP=longshot_options.ini\nRX_VK_SHOTS=user\n"
+            "HOS_AUDIO_DUMP=image.bin\nLONGSHOT_PROFILE=p\nLONGSHOT_SHADER_CACHE=c\nRX_VK_HANG_DUMP=lyra_options.ini\nRX_VK_SHOTS=user\n"
             "HOS_INPUT_SCRIPT=1:A,2:A\nRX_VK_MENU_SCRIPT=1:INS\nHOS_CONTROL_PEER_SID=S-1-5-21-1-2-3-1001\n"
             "HOS_T_NOTE=0  # mute\nHOS_T_TAB=off\t# a tab before it\nHOS_T_HASH=a#b\nHOS_T_ONLY= # nothing but a note\n", encoding="utf-8")
         (tmp / "test_env.txt").write_text("# a test run's own switches\nHOS_T_OTHER=1\nHOS_T_SHARED=other\n"
@@ -45,10 +45,10 @@ def main():
         (tmp / "precedence.txt").write_text("HOS_T_LAUNCH=file\nHOS_T_TWICE=first\nHOS_T_FRESH=1\nHOS_T_TWICE=second\n",
                                             encoding="utf-8")
         (game / "config").mkdir()
-        (game / "config" / "longshot_env.txt").write_text("HOS_T_SHARED=organized\n", encoding="utf-8")
+        (game / "config" / "lyra_env.txt").write_text("HOS_T_SHARED=organized\n", encoding="utf-8")
         profile = tmp / "profile"
         profile.mkdir()
-        (profile / "longshot_env.txt").write_text("HOS_T_SHARED=profile\n", encoding="utf-8")
+        (profile / "lyra_env.txt").write_text("HOS_T_SHARED=profile\n", encoding="utf-8")
         exe = str(game / "longshot").replace("\\", "\\\\")
         fixture = r'''#include <stdio.h>
 #include <stdlib.h>
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
     clear();
     load_longshot_env();
     CHECK(is("HOS_T_SHARED", "profile"));
-    printf("PASS: HOS_ENV_FILE replaces longshot_env.txt; unset or empty reads it as before; the player's file sets only the game's switches, never HOS_CONTROL_PEER_SID, and a note after a value is not part of it; the environment goes over the file\n");
+    printf("PASS: HOS_ENV_FILE replaces lyra_env.txt; unset or empty reads it as before; the player's file sets only the game's switches, never HOS_CONTROL_PEER_SID, and a note after a value is not part of it; the environment goes over the file\n");
     return 0;
 }
 '''
@@ -161,10 +161,10 @@ int main(int argc, char **argv) {
         out = tmp / "fixture"
         subprocess.run([a.cc, "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Werror", "-I", str(ROOT / "host"), str(src), "-o", str(out)],
                        check=True)
-        before = (game / "longshot_env.txt").read_text(encoding="utf-8")
+        before = (game / "lyra_env.txt").read_text(encoding="utf-8")
         subprocess.run([str(out), str(tmp / "test_env.txt"), str(tmp / "missing.txt"), str(tmp / "precedence.txt"), str(profile), str(tmp / "empty-profile")], check=True)
-        if (game / "longshot_env.txt").read_text(encoding="utf-8") != before:
-            raise SystemExit("the player's longshot_env.txt was changed")
+        if (game / "lyra_env.txt").read_text(encoding="utf-8") != before:
+            raise SystemExit("the player's lyra_env.txt was changed")
 
 
 if __name__ == "__main__":

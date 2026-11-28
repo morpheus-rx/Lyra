@@ -295,7 +295,7 @@ impl Profile {
         self.string("color")
     }
 
-    /// `"version"`: the Longshot version it plays (the launcher's name for it); none, the launcher's default.
+    /// `"version"`: the Lyra version it plays (the launcher's name for it); none, the launcher's default.
     #[must_use]
     pub fn version(&self) -> Option<String> {
         self.string("version")

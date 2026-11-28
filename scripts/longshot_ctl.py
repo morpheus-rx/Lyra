@@ -408,7 +408,7 @@ def main(argv=None):
     q.add_argument("--user", help="the game's --user folder (its recordings, the mouse's sensitivity; not its saves or "
                    "settings, which are its profile's)")
     q.add_argument("--data", help="XDG_DATA_HOME for the run (its user folder on Linux)")
-    q.add_argument("--options", metavar="FILE", help="the run's settings (longshot_options.ini's lines), copied as its "
+    q.add_argument("--options", metavar="FILE", help="the run's settings (lyra_options.ini's lines), copied as its "
                    "profile's settings.ini")
     which = q.add_mutually_exclusive_group()
     which.add_argument("--save", help="a save folder (<profile>/saves/save/<user id>, or <data>/longshot/save/<user id>) "

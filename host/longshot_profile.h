@@ -2,7 +2,7 @@
    which longshot-builder's play gives the game it starts (builder/crates/build-driver/src/play.rs; its reader and
    writer of profile.json is builder/crates/launcher-profile):
      <profile>/profile.json   which profile it is; the game reads its start_slot alone (longshot_profile_start_slot)
-     <profile>/settings.ini   the game's settings (longshot_options.ini's lines: host/options_path.c)
+     <profile>/settings.ini   the game's settings (lyra_options.ini's lines: host/options_path.c)
      <profile>/saves/         the saves alone, save/<uid>/ and save-work/ (host/save_dir.h, host/nn_fs.c)
    These three come from the profile alone: no switch and no command line names another place (a developer's or a
    test's run plays a profile of its own, scripts/longshot_bridge.py). Everything else of the game's stays where it is

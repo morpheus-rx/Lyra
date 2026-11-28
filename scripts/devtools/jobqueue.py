@@ -90,7 +90,7 @@ DEFAULTS = {
     "LONGSHOT_QUEUE_QUIET": "1",
     "LONGSHOT_QUEUE_SCOPE": "1",
     "LONGSHOT_QUEUE_NO_SWAP": "1",
-    "LONGSHOT_QUEUE_GAMES": "longshot,longshot.exe,hookshot,lichii",
+    "LONGSHOT_QUEUE_GAMES": "longshot,lyra.exe,hookshot,lichii",
     # (program names, * a wildcard: a release's longshot-builder-<version>-<platform> too)
     "LONGSHOT_QUEUE_HEAVY": "longshot-builder,longshot-builder.exe,longshot-builder-*",
     "LONGSHOT_QUEUE_TIMING_CPUS": "",

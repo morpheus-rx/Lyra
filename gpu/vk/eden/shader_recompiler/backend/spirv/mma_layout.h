@@ -48,7 +48,7 @@ inline uint32_t mma_software_staged_b = 0;
 // and no lane of a subgroup is missing at its barriers; without it no program stages B
 inline bool mma_software_full_subgroups = false;
 // (amd-fix) float colour outputs carry no NaN or infinity to their target (EmitSetFragColor): one NaN texel spreads
-// through bloom/blur/downsample averages into glowing blocks (OoT's flowers on AMD, Longshot issue 606). On for every
+// through bloom/blur/downsample averages into glowing blocks (OoT's flowers on AMD, Lyra issue 606). On for every
 // card since v2.0.6 (vk_coopmat.cpp coopmat_init); RX_VK_NAN_GUARD=0 turns it off. Idea from NX2navi patch 0027.
 inline bool frag_nan_guard = false;
 // (amd-fix) gl_Position decorated Invariant (vertex and mesh outputs): the game draws a depth pre-pass, then the colour

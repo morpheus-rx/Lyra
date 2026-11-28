@@ -159,7 +159,7 @@ static void *reserve_large(SIZE_T size) {
 
 #if !defined(_WIN32) && !defined(A64_MEM_ZERO)
 extern int hos_guest_memfd;   /* (below) */
-static int startup_stderr = -1;   /* (keep startup warnings visible if stderr becomes longshot_log.txt) */
+static int startup_stderr = -1;   /* (keep startup warnings visible if stderr becomes lyra_log.txt) */
 #endif
 /* The guest window lives at the constant A64_HOST_BASE (rt/a64.h), so lifted code never loads its base. */
 static int reserve_guest(void) {
@@ -290,9 +290,9 @@ static void call_guest(Ctx *c, uint64_t addr, uint64_t sp, const char *what) {
 }
 
 /* (longshot) Saves live outside the game folder, so a rebuilt or updated game folder still finds them: on Linux in
-   $XDG_DATA_HOME/longshot (~/.local/share/longshot); on Windows in %APPDATA%\Longshot, the folder the Longshot Launcher gives
-   every build as --user (LongshotLauncher Core/Saves.cs LongshotRoot), so a game started by itself (RecompLauncher, a shortcut)
-   keeps the same saves. The settings stay where options_path.c puts them (the game folder's longshot_options.ini, which
+   $XDG_DATA_HOME/longshot (~/.local/share/lyra); on Windows in %APPDATA%\Lyra, the folder the Lyra Launcher gives
+   every build as --user (LyraLauncher Core/Saves.cs LyraRoot), so a game started by itself (RecompLauncher, a shortcut)
+   keeps the same saves. The settings stay where options_path.c puts them (the game folder's lyra_options.ini, which
    RecompLauncher writes, when there is no --user).
    A user/ folder beside the executable from before is moved there the first time, entry by entry: each copied whole into the
    new place, then all renamed to their names, then the move committed, and only then the old entries deleted, so a start cut
@@ -302,7 +302,7 @@ static void call_guest(Ctx *c, uint64_t addr, uint64_t sp, const char *what) {
    (linux) A symbolic link in it, to saves the player keeps elsewhere (a synced folder, another drive), is made again in the
    new place, to the same folder, and never entered. It was moved as it stood, and one written from where it stood
    ("../../saves") then named nothing; from another drive it was copied as the folder it names and delete_tree emptied
-   that folder, which is not Longshot's: the next start found the link still here, kept the old place, and showed no
+   that folder, which is not Lyra's: the next start found the link still here, kept the old place, and showed no
    saves. A user/ that is a link itself is the player's choice of place, and is used as it is. (Windows) A user\ that is a
    link or a junction is used as it is too; one in it is not made again, so the old place keeps every entry. */
 static int is_dir(const char *p) {
@@ -489,10 +489,10 @@ static const char *saves_dir(const char *beside) {
     /* (a pending journal belongs with C; let the next save mount finish recovery before moving C) */
     if (save_work_pending(beside)) return beside;
 #ifdef _WIN32
-    /* (Windows: %APPDATA%\Longshot itself, as the launcher has it; an APPDATA that is no full path: the old place) */
+    /* (Windows: %APPDATA%\Lyra itself, as the launcher has it; an APPDATA that is no full path: the old place) */
     const char *appdata = getenv("APPDATA");
     if (!appdata || !appdata[0] || !(appdata[1] == ':' || (appdata[0] == '\\' && appdata[1] == '\\')) ||
-        snprintf(dir, sizeof dir, "%s\\Longshot", appdata) >= (int)sizeof dir)
+        snprintf(dir, sizeof dir, "%s\\Lyra", appdata) >= (int)sizeof dir)
         return beside;
     CreateDirectoryA(dir, NULL);
 #else
@@ -606,7 +606,7 @@ static const char *saves_dir(const char *beside) {
         const char *sep = strrchr(beside, SEP);
         snprintf(note, sizeof note, "%.*s" SEP_S "saves-moved.txt", sep ? (int)(sep - beside) : 0, beside);
         char text[HOS_PATH_CAP + 160];
-        const int n = snprintf(text, sizeof text, "Longshot's saves are now in\n%s\n\nThey moved there from the user folder that was here.\n", dir);
+        const int n = snprintf(text, sizeof text, "Lyra's saves are now in\n%s\n\nThey moved there from the user folder that was here.\n", dir);
         if (n > 0 && (size_t)n < sizeof text) hos_atomic_write(note, text, (size_t)n);
         hos_log("saves: moved from %s to %s", beside, dir);
     }
@@ -630,12 +630,12 @@ static void recover_writes(void) {
     hos_atomic_remove_stale(path);
 }
 
-/* longshot_env.txt in the profile, or beside the game when the profile has none: NAME=VALUE lines set as environment variables before anything reads them, for the
+/* lyra_env.txt in the profile, or beside the game when the profile has none: NAME=VALUE lines set as environment variables before anything reads them, for the
    switches players are asked to test (RX_VK_NOOPT and the rest). Lines starting with # are notes. On Linux this runs
    before the window, so HOS_HEADLESS and HOS_WINDOW_SIZE are already set when the window is made.
    HOS_ENV_FILE=<path> reads that file instead: a scripted or A/B test run brings its own switches and leaves the
-   player's longshot_env.txt as it is.
-   (longshot) longshot_env.txt is a file players pass around, so it sets only the game's own switches (RX_, HOS_,
+   player's lyra_env.txt as it is.
+   (longshot) lyra_env.txt is a file players pass around, so it sets only the game's own switches (RX_, HOS_,
    LONGSHOT_, EDEN_, NVN_ and SDL_ names), never HOS_ENV_FILE, HOS_CONTROL_PEER_SID or SDL's library override, and no
    value that is a path but RX_VK_DLSS_DIR's: the system's variables (the Vulkan loader's layers, PATH and the like) can
    load code, and the dump switches write files where they name. The file HOS_ENV_FILE names sets anything. */
@@ -682,7 +682,7 @@ static void load_longshot_env(void) {
     if (other && *other) {
         f = fopen(other, "r");
     } else {
-        if (longshot_profile_path(getenv(LONGSHOT_PROFILE), SEP, "longshot_env.txt", path, sizeof path)) {
+        if (longshot_profile_path(getenv(LONGSHOT_PROFILE), SEP, "lyra_env.txt", path, sizeof path)) {
             f = fopen(path, "r");
             if (!f && errno != ENOENT) return;
         }
@@ -690,7 +690,7 @@ static void load_longshot_env(void) {
             DWORD n = hos_game_path_a(path, HOS_PATH_CAP);
             if (!n || n >= HOS_PATH_CAP) return;
             while (n && path[n - 1] != 92 && path[n - 1] != 47) n--;
-            snprintf(path + n, sizeof path - n, "%s", hos_organized_build() ? "config/longshot_env.txt" : "longshot_env.txt");
+            snprintf(path + n, sizeof path - n, "%s", hos_organized_build() ? "config/lyra_env.txt" : "lyra_env.txt");
             f = fopen(path, "r");
         }
     }
@@ -722,14 +722,14 @@ static void load_longshot_env(void) {
                 break;
             }
         if (!(other && *other) && !env_line_allowed(s, eq + 1)) {
-            fprintf(stderr, "env: longshot_env.txt: %s left out (only the game's switches, and no paths, are taken from it)\n", s);
+            fprintf(stderr, "env: lyra_env.txt: %s left out (only the game's switches, and no paths, are taken from it)\n", s);
             continue;
         }
         int ours = 0;
         for (int i = 0; i < from_file_n && !ours; i++) ours = !strcmp(from_file[i], s);
         if (!ours && getenv(s)) {
             fprintf(stderr, "env: %s: %s left out (set in the environment, which goes first)\n",
-                    other && *other ? "HOS_ENV_FILE" : "longshot_env.txt", s);
+                    other && *other ? "HOS_ENV_FILE" : "lyra_env.txt", s);
             continue;
         }
         if (!ours && from_file_n < (int)(sizeof from_file / sizeof *from_file) && strlen(s) < sizeof from_file[0])
@@ -744,7 +744,7 @@ static void load_longshot_env(void) {
     fclose(f);
 }
 
-/* Switches this build no longer reads, still set (in the environment or longshot_env.txt, as older issues told players):
+/* Switches this build no longer reads, still set (in the environment or lyra_env.txt, as older issues told players):
    one log line each, naming what took its place, so a bug report shows the switch did nothing. Only the names of
    another family are left here: a removed RX_ or HOS_ switch is a GONE row of gpu/vk/switches.def, said by the
    renderer's start (switches.h) */
@@ -779,7 +779,7 @@ static int memory_notice_text(unsigned long long ram_mb, unsigned long long swap
 #if defined(__linux__) && !defined(_WIN32)
     if (ram_mb < HOS_MEMORY_NEEDED_MB) {
         snprintf(out, cap,
-                 "This PC has %.1f GiB of RAM and %.1f GiB of swap. Longshot recommends 16 GB of RAM or more; "
+                 "This PC has %.1f GiB of RAM and %.1f GiB of swap. Lyra recommends 16 GB of RAM or more; "
                  "the game alone can use more than 13 GiB.\n\n"
                  "Swap can prevent an out-of-memory exit, but heavy swapping can make the game and desktop unresponsive. "
                  "Close other programs before playing. More swap is not a replacement for RAM. The game starts anyway.",
@@ -826,7 +826,7 @@ static void memory_notice(void) {
     int hos_sdl_load(void);
     hos_sdl_load();   /* (host/posix MessageBoxA shows it through the SDL already loaded) */
 #endif
-    MessageBoxA(NULL, text, "Longshot", MB_OK | MB_ICONWARNING);
+    MessageBoxA(NULL, text, "Lyra", MB_OK | MB_ICONWARNING);
 }
 #endif
 /* (longshot, linux) What driver_env_choose did with the driver's environment, said again in the game's own log once it is open
@@ -837,8 +837,8 @@ static void driver_env_log(void) {
 }
 /* (longshot) The profile's start slot (host/longshot_profile.h): with LONGSHOT_PROFILE, its profile.json's start_slot
    handed on to the game's side as HOS_START_SLOT (0-99), the slot the run starts on. The profile is its one source: a
-   HOS_START_SLOT the environment or longshot_env.txt brought is taken away first, so the run starts on the profile's slot
-   or on none. Set before anything reads it (after longshot_env.txt); the log says what it did once it is open
+   HOS_START_SLOT the environment or lyra_env.txt brought is taken away first, so the run starts on the profile's slot
+   or on none. Set before anything reads it (after lyra_env.txt); the log says what it did once it is open
    (profile_note_log). The pressing is the Skip title mod's (the Mod API's) */
 static char profile_note[512];
 static void profile_start_slot(void) {
@@ -913,13 +913,13 @@ static int narrow_paths_ok(int argc, char **argv) {
     if (!quiet) {
         wchar_t text[HOS_PATH_CAP + 640];
         _snwprintf(text, sizeof text / sizeof text[0],
-                   L"Longshot can't open its files in this folder:\n\n%ls\n\n"
-                   L"%ls\n\nMove the game folder somewhere with a shorter name of plain letters and digits (for example C:\\Games\\Longshot), "
+                   L"Lyra can't open its files in this folder:\n\n%ls\n\n"
+                   L"%ls\n\nMove the game folder somewhere with a shorter name of plain letters and digits (for example C:\\Games\\Lyra), "
                    L"or update Windows.",
                    w, GetACP() == CP_UTF8 ? L"The path is too long."
                                           : L"Its name has characters this Windows can only give the game from Windows 10 version 1903 on.");
         text[sizeof text / sizeof text[0] - 1] = 0;
-        MessageBoxW(NULL, text, L"Longshot", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+        MessageBoxW(NULL, text, L"Lyra", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
     }
     return 0;
 }
@@ -999,7 +999,7 @@ static int game_main(int argc, char **argv) {
     game_init();   /* (the game's own start: its switches, game/game.h) */
 #ifdef _WIN32
     {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
-        // Windows answered such a thread 2560 x 1440: the picture was that size, in the corner of the window. Longshot issues 15, 18, 20)
+        // Windows answered such a thread 2560 x 1440: the picture was that size, in the corner of the window. Lyra issues 15, 18, 20)
         typedef BOOL(WINAPI * SetAware)(void *);
         SetAware set = (SetAware)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
         if (set && !env_on("HOS_DPI_UNAWARE")) set((void *)(intptr_t)-4);
@@ -1007,7 +1007,7 @@ static int game_main(int argc, char **argv) {
 #endif
     void hos_crash_record_prepare(const char *log_path);
     int hos_log_redact_file(const char *path, const char *run_id);   /* (host/log_redact.h) */
-    {   // (started from its icon the game has nowhere to log to: longshot_log.txt in the game folder's logs/ (game/game_layout.c), for players to send in)
+    {   // (started from its icon the game has nowhere to log to: lyra_log.txt in the game folder's logs/ (game/game_layout.c), for players to send in)
 #ifdef _WIN32
         {   /* (started again by the Insert menu's Restart now (host/hos_relaunch.c): the run before still has its log open until
                it exits, so wait for it (up to 10 s) before the log moves to .1, or the move fails and its log is overwritten) */
@@ -1057,13 +1057,13 @@ static int game_main(int argc, char **argv) {
                 memcpy(path + n, log_dir, log_len + 1);
                 if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) path[n + log_len] = path[n - 1], n += (DWORD)log_len + 1;
             }
-            memcpy(path + n, "longshot_log.txt", 17);
+            memcpy(path + n, "lyra_log.txt", 17);
             hos_crash_record_prepare(path);   /* recovery before rotation; keep this run's actual destination */
             /* (the four runs before stay as longshot_log.1.txt (the last) to .4.txt: a player who started the game again after a
                crash sent in the new run's log, and the crash was gone) */
             char from[HOS_PATH_CAP + 32], to[HOS_PATH_CAP + 32];
             for (int k = 4; k >= 1; k--) {
-                if (k == 1) memcpy(from + n, "longshot_log.txt", 17), memcpy(from, path, n);
+                if (k == 1) memcpy(from + n, "lyra_log.txt", 17), memcpy(from, path, n);
                 else memcpy(from, path, n), snprintf(from + n, 32, "longshot_log.%d.txt", k - 1);
                 memcpy(to, path, n), snprintf(to + n, 32, "longshot_log.%d.txt", k);
                 MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING);
@@ -1102,7 +1102,7 @@ static int game_main(int argc, char **argv) {
     hos_control_start(LONGSHOT_VERSION);   /* (HOS_CONTROL=<socket>: the control bridge, host/control.c) */
     const char *image = NULL;
     /* (longshot) --compile-shaders all or most: what a preparation of this run builds (gpu/vk/vk_draw.cpp compile_all), over
-       compile_shaders= in longshot_options.ini; as RX_VK_COMPILE_SHADERS, set before --prepare-shaders runs, wherever it stands */
+       compile_shaders= in lyra_options.ini; as RX_VK_COMPILE_SHADERS, set before --prepare-shaders runs, wherever it stands */
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--compile-shaders")) {
 #ifdef _WIN32
@@ -1369,9 +1369,9 @@ static DWORD WINAPI game_thread(void *p) {
    in OoT, vk_draw.cpp predict_run) are built into the driver's disk cache alone, not into longshot_vk_pipelines.bin, which is read in whole
    at every start. NVIDIA's cache holds 1 GiB by default and cleans itself down to that as it is written: a full preparation filled
    it to the limit (1026 MB) and the pipelines it dropped were compiled again in play. Mesa's (RADV, ANV) has the same 1 GiB default.
-   Raised for this process only, before anything loads Vulkan; a value the player set (or longshot_env.txt) is kept. Windows: the
+   Raised for this process only, before anything loads Vulkan; a value the player set (or lyra_env.txt) is kept. Windows: the
    NVIDIA driver takes its size from the control panel's Shader Cache Size alone (no environment variable), for every program;
-   the launcher raises it through NVIDIA's driver settings (LongshotLauncher's DriverSettings.RaiseShaderCache), and the game
+   the launcher raises it through NVIDIA's driver settings (LyraLauncher's DriverSettings.RaiseShaderCache), and the game
    reads it for the log and the pipeline cache file's rule (gpu/vk/nvidia_cache_limit.h) */
 static void driver_cache_room(void) {
     setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 0);   /* (10 GiB, bytes) */
@@ -1384,7 +1384,7 @@ static void driver_cache_room(void) {
    7.9 ms each at the first start and at the second, against 0.06 ms from the cache; driver 620.70). The folder a player or a
    launcher named is made here, before anything loads Vulkan. Mesa makes its own (MESA_SHADER_CACHE_DIR, parents too). Not needed:
    NVIDIA files the cache by the program's file name alone (bin/longshot), not its folder, bytes or date, nor VkApplicationInfo, so
-   an update in place, a folder moved or copied and every Longshot folder on the PC share one cache (a cache of another driver or
+   an update in place, a folder moved or copied and every Lyra folder on the PC share one cache (a cache of another driver or
    GPU is the driver's to drop) */
 static void driver_cache_folder(void) {
     const char *dir = getenv("__GL_SHADER_DISK_CACHE_PATH");
@@ -1417,7 +1417,7 @@ static void driver_cache_folder(void) {
    or "1x1", and loaded them in 22 s without it or with it naming no file. The preparation (the Builder, a first start from the
    desktop) runs without it, so every start from Game Mode compiled again what it built. Dropped only when it names a file that
    exists, which is when RADV reads it; no other driver reads it. RX_VK_HALF_RATE_SHADING=1 keeps it: Steam's Half Rate Shading
-   works for Longshot then (little: RADV leaves a fragment program that reads its position at full rate, and nearly all of
+   works for Lyra then (little: RADV leaves a fragment program that reads its position at full rate, and nearly all of
    ours do), and the starts in Game Mode compile their own pipelines. RADV_FORCE_VRS, a rate someone set by hand, is kept.
    The variable is named in LONGSHOT_DRIVER_ENV_SET for the renderer's driver cache line. A restart (hos_relaunch.c) starts
    again from the first environment and drops it again */
@@ -1433,7 +1433,7 @@ static void driver_env_choose(void) {
     } else {
         snprintf(driver_env_said, sizeof driver_env_said,
                  "vk: RADV_FORCE_VRS_CONFIG_FILE=%.300s dropped: with it RADV gives every graphics pipeline another key than the "
-                 "preparation's and compiles them all again; Steam's Half Rate Shading has no effect on Longshot "
+                 "preparation's and compiles them all again; Steam's Half Rate Shading has no effect on Lyra "
                  "(RX_VK_HALF_RATE_SHADING=1 keeps it)", file);
         unsetenv("RADV_FORCE_VRS_CONFIG_FILE");
         setenv("LONGSHOT_DRIVER_ENV_SET", "RADV_FORCE_VRS_CONFIG_FILE", 1);

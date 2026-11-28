@@ -1,6 +1,6 @@
 """Where DLSS 5's model is looked for (vk_dlss.cpp nr_runtime, over runtime_dirs), with real folders and no game: the
 folders NGX searches for DLSS's runtime, in its order (RX_VK_DLSS_DIR, the game's ngx folder, LOCALAPPDATA's
-Longshot/ngx), and only a file with something in it. No file: no DLSS 5 rows (vk_dlss.cpp dlss_nr_offered). On Linux the
+Lyra/ngx), and only a file with something in it. No file: no DLSS 5 rows (vk_dlss.cpp dlss_nr_offered). On Linux the
 native NGX finds its own runtime: nothing is looked for there.
 
     python -I -B tests/test_dlss_nr_runtime.py [--cxx g++]
@@ -49,7 +49,7 @@ int main(int, char** argv) {
     const fs::path root = argv[1];
     game = root / "game", local = root / "local";
     put(game / "ngx" / "nvngx_dlss.dll", 10);   // (DLSS's own runtime: not the model)
-    const fs::path in_game = game / "ngx" / "nvngx_dlssnr.dll", in_user = local / "Longshot" / "ngx" / "nvngx_dlssnr.dll";
+    const fs::path in_game = game / "ngx" / "nvngx_dlssnr.dll", in_user = local / "Lyra" / "ngx" / "nvngx_dlssnr.dll";
 #ifdef _WIN32
     assert(nr_runtime().empty());   // (no DLL: no rows, no message)
     put(in_game, 0);

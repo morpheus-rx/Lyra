@@ -14,7 +14,7 @@ everyone. This page is what an agent does on top.
    `magicbean@magicbean` when it is. When it doesn't, tell the person you work for at the start of the session and give
    them the two commands to type (`/plugin marketplace add https://git.magicbean.dev/MagicBeanDev/Tooling.git`, then
    `/plugin install magicbean@magicbean`); plugin commands are theirs to run, not yours. Other agents read
-   `../Tooling/skills/<name>/SKILL.md`. Longshot's own skills are in `.claude/skills/` (prior-work, fix-with-test,
+   `../Tooling/skills/<name>/SKILL.md`. Lyra's own skills are in `.claude/skills/` (prior-work, fix-with-test,
    measure, release-benchmark).
 
 ## Always
@@ -43,7 +43,7 @@ everyone. This page is what an agent does on top.
   `game/menu/` as a `GameMenuRow` (`game/game.h`): key, texts, kind, range, option id and place. Any other row goes in a
   file of `gpu/vk/menu/` with its code, hooks and place (`MENU_MODULE`, `after`/`before`), never into `vk_menu.cpp`'s
   table. A saved row's `.key` is its
-  line in `longshot_options.ini`: a new key goes in `tests/test_menu_ini_keys.py`'s FROZEN, and a row renamed or moved
+  line in `lyra_options.ini`: a new key goes in `tests/test_menu_ini_keys.py`'s FROZEN, and a row renamed or moved
   keeps its key. Code that needs the renderer goes under `#ifndef MENU_LAYOUT_ONLY`, its hooks as `MENU_HOOK(...)`
   ([the Insert menu](docs/dev/reference/architecture.md#the-insert-menu)).
 - **Mark your pull request ready yourself** (`pr ready`), in the same session, once `pr status` passes and

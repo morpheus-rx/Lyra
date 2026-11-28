@@ -39,7 +39,7 @@ the menu's frame time from the FPS counter's Dev level, 60 s each, two interleav
 ## Risks
 
 On a small screen the menu could come out too large if the height were read wrong; `RX_VK_MENU_FONT_SCALE=1` brings
-back the old size, and a revert is enough. Nothing changes for players after updating: saves, `longshot_options.ini`
+back the old size, and a revert is enough. Nothing changes for players after updating: saves, `lyra_options.ini`
 and the caches are untouched.
 
 ## Checklist

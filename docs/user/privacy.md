@@ -1,15 +1,15 @@
 # Privacy
 
-Longshot, its launcher and the Test Farm are made by the Magic Bean team, volunteers who look after them in their free
+Lyra, its launcher and the Test Farm are made by the Magic Bean team, volunteers who look after them in their free
 time. This page says what reaches us, why, who can read it, how long we keep it and how to have it removed. Nothing on
 it is sent unless you choose to send it.
 
 **Contact:** [privacy@magicbean.dev](mailto:privacy@magicbean.dev), for any question about your data or to ask us to
 see, correct or delete it. We answer within a month.
 
-## What Longshot sends
+## What Lyra sends
 
-Longshot sends nothing about you until you say so. You choose each of these, and you can stop any of them at any time.
+Lyra sends nothing about you until you say so. You choose each of these, and you can stop any of them at any time.
 
 | What | When | What it holds | Who can read it | How long |
 |---|---|---|---|---|
@@ -35,7 +35,7 @@ by unticking the box.
 ### Your address on the internet
 
 Our server, `data-services.magicbean.dev`, is behind Cloudflare, which sees your IP address when a report arrives, as
-it does for any website it serves ([Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/)). Longshot's
+it does for any website it serves ([Cloudflare's privacy policy](https://www.cloudflare.com/privacypolicy/)). Lyra's
 server code never reads or stores your IP address, and none of it is in a report or on our dashboards.
 
 ### Things you send yourself
@@ -52,7 +52,7 @@ farm's public pages unless you hide yourself, and pull requests show your PC's h
 removed, and reports stop naming you after 180 days. The [Test Farm's privacy page](https://beanstalk.magicbean.dev/privacy) says what, for how long and how
 to remove your PC and your data.
 
-## What else Longshot connects to
+## What else Lyra connects to
 
 See [what Longshot connects to](updates-and-saves.md#what-longshot-connects-to): downloads from git.magicbean.dev, your
 Discord status, and the reports above. That's all.
@@ -65,5 +65,5 @@ we hold about you, to stop using it, or to give you a copy. Write to
 ones are yours: tell us when you sent one and your version, GPU and OS, and we'll look. You can also complain to your
 country's data protection authority.
 
-We'll update this page when what Longshot sends changes. Its history is in
+We'll update this page when what Lyra sends changes. Its history is in
 [Longshot's repository](https://git.magicbean.dev/MagicBeanDev/Longshot/commits/branch/main/docs/user/privacy.md).

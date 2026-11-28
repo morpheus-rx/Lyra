@@ -1,12 +1,12 @@
 //! The command line over tools.lock, the build tools longshot-builder carries (docs/dev/reference/releases.md,
-//! "tools.lock" and "Bumping a tool"): `longshot-builder dev tools` (developers, CI, MagicBeanAdmin/Release's Longshot tools workflow) and
+//! "tools.lock" and "Bumping a tool"): `longshot-builder dev tools` (developers, CI, MagicBeanAdmin/Release's Lyra tools workflow) and
 //! `longshot-packager tools` (a release's jobs), one code over [`lock`](super::lock), [`archive`](super::archive) and
 //! [`store`](super::store).
 //!
 //! ```text
 //! check [--require [<name> ...]]   the lock read and checked, and a lock without a tool a builder needs refused;
-//!                                  --require: also each line's copy in Longshot's store with its size and SHA-256 (the
-//!                                  release, which uploads none: Release's Longshot tools workflow does); --require <name>...: also
+//!                                  --require: also each line's copy in Lyra's store with its size and SHA-256 (the
+//!                                  release, which uploads none: Release's Lyra tools workflow does); --require <name>...: also
 //!                                  those tools named
 //! install <folder> [--system <s>] [--cache <folder>] [--only <name> ...]
 //!                                  each tool of the system unpacked at its dest under folder, its stamp in
@@ -152,7 +152,7 @@ fn check(tools: &[Tool], require: Option<&[String]>) -> bool {
         .collect();
     if !gone.is_empty() {
         console::error(format_args!(
-            "error: not in Longshot's store as tools.lock names them: {}; MagicBeanAdmin/Release's Longshot tools \
+            "error: not in Lyra's store as tools.lock names them: {}; MagicBeanAdmin/Release's Lyra tools \
              workflow (longshot-tools.yml) uploads them, docs/dev/reference/releases.md, Bumping a tool",
             gone.join("; ")
         ));
@@ -255,7 +255,7 @@ mod tests {
         assert!(args("install . --system mac").is_err());
         assert!(args("install").is_err());
         assert!(args("make dir").is_err(), "--out is needed");
-        assert!(args("missing").is_err(), "a release uploads no tool: Release's Longshot tools workflow does");
+        assert!(args("missing").is_err(), "a release uploads no tool: Release's Lyra tools workflow does");
         assert!(args("publish sdl a.tar.zst --system windows-x64").is_err());
         assert!(args("add n 1 a.tar.zst --no-upload").unwrap().no_upload);
         assert!(args("repack x").is_err());

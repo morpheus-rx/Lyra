@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* (longshot) HOS_CRASH_TEST: a crash on purpose, to see what a crash leaves (the crash record, host/hos_crash_record.c) and
    the crash window the builder shows after it (`longshot-builder play`, builder/crates/crash). =start crashes just after the
-   crash handlers are set up, =<seconds> that long after. From the environment only (not longshot_env.txt: hos_main.c's
+   crash handlers are set up, =<seconds> that long after. From the environment only (not lyra_env.txt: hos_main.c's
    env_line_allowed). */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

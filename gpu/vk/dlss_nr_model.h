@@ -4,8 +4,8 @@
 //
 // NVIDIA's own nvngx_dlssnr.dll is its FP8 model, which runs on RTX 50 cards only: NGX loads it (feature 18) through its
 // normal API. The community FP16 conversion of that file (a modified NVIDIA file, which NGX refuses) runs on RTX 20, 30, 40
-// and 50: Longshot loads it itself (Windows only) and calls it through longshot_nvngx.dll_nr.dll (dlss_nr_forwarder.c), as
-// the Bloodborne PC port does. Neither file comes with Longshot: the player puts NVIDIA's in an ngx folder and the FP16 one
+// and 50: Lyra loads it itself (Windows only) and calls it through longshot_nvngx.dll_nr.dll (dlss_nr_forwarder.c), as
+// the Bloodborne PC port does. Neither file comes with Lyra: the player puts NVIDIA's in an ngx folder and the FP16 one
 // in that folder's fp16 folder (docs/user/dlss5.md). The FP16 file is used only when it is one of kFp16Known.
 #pragma once
 
@@ -37,7 +37,7 @@ inline Model pick(bool rtx50, Files f, int choice) {
     return f.nvidia ? Model::nvidia : Model::none;
 }
 
-/// The FP16 files Longshot runs: their size, then their SHA-256 (lower-case hex). The Bloodborne PC port's known file (its
+/// The FP16 files Lyra runs: their size, then their SHA-256 (lower-case hex). The Bloodborne PC port's known file (its
 /// launcher's Dlss5.Fp16Sha256). Any other file in an fp16 folder is not loaded; one of another size is not even read
 struct KnownFp16 {
     uint64_t size;
@@ -47,7 +47,7 @@ inline constexpr KnownFp16 kFp16Known[] = {
     {276162560ull, "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed"},
 };
 
-/// A file of this size may be one of the FP16 files Longshot runs (its hash says whether it is)
+/// A file of this size may be one of the FP16 files Lyra runs (its hash says whether it is)
 inline bool fp16_size_known(uint64_t size) {
     for (const KnownFp16& known : kFp16Known)
         if (known.size == size) return true;
@@ -122,7 +122,7 @@ private:
     uint64_t bytes_ = 0;
 };
 
-/// A SHA-256 (hex, either case) is one of the FP16 files Longshot runs
+/// A SHA-256 (hex, either case) is one of the FP16 files Lyra runs
 inline bool fp16_known(const std::string& hex) {
     if (hex.size() != 64) return false;
     for (const KnownFp16& known : kFp16Known) {

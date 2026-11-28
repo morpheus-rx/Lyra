@@ -109,10 +109,10 @@ pub fn take_flag(args: &mut Vec<String>) -> bool {
 /// The player asked, in the builder's window: Some(yes), or None (no window, or closed: asked again later).
 fn ask(own: &str, to: &str) -> Option<bool> {
     let text = format!(
-        "Longshot {to} is out (this copy is {own}). Should this copy of Longshot update itself when a new version \
+        "Lyra {to} is out (this copy is {own}). Should this copy of Lyra update itself when a new version \
          comes out? It downloads in the background and is used from the next start. You are asked once."
     );
-    let page = Page { title: "Longshot: updates", text: &text, block: None, buttons: &["Update by itself", "Never"] };
+    let page = Page { title: "Lyra: updates", text: &text, block: None, buttons: &["Update by itself", "Never"] };
     match crate::after::ui().page(&page) {
         Ok(Some(0)) => Some(true),
         Ok(Some(_)) => Some(false),
@@ -157,7 +157,7 @@ pub fn install_staged(exe: &Path, staged: &Path, windows: bool) -> Result<(), St
     // (held while the program is swapped: play's end waits for it, so the process never ends between the renames)
     let _swapping = SWAPPING.lock().unwrap_or_else(|e| e.into_inner());
     if CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
-        return Err("Longshot is closing: the update is done at the next start".into());
+        return Err("Lyra is closing: the update is done at the next start".into());
     }
     release::swap::swap(exe, &program, windows, &std::thread::sleep).map_err(|e| format!("{}: {e}", exe.display()))?;
     let dir = exe.parent().unwrap_or(Path::new("."));
@@ -186,11 +186,11 @@ fn update_to(exe: &Path, to: &str, r: &Reporter, cancel: &Cancel, show: bool) ->
         if !self_check(&f.program, to) {
             return Err(Error::player(
                 "self_update_failed",
-                format!("Longshot {to} was downloaded but does not run on this PC: this copy stays as it is."),
+                format!("Lyra {to} was downloaded but does not run on this PC: this copy stays as it is."),
             ));
         }
         install_staged(exe, &staged, cfg!(windows)).map_err(|why| {
-            Error::player("self_update_failed", format!("Longshot {to} could not take this copy's place ({why})."))
+            Error::player("self_update_failed", format!("Lyra {to} could not take this copy's place ({why})."))
         })
     })();
     let _ = std::fs::remove_dir_all(&staged);
@@ -381,7 +381,7 @@ mod tests {
         let d = scratch("install");
         let staged = d.join(".self-update");
         std::fs::create_dir_all(&staged).unwrap();
-        // (the fetched version: windowed, as fetch makes Longshot.exe; this copy: a console program of another name)
+        // (the fetched version: windowed, as fetch makes Lyra.exe; this copy: a console program of another name)
         let pe = |sub: u16, tail: &[u8]| {
             let mut v = vec![0u8; 0x200];
             v[..2].copy_from_slice(b"MZ");
@@ -392,9 +392,9 @@ mod tests {
             v.extend_from_slice(tail);
             v
         };
-        std::fs::write(staged.join("Longshot.exe"), pe(2, b"new")).unwrap();
+        std::fs::write(staged.join("Lyra.exe"), pe(2, b"new")).unwrap();
         let rec = json!({"v": 1, "version": "v3.1.0", "channel": "stable", "platform": "windows-x64",
-            "full": {"name": "f", "size": 3, "sha256": "0".repeat(64)}, "program": "Longshot.exe"});
+            "full": {"name": "f", "size": 3, "sha256": "0".repeat(64)}, "program": "Lyra.exe"});
         std::fs::write(staged.join(release::install::RECORD), rec.to_string()).unwrap();
         let exe = d.join("longshot-builder.exe");
         std::fs::write(&exe, pe(3, b"old")).unwrap();

@@ -28,7 +28,7 @@ import tempfile
 RUN_ALL_ARGS = ["--cc", "gcc"]
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = sys.platform == "win32"
-EXE = "longshot.exe" if WINDOWS else "longshot"
+EXE = "lyra.exe" if WINDOWS else "longshot"
 
 MAIN = r'''
 #include <stdarg.h>
@@ -144,10 +144,10 @@ def main():
             assert same(got, path), "%s: %s, not %s" % (what, got, path)
 
         g = game_folder("a")
-        beside = g / "longshot_options.ini"
+        beside = g / "lyra_options.ini"
         want(run(g)[0], beside, "started with nothing")
         want(run(g, "image.bin")[0], beside, "an image named, no profile")
-        want(run(game_folder("b", beside_image=False))[0], tmp / "b" / "game" / "longshot_options.ini", "no image.bin beside")
+        want(run(game_folder("b", beside_image=False))[0], tmp / "b" / "game" / "lyra_options.ini", "no image.bin beside")
         want(run(g, "--user", str(tmp / "u"))[0], beside, "--user names no settings file")
         want(run(g, HOS_OPTIONS_FILE=str(tmp / "own.ini"))[0], beside, "HOS_OPTIONS_FILE is gone")
         # a profile (LONGSHOT_PROFILE, longshot-builder's play): its settings.ini, and nothing else names another
@@ -164,7 +164,7 @@ def main():
 
         # the copy: a build's from before into the profile, once; the log says where the file is
         g = game_folder("d")
-        (g / "longshot_options.ini").write_text("dlss=1\nframe_generation=2\ncompile_shaders=1\n")
+        (g / "lyra_options.ini").write_text("dlss=1\nframe_generation=2\ncompile_shaders=1\n")
         prof = tmp / "d" / "profile"
         got, out = run(g, carry=True, LONGSHOT_PROFILE=str(prof))
         want(got, prof / "settings.ini", "after the copy")
@@ -175,28 +175,28 @@ def main():
         got, out = run(g, carry=True, LONGSHOT_PROFILE=str(prof))
         assert (prof / "settings.ini").read_text() == "dlss=4\n" and "copied" not in out, out
         got, out = run(g, carry=True)   # (no profile: the game folder's, as before, nothing copied)
-        want(got, g / "longshot_options.ini", "no profile, after a copy")
-        assert "copied" not in out and str(g / "longshot_options.ini") in out, out
+        want(got, g / "lyra_options.ini", "no profile, after a copy")
+        assert "copied" not in out and str(g / "lyra_options.ini") in out, out
 
         g = game_folder("e")
-        (g / "longshot_options.ini").write_text("compile_shaders=1\n")   # (the builder's, a new folder: not the player's)
+        (g / "lyra_options.ini").write_text("compile_shaders=1\n")   # (the builder's, a new folder: not the player's)
         prof = tmp / "e" / "profile"
         got, out = run(g, carry=True, LONGSHOT_PROFILE=str(prof))
         assert not (prof / "settings.ini").exists() and "copied" not in out, out
 
         g = game_folder("f")
-        (g / "longshot_options.ini").write_text("dlss=1\n")
+        (g / "lyra_options.ini").write_text("dlss=1\n")
         blocked = tmp / "f" / "blocked"
         blocked.write_text("a file where the profile would be")
         got, out = run(g, carry=True, LONGSHOT_PROFILE=str(blocked))
-        want(got, g / "longshot_options.ini", "a profile that cannot be written")
+        want(got, g / "lyra_options.ini", "a profile that cannot be written")
         assert "could not be copied" in out, out
 
         def copy_is_whole_or_not_there():
             """the copy, killed at each step it takes: the profile has no settings file or the whole one, the next start copies"""
             g = game_folder("k")
             original = "".join("setting_%03d=%d\n" % (i, i * 7) for i in range(400)) + "dlss=1\n"
-            (g / "longshot_options.ini").write_text(original)
+            (g / "lyra_options.ini").write_text(original)
             prof = tmp / "k" / "profile"
             got, out = run(g, carry=True, LONGSHOT_PROFILE=str(prof))
             steps = int(out.split("steps: ", 1)[1].split()[0])
@@ -236,9 +236,9 @@ def main():
                 assert f.read_text() == text, "the start changed %s" % f.name
             assert Path(str(own) + ".hosnew").exists() and own.read_text() == "dlss=2\n", \
                 "a settings file that no run reads was cleaned (HOS_OPTIONS_FILE)"
-            Path(str(g / "longshot_options.ini") + ".hosnew").write_text("half a write")   # (no profile: the game folder's file is the chosen one)
+            Path(str(g / "lyra_options.ini") + ".hosnew").write_text("half a write")   # (no profile: the game folder's file is the chosen one)
             run(g, recover=True, T_USER=str(user))
-            assert not Path(str(g / "longshot_options.ini") + ".hosnew").exists(), "the stand-in beside the game was left"
+            assert not Path(str(g / "lyra_options.ini") + ".hosnew").exists(), "the stand-in beside the game was left"
             return "the stand-ins of the profile's settings, the game folder's, language.txt and mouse_sens.txt removed"
 
         def failed_copy_says_why():
@@ -246,7 +246,7 @@ def main():
             if WINDOWS or os.geteuid() == 0:
                 return "skipped (a read-only folder refuses nothing here)"
             g = game_folder("w")
-            (g / "longshot_options.ini").write_text("dlss=1\n")
+            (g / "lyra_options.ini").write_text("dlss=1\n")
             prof = tmp / "w" / "read-only"
             prof.mkdir(parents=True)
             prof.chmod(0o555)
@@ -254,7 +254,7 @@ def main():
                 got, out = run(g, carry=True, LONGSHOT_PROFILE=str(prof))
             finally:
                 prof.chmod(0o755)
-            want(got, g / "longshot_options.ini", "a profile that refuses a new file")
+            want(got, g / "lyra_options.ini", "a profile that refuses a new file")
             assert "could not be copied" in out and "(error 5)" in out, out
             assert not (prof / "settings.ini").exists() and not (prof / "settings.ini.hosnew").exists(), "a file was left"
             return "the log says error 5, no file or stand-in left"

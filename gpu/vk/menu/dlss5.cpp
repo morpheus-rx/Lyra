@@ -2,8 +2,8 @@
 // dlss_nr_chain). On the Graphics tab right under the Upscaler's rows (after Sharpness): DLSS 5 and a row that opens
 // the DLSS 5 settings page, which holds the DLSS 5 preset, the tuning rows and the DLSS 5 model (vk_menu.cpp
 // TAB_DLSS5). Shown only where it can run: NVIDIA's
-// nvngx_dlssnr.dll found in one of the folders NGX searches (the game's ngx folder, LOCALAPPDATA's Longshot/ngx or
-// RX_VK_DLSS_DIR; the player puts it there, Longshot neither ships nor downloads it), an NVIDIA GPU, a build with DLSS, and
+// nvngx_dlssnr.dll found in one of the folders NGX searches (the game's ngx folder, LOCALAPPDATA's Lyra/ngx or
+// RX_VK_DLSS_DIR; the player puts it there, Lyra neither ships nor downloads it), an NVIDIA GPU, a build with DLSS, and
 // a temporal Upscaler (DLSS, DLAA or FSR). On Windows the community FP16 conversion of that file counts too, in such
 // a folder's fp16 folder (dlss_nr_model.h: it runs DLSS 5 on RTX 20, 30 and 40); on an RTX 50 with both files the
 // DLSS 5 model row chooses which one runs, after a restart. With none of that there is no row and no line (no heading
@@ -222,7 +222,7 @@ MENU_MODULE(dlss5) {
               .help = "[EXPERIMENTAL] NVIDIA's DLSS 5 model adds detail to faces, skin and surfaces after the "
                       "upscaler, before the HUD. Costs a lot of GPU time. Needs NVIDIA's nvngx_dlssnr.dll in the "
                       "game's ngx folder (RTX 50), or the community FP16 one in its fp16 folder (RTX 20, 30, 40 and "
-                      "50): Longshot does not include or download them. Applies at once.",
+                      "50): Lyra does not include or download them. Applies at once.",
               .kind = menu::Kind::Toggle,
               .value = &opts.dlss5,
               .lo = 0, .hi = 1,

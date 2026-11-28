@@ -1,4 +1,4 @@
-//! Which Longshot a build is: the release it came from and a fingerprint of its sources, given to
+//! Which Lyra a build is: the release it came from and a fingerprint of its sources, given to
 //! `host/version.c` and `gpu/vk/vk_version.cpp` alone (two one-line files: a new version compiles them and nothing
 //! else). The game prints it first in its log and in the Insert menu, so a report says what was run.
 //!

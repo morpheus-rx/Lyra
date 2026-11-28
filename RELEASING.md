@@ -1,6 +1,6 @@
 # Releasing
 
-How a maintainer releases Longshot is in [docs/dev/reference/releases.md](docs/dev/reference/releases.md): what a
+How a maintainer releases Lyra is in [docs/dev/reference/releases.md](docs/dev/reference/releases.md): what a
 release is, versions and the two channels (stable and nightly), and the steps.
 
 | To | Read |
@@ -15,5 +15,5 @@ release is, versions and the two channels (stable and nightly), and the steps.
 | Fix a failed release run | [Troubleshooting](docs/dev/reference/releases.md#troubleshooting) |
 
 Agents: the [release skill](https://git.magicbean.dev/MagicBeanDev/Tooling/src/branch/main/skills/release/SKILL.md)
-(`/magicbean:release stable`). The Longshot Launcher is released the same way from
+(`/magicbean:release stable`). The Lyra Launcher is released the same way from
 [MagicBeanDev/LongshotLauncher](https://git.magicbean.dev/MagicBeanDev/LongshotLauncher), which has its own RELEASING.md.

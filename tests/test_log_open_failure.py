@@ -1,4 +1,4 @@
-"""A game started from its icon writes its log to logs/longshot_log.txt (host/hos_main.c, game_main): stderr is opened
+"""A game started from its icon writes its log to logs/lyra_log.txt (host/hos_main.c, game_main): stderr is opened
 again on that file. When the file cannot be opened (a logs/ folder left by a run as root, a read-only game folder),
 the game keeps the stderr it was started with: the C library's freopen closes stderr when its open fails, and the
 next file the game opened (the guest memory's memfd) then took its descriptor, 2.
@@ -78,7 +78,7 @@ int main(int real_argc, char **real_argv) {
     char log[MAX_PATH];
     snprintf(log, sizeof log, "%s", game_exe);
     *strrchr(log, '/') = 0;
-    strcat(log, "/logs/longshot_log.txt");
+    strcat(log, "/logs/lyra_log.txt");
     if (steampipe || shellpipe || steamtty || steamprep) {
         /* (stderr as a pipe, like Steam's srt-logger FIFO or a shell's `game | tee`. Steam sets its marker variable in
            everything it starts; the game's own log replaces an invisible Steam pipe (#1259) and leaves a chosen pipe
@@ -128,7 +128,7 @@ int main(int real_argc, char **real_argv) {
             fclose(f);
             why = "and stderr is the log now, so the crash record's readlink of fd/2 finds the file";
             CHECK(fstat(2, &st) == 0 && S_ISREG(st.st_mode));
-            printf("PASS: a Steam gaming-mode log pipe still gets the game's own longshot_log.txt\n");
+            printf("PASS: a Steam gaming-mode log pipe still gets the game's own lyra_log.txt\n");
         } else {
             why = (shellpipe ? "a pipe the player chose (game | tee) is an external stderr: no file, stderr still the pipe"
                              : steamtty ? "Steam's markers in a developer's own terminal session (stdin a tty): stream, no surprise file"

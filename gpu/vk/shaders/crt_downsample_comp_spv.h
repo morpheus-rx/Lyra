@@ -1,5 +1,5 @@
 // crt_downsample.comp sha256 9a79a0d255c230c55898fd7bbe7e15cdaf2499efe0eb24cf53ae2784e0c73b10 (scripts/crt_shaders.py: glslangValidator -V --target-env vulkan1.2 --vn CRT_DOWNSAMPLE_COMP_SPV)
-// Longshot's virtual CRT raster: an area-weighted box over the finished SDR picture.
+// Lyra's virtual CRT raster: an area-weighted box over the finished SDR picture.
 // Unlike a few bilinear taps, every covered source texel contributes its actual overlap.
 // This also handles magnification on either axis: a footprint may be smaller than one source texel.
 	// 1116.6.0

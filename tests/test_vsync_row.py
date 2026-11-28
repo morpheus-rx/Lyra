@@ -2,7 +2,7 @@
 
 Auto is what the renderer chose before the row (mailbox where the driver has it; on Windows immediate when it has no
 mailbox), On is FIFO and Off immediate. The row is saved as vsync= and no Quality preset sets it. The environment's
-switches apply where the mode is chosen (menu_vsync), so they never reach longshot_options.ini. Compile menu_vsync with
+switches apply where the mode is chosen (menu_vsync), so they never reach lyra_options.ini. Compile menu_vsync with
 the menu's Options, run create_swapchain's own choice of mode over the lists drivers give (as on Windows and on Linux),
 and check the swapchain and present code by their text. No game or GPU is needed.
 

@@ -3,7 +3,7 @@
 //!
 //! The emulators' layout is a folder holding `romfs/`, `exefs/` or `cheats/` (bare in `mods/` itself, a folder of it, or
 //! deeper, as emulators keep them: `local/<name>/`, `contents/<title id>/<name>/`), with no `mod.json`. Such a mod is
-//! converted once, at import, into a manifest mod (`Longshot.exe mod import <folder>`, the Mod API's modtool); until
+//! converted once, at import, into a manifest mod (`Lyra.exe mod import <folder>`, the Mod API's modtool); until
 //! then nothing of it is built in or loaded, and the builder says so ([`needing_import`]: the `mod_needs_import`
 //! warning).
 
@@ -16,7 +16,7 @@ pub const LAYOUT: [&str; 3] = ["romfs", "exefs", "cheats"];
 /// How deep below the mods folder a mod in the emulators' layout is looked for (the old loader's limit).
 pub const DEPTH: usize = 4;
 /// The command that converts one, for the player.
-pub const IMPORT: &str = "Longshot.exe mod import";
+pub const IMPORT: &str = "Lyra.exe mod import";
 
 /// The mods in the emulators' layout under `mods` (a profile's `mods/`), as their folders from it (`/` between; `.`
 /// for `mods` itself, bare `romfs/` or `exefs/` there), by name. A manifest mod (a folder with [`MANIFEST`]) is not one,
@@ -61,8 +61,8 @@ pub fn import_text(mods: &Path, found: &[String]) -> String {
     let more =
         if found.len() > shown.len() { format!(" and {} more", found.len() - shown.len()) } else { String::new() };
     format!(
-        "{} mod(s) in {} are in an emulator's layout (romfs, exefs or cheats folders with no {MANIFEST}), which Longshot \
-         no longer loads or builds in: {}{more}. Import each once with `{IMPORT} <folder>`, which makes it a Longshot \
+        "{} mod(s) in {} are in an emulator's layout (romfs, exefs or cheats folders with no {MANIFEST}), which Lyra \
+         no longer loads or builds in: {}{more}. Import each once with `{IMPORT} <folder>`, which makes it a Lyra \
          mod; until then it is left out.",
         found.len(),
         mods.display(),

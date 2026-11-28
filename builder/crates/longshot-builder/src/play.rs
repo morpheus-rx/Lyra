@@ -1,5 +1,5 @@
-//! Play: the program a player starts. In a version folder (build_driver::play: this program as `Longshot.exe` or
-//! `Longshot.x86_64`, its game folders in `builds/`, the default profile `profile/`), started with no arguments, or as
+//! Play: the program a player starts. In a version folder (build_driver::play: this program as `Lyra.exe` or
+//! `Lyra.x86_64`, its game folders in `builds/`, the default profile `profile/`), started with no arguments, or as
 //! `longshot-builder play`, it brings the game folder up to date when it must and starts the game: one program players
 //! start, which builds the game when it must and then runs it (RecompLauncher's DEVELOPERS.md, "Recomp Standards").
 //! RecompLauncher's release zip carries it so.
@@ -40,7 +40,7 @@ pub const FAILED: i32 = 121;
 /// The update's log, in the game folder's `logs/` beside the game's own.
 pub const LOG: &str = "logs/longshot_update.log";
 /// The messages' title.
-const TITLE: &str = "Longshot";
+const TITLE: &str = "Lyra";
 
 /// The builder's commands: under a play name, a first word that is none of these starts the game with it. Every
 /// command main.rs takes is here (main.rs's `every_command_it_takes_is_one_play_leaves_alone` checks it).
@@ -269,7 +269,7 @@ pub fn profile_for(
             (
                 NOT_BUILT,
                 format!(
-                    "Longshot isn't set up yet: the profile {} names no game files. Set it up with your launcher \
+                    "Lyra isn't set up yet: the profile {} names no game files. Set it up with your launcher \
                      (RecompLauncher's Easy Setup), which builds it from your copy of the game, or start this program \
                      once with --game <your .nup file or dump folder>.",
                     dir.display()
@@ -366,20 +366,20 @@ impl Host for Player<'_> {
         let new_release = matches!((built_by.as_deref(), self.release), (Some(by), Some(this)) if by != this);
         let text = match why {
             RebuildReason::NotBuilt | RebuildReason::Game | RebuildReason::Profile => Some(
-                "Longshot is building the game (10 to 20 minutes the first time, less after). It starts by itself \
+                "Lyra is building the game (10 to 20 minutes the first time, less after). It starts by itself \
                  when it's done.",
             ),
             _ if new_release => Some(
-                "Longshot is building the game for this release (10 to 20 minutes the first time, less after). It \
+                "Lyra is building the game for this release (10 to 20 minutes the first time, less after). It \
                  starts by itself when it's done.",
             ),
             RebuildReason::GameRequested | RebuildReason::Mods => Some(
-                "Longshot is building the game again for your changes (a few minutes). It starts by itself when it's \
+                "Lyra is building the game again for your changes (a few minutes). It starts by itself when it's \
                  done.",
             ),
             // (an update that only prepares the shaders again: a driver update, another GPU. Minutes, said)
             RebuildReason::Shaders => Some(
-                "Longshot is preparing the shaders for your graphics driver (a few minutes). The game starts by \
+                "Lyra is preparing the shaders for your graphics driver (a few minutes). The game starts by \
                  itself when it's done.",
             ),
             RebuildReason::NoStamp | RebuildReason::Builder => None,
@@ -397,7 +397,7 @@ impl Host for Player<'_> {
     }
 
     fn play_anyway(&mut self, text: &str) -> bool {
-        say(&format!("{text}\n\nThe game wasn't updated: Longshot starts the version you had."), true, true);
+        say(&format!("{text}\n\nThe game wasn't updated: Lyra starts the version you had."), true, true);
         true
     }
 
@@ -479,8 +479,8 @@ impl Host for Player<'_> {
     fn too_many_restarts(&mut self) {
         say(
             &format!(
-                "The game asked to be built again {} times in a row. Longshot doesn't start it again: check your \
-                 mods, then start Longshot again.",
+                "The game asked to be built again {} times in a row. Lyra doesn't start it again: check your \
+                 mods, then start Lyra again.",
                 play::MAX_RESTARTS + 1
             ),
             true,
@@ -490,7 +490,7 @@ impl Host for Player<'_> {
 }
 
 /// The one mod format: the mods left in an emulator's layout in profile `profile`'s `mods/`, said at each start until
-/// they are imported (`Longshot.exe mod import`): a `mod_needs_import` warning event (`--output json`,
+/// they are imported (`Lyra.exe mod import`): a `mod_needs_import` warning event (`--output json`,
 /// `recomplauncher`), stderr, and a message box that does not wait with `--output user`. The game and its build leave
 /// them out.
 fn mods_need_import(profile: &Path) {
@@ -656,7 +656,7 @@ pub fn run_with(
         && !env.iter().any(|(k, _)| k == "LONGSHOT_NFC_DIR")
         && build_driver::env_os("LONGSHOT_NFC_DIR").is_none_or(|v| v.is_empty())
     {
-        let old = data.join(".local/share/longshot/nfc");
+        let old = data.join(".local/share/lyra/nfc");
         let tags = if cfg!(unix) && old.is_dir() { old } else { data.join("nfc") };
         env.push(("LONGSHOT_NFC_DIR".into(), tags.into_os_string()));
     }
@@ -754,7 +754,7 @@ pub fn run_with(
             FAILED
         }
         Played::StartFailed(why) => {
-            say(&format!("Longshot could not start the game {why}."), true, true);
+            say(&format!("Lyra could not start the game {why}."), true, true);
             FAILED
         }
     };
@@ -790,15 +790,15 @@ mod tests {
 
     #[test]
     fn it_plays_by_its_name_or_play_or_in_a_version_folder() {
-        let named = Path::new("/i/Longshot.exe");
+        let named = Path::new("/i/Lyra.exe");
         assert_eq!(wanted(named, &[]), Some(vec![]), "no arguments: RecompLauncher's Play, a shortcut, Steam");
-        assert_eq!(wanted(Path::new("/i/Longshot.x86_64"), &words("--fullscreen")), Some(words("--fullscreen")));
+        assert_eq!(wanted(Path::new("/i/Lyra.x86_64"), &words("--fullscreen")), Some(words("--fullscreen")));
         assert_eq!(wanted(Path::new("/i/longshot.EXE"), &[]), Some(vec![]), "Windows' names are any case");
         assert_eq!(wanted(named, &words("build --profile /p --game g")), None, "recomplauncher.json's prepare");
         assert_eq!(wanted(named, &words("--version")), None);
         assert_eq!(wanted(Path::new("/i/longshot-builder"), &[]), None, "the builder's own name: its usage");
         assert_eq!(wanted(Path::new("/i/longshot-builder"), &words("play --game g")), Some(words("--game g")));
-        assert_eq!(wanted(Path::new("/i/Longshot/longshot"), &[]), None, "the game's program is not this");
+        assert_eq!(wanted(Path::new("/i/Lyra/longshot"), &[]), None, "the game's program is not this");
         // (any name, in a version folder: no arguments plays; --profile plays anywhere)
         let d = scratch("wanted");
         let exe = d.join("longshot-builder");
@@ -835,7 +835,7 @@ mod tests {
             split_args(&words("-- --fullscreen --game x --profile y --")),
             play(None, None, None, "--fullscreen --game x --profile y --")
         );
-        let exe = Path::new("/v/Longshot.exe");
+        let exe = Path::new("/v/Lyra.exe");
         assert_eq!(places(exe, None), (PathBuf::from("/v"), play::default_profile(Path::new("/v"))));
         assert!(places(exe, Some(Path::new("rel"))).1.is_absolute());
     }

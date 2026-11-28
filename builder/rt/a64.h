@@ -7,7 +7,7 @@
    The lifted code is LLVM IR (builder/crates/llvm): it does not include this header, it has the same layout and calls the
    same symbols (builder/crates/llvm/src/lib.rs `ctx` and `RUNTIME`). The host's C (host/, gpu/) includes it.
 
-   After a64-kit's rt/a64.h (NotRexed, TOTKPort) with Hookshot's and Longshot's changes: its context layout, kept
+   After a64-kit's rt/a64.h (NotRexed, TOTKPort) with Hookshot's and Lyra's changes: its context layout, kept
    field for field, and its 64-bit window (written into gen/rt/ by longshot-builder's lift). */
 #ifndef A64_H
 #define A64_H

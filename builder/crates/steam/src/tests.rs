@@ -41,12 +41,12 @@ fn theirs(lib: &Library, name: &str) {
 
 #[test]
 fn the_id_is_steam_s_own() {
-    // (the id Steam itself wrote on a Steam Deck for this tile: the Longshot Launcher's fixture)
+    // (the id Steam itself wrote on a Steam Deck for this tile: the Lyra Launcher's fixture)
     let exe = "\"/home/deck/Emulation/tools/EmulationStation-DE-x64_SteamDeck.AppImage\"";
     assert_eq!(app_id(exe, "EmulationStation-DE-x64_SteamDeck"), -1467123759);
     assert_eq!(grid_id64(-1467123759), (u64::from((-1467123759i32) as u32) << 32) | 0x0200_0000);
-    let e = Entry::new(Path::new("/games/Long shot/Longshot.x86_64"), NAME, "");
-    assert_eq!(e.exe, "\"/games/Long shot/Longshot.x86_64\"", "quoted with a space, as Steam writes it");
+    let e = Entry::new(Path::new("/games/Long shot/Lyra.x86_64"), NAME, "");
+    assert_eq!(e.exe, "\"/games/Long shot/Lyra.x86_64\"", "quoted with a space, as Steam writes it");
     assert_eq!(e.start_dir, "\"/games/Long shot\"");
     assert_eq!(Entry::new(Path::new("/g/L"), NAME, "").exe, "/g/L");
     assert_eq!(argument(r#"/p/a "b""#), r#""/p/a \"b\"""#);
@@ -58,7 +58,7 @@ fn a_tile_written_reads_back_and_is_never_added_twice() {
     let lib = library(&d);
     theirs(&lib, "Emu");
     let before = std::fs::read(&lib.vdf).unwrap();
-    let mut e = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "--profile \"/p/ann\"");
+    let mut e = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "--profile \"/p/ann\"");
     e.icon = "/s/grid/1_icon.ico".into();
     assert!(!in_library(&lib, &e));
     assert_eq!(add(&lib, &e).unwrap(), Done::Added(e.app_id()));
@@ -91,13 +91,13 @@ fn a_tile_of_that_name_not_ours_is_left_alone() {
     let lib = library(&d);
     theirs(&lib, NAME);
     let before = std::fs::read(&lib.vdf).unwrap();
-    let e = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "");
+    let e = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "");
     assert_eq!(add(&lib, &e).unwrap(), Done::NameTaken);
     assert_eq!(std::fs::read(&lib.vdf).unwrap(), before, "not a byte changed");
     assert!(!remove(&lib, &e).unwrap(), "and never removed");
     assert_eq!(std::fs::read(&lib.vdf).unwrap(), before);
     // (another name: its own tile beside theirs)
-    let named = Entry::new(&d.join("v1/Longshot.x86_64"), "Longshot (Ann)", "");
+    let named = Entry::new(&d.join("v1/Lyra.x86_64"), "Lyra (Ann)", "");
     assert_eq!(add(&lib, &named).unwrap(), Done::Added(named.app_id()));
     assert_eq!(tiles(&lib).len(), 2);
     std::fs::remove_dir_all(&d).unwrap();
@@ -107,7 +107,7 @@ fn a_tile_of_that_name_not_ours_is_left_alone() {
 fn remove_takes_ours_out_and_leaves_the_rest() {
     let d = scratch("remove");
     let lib = library(&d);
-    let e = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "");
+    let e = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "");
     assert!(!remove(&lib, &e).unwrap(), "no library: nothing to remove");
     theirs(&lib, "Emu");
     add(&lib, &e).unwrap();
@@ -119,7 +119,7 @@ fn remove_takes_ours_out_and_leaves_the_rest() {
     assert!(!remove(&lib, &e).unwrap());
     // (a key freed in the middle is taken again: never two tiles under one key)
     add(&lib, &e).unwrap();
-    let other = Entry::new(&d.join("v1/Longshot.x86_64"), "Longshot (Bo)", "");
+    let other = Entry::new(&d.join("v1/Lyra.x86_64"), "Lyra (Bo)", "");
     add(&lib, &other).unwrap();
     remove(&lib, &e).unwrap();
     add(&lib, &e).unwrap();
@@ -132,16 +132,16 @@ fn remove_takes_ours_out_and_leaves_the_rest() {
 fn a_moved_version_folder_keeps_its_tile_and_its_id() {
     let d = scratch("moved");
     let lib = library(&d);
-    let old = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "");
+    let old = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "");
     add(&lib, &old).unwrap();
-    let new = Entry::new(&d.join("v2/Longshot.x86_64"), NAME, "");
+    let new = Entry::new(&d.join("v2/Lyra.x86_64"), NAME, "");
     assert_ne!(old.app_id(), new.app_id());
     assert_eq!(tile_id(&lib, &new).unwrap(), old.app_id(), "the art goes under the id the tile carries");
     assert_eq!(add(&lib, &new).unwrap(), Done::Updated(old.app_id()));
     let t = tiles(&lib);
     assert_eq!((t.len(), t[0].1, t[0].3.as_str()), (1, old.app_id(), new.exe.as_str()));
     // (and again from a third place: the note still vouches for it by the id's origin)
-    let third = Entry::new(&d.join("v3/Longshot.x86_64"), NAME, "");
+    let third = Entry::new(&d.join("v3/Lyra.x86_64"), NAME, "");
     assert_eq!(add(&lib, &third).unwrap(), Done::Updated(old.app_id()));
     assert!(remove(&lib, &third).unwrap());
     assert!(tiles(&lib).is_empty());
@@ -162,7 +162,7 @@ fn a_library_that_does_not_read_whole_is_left_as_it_is() {
     theirs(&lib, "Emu");
     let whole = std::fs::read(&lib.vdf).unwrap();
     std::fs::write(&lib.vdf, &whole[..whole.len() - 3]).unwrap();
-    let e = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "");
+    let e = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "");
     assert!(matches!(add(&lib, &e), Err(Error::Unreadable(_))));
     assert!(matches!(remove(&lib, &e), Err(Error::Unreadable(_))));
     assert_eq!(std::fs::read(&lib.vdf).unwrap(), &whole[..whole.len() - 3]);
@@ -180,7 +180,7 @@ fn a_library_that_is_a_link_is_written_through_it() {
     let shared = d.join("shared.vdf");
     theirs(&Library { home: lib.home.clone(), vdf: shared.clone() }, "Emu");
     std::os::unix::fs::symlink(&shared, &lib.vdf).unwrap();
-    let e = Entry::new(&d.join("v1/Longshot.x86_64"), NAME, "");
+    let e = Entry::new(&d.join("v1/Lyra.x86_64"), NAME, "");
     add(&lib, &e).unwrap();
     assert!(std::fs::symlink_metadata(&lib.vdf).unwrap().file_type().is_symlink(), "still a link");
     assert_eq!(tiles(&lib).len(), 2);

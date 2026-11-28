@@ -92,7 +92,7 @@ STATE_FILES = ("cache/longshot_pipelines.bin", "cache/longshot_pipeline_states.b
                "cache/longshot_computes.bin", "longshot_pipeline_states_shipped.bin", "longshot_pipelines.bin",
                "longshot_pipeline_states.bin", "longshot_pipeline_states_v1.bin", "longshot_computes.bin")
 LIST = "cache/longshot_pipeline_states.bin"
-OPTIONS = "longshot_options.ini"
+OPTIONS = "lyra_options.ini"
 
 # no window, no sound, no controller, no pacing, the cap Uncapped with a 60th of a second of game time a frame, the smallest
 # output, the bridge's input alone, text at once, no frame generation
@@ -119,7 +119,7 @@ BASE_ENV = {
     "RX_VK_SHOT_H": "180",
 }
 
-# the options for the run (its own copy of longshot_options.ini, restored after it): the cheapest of each that does not take passes
+# the options for the run (its own copy of lyra_options.ini, restored after it): the cheapest of each that does not take passes
 # or formats away. The output 640x360 (as HOS_OUTPUT_RES), the upscaler the game's own (dlss=0), render scale 50% (resolution=4),
 # no frame generation, sharpening or HDR, the cap Uncapped (frame_rate_cap=6), Game speed Per frame, no V-Sync, text at once. Set
 # in the file before the game starts: several rows take effect only at a start
@@ -737,7 +737,7 @@ def parser():
     r.add_argument("--stops", type=int, help="only the first N stops")
     r.add_argument("--first", metavar="STOP", help="start the route at this stop (its name, or \"<name> (<age>)\"): after a failure")
     r.add_argument("--env", action="append", default=[], help="NAME=VALUE over the run's switches (NAME=- drops one)")
-    r.add_argument("--ini", action="append", default=[], help="key=value in longshot_options.ini for the run")
+    r.add_argument("--ini", action="append", default=[], help="key=value in lyra_options.ini for the run")
     r.add_argument("--window", metavar="WxH", help="a window instead of the headless run")
     r.add_argument("--skip-opening", action="store_true", help="the game skips the new-game opening (HOS_SKIP_OPENING)")
     r.add_argument("--dry-run", action="store_true", help="the route's steps, without the game")

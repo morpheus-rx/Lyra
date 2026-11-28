@@ -31,7 +31,7 @@ separate from guide-image integrity and source review; no unavailable backend or
 
 ## Website validation
 
-Longshot image integrity/source review and all 14 screenshot regression tests pass. Focused catalogue integration
+Lyra image integrity/source review and all 14 screenshot regression tests pass. Focused catalogue integration
 checks pass; the complete Graphics test file retains two matching-main fixture failures (HDR Native's negative
 case and the old Threaded rendering restart expectation). The normal website build stops on existing multi-row
 tested-configuration fragments, whose schema requires one data row per file. Those upstream records are unchanged.
@@ -118,8 +118,8 @@ remain unchanged. No new image capture, game build, runtime check, website previ
 
 Recaptured, not retained. The menu's tab strip and banner changed since the last review, so the first Graphics view the guide
 shows no longer matches the published picture: the NFC tab (#280) makes the strip six tabs and spaces it for six, and #1629
-moved the banner (the Longshot logo and name at the left of the tabs and the build's version at the right; it was
-"Longshot" and the version at the left). `scripts/check_guide_screenshots.py --review-sources` failed on main `5e33d3b71a`
+moved the banner (the Lyra logo and name at the left of the tabs and the build's version at the right; it was
+"Lyra" and the version at the left). `scripts/check_guide_screenshots.py --review-sources` failed on main `5e33d3b71a`
 with 24 lines for `settings-graphics.png`: 22 recorded sources changed since the previous review (#1466, `415a8944c`, the
 last main commit the check passed on), `gpu/vk/vk_vendor.h` was deleted (#1390), and the fixture `scripts/screenshots/menu.cpp`
 changed (#1486).
@@ -249,4 +249,4 @@ The live comparison used the isolated Windows Sprint build. Its executable was b
 
 The Settings guide was checked in a local website preview that combined the capture with the HUD visibility and website fixes in this update. Microsoft Edge rendered the image and caption at 1440×1000 and 390×844 in light and dark mode. The image stayed within the content area, had descriptive alternative text, and linked to the unchanged 1280×720 PNG. At the smaller size the full-size link makes the menu labels readable. The site build generated 20 pages, the published-site audit passed, and all 90 website tests passed under Linux.
 
-The Longshot screenshot source check passed. Launcher source checks were skipped because a Launcher checkout is only needed for review of those separate images.
+The Lyra screenshot source check passed. Launcher source checks were skipped because a Launcher checkout is only needed for review of those separate images.

@@ -157,14 +157,14 @@ def sources():
                  'execve("/proc/self/exe"'):
         if need not in relaunch:
             raise SystemExit("hos_relaunch.c: no " + need)
-    # (Windows: the new process gets the environment the game started with, not this one's with longshot_env.txt's lines in
+    # (Windows: the new process gets the environment the game started with, not this one's with lyra_env.txt's lines in
     # it, or a restart takes each of the file's lines for the environment's and leaves the file's edits out)
     windows = relaunch[relaunch.index("static void relaunch(void) {"):relaunch.index("#else")]
     if not re.search(r"CreateProcessW\([^;]*CREATE_UNICODE_ENVIRONMENT[^;]*, env,", windows) or \
             "hos_relaunch_env_block(start_env, L\"HOS_RESTART_OF\"" not in windows:
         raise SystemExit("hos_relaunch.c: Windows' restart does not start the game with the environment it started with")
     # (Windows: a game given its standard handles (a longshot_ctl.py run's log.txt) passes them on, and only them: else the
-    # new game logs nowhere the run reads, and an open file of this one (its longshot_log.txt) stops the new run moving it)
+    # new game logs nowhere the run reads, and an open file of this one (its lyra_log.txt) stops the new run moving it)
     for need in ("STARTF_USESTDHANDLES", "PROC_THREAD_ATTRIBUTE_HANDLE_LIST", "EXTENDED_STARTUPINFO_PRESENT"):
         if need not in windows:
             raise SystemExit("hos_relaunch.c: Windows' restart does not pass on only its standard handles (no %s)" % need)
@@ -175,7 +175,7 @@ def sources():
     hos_main = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
     keep, load = hos_main.find("hos_relaunch_keep_env();"), hos_main.find("load_longshot_env();")
     if keep < 0 or keep > load:
-        raise SystemExit("hos_main.c: the environment is not kept before longshot_env.txt is read")
+        raise SystemExit("hos_main.c: the environment is not kept before lyra_env.txt is read")
 
 
 def main():

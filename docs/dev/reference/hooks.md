@@ -1,6 +1,6 @@
 # Hook sites
 
-Longshot changes the game's code at **hook sites**: places in the game's functions, listed as data (what each site is,
+Lyra changes the game's code at **hook sites**: places in the game's functions, listed as data (what each site is,
 once, and where it is, per game build), that the lift finds by their instructions and writes into the function's mid
 IR as it builds it ([the builder](builder.md#the-whole-lift)). Nothing matches lifted text: a site that does not
 resolve stops the build, naming it, where a text patch over lifted code was silently left out once the lift no longer
@@ -270,7 +270,7 @@ with no frame phase around it to hand anything over. There, a site that changes 
 (`branch`, `allow`, `jump`, and `entry` with `can_return`) or what an instruction or a call does (`replace`: the callback
 does the work in its place), is one of two things:
 
-- **an engine feature's**: a `HOS_SITE_ENGINE` line in `game/sites.def`, its callback Longshot's own C, on from the
+- **an engine feature's**: a `HOS_SITE_ENGINE` line in `game/sites.def`, its callback Lyra's own C, on from the
   start (Disable camera centering's `jump`, a moving floor's carry's `allow`, the zstd decodes' `can_return`, the heap
   retries' replaced calls); or
 - **an inline data rule** (below): the lifter's own code over a host value, no callback at all.

@@ -1,7 +1,7 @@
-//! Play: the version folder players start Longshot from, and a profile (docs/dev/reference/build.md, "Play").
+//! Play: the version folder players start Lyra from, and a profile (docs/dev/reference/build.md, "Play").
 //!
 //! ```text
-//! <version>/Longshot.exe | Longshot.x86_64   the builder (a release's longshot-builder): the program players start
+//! <version>/Lyra.exe | Lyra.x86_64   the builder (a release's longshot-builder): the program players start
 //! <version>/builds/<build>/                  a game folder it builds (its record, crate::folder::RECORD_FILE, inside):
 //!                                            `default`, or the Mod API's stamp of a profile's code mods ([`mods_stamp`])
 //! <version>/profile/                         the default profile (`--profile <dir>` names another, anywhere)
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 /// The names longshot-builder plays by with any arguments (RecompLauncher's zip, longshot-packager's `release
 /// recomplauncher`; recomplauncher.json's `start.program`), and has in a version folder.
-pub const NAMES: [&str; 2] = ["Longshot.exe", "Longshot.x86_64"];
+pub const NAMES: [&str; 2] = ["Lyra.exe", "Lyra.x86_64"];
 
 /// The profile's file in a profile folder.
 pub const PROFILE_FILE: &str = launcher_profile::FILE;
@@ -127,8 +127,8 @@ impl Profile {
             Error::player(
                 "profile_unreadable",
                 format!(
-                    "{} is not a profile Longshot can read ({why}). Set the game up again from your launcher, or \
-                     delete that file and start Longshot again to choose your game files.",
+                    "{} is not a profile Lyra can read ({why}). Set the game up again from your launcher, or \
+                     delete that file and start Lyra again to choose your game files.",
                     path.display()
                 ),
             )
@@ -139,7 +139,7 @@ impl Profile {
             Err(launcher_profile::Error::Io(e)) => return Err(Error::io(&path, std::io::Error::other(e))),
             // (a newer one may have keys of another meaning: never written over)
             Err(launcher_profile::Error::Newer(n)) => {
-                return Err(bad(format!("format {n}, from a newer Longshot: update Longshot")));
+                return Err(bad(format!("format {n}, from a newer Lyra: update Lyra")));
             }
             Err(e) => return Err(bad(e.to_string())),
         };
@@ -149,7 +149,7 @@ impl Profile {
         };
         let upscalers = file
             .upscalers()
-            .map_err(|name| bad(format!("its upscalers name {name:?}, which this Longshot does not know")))?
+            .map_err(|name| bad(format!("its upscalers name {name:?}, which this Lyra does not know")))?
             .into_iter()
             .map(upscaler_of)
             .collect();
@@ -261,7 +261,7 @@ fn default_profile_for(version: &Path, windows: bool, get: impl Fn(&str) -> Opti
         else {
             return local;
         };
-        (base.join("LongshotLauncher/profiles/default"), base.join("Longshot/data/profiles/default"))
+        (base.join("LyraLauncher/profiles/default"), base.join("Lyra/data/profiles/default"))
     } else if cfg!(target_os = "linux") {
         let Some(base) = absolute("XDG_DATA_HOME").or_else(|| absolute("HOME").map(|p| p.join(".local/share"))) else {
             return local;
@@ -298,11 +298,11 @@ fn nonempty_dir(dir: &Path) -> std::io::Result<bool> {
 }
 
 /// A user folder's settings file ([`carry_saves`]: the profile's [`settings`] when it has none).
-const OPTIONS_FILE: &str = "longshot_options.ini";
+const OPTIONS_FILE: &str = "lyra_options.ini";
 
 /// Copies a player's earlier saves into profile `profile`'s empty `saves/`, once, keeping them where they were: from
 /// the first of `from` that has a save (a game folder's `user/` an earlier play made, the per-user place a game moved
-/// them to). Its `save/` into `saves/save/`, and its settings (`longshot_options.ini`) as the profile's `settings.ini`
+/// them to). Its `save/` into `saves/save/`, and its settings (`lyra_options.ini`) as the profile's `settings.ini`
 /// when the profile has none; never `save-work/` (a write cut halfway, which the game in the old place finishes), nor
 /// anything else. Where they came from, when they did.
 pub fn carry_saves(profile: &Path, from: &[PathBuf]) -> std::io::Result<Option<PathBuf>> {
@@ -360,14 +360,14 @@ pub fn carry_saves(profile: &Path, from: &[PathBuf]) -> std::io::Result<Option<P
 }
 
 /// Where a player's saves were before profiles, for [`carry_saves`]: the user folders of the game folders an earlier
-/// builder made in the version folder at `version` (`Longshot/`, `game/`, `builds/default/`), then the per-user place
-/// the game moved them to (`%APPDATA%\Longshot` on Windows, `$XDG_DATA_HOME/longshot` or `~/.local/share/longshot` on
+/// builder made in the version folder at `version` (`Lyra/`, `game/`, `builds/default/`), then the per-user place
+/// the game moved them to (`%APPDATA%\Lyra` on Windows, `$XDG_DATA_HOME/longshot` or `~/.local/share/lyra` on
 /// Linux), `get` the environment.
 pub fn earlier_saves(version: &Path, get: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> =
-        ["Longshot", "game", "builds/default"].iter().map(|f| version.join(f).join("user")).collect();
+        ["Lyra", "game", "builds/default"].iter().map(|f| version.join(f).join("user")).collect();
     if cfg!(windows) {
-        v.extend(get("APPDATA").map(|a| Path::new(&a).join("Longshot")));
+        v.extend(get("APPDATA").map(|a| Path::new(&a).join("Lyra")));
     } else {
         let data = get("XDG_DATA_HOME").filter(|x| x.starts_with('/')).map(PathBuf::from);
         let home = || get("HOME").filter(|h| h.starts_with('/')).map(|h| Path::new(&h).join(".local/share"));
@@ -479,9 +479,9 @@ impl RebuildReason {
     }
 }
 
-/// The game's program in game folder `folder`: `longshot` (`longshot.exe` on Windows), or in its `bin/`.
+/// The game's program in game folder `folder`: `longshot` (`lyra.exe` on Windows), or in its `bin/`.
 pub fn game_program(folder: &Path) -> PathBuf {
-    let name = if cfg!(windows) { "longshot.exe" } else { "longshot" };
+    let name = if cfg!(windows) { "lyra.exe" } else { "longshot" };
     let (top, bin) = (folder.join(name), folder.join("bin").join(name));
     if !top.is_file() && bin.is_file() { bin } else { top }
 }
@@ -601,7 +601,7 @@ pub fn prepare_profile(profile: &Path) -> std::result::Result<(), String> {
         });
         if let Err(e) = tried {
             return Err(format!(
-                "Longshot can't write in {} ({e}): the profile keeps its saves, settings and mods there. Fix the folder's \
+                "Lyra can't write in {} ({e}): the profile keeps its saves, settings and mods there. Fix the folder's \
                  permissions or choose another profile folder.",
                 d.display()
             ));
@@ -721,8 +721,8 @@ mod tests {
         let local = crate::scratch("windows-default-profile");
         let version = local.join("version");
         let get = |key: &str| (key == "LOCALAPPDATA").then(|| local.as_os_str().to_owned());
-        assert_eq!(default_profile_for(&version, true, get), local.join("Longshot/data/profiles/default"));
-        for existing in [local.join("LongshotLauncher/profiles/default"), version.join("profile")] {
+        assert_eq!(default_profile_for(&version, true, get), local.join("Lyra/data/profiles/default"));
+        for existing in [local.join("LyraLauncher/profiles/default"), version.join("profile")] {
             std::fs::create_dir_all(&existing).unwrap();
             std::fs::write(existing.join("profile.json"), "{}").unwrap();
             assert_eq!(default_profile_for(&version, true, get), existing);
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn a_portable_launchers_version_reuses_its_sibling_profile() {
         let dir = crate::scratch("marked-portable-profile");
-        let container = dir.join("Longshot");
+        let container = dir.join("Lyra");
         let version = container.join("data/versions/nightly");
         std::fs::create_dir_all(&version).unwrap();
         std::fs::write(container.join(".portable"), "").unwrap();
@@ -753,7 +753,7 @@ mod tests {
             "HOME" => Some(d.as_os_str().to_owned()),
             _ => None,
         };
-        assert_eq!(default_profile_with(&version, relative), d.join(".local/share/longshot/profiles/default"));
+        assert_eq!(default_profile_with(&version, relative), d.join(".local/share/lyra/profiles/default"));
         let earlier = version.join("profile/saves/save");
         std::fs::create_dir_all(&earlier).unwrap();
         assert_eq!(default_profile_with(&version, get), version.join("profile"));
@@ -1009,7 +1009,7 @@ mod tests {
     #[test]
     fn earlier_saves_are_copied_into_an_empty_profile_once_and_kept() {
         let d = scratch("play-saves");
-        let (old, appdata, profile) = (d.join("game/user"), d.join("appdata/Longshot"), d.join("profile"));
+        let (old, appdata, profile) = (d.join("game/user"), d.join("appdata/Lyra"), d.join("profile"));
         // (none anywhere: nothing)
         assert_eq!(carry_saves(&profile, &[old.clone(), appdata.clone()]).unwrap(), None);
         std::fs::create_dir_all(old.join("save/0000")).unwrap();
@@ -1018,7 +1018,7 @@ mod tests {
         std::fs::create_dir_all(appdata.join("save/1111")).unwrap();
         std::fs::write(old.join("save/0000/file"), b"slot").unwrap();
         std::fs::write(old.join("mouse_sens.txt"), b"1.5").unwrap();
-        std::fs::write(old.join("longshot_options.ini"), b"dlss=1\n").unwrap();
+        std::fs::write(old.join("lyra_options.ini"), b"dlss=1\n").unwrap();
         // (the first place that has a save: copied, the original kept, the journal of a cut write left)
         assert_eq!(carry_saves(&profile, &[old.clone(), appdata.clone()]).unwrap(), Some(old.clone()));
         let to = saves(&profile);
@@ -1035,7 +1035,7 @@ mod tests {
         std::fs::write(old.join("save/0000/file"), b"newer").unwrap();
         assert_eq!(carry_saves(&profile, std::slice::from_ref(&old)).unwrap(), None);
         assert_eq!(std::fs::read(to.join("save/0000/file")).unwrap(), b"slot");
-        // (the profile is the per-user place itself (RecompLauncher's {config}/Longshot on Windows): its own save/
+        // (the profile is the per-user place itself (RecompLauncher's {config}/Lyra on Windows): its own save/
         // copied into its saves/)
         let own = d.join("own");
         std::fs::create_dir_all(own.join("save/2222")).unwrap();
@@ -1056,10 +1056,10 @@ mod tests {
         let places = earlier_saves(Path::new("/v"), env);
         assert_eq!(
             places[..3],
-            [PathBuf::from("/v/Longshot/user"), "/v/game/user".into(), "/v/builds/default/user".into()]
+            [PathBuf::from("/v/Lyra/user"), "/v/game/user".into(), "/v/builds/default/user".into()]
         );
         let last =
-            if cfg!(windows) { Path::new("C:\\A").join("Longshot") } else { "/home/p/.local/share/longshot".into() };
+            if cfg!(windows) { Path::new("C:\\A").join("Lyra") } else { "/home/p/.local/share/lyra".into() };
         assert_eq!(places[3], last);
         std::fs::remove_dir_all(&d).unwrap();
     }

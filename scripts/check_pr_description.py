@@ -435,7 +435,7 @@ def main(argv=None):
     p.add_argument("--title", help="with --file: the PR's title")
     p.add_argument("--diff", help="with --file: the PR's unified diff")
     p.add_argument("--wip", action="store_true", help="with --file: treat it as work in progress (a notice only)")
-    p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "MagicBeanDev/Longshot")
+    p.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or "MagicBeanDev/Lyra")
     p.add_argument("--server", default=os.environ.get("GITHUB_SERVER_URL") or "https://git.magicbean.dev")
     a = p.parse_args(argv)
     merge_base, diff, title = None, None, a.title

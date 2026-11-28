@@ -38,7 +38,7 @@ MENU_MODULE(crt) {
     menu::tab("graphics")
         .row({.key = "crt_filter",
               .label = "CRT filter",
-              .help = "Filters the finished picture, including the game's HUD, after window effects. Longshot's menu and overlays stay "
+              .help = "Filters the finished picture, including the game's HUD, after window effects. Lyra's menu and overlays stay "
                       "clean. Changes at once; quality presets leave it alone.",
               .value = &opts.crt_filter,
               .lo = 0, .hi = 4,

@@ -1,4 +1,4 @@
-"""The Insert menu's lines in longshot_options.ini (#1633, step 1): every saved row's key is written down in ini_key's table,
+"""The Insert menu's lines in lyra_options.ini (#1633, step 1): every saved row's key is written down in ini_key's table,
 by the row's label, and the keys players' files hold stay as they are.
 
 A key was made from the row's label, so renaming a row moved its setting to a new line and the player's value was lost (and a
