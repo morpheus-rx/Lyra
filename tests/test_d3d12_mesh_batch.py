@@ -1911,7 +1911,7 @@ def cuts_of():
     shader = SHADER.read_text(encoding="utf-8")
     one = block(draw, "static bool mesh_one(")
     join = "bool mesh_batch_join(MeshMember& x, uint32_t most, uint64_t payload) {"
-    batch = between(draw, "struct MeshMember {", "// ---------------------------------------------------------------- the native mesh shaders")
+    batch = between(draw, "struct MeshMember {", "// ---------------------------------------------------------------- the mesh draws' immediate writes")
     if batch.count(join) != 1:
         raise SystemExit("FAIL: %r is not once in the batch's code (reshaped? update the check with the source)" % join)
     return {

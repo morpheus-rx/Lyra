@@ -4,11 +4,11 @@ section 3.8).
 
 Eden's SPIR-V back end reads one global for the mode (mma_layout.h graphics_table_loads), and the workers emit side by side
 (gpu/d3d12/d3d_shader.cpp emit_as, emit_mu): emit_as and same_registers are cut out of the source and run with stand-ins.
-  - In modes 0, 1 and 3 an emission leaves the global as translator_init set it; in mode 4 each sees its own (T 1, S 0, a
-    native half's 3, -1 asked) and the global is 3 again after, also when the emission throws; the words come back.
+  - In modes 0, 1 and 3 an emission leaves the global as translator_init set it; in mode 4 each sees its own (T 1, S 0,
+    3 with -1 asked) and the global is 3 again after, also when the emission throws; the words come back.
   - Two workers: the second's emission waits for the first's to end (each reads its own mode throughout).
   - same_registers: equal stages bind as one; any register list or a class's count differing does not.
-Then the same with the source broken (no lock, the global not put back, a native half's emitted as T's, the global set in
+Then the same with the source broken (no lock, the global not put back, -1's emission emitted as T's, the global set in
 every mode, a register list or the counts not compared): each must fail.
 
 And how the parts are wired, from the sources:
@@ -21,7 +21,7 @@ And how the parts are wired, from the sources:
     fragment stage's per-primitive generics Flat and its outputs guarded as T's, each handed to the back half;
   - translate_mesh_back: T emitted with 1 in mode 4 (else no mode of its own), S with 0, kept where its code differs,
     made as T's into a stage of its own with T's registers, T's stage where its code is the same (the made vertex
-    stage's always); any failure gives S up for the program (search_failed), logged; a native half's stages as 3;
+    stage's always); any failure gives S up for the program (search_failed), logged;
   - draw_one and dispatch_one: push_block's answer before the commands; with gp_two, a program whose S was given up is left
     out, S's pipeline made, waited for or left out as T's is, and set; the push block set after the pipeline;
   - mesh_one: a member keeps the clean live copies its push block saw (the batch rule is mesh_batch_emit's); with gp_two
@@ -30,7 +30,7 @@ And how the parts are wired, from the sources:
     it is drawn on its own;
   - mesh_batch_emit: a member searches when a clean copy it bound is written by the time the batch is recorded (modes 3
     and 4), and one member that searches makes them all search, each on S's pipelines where it has them, waited for,
-    before anything is recorded; mesh_native_one: with gp_two a draw that must search is the fallback's;
+    before anything is recorded;
   - graphics_pipeline keyed and made from S's stages when asked; pipelines_early starts S's compute pipeline and a mesh
     program's S task and mesh stages';
   - the program cache keeps search, mesh_cs_search and search_failed.
@@ -203,7 +203,7 @@ int main() {
 BROKEN = [
     ("no lock", "emit_as", "std::lock_guard<std::mutex> g(emit_mu);", ""),
     ("the global not put back", "emit_as", "~Back() { Shader::Backend::SPIRV::graphics_table_loads = 3; }", "~Back() {}"),
-    ("a native half's emitted as T's", "emit_as", "table < 0 ? 3 : table", "table < 0 ? 1 : table"),
+    ("-1's emission emitted as T's", "emit_as", "table < 0 ? 3 : table", "table < 0 ? 1 : table"),
     ("the global set in every mode", "emit_as", "if (gp_table_mode() != 4) return emit();", ""),
     ("a register list not compared", "same", " && t.img_reg == s.img_reg", ""),
     ("the counts not compared", "same", "std::memcmp(t.count, s.count, sizeof t.count) == 0 && ", ""),
@@ -324,8 +324,6 @@ def wiring(fails):
     calls = [top_level_args(mesh_back[m.end() - 1:]) for m in re.finditer(r"\bemit_spirv\(", mesh_back)]
     if len(calls) != 5 or any(len(a) != 4 or a[3] not in ("table", "0") for a in calls):
         fails.append("translate_mesh_back: each stage emitted with its mode (T's table, S's 0), %d calls: %s" % (len(calls), calls))
-    if "return emit_as(-1, [&]" not in block(shader, "std::vector<uint32_t> emit_native_spirv("):
-        fails.append("emit_native_spirv: a native stage emitted as =3's (-1)")
     # the draws
     draw = block(draw_src, "static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {")
     order(draw, ["Pipe* pipe = graphics_pipeline(", "const bool search = push_block(*p, tg.width, tg.height, push);",
@@ -376,11 +374,7 @@ def wiring(fails):
                  "// 1. each header"],
           fails, "mesh_batch_emit: a member whose clean copy is written searches, and one member that searches makes them "
                  "all search, each on S's pipelines, before anything is recorded")
-    native = block(draw_src, "int mesh_native_one(")
-    order(native, ["if (!taken) return left(", "if (push_block(p, tg.width, tg.height, push) && gp_two(p)) return 0;",
-                   "l = cmd();", "set_pso(l, pso);"],
-          fails, "mesh_native_one: with gp_two a draw that must search left to the fallback before anything is recorded")
-    for what, text in (("draw_one", draw), ("dispatch_one", disp), ("mesh_one", mesh), ("mesh_native_one", native)):
+    for what, text in (("draw_one", draw), ("dispatch_one", disp), ("mesh_one", mesh)):
         if text.count("push_block(") != 1:
             fails.append("%s: one push block a draw" % what)
     # (graphics_pipeline picks the stages and asks its memo; graphics_pipeline_keyed keys and makes the pipeline of them)
@@ -400,9 +394,9 @@ def wiring(fails):
     # the cache
     put = block(cache, "std::vector<uint8_t> record_of(const Program& p) {")
     get = block(cache, "std::unique_ptr<Program> program_of(uint64_t key, const uint8_t* d, size_t n) {")
-    if "&p.mesh_native, &p.search, &p.mesh_cs_search}" not in put or "(p.search_failed ? 16u : 0u)" not in put:
+    if "&p.mesh_cs, &p.search, &p.mesh_cs_search}" not in put or "(p.search_failed ? 16u : 0u)" not in put:
         fails.append("record_of: S's stages, a mesh program's too, and search_failed kept")
-    if "&p->mesh_native, &p->search, &p->mesh_cs_search}" not in get or "p->search_failed = (flags & 16) != 0;" not in get:
+    if "&p->mesh_cs, &p->search, &p->mesh_cs_search}" not in get or "p->search_failed = (flags & 16) != 0;" not in get:
         fails.append("program_of: S's stages, a mesh program's too, and search_failed read back")
 
 

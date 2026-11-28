@@ -455,9 +455,9 @@ bool device_create() {
         dev.caps.vrs_tier = (int)o6.VariableShadingRateTier;
         dev.caps.vrs_4x = o6.AdditionalShadingRatesSupported != FALSE;
     }
-    // (mesh shaders: a mesh program's task and mesh stages as D3D12's, docs/d3d12.md section 7; shader model 6.5 is theirs)
-    dev.caps.mesh_shaders = o7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 && dev.caps.shader_model_minor >= 5 &&
-                            SUCCEEDED(dev.dev->QueryInterface(IID_PPV_ARGS(dev.dev2.put())));
+    // (mesh shaders, whose shader model is 6.5: told to Auto (this PC), d3d_menu.cpp; mesh programs are drawn by the
+    // fallback either way, docs/d3d12.md section 7)
+    dev.caps.mesh_shaders = o7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1 && dev.caps.shader_model_minor >= 5;
     logf("d3d12: shaders: fp64 %d, fp16 %d, int64 %d, int64 atomics %d, viewport and layer index from any stage %d, mesh shaders %d",
          dev.caps.fp64, dev.caps.fp16, dev.caps.int64, dev.caps.int64_atomics, dev.caps.vp_rt_index_any, dev.caps.mesh_shaders);
     logf("d3d12: %s (vendor %#x, device %#x), driver %s: shader model %d.%d, binding tier %d, waves of %u to %u lanes, mesh "

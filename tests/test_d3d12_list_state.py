@@ -189,7 +189,7 @@ struct ID3D12GraphicsCommandList {
 
 // ---------------------------------------------------------------- the list's state, as d3d_draw.cpp keeps it
 uint64_t flushes = 0;
-uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull, mesh_root_at = ~0ull;
+uint64_t heaps_set_at = ~0ull, graphics_root_at = ~0ull, compute_root_at = ~0ull;
 UINT view_step = 64;
 struct {
     uint64_t list = ~0ull;
@@ -324,10 +324,10 @@ int main(int argc, char** argv) {
 
 BROKEN = [
     ("the pipeline kept past the list's send", "set_pso", "if (pso_at == flushes && pso_set == pso) {", "if (pso_set == pso) {"),
-    ("list_state_lost forgetting the pipeline", "list_state_lost", "mesh_root_at = pso_at = topology_at = ~0ull;",
-     "mesh_root_at = topology_at = ~0ull;"),
-    ("list_state_lost forgetting the topology", "list_state_lost", "mesh_root_at = pso_at = topology_at = ~0ull;",
-     "mesh_root_at = pso_at = ~0ull;"),
+    ("list_state_lost forgetting the pipeline", "list_state_lost", "compute_root_at = pso_at = topology_at = ~0ull;",
+     "compute_root_at = topology_at = ~0ull;"),
+    ("list_state_lost forgetting the topology", "list_state_lost", "compute_root_at = pso_at = topology_at = ~0ull;",
+     "compute_root_at = pso_at = ~0ull;"),
     ("a view of a resource kept for good", "view_cache", "e.list = for_good ? kKeptForGood : flushes;", "e.list = kKeptForGood;"),
     ("a slot taken as its key's without comparing the key", "view_cache",
      "if (!(e.k == key && (e.list == flushes || e.list == kKeptForGood))) {",

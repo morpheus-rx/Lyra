@@ -7,10 +7,9 @@ single's binding, the array taking as many registers in a row. It checks:
   - arrayed (switch on, 4 singles before a table, a stage with global accesses): single j is the array's register + j, the
     table its own binding's;
   - not arrayed, each single its own binding's register (here not in a row, so that the array's rule would give others):
-    the switch off; a native HLSL half's stage; 2 singles (fewer than STORAGE_ARRAY_MIN); a table before the singles; a stage
-    without global accesses.
-Then broken variants must fail: the array's elements looked up by their own bindings (nothing bound past the first), the
-native half arrayed, 1 single enough, a single after a table arrayed, a stage without global accesses arrayed.
+    the switch off; 2 singles (fewer than STORAGE_ARRAY_MIN); a table before the singles; a stage without global accesses.
+Then broken variants must fail: the array's elements looked up by their own bindings (nothing bound past the first),
+1 single enough, a single after a table arrayed, a stage without global accesses arrayed.
 
     python -I -B tests/test_d3d12_ssbo_array_registers.py [--cxx clang++] [-v]
 """
@@ -89,9 +88,9 @@ Shader::Info info_of(std::vector<Shader::StorageBufferDescriptor> sb, bool globa
     return i;
 }
 
-void expect(const char* what, const Shader::Info& info, const Rebound& rb, bool native, std::vector<uint16_t> want) {
+void expect(const char* what, const Shader::Info& info, const Rebound& rb, std::vector<uint16_t> want) {
     Stage st;
-    registers_of(info, rb, st, native);
+    registers_of(info, rb, st);
     bool same = st.ssbo_reg == want;
     CHECK(same, "%%s: the storage buffers' registers are not the ones expected", what);
     if (!same)
@@ -108,13 +107,12 @@ int main() {
     storage_search_loop = true;
     Rebound arrayed;   // (rebind: the array at binding 2, four registers from 0; the table at binding 6 after them)
     arrayed.reg = {{0, 0}, {1, 1}, {2, 0}, {6, 4}, {7, 0}};
-    expect("arrayed", info_of({single, single, single, single, table}), arrayed, false, {0, 1, 2, 3, 4});
-    expect("arrayed, a native half's stage", info_of({single, single, single, single, table}), own, true, {7, 3, 9, 1, 0});
-    expect("2 singles", info_of({single, single, table}), own, false, {7, 3, 9});
-    expect("a table first", info_of({table, single, single, single}), own, false, {7, 3, 9, 1});
-    expect("no global accesses", info_of({single, single, single, single, table}, false), own, false, {7, 3, 9, 1, 0});
+    expect("arrayed", info_of({single, single, single, single, table}), arrayed, {0, 1, 2, 3, 4});
+    expect("2 singles", info_of({single, single, table}), own, {7, 3, 9});
+    expect("a table first", info_of({table, single, single, single}), own, {7, 3, 9, 1});
+    expect("no global accesses", info_of({single, single, single, single, table}, false), own, {7, 3, 9, 1, 0});
     storage_search_loop = false;
-    expect("the switch off", info_of({single, single, single, single, table}), own, false, {7, 3, 9, 1, 0});
+    expect("the switch off", info_of({single, single, single, single, table}), own, {7, 3, 9, 1, 0});
     return bad ? 1 : 0;
 }
 """
@@ -122,7 +120,6 @@ int main() {
 BROKEN = [
     ("the array's elements looked up by their own bindings", "regs",
      "element ? (uint16_t)(reg(first) + (b - first)) : reg(b)", "reg(b)"),
-    ("a native half's stage arrayed", "regs", "StorageArrayMode(native, info)", "StorageArrayMode(false, info)"),
     ("one single enough", "mode", "return singles >= STORAGE_ARRAY_MIN;", "return singles >= 1;"),
     ("a single after a table arrayed", "mode", "} else if (table_seen || d.count == 0) {", "} else if (d.count == 0) {"),
     ("a stage without global accesses arrayed", "mode", "|| !info.uses_global_memory) return false;", ") return false;"),
@@ -155,7 +152,7 @@ def main():
     cuts = {
         "mode": block(EMIT.read_text(encoding="utf-8"), "[[nodiscard]] inline bool StorageArrayMode(bool hlsl_mesh, const Info& info) {"),
         "regs": block(SHADER.read_text(encoding="utf-8"),
-                      "void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st, bool native) {"),
+                      "void registers_of(const Shader::Info& info, const Rebound& rb, Stage& st) {"),
     }
     failed = []
     with tempfile.TemporaryDirectory(prefix="d3d12-ssbo-array-") as temporary:
@@ -179,7 +176,7 @@ def main():
         print("FAIL: " + f)
     if failed:
         return 1
-    print("PASS: arrayed, single j is the array's register + j; the switch off, a native half, 2 singles, a table first or no "
+    print("PASS: arrayed, single j is the array's register + j; the switch off, 2 singles, a table first or no "
           "global access keep each binding's own; %d broken variants fail" % len(BROKEN))
     return 0
 

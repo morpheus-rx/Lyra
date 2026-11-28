@@ -65,7 +65,6 @@ FORCED = ["algorithm", "cstdio", "cstdlib", "cstring", "functional", "string", "
 NOT_TRANSLATION = {
     "RX_D3D12_LOG_SIGS": "it logs the stages' signatures",
     "RX_D3D12_MESA": "the Mesa DLL it names: its version and the DLL's size and time are in the stamp",
-    "RX_D3D12_DXC": "the DXC it names: its version and the DLL's size and time are in the stamp (dxc_stamp)",
     "RX_D3D12_BLOCKS_NAN": "it patches only while RX_D3D12_BLOCKS is set, which turns the cache off",
     "RX_D3D12_NO_PROGRAM_CACHE": "the cache's own switch",
     "RX_D3D12_LOCKED_LOOKUPS": "it takes the registrations' lock for each lookup: the answers are the same",
@@ -82,9 +81,8 @@ IN_STAMP = {"RX_D3D12_NO_WAVE_FADD": ("(uint64_t)wave_fadd() |", "bool wave_fadd
 # Members of d3d_shader.h's Program not in a record
 PROGRAM_NOT_KEPT = {"key": "the record's head", "pipelines": "this run's pipelines (d3d_draw.cpp)",
                     "making": "this run's worker job (d3d_jobs.cpp): a kept program is whole",
-                    "mesh_native_making": "this run's worker job for its native half: a kept program is whole",
                     "prepared": "this run's: the preparation translated it (d3d_prepare.cpp); read back, a draw's like any"}
-STAMPED = {"d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp", "d3d_hlsl.cpp", "d3d_hlsl.h"}
+STAMPED = {"d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp"}
 ENV_READ = re.compile(r"\b(?:getenv|env_on|env_int|EnvSwitch)\s*\(\s*\"([A-Za-z0-9_]+)\"")
 
 HARNESS = r"""

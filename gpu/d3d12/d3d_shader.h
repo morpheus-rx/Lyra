@@ -66,18 +66,11 @@ struct Program {
     uint32_t mesh_task_threads = 1;    // (its threads: task workgroup w starts the mesh slots w * threads + i)
     uint32_t mesh_payload_words = 0;   // (a task workgroup's payload)
     int mesh_prim = 4;                 // (the NVN primitive the records are drawn as: 0 points, 1 lines, 4 triangles)
-    // Its native half (docs/d3d12.md section 7): the task stage if it has one, then the mesh stage, as D3D12's amplification and
-    // mesh shaders (SPIRV-Cross's HLSL, DXC's DXIL), drawn with the fallback's fragment stage (stages' last). Empty: they do not
-    // translate, or there is no DXC or no mesh shader tier; the fallback draws the program. A worker makes it beside the
-    // fallback's back half (mesh_native_making): read once job_done says so and the program is made (program_made)
-    std::vector<Stage> mesh_native;
-    JobRef mesh_native_making;
     // (RX_D3D12_GP_TABLE=4) Its stages as the search translates their global loads (mode 0's code, S), beside stages as the
     // table alone does (mode 1's, T): one for each of stages, with S's DXIL where its code differs from T's and T's where not,
     // the registers T's (checked equal). Empty: no stage's code differs, T is S. A draw whose bindings the table does not give
     // draws with these (d3d_draw.cpp push_block says which). mesh_cs_search: the same for a mesh program's mesh_cs (its
-    // fallback's task and mesh stages), whose search stays with a native half's, which always searches. search_failed: S does
-    // not translate, or binds other registers: such a draw is left out
+    // fallback's task and mesh stages). search_failed: S does not translate, or binds other registers: such a draw is left out
     std::vector<Stage> search, mesh_cs_search;
     bool search_failed = false;
     // The back half of its translation (each stage's SPIR-V, then Mesa's DXIL) while a worker makes it (docs/d3d12.md section
@@ -143,8 +136,7 @@ struct PrepareStage {
 };
 /// What prepare_program did with a program of the list
 enum class Prepared {
-    kQueued,      // translated: its back half on a worker (*out), kept in the program cache once whole (a mesh program's two
-                  // halves: the one that ends last keeps it)
+    kQueued,      // translated: its back half on a worker (*out), kept in the program cache once whole
     kKept,        // the cache has its key, or this run's draws have it
     kNoVariant,   // the variant asked for reads nothing the plain one does not (no attribute 6, or 7, read; not both 1 and 2
                   // for kPrepareSnorm; a compute or mesh program)
@@ -165,7 +157,7 @@ bool prepare_attributes(int inputs, uint32_t reads, uint32_t vattr[16]);
 /// (prepare_attributes); each texture as its stage reads it, which still_valid
 /// checks at play; for a compute stage, c0's uniform and storage buffer tables as its control section lays them out, which
 /// hold buffers' addresses in play; a mesh program with no per-primitive map, as the game's list has them. kQueued: *out's
-/// back half is on a worker, kept in the cache once whole; let it go once program_made and its native half's job_done say so
+/// back half is on a worker, kept in the cache once whole; let it go once program_made says so
 Prepared prepare_program(const PrepareStage* stages, size_t n, int inputs, std::unique_ptr<Program>* out);
 
 template <class D>

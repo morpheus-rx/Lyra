@@ -134,14 +134,14 @@ void run() {
     menu_prepare_progress(0, total, false);
     Counts c;
     std::deque<std::unique_ptr<Program>> flight;
-    // (the back halves done let go, whichever end first: a mesh program's once its native half is made too, which writes into
-    // it; while more than most are in flight, a moment waited and they looked at again. Not the oldest waited for: the first
+    // (the back halves done let go, whichever end first; while more than most are in flight, a moment waited and they looked
+    // at again. Not the oldest waited for: the first
     // run did, and a program a worker took seconds over held this thread while the other workers ran dry. job_wait_for, not
     // program_wait: this thread's waits are not the replay's)
     const auto settle = [&](size_t most) {
         for (;;) {
             for (auto it = flight.begin(); it != flight.end();)
-                if (program_made(**it) && job_done((*it)->mesh_native_making)) {
+                if (program_made(**it)) {
                     (*it)->failed ? c.unmade++ : c.made++;
                     it = flight.erase(it);
                 } else {
@@ -149,7 +149,7 @@ void run() {
                 }
             if (flight.size() <= most) return;
             const Program& oldest = *flight.front();
-            (void)job_wait_for(program_made(oldest) ? oldest.mesh_native_making : oldest.making, 2);
+            (void)job_wait_for(oldest.making, 2);
         }
     };
     std::vector<uint8_t> bytes[8];

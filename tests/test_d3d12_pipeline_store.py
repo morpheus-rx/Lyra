@@ -1038,7 +1038,7 @@ def wiring(fails, bodies, draw, store, internal, present):
         fails.append("d3d_present.cpp: pipes_remade is not called right after the present's cmd_flush (no list open): a list "
                      "still open could draw with a pipeline let go")
     # The root signatures in the stamp: each hashed as serialized, before it is made
-    root = block(draw, "ID3D12RootSignature* make_root(bool compute, bool mesh", DRAW)
+    root = block(draw, "ID3D12RootSignature* make_root(bool compute) {", DRAW)
     hashed = root.find("root_hashes[compute] = hash_bytes(blob->GetBufferPointer(), blob->GetBufferSize())")
     if hashed < 0 or hashed > root.find("CreateRootSignature"):
         fails.append("make_root does not hash the root signature it serialized (root_hashes) before making it")

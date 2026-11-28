@@ -6,7 +6,7 @@ longshot-builder writes its own builds' sources relative to their folder (-ffile
 for every object it compiles.
   - every compile flag set of build.py (each *_flags function, and TARGET, which the fonts' and the version's compiles
     start from) maps the checkout's folder;
-  - with clang (the build's compiler), a source in the checkout compiled with SPIRV-Cross's flags (sc_flags: no headers
+  - with clang (the build's compiler), a source in the checkout compiled with Dear ImGui's flags (imgui_flags: no headers
     needed) keeps its path relative to the checkout, and the checkout's folder is nowhere in the object.
 
     python -I -B tests/test_d3d12_build_paths.py [--cxx clang++]
@@ -62,7 +62,7 @@ def compiled(cxx, flags, fails):
         r = subprocess.run([cxx] + flags + ["-c", src, "-o", obj], capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=300)
         if r.returncode:
-            fails.append("the probe did not compile with sc_flags: %s" % (r.stdout + r.stderr).strip()[-600:])
+            fails.append("the probe did not compile with imgui_flags: %s" % (r.stdout + r.stderr).strip()[-600:])
             return None
         with open(obj, "rb") as f:
             return f.read()
@@ -74,14 +74,14 @@ def main():
     args = p.parse_args()
     fails = []
     sets = flag_sets()
-    if len(sets) < 7:
+    if len(sets) < 6:
         fails.append("build.py: %d compile flag sets found (%s); the check calls each *_flags function"
                      % (len(sets), ", ".join(sets)))
     for name, flags in sets.items():
         if not maps_root(flags):
             fails.append("%s: the checkout's folder is not mapped (-ffile-prefix-map=%s=.): the objects keep it in "
                          "__FILE__" % (name, build.ROOT))
-    data = compiled(args.cxx, build.sc_flags(), fails)
+    data = compiled(args.cxx, build.imgui_flags(), fails)
     if data is not None:
         for root in {build.ROOT, build.ROOT.replace("\\", "/"), build.ROOT.replace("\\", "\\\\")}:
             if root.encode("utf-8") in data:

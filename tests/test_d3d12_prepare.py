@@ -14,11 +14,11 @@ Cut out of the sources and run on made-up data (no game data):
     ones that hold buffers' addresses, no other.
 And read from the sources: api_start starts the preparation once the swapchain is made, mkwvk_init not; a blank
 state's storage buffer question is answered from that layout or counted, before any constant buffer is read; a program
-that asked is left to play before its back half is queued (a mesh program's before its native half too); the
-preparation's failures are not kept (a mesh program's by either half); prepare_program looks a key up before it parses,
+that asked is left to play before its back half is queued (a mesh program's too); the
+preparation's failures are not kept (a mesh program's neither); prepare_program looks a key up before it parses,
 marks the program its own before translating it, makes the key as parse_code does, and a mesh program's as program_for
-does; its thread waits with job_wait_for (a program_wait is the replay's, in its counts), and lets a program go once its
-native half is made too.
+does; its thread waits with job_wait_for (a program_wait is the replay's, in its counts), and lets a program go once it
+is made.
 
     python -I -B tests/test_d3d12_prepare.py [--cxx clang++]
 """
@@ -297,20 +297,19 @@ def wiring():
     back = block(shader, "void translate_back(Program& p, Back& b) {", where=SHADER)
     if "if (!(p.prepared && p.failed)) progcache_save(p);" not in back or back.count("progcache_save(") != 1:
         problems.append("translate_back keeps the preparation's failures")
-    # a mesh program: left to play before either half is pushed; its halves keep no prepared failure; its time not the game's
+    # a mesh program: left to play before its back half is pushed; no prepared failure kept; its time not the game's
     mesh_into = block(shader, "void translate_mesh_into(Program& p, const State& s,", where=SHADER)
     left = mesh_into.find("if (p.prepared && pointer_questions)")
-    if left < 0 or left > mesh_into.find("mesh_native_front(") or left > mesh_into.find("job_push("):
-        problems.append("translate_mesh_into pushes a half of a prepared program that asked a storage buffer question")
-    catch = mesh_into.rfind("} catch (const std::exception& e) {")   # (the front end's own: the native half's is before it)
+    if left < 0 or mesh_into.count("job_push(") != 1 or left > mesh_into.find("job_push("):
+        problems.append("translate_mesh_into pushes the back half of a prepared program that asked a storage buffer question")
+    catch = mesh_into.rfind("} catch (const std::exception& e) {")   # (the front end's own)
     quiet = mesh_into.find("if (p.prepared) return;", catch)
     if not 0 <= catch < quiet < mesh_into.find("logf(", catch) or quiet > mesh_into.find("st_failed++", catch):
         problems.append("translate_mesh_into logs or counts the preparation's failed front end")
-    halves = block(shader, "void mesh_half_done(Program& p, std::atomic<int>& halves) {", where=SHADER)
-    if "!(p.prepared && p.failed)) progcache_save(p);" not in halves:
-        problems.append("mesh_half_done keeps the preparation's failures")
     mesh_back = block(shader, "void translate_mesh_back(Program& p, MeshBack& b) {", where=SHADER)
-    if not 0 <= mesh_back.find("mesh_half_done(") < mesh_back.find("if (p.prepared) return;") < mesh_back.find("work_add("):
+    if "if (!(p.prepared && p.failed)) progcache_save(p);" not in mesh_back or mesh_back.count("progcache_save(") != 1:
+        problems.append("translate_mesh_back keeps the preparation's failures")
+    if not 0 <= mesh_back.find("progcache_save(") < mesh_back.find("if (p.prepared) return;") < mesh_back.find("work_add("):
         problems.append("translate_mesh_back counts the preparation's time as the game's")
     if "if (!p.prepared) st_translated++;" not in mesh_back or "if (!p.prepared) {" not in mesh_back:
         problems.append("translate_mesh_back counts or logs the preparation's translations as the game's")
@@ -341,9 +340,8 @@ def wiring():
     run = block(PREPARE.read_text(encoding="utf-8"), "void run() {", where=PREPARE)
     if "program_wait(" in run or "job_wait_for(" not in run:
         problems.append("the preparation's thread waits with program_wait, the replay's (its counts)")
-    if "if (program_made(**it) && job_done((*it)->mesh_native_making)) {" not in run or \
-            "program_made(oldest) ? oldest.mesh_native_making : oldest.making" not in run:
-        problems.append("the preparation lets a mesh program go while its native half still writes into it")
+    if "if (program_made(**it)) {" not in run or "job_wait_for(oldest.making, 2)" not in run:
+        problems.append("the preparation lets a program go while its back half still writes into it")
     return problems
 
 

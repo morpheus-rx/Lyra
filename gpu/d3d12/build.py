@@ -8,8 +8,7 @@ packages, for the SPIR-V headers (default RX_CPM, set there too).
 
 The DLL has the translator in it: Eden's shader recompiler with its SPIR-V back end and sirit (gpu/vk/eden, gpu/vk/sirit),
 and suyu's unswizzle and ASTC decoder (gpu/third_party/suyu/video_core/textures), built as the Vulkan back end builds them
-(nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp; and SPIRV-Cross's HLSL back end
-(third_party/spirv-cross: the native mesh shaders' HLSL, docs/d3d12.md §7), in DIR/obj/sc. And the Insert menu whole, as the
+(nx2/build.py vk_sources, tp_vflags), to objects of their own in DIR/obj/tp. And the Insert menu whole, as the
 Vulkan back end builds it (nx2/build.py): gpu/vk/vk_menu.cpp, its model and modules with their hooks, its translations, the
 bug report, the gameplay upscale's route and the FPS counter's measurements (vk_fps.cpp) with the performance summary they
 feed (perf_report.cpp, its curl sender perf_curl.cpp and perf_os_win.cpp: the launcher's Send performance statistics), with
@@ -46,10 +45,6 @@ TARGET = TRIPLE + ["-ffile-prefix-map=%s=." % ROOT]
 DX_HEADERS = os.path.join(ROOT, "third_party", "directx-headers", "include")
 # (Mesa's spirv_to_dxil interface: the DLL is loaded at run time, nothing of Mesa's is linked)
 MESA_HEADERS = os.path.join(ROOT, "third_party", "mesa-spirv-to-dxil", "include")
-# (SPIRV-Cross, built in: SPIR-V to HLSL for the native mesh shaders; and DXC's interface, whose dxcompiler.dll is loaded at
-# run time like Mesa's)
-SPIRV_CROSS = os.path.join(ROOT, "third_party", "spirv-cross")
-DXC_HEADERS = os.path.join(ROOT, "third_party", "dxc-api", "inc")
 # (Intel's MIT XeSS headers, for their types: d3d_xess.cpp loads the player's libxess.dll at run time, nothing of Intel's is
 # linked)
 XESS_HEADERS = os.path.join(ROOT, "third_party", "xess", "inc")
@@ -85,17 +80,11 @@ def tp_flags(spirv_headers):
         ["-I" + d for d in translator_includes(spirv_headers)]
 
 
-def sc_flags():
-    """SPIRV-Cross's flags: its own warnings off, exceptions on (it reports a shader it cannot express by throwing)"""
-    return TARGET + ["-march=x86-64-v3", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-fexceptions",
-                     "-I" + SPIRV_CROSS]
-
-
 def own_flags(spirv_headers):
     """The back end's own flags: its warnings on, the headers it shares with the translator as system headers (theirs off), and
     the translator's stamp"""
     return TARGET + ["-isystem", os.path.join(DX_HEADERS, "directx"), "-isystem", DX_HEADERS, "-isystem", MESA_HEADERS,
-                     "-isystem", SPIRV_CROSS, "-isystem", DXC_HEADERS, "-isystem", XESS_HEADERS] + \
+                     "-isystem", XESS_HEADERS] + \
         (["-isystem", xefg_headers()] if xefg_headers() else []) + \
         [f for d in translator_includes(spirv_headers) for f in ("-isystem", d)] + FORCED + [
         "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-std=c++20", "-O2", "-g0", "-DNDEBUG", "-DMKWVK_BUILDING",
@@ -104,8 +93,8 @@ def own_flags(spirv_headers):
 
 
 # (what drives the translator here, after nx2/translator_files.py's folders: the program cache's stamp. d3d_progcache.cpp too, which
-# reads and writes the records: a record made by another build's code is not read; and d3d_hlsl.cpp, the native mesh shaders' HLSL)
-STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp", "d3d_hlsl.cpp", "d3d_hlsl.h")
+# reads and writes the records: a record made by another build's code is not read)
+STAMPED = ("d3d_shader.cpp", "d3d_shader.h", "d3d_bank.cpp", "d3d_progcache.cpp")
 
 
 def shader_stamp():
@@ -120,7 +109,6 @@ def shader_stamp():
     finally:
         sys.path.remove(NX2)
     found = [os.path.join(d, f) for top in ("eden", "sirit", "compat") for d, _, fs in os.walk(os.path.join(VK, top)) for f in fs]
-    found.append(os.path.join(SPIRV_CROSS, "PROVENANCE.md"))   # (SPIRV-Cross's version: its tree-sha256)
     h = hashlib.sha1(usedforsecurity=False)
     for f in sorted(found) + [os.path.join(HERE, n) for n in STAMPED]:
         rel = os.path.relpath(f, GPU).replace("\\", "/")
@@ -219,10 +207,6 @@ def translator_sources():
     return sorted(out)
 
 
-def sc_sources():
-    return sorted(os.path.join(SPIRV_CROSS, f) for f in os.listdir(SPIRV_CROSS) if f.endswith(".cpp"))
-
-
 def tp_name(src):
     """A translator object's name: its path under gpu/vk (suyu's, under gpu), with _ for the separators"""
     under = os.path.relpath(src, VK)
@@ -252,7 +236,7 @@ def own_headers(spirv_headers):
     out += [os.path.join(VK, "shaders", f) for f in ("dlss_prep_comp_spv.h", "dlss_out_comp_spv.h")]   # (d3d_temporal.cpp's)
     out += [os.path.join(GPU, "render", f) for f in ("rx_nvn.h", "nvn_api.h")]
     xefg = [d for d in [xefg_headers()] if d]
-    return out + tree(DX_HEADERS, MESA_HEADERS, SPIRV_CROSS, DXC_HEADERS, XESS_HEADERS, *xefg) + translator_headers(spirv_headers)
+    return out + tree(DX_HEADERS, MESA_HEADERS, XESS_HEADERS, *xefg) + translator_headers(spirv_headers)
 
 
 def flags_stamp(path, flags):
@@ -302,13 +286,12 @@ def main():
                  "vulkanheaders and vulkanmemoryallocator in it, or RX_CPM (python -I scripts/dev.py env)")
     obj_dir = os.path.join(a.out, "obj")
     tp_dir = os.path.join(obj_dir, "tp")
-    sc_dir = os.path.join(obj_dir, "sc")
     menu_dir = os.path.join(obj_dir, "menu")
     imgui_dir = os.path.join(obj_dir, "imgui")
     zstd_dir = os.path.join(obj_dir, "zstd")
     gen_dir = os.path.join(obj_dir, "gen")
     version_dir = os.path.join(gen_dir, "version")
-    for d in (tp_dir, sc_dir, menu_dir, imgui_dir, zstd_dir, gen_dir, version_dir):
+    for d in (tp_dir, menu_dir, imgui_dir, zstd_dir, gen_dir, version_dir):
         os.makedirs(d, exist_ok=True)
     fonts_cpp, version_define = generated(gen_dir)
     cc = os.path.join(a.mingw, "bin", "clang.exe" if os.name == "nt" else "clang")   # (zstd's C)
@@ -316,7 +299,6 @@ def main():
     jobs, objs = [], []
     sets = ((cxx, own_sources(), obj_dir, own_flags(spirv_headers), own_headers(spirv_headers), base),
             (cxx, translator_sources(), tp_dir, tp_flags(spirv_headers), translator_headers(spirv_headers), tp_name),
-            (cxx, sc_sources(), sc_dir, sc_flags(), tree(SPIRV_CROSS), base),
             (cxx, menu_sources(), menu_dir, menu_flags(spirv_headers, vulkan_headers, vma_headers, gen_dir),
              menu_headers(spirv_headers, gen_dir), base),
             (cxx, [os.path.join(IMGUI, f) for f in IMGUI_SOURCES], imgui_dir, imgui_flags(), tree(IMGUI), base),

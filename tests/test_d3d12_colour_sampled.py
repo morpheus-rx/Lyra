@@ -24,8 +24,8 @@ StateBefore against it:
     views of them: each barrier from the state its subresources were in, every bound colour view's level in
     RENDER_TARGET, and every subresource an SRV covers in a shader-resource state unless the draw was counted as one
     that samples a target where it writes it;
-  - draw_one, mesh_one and mesh_native_one note their colour targets before the draw's tables are taken and bind what
-    colour_taken left (bound_as).
+  - draw_one and mesh_one note their colour targets before the draw's tables are taken and bind what colour_taken left
+    (bound_as).
 
     python -I -B tests/test_d3d12_colour_sampled.py [--cxx clang++]
 """
@@ -54,8 +54,6 @@ ROUTES = [
      "program_tables(s, *p, tables)"),
     ("static bool mesh_one(const State& s, const Attachment color[8], const Attachment& depth, const MeshArgs& m) {",
      "program_tables(s, *p, gt)"),
-    ("int mesh_native_one(const State& s, const Attachment& depth, const MeshArgs& m, const Program& p, const DrawTargets& tg,",
-     "stage_tables(s, *as, &t[0])"),
 ]
 BIND = "bind_targets(l, s, bound_as(tg, unbound, &own), depth, vp, depth_read);"
 # (mesh_one's draw that joins a mesh batch, RX_D3D12_MESH_BATCH: what bound_as leaves of its targets, kept to be bound as the

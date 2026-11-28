@@ -364,7 +364,7 @@ def wiring(fails, draw, shader):
         fails.append("d3d_shader.cpp: translate_back starts the pipeline once the stages are made, before the program is kept")
     mesh = block(shader, "void translate_mesh_back(Program& p, MeshBack& b) {")
     at = [mesh.find(t) for t in ("finish_stage(", "} catch (const std::exception& e) {", "pipelines_early(p);",
-                                 "mesh_half_done(p, *b.halves);")]
+                                 "progcache_save(p);")]
     if min(at) < 0 or at != sorted(at):
         fails.append("d3d_shader.cpp: translate_mesh_back starts the task and mesh stages' pipelines once its stages are made, "
                      "before the program is kept")

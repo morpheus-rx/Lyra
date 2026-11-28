@@ -1,9 +1,9 @@
 """The Direct3D 12 back end's shader stamp (gpu/d3d12/build.py shader_stamp, LONGSHOT_D3D12_SHADER_STAMP) reads its C and C++
 sources by their tokens, as the Vulkan back end's does (nx2/translator_files.py normal): a comment, a blank line, trailing
 white space or indentation in a stamped file leaves it as it is, as it leaves the compiled translator; a changed token, a
-file added, or another byte of a file that is not C or C++ (SPIRV-Cross's PROVENANCE.md) moves it. Run over a tree of
-stand-in files in a temporary folder (eden, sirit, compat, the STAMPED files, the note), with build.py's folders pointed at
-it.
+file added, or another byte of a file that is not C or C++ (a note among the translator's sources) moves it. Run over a
+tree of stand-in files in a temporary folder (eden, sirit, compat, the STAMPED files, the note), with build.py's folders
+pointed at it.
 
     python -I -B tests/test_d3d12_shader_stamp.py
 """
@@ -27,17 +27,17 @@ class Stamp(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="d3d12-stamp-")
         t = self.tmp.name
         self.gpu, self.vk, self.here = (os.path.join(t, "gpu"), os.path.join(t, "gpu", "vk"), os.path.join(t, "gpu", "d3d12"))
-        self.cross = os.path.join(t, "third_party", "spirv-cross")
+        self.note = os.path.join(self.vk, "eden", "NOTES.md")
         self.files = {os.path.join(self.vk, "eden", "emit.cpp"): EDEN,
                       os.path.join(self.vk, "sirit", "sirit.h"): b"#pragma once\nint op(int);\n",
                       os.path.join(self.vk, "compat", "compat.h"): b"#define COMPAT 1\n",
-                      os.path.join(self.cross, "PROVENANCE.md"): b"tree-sha256: 00\n"}
+                      self.note: b"tree-sha256: 00\n"}
         for n in build.STAMPED:
             self.files[os.path.join(self.here, n)] = SHADER
         for path, data in self.files.items():
             self.write(path, data)
-        self.saved = {k: getattr(build, k) for k in ("GPU", "VK", "HERE", "SPIRV_CROSS")}
-        build.GPU, build.VK, build.HERE, build.SPIRV_CROSS = self.gpu, self.vk, self.here, self.cross
+        self.saved = {k: getattr(build, k) for k in ("GPU", "VK", "HERE")}
+        build.GPU, build.VK, build.HERE = self.gpu, self.vk, self.here
         self.before = build.shader_stamp()
 
     def tearDown(self):
@@ -72,7 +72,7 @@ class Stamp(unittest.TestCase):
         self.assertNotEqual(build.shader_stamp(), self.before)
 
     def test_the_note_byte_for_byte(self):
-        self.write(os.path.join(self.cross, "PROVENANCE.md"), b"tree-sha256: 00 \n")
+        self.write(self.note, b"tree-sha256: 00 \n")
         self.assertNotEqual(build.shader_stamp(), self.before)
 
     def test_sixteen_hex_digits(self):

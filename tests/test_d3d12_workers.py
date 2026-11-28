@@ -10,8 +10,8 @@ back half or its pipeline is made only when no stage writes memory and its targe
 started it (compute_pipe_ready, as the Vulkan back end's dispatch); a mesh draw is left out while its task and mesh stages'
 pipelines are made (mesh_pipes_ready, as fallback_pipelines_ready), and its list's depth-only draw while its colour draw is
 (mesh_role, mesh_list_hold, as fallback_role_of). A mesh program's translation is split as a draw's program's: its front end
-on the replay's thread (translate_mesh_into), its stages' SPIR-V and DXIL on a worker (translate_mesh_back), the program kept
-in the cache by the last of its halves, that one and the native one (mesh_half_done); its draw is left out meanwhile as
+on the replay's thread (translate_mesh_into), its stages' SPIR-V and DXIL on a worker (translate_mesh_back), which keeps the
+program in the cache; its draw is left out meanwhile as
 may_leave_out says, which counts the task and mesh stages' writes too, its list held as for its pipelines, else it waits.
 
 d3d_jobs.cpp is built whole with a logging stub and run for 0, 1, 3 and 8 workers: each job runs once, what it wrote is there
@@ -20,9 +20,7 @@ busy, job_wait_for does not, one worker takes the jobs oldest first, an urgent o
 ahead of those queued before it, and with none a push runs its job at once. The idle lane (job_push_idle): each of its works runs once, on a worker (with none, at once where it is
 pushed), kIdleMost at a time at most, behind a job queued after it, and the other workers take jobs meanwhile. compute_pipe_ready and mesh_pipes_ready are cut out of d3d_draw.cpp and built with it, on jobs made to finish
 quickly, slowly or never meanwhile. may_leave_out, mesh_role and the hold are cut out and run on programs, states and targets
-made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. mesh_half_done is cut out of
-d3d_shader.cpp and run on two threads, a half each, many times: the program is kept once, by the last, with both halves' work;
-with one half, once; a failure kept as failed, but not the preparation's. The wiring is read from the sources: what the replay reads of a program or a pipeline only once it is
+made up here, RX_D3D12_PIPE_SKIP=0 and RX_D3D12_FALLBACK_DEPTH_HOLD=0 among them. The wiring is read from the sources: what the replay reads of a program or a pipeline only once it is
 made, what a back half leaves alone, what marks a target drawn, and that a colour mesh draw holds its list at each place
 it is left out while its program or a pipeline is made (its read-only depth pipeline's too: mesh_one is too wide to cut
 out and run).
@@ -745,76 +743,6 @@ int main(int argc, char** argv) {
 """
 
 
-HALVES_HARNESS = r"""
-#include <atomic>
-#include <cstdio>
-#include <thread>
-
-struct Program {   // (what each half writes; whether the preparation translated it, and it failed)
-    int fallback = 0, native = 0;
-    bool prepared = false, failed = false;
-};
-static std::atomic<int> saves{0}, whole{0};
-void progcache_save(const Program& p) {   // (what the cache keeps: each save, and whether both halves' work was in it)
-    saves++;
-    if (p.fallback == 1 && p.native == 1) whole++;
-}
-#include "halves.inc"
-
-int main() {
-    int fails = 0;
-    for (int k = 0; k < 4; k++) {   // (no native half: the fallback's back half alone, as translate_mesh_into counts it)
-        saves = 0, whole = 0;
-        Program p;
-        std::atomic<int> halves{1};
-        p.fallback = 1, p.native = 1;
-        p.prepared = k >= 2, p.failed = k & 1;
-        mesh_half_done(p, halves);
-        const int want = p.prepared && p.failed ? 0 : 1;   // (a failure kept as failed; the preparation's not kept)
-        if (saves != want || whole != want)
-            fprintf(stderr, "FAIL: a program of one half (%s, %s) kept %d times, not %d\n", p.prepared ? "prepared" : "a draw's",
-                    p.failed ? "failed" : "whole", saves.load(), want), fails++;
-    }
-    {   // (two halves, the preparation's, the fallback's failed: not kept by the native half that ends last)
-        saves = 0, whole = 0;
-        Program p;
-        p.prepared = true;
-        std::atomic<int> halves{2};
-        p.failed = true;
-        mesh_half_done(p, halves);
-        p.native = 1;
-        mesh_half_done(p, halves);
-        if (saves != 0) fprintf(stderr, "FAIL: a prepared program whose fallback failed was kept\n"), fails++;
-    }
-    for (int round = 0; round < 400 && !fails; round++) {   // (two halves on two threads, in either order)
-        saves = 0, whole = 0;
-        Program p;
-        std::atomic<int> halves{1};
-        halves.fetch_add(1, std::memory_order_relaxed);   // (the native half's, as mesh_native_front counts it)
-        std::atomic<bool> go{false};
-        std::thread a([&] {
-            while (!go.load()) {}
-            p.fallback = 1;
-            mesh_half_done(p, halves);
-        });
-        std::thread b([&] {
-            while (!go.load()) {}
-            p.native = 1;
-            mesh_half_done(p, halves);
-        });
-        go = true;
-        a.join(), b.join();
-        if (saves != 1 || whole != 1)
-            fprintf(stderr, "FAIL: round %d: kept %d times, %d of them whole (once, whole, by the last half)\n", round, saves.load(),
-                    whole.load()), fails++;
-    }
-    if (fails) return 1;
-    printf("ok: a mesh program is kept once, whole, by the last of its halves (the preparation's failures not)\n");
-    return 0;
-}
-"""
-
-
 def order(text, marks, fails, what):
     """Each mark found after the one before it"""
     at = 0
@@ -867,16 +795,16 @@ def wiring(fails):
     if "pipe_wait(" in mesh or "pipe_made(" in mesh:
         fails.append("mesh_one: its pipelines waited for or looked at only through mesh_pipes_ready")
     # mesh_one: its program's back half as a draw's: the draw left out meanwhile as may_leave_out says, its list held, else
-    # waited for; its failed, DXIL, native half and pipelines read once it is made
+    # waited for; its failed, DXIL and pipelines read once it is made
     order(mesh, ["const Program* p = program_for(s, false, tg.types);",
                  "const MeshRole role = mesh_role(*p, fx, tg, indirect ? m.indirect : 0);", "if (!program_made(*p)) {",
                  "if (may_leave_out(tg, *p)) {", "if (role == MeshRole::Colour) mesh_list_hold(m.indirect, true);",
                  'return left_pending("its program is being translated", kWorkLeftMesh);', "program_wait_ahead(*p);",
-                 "if (p->failed) {", "if (mesh_native_on()) {", "Pipe* pipe = graphics_pipeline("],
+                 "if (p->failed) {", "Pipe* pipe = graphics_pipeline("],
           fails, "mesh_one: its program waited for unless the draw may be left out, and read once made")
     made_at = mesh.find("if (!program_made(*p)) {")
-    worker_owned = ("dxil", "vertex_inputs", "_reg", "count[", ".push", "runtime_data", "storage_atomics", "mesh_native")
-    for read in ("p->failed", "graphics_pipeline(", "stage_pipeline(", "mesh_native_one(", "live_prepare(", "stage_tables(",
+    worker_owned = ("dxil", "vertex_inputs", "_reg", "count[", ".push", "runtime_data", "storage_atomics")
+    for read in ("p->failed", "graphics_pipeline(", "stage_pipeline(", "live_prepare(", "stage_tables(",
                  "program_tables(", "push_block(") + worker_owned:
         if made_at >= 0 and read in mesh[:made_at]:
             fails.append("mesh_one: %s read before its program is made" % read)
@@ -957,17 +885,11 @@ def wiring(fails):
             fails.append("translate_mesh_back: writes what the replay reads while it runs (%s)" % written)
     if "job_push([&" in mesh_into:
         fails.append("translate_mesh_into: nothing pushed by reference")
-    order(mesh_into, ["p.mesh = true;", "if (questions) record_answers(p, s);", "mesh_native_front(", "back->front_ns = ",
+    order(mesh_into, ["p.mesh = true;", "if (questions) record_answers(p, s);", "back->front_ns = ",
                       "p.making = job_push([pp, back] { translate_mesh_back(*pp, *back); });"],
-          fails, "translate_mesh_into: its mesh fields and answers, then the native half's front end, then its back half pushed")
-    for marker in ("void translate_mesh_back(Program& p, MeshBack& b) {", "void mesh_native_back(Program& p, NativeBack& nb) {"):
-        body = block(shader, marker)
-        if "progcache_save(" in body or not re.search(r"mesh_half_done\(p, \*(b|nb)\.halves\);", body):
-            fails.append("%s: the program kept by the last of its halves (mesh_half_done), not by each" % marker.split("(")[0])
-    order(block(shader, "void mesh_native_front(Program& p, const State& s,"),
-          ["nb->halves = halves;", "halves->fetch_add(1", "p.mesh_native_making = job_push([pp, nb]", "} catch (...) {",
-           "halves->fetch_sub(1", "throw;"],
-          fails, "mesh_native_front: its half counted before it is pushed, and not counted if the push throws")
+          fails, "translate_mesh_into: its mesh fields and answers, then its back half pushed")
+    if mesh_back.count("progcache_save(") != 1 or "if (!(p.prepared && p.failed)) progcache_save(p);" not in mesh_back:
+        fails.append("translate_mesh_back: the program kept once, whole (a failure as failed, the preparation's not)")
     # mesh_one: a list held for a program that then failed is let go
     order(mesh, ["if (p->failed) {", "if (role == MeshRole::Colour) mesh_list_hold(m.indirect, false);",
                  'return left(st_no_program, "its program does not translate");'],
@@ -1023,13 +945,6 @@ def main():
         "bool stage_writes_memory(const Stage& st) {", "bool targets_persistent(const DrawTargets& g) {",
         "bool may_leave_out(const DrawTargets& g, const Program& p) {"))
     rule += "\n" + between(draw_src, "enum class MeshRole {", "/// What bind_targets reads of a draw's state")
-    shader = (D3D12 / "d3d_shader.cpp").read_text(encoding="utf-8")
-    halves_at = "void mesh_half_done(Program& p, std::atomic<int>& halves) {"
-    halves = block(shader, halves_at) if halves_at in shader else None
-    if halves is None:
-        fails.append("d3d_shader.cpp: no mesh_half_done (a mesh program kept by the last of its halves)")
-    elif "std::memory_order_acq_rel" not in halves:   # (a weaker order passes the run on x86: read from the source)
-        fails.append("mesh_half_done: the last half sees the other's writes (acq_rel)")
     pipes = "\n".join(block(draw_src, marker) for marker in (
         "bool pipe_made(const Pipe& pe) {", "void pipe_wait(const Pipe& pe) {",
         "bool compute_pipe_ready(const Pipe& pe, bool fresh, bool wait) {",
@@ -1044,11 +959,8 @@ def main():
         (folder / "pipes_test.cpp").write_text(PIPES_HARNESS, encoding="utf-8")
         (folder / "rule.inc").write_text(rule + "\n", encoding="utf-8")
         (folder / "rule_test.cpp").write_text(RULE_HARNESS, encoding="utf-8")
-        (folder / "halves.inc").write_text((halves or "") + "\n", encoding="utf-8")
-        (folder / "halves_test.cpp").write_text(HALVES_HARNESS, encoding="utf-8")
         jobs_exe, pipes_exe, rule_exe = (folder / "d3d12_jobs_test.exe", folder / "d3d12_pipes_test.exe",
                                          folder / "d3d12_rule_test.exe")
-        halves_exe = folder / "d3d12_halves_test.exe"
         common = [args.cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I" + str(folder), "-DIDLE_MOST=%d" % idle_most]
         clean = {k: v for k, v in os.environ.items() if k not in ("RX_D3D12_PIPE_SKIP", "RX_D3D12_FALLBACK_DEPTH_HOLD")}
         if run(common + [str(folder / "jobs.cpp"), str(folder / "jobs_test.cpp"), "-o", str(jobs_exe)] + static):
@@ -1073,12 +985,6 @@ def main():
                 fails.append("the leave-out rule with RX_D3D12_PIPE_SKIP=0")
             if run([str(rule_exe), "no-hold"], dict(clean, RX_D3D12_FALLBACK_DEPTH_HOLD="0")):
                 fails.append("mesh_role with RX_D3D12_FALLBACK_DEPTH_HOLD=0")
-        if halves is None:
-            pass
-        elif run(common + [str(folder / "halves_test.cpp"), "-o", str(halves_exe)] + static):
-            fails.append("mesh_half_done does not build")
-        elif run([str(halves_exe)], clean):
-            fails.append("a mesh program kept once, whole, by the last of its halves")
     for f in fails:
         print("FAIL: " + f)
     if fails:
