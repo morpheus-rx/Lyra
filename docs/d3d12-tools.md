@@ -180,8 +180,7 @@ read once a command list (`list_switches`), so what a list keeps for its later d
 a list that turns it off settles it first).
 `RX_D3D12_NO_SEND_AT_STOP` takes part too, read at each stop of a queue at a wait (`send_at_stop`), and
 `RX_D3D12_SIGNAL_THREAD`, read at each CPU signal that lets a stopped queue go on (`event_signal`). So do
-`RX_D3D12_MESH_BATCH` and `RX_D3D12_MESH_NATIVE`, read once a command list (`mesh_batch_most`, `mesh_native_on`; the
-native halves are translated either way, their pipelines made at their first native draw), and `RX_D3D12_TEX_HEAPS`,
+`RX_D3D12_MESH_BATCH`, read once a command list (`mesh_batch_most`), and `RX_D3D12_TEX_HEAPS`,
 read at each sampled texture made (`tex_heaps_on`; one placed stays placed). With
 `RX_D3D12_GPU_TIMES` (§2.1), periods of 20 s put most of its reports inside one side.
 
@@ -273,9 +272,10 @@ to +5.0 %).
   The frame there stayed at 10.8 to 11.1 ms either way: the replay bounds it.
 - **A removed device** logs what DRED kept: the allocations at a page fault's address and, in a run with the
   breadcrumbs, each unfinished command list's operations around the one that failed and its pass.
-- **A hang** (2026-11-18, a native mesh shader, [d3d12.md](d3d12.md) §11): DRED said the device hung, with no page fault.
+- **A hang** (2026-11-18, a draw with D3D12's own mesh shaders, a route the back end no longer has): DRED said the device
+  hung, with no page fault.
   With `RX_D3D12_MARKERS=2` (a marker before each draw and dispatch) its report named the draw: list 0, 670 of 933
-  operations done, after mark 25 of 29, `native mesh: program <n>, key <key>, indirect`. Without the markers it names
+  operations done, after mark 25 of 29, the draw's own. Without the markers it names
   the operation and the pass only. What in the draw hung (which loop, which branch) no tool shows (§9).
 - **`RX_D3D12_SERIAL=1`:** a UAV barrier on everything after each draw and dispatch, so that each waits for the
   one before it, and a removed device's breadcrumbs stop at the operation that faulted rather than at the oldest of
@@ -392,8 +392,8 @@ to +5.0 %).
   shaders reached instead.
 - **Works:** replay on the B580 (not degraded, 12 to 37 s to open, 6.6 GB of memory), pixel history (a pixel of the
   frame's largest target: 2 changes, 4.3 s), stepping a pixel shader (140 steps) and a compute thread (64 steps) in the
-  DXIL Mesa makes, without debug information. Mesh and amplification shaders are not tried (native mesh shaders are off,
-  [d3d12.md](d3d12.md) §7.1).
+  DXIL Mesa makes, without debug information. Mesh and amplification shaders are not tried (the back end has none: mesh
+  programs are drawn by the compute fallback, [d3d12.md](d3d12.md) §7).
 
 ### 6.2 Whether the replay draws what the game drew
 
@@ -476,5 +476,5 @@ between two submits, the next one still being recorded.
 | Whether a frame of play reads views or resources wrongly: heap-indexed views, layouts. GPU-based validation does not get there on this PC (§3.1). | Yes: it found textures read in the RENDER_TARGET layout at the loading, and play has more passes of the same kinds. | The loading's 1358s are fixed, and it validates without error ([d3d12.md](d3d12.md) §8.5, 2026-11-20). A newer debug layer (the Agility SDK's) might reach play: not tried. |
 | Why the replay's lit images differ from the game's (§6.2). | Yes: until then a replay's values in those passes are not the game's. | Capture and compare again (§6.3): the loading's 1358s are fixed ([d3d12.md](d3d12.md) §8.5), and the draws that sample the target they write are counted in the replay's line (at the loading, three programs in the 1920x1080, 960x540 and 480x270 images). Then a switch that has the replay wait for the GPU at each submit, so that the game cannot rewrite a pool the GPU has yet to read: if the game's frame then matches its replay, that race is real. |
 | Why a program is slow on the B580: occupancy, stalls, caches, bandwidth. | Not until the costly draws are known. | Intel's counters (PIX's Intel plugin, or Intel GPA, not installed). RenderDoc has none on Intel. |
-| What in a draw hangs the GPU. DRED with markers names the draw, nothing inside it. | For native mesh shaders, off until their hang is understood ([d3d12.md](d3d12.md) §11). | The program writing how far each thread got into memory the CPU reads after the removal. Not built. |
+| What in a draw hangs the GPU. DRED with markers names the draw, nothing inside it. | Not now: the one hang seen (2026-11-18) was a draw with D3D12's own mesh shaders, a route the back end no longer has. | The program writing how far each thread got into memory the CPU reads after the removal. Not built. |
 | The frame on the display: present mode, when it was shown, the GPU's busy time in each frame. | Some: the stutters are the replay's (`HOS_PRESENT_TRACE`) until the frame rate is steady. | PresentMon, elevated (§7). |
