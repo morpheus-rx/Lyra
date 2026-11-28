@@ -18,8 +18,8 @@ time (LoadLibrary, GetProcAddress) and calls it through these declarations. Noth
 the DLL is mesa-dist-win's build of the same tag, placed beside the game for development: `x64/spirv_to_dxil.dll`
 (10,407,936 bytes, SHA-256 `8c6e6f8e1810c8aa530a9266ee8125af7b1d394608bbfbdbace0463c40fcff6a`) of
 <https://github.com/pal1000/mesa-dist-win/releases/download/26.2.6/mesa3d-26.2.6-release-msvc.7z> (55,964,101 bytes,
-SHA-256 `b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877`, the digest the release gives it). The bench
-(`gpu/d3d12/bench`) measured that route against the others. It is here as `bin/spirv_to_dxil.dll`, these bytes
+SHA-256 `b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877`, the digest the release gives it). A bench (not in
+the tree) measured that route against the others. It is here as `bin/spirv_to_dxil.dll`, these bytes
 (`.gitignore` lets this one DLL in; the tree hash below holds them), and `LICENSE` here beside it, to go beside the DLL
 as `spirv_to_dxil-LICENSE.txt`. `LICENSE`: the licenses of the Mesa sources the DLL is built from
 (`src/microsoft/spirv_to_dxil`, `src/microsoft/compiler`, `src/compiler`, `src/util`, `src/c11` at the tag: MIT;

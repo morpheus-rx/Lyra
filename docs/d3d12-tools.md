@@ -299,12 +299,12 @@ to +5.0 %).
   killed, `--no-cpu-samples --no-callstacks` too (three tries, on a process that draws nothing).
 - **Procedure** (run on 2026-11-18: one UAC prompt, three captures). The game runs unelevated, through the queue as
   always; only the capturer is elevated, and it waits for the game rather than the game for it:
-  1. Start `gpu/d3d12/bench/pix_timing.ps1` elevated (the person's UAC prompt): `Start-Process powershell -Verb RunAs
+  1. Start `gpu/d3d12/tools/pix_timing.ps1` elevated (the person's UAC prompt): `Start-Process powershell -Verb RunAs
      -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','<it>','-Dir','<out>','-Runs','<the runs' root>'`.
      For each `<out>\cap<N>.go` that appears, it takes the game's pid from the newest run's `manifest.json`, checks that
      it is `longshot.exe`, and runs `pixtool attach <pid> take-new-timing-capture <out>\cap<N>.wpix --duration=3000`.
   2. Run the route with the walk driver's `touch:<out>/cap<N>.go` at the spots, and `RX_D3D12_MARKERS=1`.
-  3. Read each with `gpu/d3d12/bench/pix_read.py <capture> <folder>`: it runs PIX's `PixTimingCapturesMcp.exe` (an MCP
+  3. Read each with `gpu/d3d12/tools/pix_read.py <capture> <folder>`: it runs PIX's `PixTimingCapturesMcp.exe` (an MCP
      server on stdin and stdout), exports the GPU's work items of the game's busiest queue, the D3D12 calls of each
      thread that made some and those threads' CPU samples, and prints what follows (`--report-only` prints it again
      from the folder).
@@ -423,10 +423,10 @@ to +5.0 %).
    RX_D3D12_LOG_DRAWS_MAX=3000 RX_D3D12_DUMP_TARGETS=<folder>/dump`. The log says when the capture begins and where it
    was written (`<folder>/cap_capture.rdc`).
 2. **Check** (mode `gpu`, 2 to 4 minutes): `RDC_CAPTURE=<folder>/cap_capture.rdc RDC_OUT=<folder>/check
-   RDC_DUMP=<folder>/dump qrenderdoc.exe --python gpu/d3d12/bench/rdc_check.py`. `report.txt` gives the actions, the
+   RDC_DUMP=<folder>/dump qrenderdoc.exe --python gpu/d3d12/tools/rdc_check.py`. `report.txt` gives the actions, the
    pools opened, the CPU writes taken (by what they wrote), and with probes on (`RDC_PROBES=0` turns them off) a draw's and
    a dispatch's views, pixel history, a shader stepped and the counters; it saves the dump's targets from the replay.
-3. **Compare:** `python -I gpu/d3d12/bench/rdc_compare.py <folder>/check <folder>/dump`: each target alike, alike within
+3. **Compare:** `python -I gpu/d3d12/tools/rdc_compare.py <folder>/check <folder>/dump`: each target alike, alike within
    1e-3, or the share of texels and the values that differ. `--pair <check A> <check B>` compares two replays.
 4. **Delete** the capture, the dump and the check folder: they are made from the game.
 
