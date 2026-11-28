@@ -37,8 +37,8 @@ namespace {
 
 constexpr uint32_t kMagic = 0x5033444C;   // ("LD3P")
 /// The layout of the file and its records (the stamp holds this file too: a file another layout made is started again either
-/// way). 2: RX_D3D12_GP_TABLE=4's search stages after the others; 3: a mesh program's too; 4: each record's check; 5: no
-/// native mesh stages between a mesh program's and the search's
+/// way). 2: RX_D3D12_GP_TABLE=4's search stages after the others; 3: a mesh program's too; 4: each record's check; 5: the
+/// search's stages right after a mesh program's task and mesh stages
 constexpr uint32_t kFormat = 5;
 constexpr int64_t kFileHead = 16;     // (magic, format, the translator's stamp)
 constexpr int64_t kRecordHead = 24;   // (the program's key, its payload's bytes, their check)
