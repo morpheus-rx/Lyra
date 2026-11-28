@@ -67,10 +67,15 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # (the pinned commit is not on any branch: it is fetched by its ID, which the server allows)
       - name: Tooling, at the pinned commit
         run: |
-          git clone -q "$TOOLING_REPO" "$RUNNER_TEMP/tooling"
-          git -C "$RUNNER_TEMP/tooling" checkout -q --detach "$(cat .tooling-rev)"
+          rev=$(cat .tooling-rev)
+          mkdir "$RUNNER_TEMP/tooling"
+          git -C "$RUNNER_TEMP/tooling" init -q .
+          git -C "$RUNNER_TEMP/tooling" remote add origin "$TOOLING_REPO"
+          git -C "$RUNNER_TEMP/tooling" fetch -q --depth 1 origin "$rev"
+          git -C "$RUNNER_TEMP/tooling" checkout -q --detach FETCH_HEAD
       - name: What to release, and its notes
         id: plan
         env:
@@ -432,8 +437,12 @@ jobs:
           path: source
       - name: Tooling, at the pinned commit
         run: |
-          git clone -q "$TOOLING_REPO" "$RUNNER_TEMP/tooling"
-          git -C "$RUNNER_TEMP/tooling" checkout -q --detach "$(cat source/.tooling-rev)"
+          rev=$(cat source/.tooling-rev)
+          mkdir "$RUNNER_TEMP/tooling"
+          git -C "$RUNNER_TEMP/tooling" init -q .
+          git -C "$RUNNER_TEMP/tooling" remote add origin "$TOOLING_REPO"
+          git -C "$RUNNER_TEMP/tooling" fetch -q --depth 1 origin "$rev"
+          git -C "$RUNNER_TEMP/tooling" checkout -q --detach FETCH_HEAD
       - name: The builds' files
         uses: actions/download-artifact@v4
         with:
