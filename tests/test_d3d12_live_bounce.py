@@ -217,7 +217,7 @@ int main() {
 def wiring(fails):
     src = DRAW.read_text(encoding="utf-8")
     view = block(src, "bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k,")
-    prep = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {")
+    prep = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n) {")
     disp = block(src, "static bool dispatch_one(const State& s, uint64_t indirect = 0) {")
     draw = block(src, "static bool draw_one(const State& s, const Attachment color[8], const Attachment& depth, const DrawArgs& a) {")
     closing = block(src, "void draws_list_closing(ID3D12GraphicsCommandList* l) {")
@@ -231,15 +231,15 @@ def wiring(fails):
         fails.append("live_prepare: copies over part of a view go back, and those a stage with global memory does not hold")
     if "live.take_part(args, args + args_n, &out)" not in prep:
         fails.append("live_prepare: copies over part of the indirect arguments go back")
-    if "live_prepare(s, *p, indirect, indirect ? 12 : 0, watch_writes_here)" not in disp:
+    if "live_prepare(s, *p, indirect, indirect ? 12 : 0)" not in disp:
         fails.append("dispatch_one: live_prepare before its views")
     if "live_source(indirect, 12, &args, &arg_off)" not in disp:
         fails.append("dispatch_one: its indirect arguments from the live copy that holds them")
     if "if (live_mode() == 0) live_back_all(l);" not in disp:
         fails.append("dispatch_one: RX_D3D12_LIVE_BOUNCE=0 sends the copies back after it")
-    if "live_prepare(s, *p, 0, 0, false)" not in draw:
+    if "live_prepare(s, *p, 0, 0)" not in draw:
         fails.append("draw_one: live_prepare before its views")
-    if "live_prepare(s, *p, indirect ? m.indirect : 0, indirect ? 8 : 0, false)" not in src or \
+    if "live_prepare(s, *p, indirect ? m.indirect : 0, indirect ? 8 : 0)" not in src or \
             "live_source(m.indirect, 8, &args, &arg_off)" not in src:
         fails.append("mesh draws: live_prepare before their views, their counts from a live copy")
     if "live_back_all(l)" not in closing:

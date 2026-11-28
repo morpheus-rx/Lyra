@@ -1162,8 +1162,6 @@ struct Tables {
 
 /// A constant buffer of the stage, copied into the upload ring: c0 / c2 the driver's banks, c1 the program's own constants, c3..
 /// its uniform buffers. false: the ring has no room (va 0: nothing bound there, a null view)
-void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap);   // (RX_D3D12_WATCH_WRITES, below)
-extern bool watch_writes_here;   // (the watched draw: its uniform buffers copied for it, each)
 
 // doc: docs/d3d12.md#41-what-a-draw-copies
 /// How many bytes of constant buffer `index` the stage reads: the IR's count, and a global fallback's descriptor words, which
@@ -1396,7 +1394,7 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
         const uint64_t n = used ? std::min<uint64_t>(std::max<uint32_t>(used, 16), bound) : bound;
         static const int dedup = cbuf_dedup_mode();   // (the open list's copy of the range: cbuf_copy_slot)
         bool hit = false;
-        CbufCopy* e = dedup && !watch_writes_here ? cbuf_copy_slot(u.addr, n, &hit) : nullptr;
+        CbufCopy* e = dedup ? cbuf_copy_slot(u.addr, n, &hit) : nullptr;
         st_cbuf_asked++;
         if (hit && dedup == 1) {
             st_cbuf_given++, st_cbuf_saved += (int64_t)n;
@@ -1430,7 +1428,6 @@ bool constant_buffer(const State& s, const Stage& st, uint32_t index, D3D12_GPU_
             }
             *size = (uint32_t)n;
             copy_census_add(kCopyCbufs, u.addr, n);
-            watch_cbuf(index, u.addr, n, p);
             if (e && !hit) {
                 e->addr = u.addr, e->n = n, e->list = flushes, e->va = *va, e->gen = memory_generation();
                 e->vmap = u.addr >= kVirtualPools ? vmap_generation() : 0;
@@ -1817,124 +1814,6 @@ void live_settle(bool drawn) {
         if (r.fresh) r.fresh = false, r.dirty = r.dirty && drawn;
 }
 
-// (RX_D3D12_WATCH_WRITES=<program key, hex>) the draw log's frame's dispatches of that program: each storage buffer they may write,
-// 1 MB of it at most and 32 MB in all, copied on the GPU before the dispatch and after it (from where it is in guest memory, after
-// the bounce's copy back), and logged once the GPU ran the frame: how many bytes changed, and where (draw_log_after)
-struct WritesWatched {
-    ID3D12Resource* pool;
-    uint64_t off, bytes, at;   // (at: in each half of writes_seen)
-    uint64_t addr;
-    uint32_t cbuf, cbuf_off;
-    bool bare;
-    int number;
-};
-bool watch_writes_here = false;
-std::vector<WritesWatched> writes_watched;   // (the dispatch being recorded)
-std::vector<WritesWatched> writes_logged;    // (the frame's)
-Ref<ID3D12Resource> writes_seen;
-const uint8_t* writes_seen_map = nullptr;
-uint64_t writes_seen_used = 0;
-constexpr uint64_t kWritesHalf = 96ull << 20, kWritesEach = 1ull << 20;
-
-/// Whether the program's dispatches are watched: RX_D3D12_WATCH_WRITES names program keys (hex, comma-separated), or "all"
-bool watch_writes_of(uint64_t key) {
-    static const std::vector<uint64_t> keys = [] {
-        std::vector<uint64_t> v;
-        const char* e = getenv("RX_D3D12_WATCH_WRITES");
-        if (!e || !*e) return v;
-        if (!strcmp(e, "all")) return std::vector<uint64_t>{0};
-        for (const char* q = e; *q;) {
-            char* end = nullptr;
-            const uint64_t k = strtoull(q, &end, 16);
-            if (end == q) break;
-            v.push_back(k);
-            q = *end == ',' ? end + 1 : end;
-        }
-        return v;
-    }();
-    if (keys.empty()) return false;
-    if (keys.size() == 1 && keys[0] == 0) return true;
-    return std::find(keys.begin(), keys.end(), key) != keys.end();
-}
-
-// (and the watched dispatch's constant buffers: the copy it reads, made as it is recorded from guest memory as the CPU has it with
-// the stream's uniform updates over it, against guest memory where the GPU is when it runs, copied then: a range the GPU wrote
-// earlier in the frame, or one the CPU rewrote since, differs)
-struct CbufWatched {
-    int number;
-    uint32_t index;
-    uint64_t addr, n, at;   // (at: in writes_seen's first half; ~0: not in a pool opened in place, no copy)
-    std::vector<uint8_t> snap;
-};
-std::vector<CbufWatched> cbufs_watched, cbufs_logged;
-
-bool writes_seen_ready() {
-    static bool tried;
-    if (!tried) {
-        tried = true;
-        D3D12_HEAP_PROPERTIES hp{};
-        hp.Type = D3D12_HEAP_TYPE_READBACK;
-        D3D12_RESOURCE_DESC rd{};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = 2 * kWritesHalf;
-        rd.Height = 1, rd.DepthOrArraySize = 1, rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        void* m = nullptr;
-        const D3D12_RANGE all{0, (SIZE_T)rd.Width};
-        if (SUCCEEDED(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(writes_seen.put()))) &&
-            SUCCEEDED(writes_seen->Map(0, &all, &m)))
-            writes_seen_map = static_cast<const uint8_t*>(m), name_object(writes_seen.get(), "the draw log's watched writes");
-        else
-            writes_seen.reset();
-    }
-    return writes_seen.get() != nullptr;
-}
-
-void watch_write_before(ID3D12GraphicsCommandList* l, ID3D12Resource* pool, uint64_t off, uint64_t bytes, uint64_t addr,
-                        uint32_t cbuf, uint32_t cbuf_off, bool bare) {
-    bytes = std::min(bytes, kWritesEach);
-    if (!writes_seen_ready() || writes_seen_used + bytes > kWritesHalf) return;
-    const uint64_t at = writes_seen_used;
-    writes_seen_used += (bytes + 255) & ~255ull;
-    buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    l->CopyBufferRegion(writes_seen.get(), at, pool, off, bytes);
-    buffer_use(l, pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    writes_watched.push_back({pool, off, bytes, at, addr, cbuf, cbuf_off, bare, logged_draws});
-}
-
-void watch_cbuf(uint32_t index, uint64_t addr, uint64_t n, const uint8_t* snap) {
-    if (!watch_writes_here || !writes_seen_ready()) return;
-    uint64_t off = 0, avail = 0;
-    ID3D12GraphicsCommandList* l = cmd();
-    ID3D12Resource* pool = l ? inplace_buffer(addr, &off, &avail) : nullptr;
-    if (pool) live_back_all(l);   // (the pool as the GPU has it)
-    n = std::min(n, kWritesEach);
-    uint64_t at = ~0ull;
-    if (pool && writes_seen_used + std::min(n, avail) <= kWritesHalf) {
-        n = std::min(n, avail);
-        at = writes_seen_used;
-        writes_seen_used += (n + 255) & ~255ull;
-        buffer_use(l, pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        l->CopyBufferRegion(writes_seen.get(), at, pool, off, n);
-        buffer_use(l, pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-    cbufs_watched.push_back({logged_draws, index, addr, n, at, std::vector<uint8_t>(snap, snap + n)});
-}
-
-void watch_writes_after(ID3D12GraphicsCommandList* l) {
-    live_back_all(l);   // (the watched dispatch's copies: its stores in the pools)
-    for (CbufWatched& c : cbufs_watched) cbufs_logged.push_back(std::move(c));
-    cbufs_watched.clear();
-    for (const WritesWatched& w : writes_watched) {
-        buffer_use(l, w.pool, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        l->CopyBufferRegion(writes_seen.get(), kWritesHalf + w.at, w.pool, w.off, w.bytes);
-        buffer_use(l, w.pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        writes_logged.push_back(w);
-    }
-    writes_watched.clear();
-}
 int64_t st_bounced, st_bounced_draws;
 
 /// A storage buffer's range in guest memory (element k of descriptor d), from the 16-byte aligned base the translated shader
@@ -2019,11 +1898,10 @@ bool inplace_range(const State& s, const Stage& st, const Shader::StorageBufferD
 /// Before a draw or a dispatch takes its views (replay_mu): the homes holding all of a storage buffer it binds in place go live
 /// (home_take), then the live copies it must find in their pools go back there. Those over part of a storage buffer it binds in
 /// place, or of its indirect arguments [args, args + args_n); those that a stage with global memory binds no storage buffer
-/// holding all of (RX_D3D12_LIVE_BOUNCE=2: none of these); all of them when `all` (the watches copy the pools; no home goes
-/// live). Its views inside a live copy then use the copy (storage_view), and the others overlap none. A home goes live here
+/// holding all of (RX_D3D12_LIVE_BOUNCE=2: none of these). Its views inside a live copy then use the copy (storage_view), and the others overlap none. A home goes live here
 /// only: taken for one view in storage_view, its range could be over part of a view the program took before, which would then
 /// be bound to the pool while the copy is that memory
-void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {
+void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n) {
     if (mirrors_wanted()) {   // (the VRAM mirrors: what the program writes, marked before any of its views reads a mirror)
         const auto mark = [&](const Stage& st) {
             for (const auto& d : st.info.storage_buffers_descriptors) {
@@ -2037,12 +1915,8 @@ void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args
         for (const Stage& st : p.stages) mark(st);
         for (const Stage& st : p.mesh_cs) mark(st);
     }
-    const bool takes = !all && !homes.m.empty() && homes_on();
+    const bool takes = !homes.m.empty() && homes_on();
     if (live.v.empty() && !takes) return;
-    if (all) {
-        if (ID3D12GraphicsCommandList* l = cmd()) live_back_all(l);
-        return;
-    }
     // (the open list asked for only where a home goes live with pages copied in, or a written copy goes back: a mesh batch
     // waiting stays so otherwise)
     ID3D12GraphicsCommandList* l = nullptr;
@@ -2867,8 +2741,6 @@ bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDe
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             ID3D12Resource* viewed = in;
             bool copied = false;
-            if (watch_writes_here && d.is_written)
-                if (ID3D12GraphicsCommandList* l = cmd()) watch_write_before(l, in, offset, words * 4, addr, d.cbuf_index, off, bare);
             if (LiveRange* r = live.holding(base, end)) {   // (inside a live copy: the copy; a home went live in live_prepare)
                 buffer_use_now(copy_buf(*r), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 u.Buffer.FirstElement = (r->at + (base - r->lo)) / 4;
@@ -4963,7 +4835,7 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
         explicit DrawBounce(const Program* p) { bounce_draw = p; }
         ~DrawBounce() { bounce_draw = nullptr, live_settle(recorded); }
     } draw_bounce(no_draw_bounce || !homes_on() ? nullptr : p);
-    live_prepare(s, *p, 0, 0, false);
+    live_prepare(s, *p, 0, 0);
     bool global = false;
     for (const Stage& st : p->stages) global |= st.info.uses_global_memory;
     // (whether it samples the level of its depth target it tests against, or a colour target at the level it draws into:
@@ -5876,13 +5748,9 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     Tables tables[1];
     static const bool no_bounce = env_on("RX_D3D12_NO_ATOMIC_BOUNCE");
     bounce_here = !no_bounce && bounce.size;
-    watch_writes_here = dlog && watch_writes_of(p->key);
-    live_prepare(s, *p, indirect, indirect ? 12 : 0, watch_writes_here);
-    const bool taken = take_all([&] {
-        writes_watched.clear(), cbufs_watched.clear();
-        return program_tables(s, *p, tables);
-    });
-    bounce_here = watch_writes_here = false;
+    live_prepare(s, *p, indirect, indirect ? 12 : 0);
+    const bool taken = take_all([&] { return program_tables(s, *p, tables); });
+    bounce_here = false;
     if (!taken) return left(st_other, "the rings (views)");
     // (its push block, whose answer picks the pipeline with RX_D3D12_GP_TABLE=4: S's for a dispatch that must search, as
     // compute_pipe_ready says, as T's)
@@ -5936,7 +5804,6 @@ static bool dispatch_one(const State& s, uint64_t indirect = 0) {
     serial_barrier(l);
     if (count_blocks) blocks_copy(l, 1), blocks_copied = true, blocks_number = logged_draws;
     if (live_mode() == 0) live_back_all(l);
-    if (!writes_watched.empty() || !cbufs_watched.empty()) watch_writes_after(l);
     st_drawn++;
     return true;
 }
@@ -6557,7 +6424,7 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     // first workgroup there)
     Tables ct[2], gt[2];
     uint64_t input = kNone;
-    live_prepare(s, *p, indirect ? m.indirect : 0, indirect ? 8 : 0, false);
+    live_prepare(s, *p, indirect ? m.indirect : 0, indirect ? 8 : 0);
     bool depth_read = false;   // (the draw's fragment stage samples the level of its depth target it tests against: draw_one's)
     const bool taken = take_all([&] {
         for (size_t k = 0; k < p->mesh_cs.size(); k++)
@@ -6787,20 +6654,15 @@ bool draw_mesh(const State& s, const Attachment color[8], const Attachment& dept
 }
 
 std::function<void()> draw_log_after() {
-    if (args_logged.empty() && writes_logged.empty() && cbufs_logged.empty() && !blocks_copied) return nullptr;
+    if (args_logged.empty() && !blocks_copied) return nullptr;
     std::vector<ArgsLogged> args = std::move(args_logged);
     args_logged.clear();
-    std::vector<WritesWatched> writes = std::move(writes_logged);
-    writes_logged.clear();
-    std::vector<CbufWatched> cbufs = std::move(cbufs_logged);
-    cbufs_logged.clear();
     const bool blocks = blocks_copied;
     const int blocks_at = blocks_number;
     std::vector<uint32_t> labels = blocks ? blocks_labels() : std::vector<uint32_t>();
     std::vector<Probe> probes = blocks && probe_seen_map ? blocks_probes() : std::vector<Probe>();
     blocks_copied = false;
-    return [args = std::move(args), writes = std::move(writes), cbufs = std::move(cbufs), blocks, blocks_at,
-            labels = std::move(labels), probes = std::move(probes)] {
+    return [args = std::move(args), blocks, blocks_at, labels = std::move(labels), probes = std::move(probes)] {
         if (!probes.empty()) {   // (RX_D3D12_PROBE: each value's threads, range and commonest values)
             std::string w = "d3d12: the logged frame ran: RX_D3D12_PROBE's values, by thread:";
             for (size_t k = 0; k < probes.size(); k++) {
@@ -6878,59 +6740,6 @@ std::function<void()> draw_log_after() {
                      labels.size());
             log_long(std::string(h) + w);
         }
-        if (!cbufs.empty()) {   // (RX_D3D12_WATCH_WRITES: the constant buffers the dispatches read, against guest memory then)
-            std::string w = "d3d12: the logged frame ran: the watched dispatches' constant buffers as copied, against guest memory as the GPU ran them:";
-            for (const CbufWatched& c : cbufs) {
-                char t[260];
-                if (c.at == ~0ull) {
-                    snprintf(t, sizeof t, " dispatch %d c%u %#llx+%#llx: not in a pool opened in place;", c.number, c.index,
-                             (unsigned long long)c.addr, (unsigned long long)c.n);
-                    w += t;
-                    continue;
-                }
-                const uint8_t* g = writes_seen_map + c.at;
-                uint64_t diff = 0, first = ~0ull;
-                for (uint64_t i = 0; i < c.n; i++)
-                    if (g[i] != c.snap[i]) diff++, first = std::min(first, i);
-                int k = snprintf(t, sizeof t, " dispatch %d c%u %#llx+%#llx: %llu bytes differ", c.number, c.index,
-                                 (unsigned long long)c.addr, (unsigned long long)c.n, (unsigned long long)diff);
-                if (diff) {
-                    const uint64_t at = first & ~15ull;
-                    uint32_t a[4]{}, b4[4]{};
-                    std::memcpy(a, c.snap.data() + at, (size_t)std::min<uint64_t>(16, c.n - at));
-                    std::memcpy(b4, g + at, (size_t)std::min<uint64_t>(16, c.n - at));
-                    snprintf(t + k, sizeof t - k, " (from +%#llx: copied %x %x %x %x, memory %x %x %x %x)", (unsigned long long)first,
-                             a[0], a[1], a[2], a[3], b4[0], b4[1], b4[2], b4[3]);
-                }
-                w += t, w += ";";
-            }
-            log_long(w);
-        }
-        if (!writes.empty()) {   // (RX_D3D12_WATCH_WRITES)
-            std::string w = "d3d12: the logged frame ran: what the watched program's dispatches changed in the storage buffers they may write:";
-            for (const WritesWatched& x : writes) {
-                const uint8_t* a = writes_seen_map + x.at;
-                const uint8_t* b = writes_seen_map + kWritesHalf + x.at;
-                uint64_t changed = 0, first = ~0ull, last = 0;
-                for (uint64_t i = 0; i < x.bytes; i++)
-                    if (a[i] != b[i]) changed++, first = std::min(first, i), last = i;
-                char t[260];
-                int n = snprintf(t, sizeof t, " dispatch %d c%u+%#x %#llx+%#llx%s: %llu bytes changed", x.number, x.cbuf, x.cbuf_off,
-                                 (unsigned long long)x.addr, (unsigned long long)x.bytes, x.bare ? " (bare)" : "",
-                                 (unsigned long long)changed);
-                if (changed) {
-                    uint32_t before[4]{}, after[4]{};
-                    const uint64_t at = first & ~15ull;
-                    std::memcpy(before, a + at, (size_t)std::min<uint64_t>(16, x.bytes - at));
-                    std::memcpy(after, b + at, (size_t)std::min<uint64_t>(16, x.bytes - at));
-                    snprintf(t + n, sizeof t - n, " (+%#llx to +%#llx; at +%#llx %x %x %x %x, was %x %x %x %x)",
-                             (unsigned long long)first, (unsigned long long)last, (unsigned long long)at, after[0], after[1],
-                             after[2], after[3], before[0], before[1], before[2], before[3]);
-                }
-                w += t, w += ";";
-            }
-            log_long(w);
-        }
         if (args.empty()) return;
         // (as the GPU read them, where it did; then guest memory's, after the frame)
         std::string line = "d3d12: the logged frame ran: its indirect arguments as read, then in guest memory after it:";
@@ -7003,7 +6812,6 @@ void draw_spans(std::vector<VaSpan>& out) {
         {fb.payload.get(), "the mesh draws' payloads"}, {fb.consts.get(), "the mesh draws' header"},
         {upload_vram_buf.get(), "the upload ring in VRAM"},
         {blocks_buf.get(), "RX_D3D12_BLOCKS' counts"},   {probe_buf.get(), "RX_D3D12_PROBE's values"},
-        {writes_seen.get(), "RX_D3D12_WATCH_WRITES' copies"},
         {args_seen.get(), "the indirect arguments' copies"}, {shadow_buf.get(), "the homes' shadows"},
         {batch_payload.get(), "the mesh batches' payloads"}};
     for (const auto& [r, what] : all)

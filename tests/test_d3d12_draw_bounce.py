@@ -312,7 +312,7 @@ def wiring(src, fails):
         fails.append("home_take: a home taken for a draw made fresh, and counted")
     guard = draw.find("} draw_bounce(no_draw_bounce || !homes_on() ? nullptr : p);")
     if guard < 0 or "~DrawBounce() { bounce_draw = nullptr, live_settle(recorded); }" not in draw or \
-            guard > draw.find("live_prepare(s, *p, 0, 0, false);"):
+            guard > draw.find("live_prepare(s, *p, 0, 0);"):
         fails.append("draw_one: bounce_draw set before live_prepare, and settled at its every way out")
     recorded = draw.find("draw_bounce.recorded = true;")
     if recorded < 0 or recorded > draw.find("DrawIndexedInstanced") or recorded > draw.find("l->DrawInstanced"):

@@ -20,7 +20,7 @@ The open list's copies of a uniform buffer's range (cbuf_copy_slot, RX_D3D12_CBU
 draw that binds a range a draw of the same list copied is given that copy; it is copied again once the list was sent, a CPU
 write collected over it, a write of the op stream over it (cbuf_stream_write), a write the retirer made over it once the GPU
 passed an earlier submit's work (cbuf_retired_note, from another thread), the virtual pool it lies in mapped pages
-elsewhere, for another size of it, and for the draw RX_D3D12_WATCH_WRITES watches. A random run of draws, collected writes,
+elsewhere, and for another size of it. A random run of draws, collected writes,
 stream writes, retired writes, mappings and sends then checks that the bytes at each place given are what guest memory holds
 now, in the open list's room: with the switch at 1 (the default), 0 (a copy for every draw) and 2 (a copy for every draw all
 the same, compared with the list's first: a write no collection saw is counted). homes_stream_write tells the copies of each
@@ -197,8 +197,6 @@ bool storage_written_since(uint64_t gpu, uint64_t size, uint32_t gen) {
     return false;
 }
 void logf(const char*, ...) {}
-bool watch_writes_here = false;
-void watch_cbuf(uint32_t, uint64_t, uint64_t, const uint8_t*) {}
 enum CopyKind { kCopyVertices, kCopyIndices, kCopyCbufs, kCopyKinds };   // (RX_D3D12_COPY_CENSUS's count: off here)
 void copy_census_add(int, uint64_t, uint64_t) {}
 std::string* dlog = nullptr;
@@ -322,12 +320,12 @@ void ubo(const State& s, const Stage& st, uint32_t index, uint32_t want, const c
     cb(s, st, index, want, &read, what);
     EXPECT(read || cbuf_dedup_mode() == 1, "%%s: guest memory not read, RX_D3D12_CBUF_DEDUP=%%d", what, cbuf_dedup_mode());
 }
-/// a draw's uniform buffer checked (cb): with RX_D3D12_CBUF_DEDUP=1 given the open list's copy `earlier`, not read; 0 and 2,
-/// or a watched draw: read and copied anew
+/// a draw's uniform buffer checked (cb): with RX_D3D12_CBUF_DEDUP=1 given the open list's copy `earlier`, not read; 0 and 2:
+/// read and copied anew
 uint64_t given(const State& s, const Stage& st, uint32_t index, uint32_t want, uint64_t earlier, const char* what) {
     bool read = false;
     const uint64_t va = cb(s, st, index, want, &read, what);
-    if (cbuf_dedup_mode() != 1 || watch_writes_here)
+    if (cbuf_dedup_mode() != 1)
         EXPECT(read && va != earlier, "%%s: not copied anew (RX_D3D12_CBUF_DEDUP=%%d)", what, cbuf_dedup_mode());
     else
         EXPECT(!read && va == earlier, "%%s: not given the open list's copy of the range", what);
@@ -392,12 +390,6 @@ void dedup_cases() {
     was = copied(a, fs, 3, n, was, "after a retired write over the range's first byte");
     for (int i = 0; i < 300; i++) retired_write(r + 0x3000 + (i %% 64) * 0x10, 0x10, (uint8_t)i);
     was = cb(a, fs, 3, n, &read, "after many retired writes elsewhere");
-
-    // the draw RX_D3D12_WATCH_WRITES watches: copied; the copy before it given after it
-    watch_writes_here = true;
-    copied(a, fs, 3, n, was, "a watched draw");
-    watch_writes_here = false;
-    given(a, fs, 3, n, was, "the range after a watched draw");
 
     // a full ring: the list's copy given all the same; a range not copied yet refused
     {

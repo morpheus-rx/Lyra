@@ -198,7 +198,7 @@ int main() {
         live.v = {home_copy(0x10000, false), home_copy(0x20000, false)};
         Program p;
         p.stages = {stage(true, {0x30000})};
-        live_prepare(s, p, 0, 0, false);
+        live_prepare(s, p, 0, 0);
         CHECK(lists_asked == 0 && batches_recorded == 0 && mesh_batch_pending,
               "a stage with global memory sent back homes no view wrote: the list asked for %%d times, the batch waiting "
               "recorded %%d times (copies going back unwritten record nothing)", lists_asked, batches_recorded);
@@ -215,7 +215,7 @@ int main() {
         live.v = {home_copy(0x10000, false)};
         Program p;
         p.stages = {stage(false, {0x10800})};
-        live_prepare(s, p, 0, 0, false);
+        live_prepare(s, p, 0, 0);
         CHECK(lists_asked == 0 && mesh_batch_pending && live.v.empty() && !homes.m[0x10000].live,
               "a view over part of an unwritten copy: the list asked for %%d times, the batch %%s, %%zu copies live",
               lists_asked, mesh_batch_pending ? "waiting" : "recorded", live.v.size());
@@ -226,7 +226,7 @@ int main() {
         live.v = {home_copy(0x10000, false), ring_copy(0x40000)};
         Program p;
         p.stages = {stage(true, {0x30000})};
-        live_prepare(s, p, 0, 0, false);
+        live_prepare(s, p, 0, 0);
         CHECK(lists_asked == 1 && batches_recorded == 1 && !mesh_batch_pending,
               "a written copy going back: the list asked for %%d times, the batch waiting recorded %%d times (once each)",
               lists_asked, batches_recorded);
@@ -241,7 +241,7 @@ int main() {
         live.v = {home_copy(0x10000, false), home_copy(0x30000, false)};
         Program p;
         p.stages = {stage(true, {0x30000})};
-        live_prepare(s, p, 0, 0, false);
+        live_prepare(s, p, 0, 0);
         CHECK(lists_asked == 0 && list_object.copies == 0, "no batch waiting, nothing written: the list asked for %%d times",
               lists_asked);
         CHECK(live.v.size() == 1 && live.v[0].lo == 0x30000 && homes.m[0x30000].live && !homes.m[0x10000].live,
@@ -292,7 +292,7 @@ def main():
     src = DRAW.read_text(encoding="utf-8")
     if not hook_in_cmd(DEVICE.read_text(encoding="utf-8")):
         fails.append("gpu/d3d12/d3d_device.cpp: cmd() does not record a batch waiting first, as the stand-in here does")
-    prepare = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {")
+    prepare = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n) {")
     pieces = {
         "LIVE_RANGE": block(src, "struct LiveRange {"),
         "LIVE_SET": block(src, "struct LiveSet {"),

@@ -494,7 +494,7 @@ int main() {
 def wiring(fails):
     src = DRAW.read_text(encoding="utf-8")
     view = block(src, "bool storage_view(const State& s, const Stage& st, const Shader::StorageBufferDescriptor& d, uint32_t k,")
-    prepare = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {")
+    prepare = block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n) {")
     take = block(src, "LiveRange* home_take(ID3D12GraphicsCommandList* l, Home& h) {")
     back = block(src, "void live_back(ID3D12GraphicsCommandList* l, std::vector<LiveRange>& out) {")
     frame = block(src, "void draws_frame_end() {")

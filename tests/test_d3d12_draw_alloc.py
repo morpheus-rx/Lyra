@@ -233,7 +233,7 @@ int main() {
             live.v.clear();
             live.v.push_back(held), live.v.push_back(part), live.v.push_back(unheld);
             sent.clear();
-            live_prepare(s, p, 0, 0, false);
+            live_prepare(s, p, 0, 0);
             CHECK(live.v.size() == 1 && live.v[0].lo == held.lo, "live_prepare: the copy a view holds stays live (%%zu left)",
                   live.v.size());
             CHECK(sent.size() == 2 && sent[0].first == part.lo && sent[1].first == unheld.lo,
@@ -364,7 +364,7 @@ def main():
         "SAMPLER_TABLE": block(src, "uint32_t sampler_table(const D3D12_SAMPLER_DESC* d, uint32_t n) {"),
         "LIVE_RANGE": block(src, "struct LiveRange {"),
         "LIVE_SET": block(src, "struct LiveSet {"),
-        "LIVE_PREPARE": block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n, bool all) {"),
+        "LIVE_PREPARE": block(src, "void live_prepare(const State& s, const Program& p, uint64_t args, uint64_t args_n) {"),
     }
     code = HARNESS.replace("%%", "%")
     for name, text in pieces.items():
