@@ -362,9 +362,6 @@ size_t target_count();
 /// (replay_mu, at the present that ends the draw log's frame: RX_D3D12_DUMP_TARGETS) the frame's targets copied into readback
 /// buffers on the open list; what writes their files once the GPU is done (a retire's after). null: nothing to write
 std::function<void()> targets_dump(int64_t present);
-/// (replay_mu, after the draw log's frame's draw `number`: RX_D3D12_DUMP_AFTER) its colour targets copied out as it left them
-/// (each one's level drawn, all its layers), written with the frame's targets
-void dump_after(int64_t number, uint64_t key, const Attachment color[8]);
 uint32_t format_bytes(DXGI_FORMAT f);   // bytes per pixel of the formats a present or a shot copies; 0 others
 /// (replay_mu) An SRV at `at` of the texture a draw samples, in the shader's dimension: the render target at its address when there
 /// is one of its size and format family, else a texture of its own, uploaded from guest memory when new or written since. false:

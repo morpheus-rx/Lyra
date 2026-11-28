@@ -136,8 +136,7 @@ Nothing to install. All in `gpu/d3d12/d3d_diag.cpp` and the files it hooks.
   is the game's picture alone. `RX_VK_MENU_SCRIPT` presses the menu's keys at set times, so a test opens it without
   typing in the window.
 - **Dumps of the logged frame:** `RX_D3D12_DUMP_TARGETS=<folder>` writes its render targets and storage images as DDS
-  files, each as the frame left it (1 GB in all; at the save 106 targets, 386 MB). `RX_D3D12_DUMP_AFTER` adds colour
-  targets after chosen draws, or after every draw of chosen programs.
+  files, each as the frame left it (1 GB in all; at the save 106 targets, 386 MB).
 - **Memory:** `RX_D3D12_WATCH=<guest address>` logs 12 bytes there before and after each of the frame's draws and
   dispatches; `RX_D3D12_WATCH_WRITES` logs which bytes the dispatches of chosen programs change in their storage buffers.
 

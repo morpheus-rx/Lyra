@@ -495,7 +495,6 @@ int log_max() {
 thread_local std::string* dlog;       // (while a draw or a dispatch is logged: its textures, as they were bound)
 thread_local const char* left_why;    // (why the last one was left out)
 int logged_draws;                     // (replay_mu)
-uint64_t logged_key;                  // (replay_mu) the program key the logged draw took (RX_D3D12_DUMP_AFTER)
 bool logging_now() {
     if (log_frame() < 0 || logged_draws >= log_max()) return false;
     int64_t p = 0;
@@ -4925,7 +4924,6 @@ static bool draw_one(const State& s, const Attachment color[8], const Attachment
     if (dlog) {
         char b[48];
         snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
-        logged_key = p->key;
         *dlog += b;
         log_global_memory(*p);
     }
@@ -5204,7 +5202,6 @@ bool draw(const State& s, const Attachment color[8], const Attachment& depth, co
                   (unsigned)s.blend[0].src_a, (unsigned)s.blend[0].dst_a, s.chmask.mask, (unsigned)s.poly.cull,
                   (unsigned)s.poly.front, (unsigned long long)(dsw & 0xFFFFFF));
     log_long(std::string(line, (size_t)std::clamp(n, 0, (int)sizeof line - 1)) + tex);
-    if (ok) dump_after(logged_draws - 1, logged_key, color);   // (RX_D3D12_DUMP_AFTER)
     return ok;
 }
 
@@ -6564,7 +6561,6 @@ static bool mesh_one(const State& s, const Attachment color[8], const Attachment
     if (dlog) {
         char b[64];
         snprintf(b, sizeof b, " key %016llx;", (unsigned long long)p->key);
-        logged_key = p->key;
         *dlog += b;
         log_global_memory(*p);
     }
@@ -6859,7 +6855,6 @@ bool draw_mesh(const State& s, const Attachment color[8], const Attachment& dept
         snprintf(head, sizeof head, "d3d12: draw %d (mesh): %s; program %llu, kind %d: direct %d from %d;", logged_draws++,
                  ok ? "drawn" : left_why ? left_why : "left out", (unsigned long long)s.prog.serial, m.kind, m.y, m.x);
     log_long(head + tex);
-    if (ok) dump_after(logged_draws - 1, logged_key, color);   // (RX_D3D12_DUMP_AFTER)
     return ok;
 }
 

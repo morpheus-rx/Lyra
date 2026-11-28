@@ -2701,125 +2701,9 @@ bool write_dds(const Dumped& d, const uint8_t* base) {
 }
 }  // namespace
 
-// RX_D3D12_DUMP_AFTER=<draw>[-<draw>[/<step>]] or <program key, 16 hex digits>,...: with RX_D3D12_DUMP_TARGETS, also the colour
-// targets of those draws of the logged frame (numbers as its log has them; a key: every draw of that program) as each left them,
-// <present>_after<draw>_c<i>_<address>_<width>x<height>x<layers>_<DXGI format>.dds: what a pass made of a target drawn into
-// again later, which the frame's end shows only as the last pass left it. 512 MB in all
-namespace {
-std::vector<std::unique_ptr<Dumped>> after_out;   // (replay_mu) copied, written with the frame's targets
-uint64_t after_total;
-
-struct AfterWanted {
-    std::vector<std::array<int64_t, 3>> ranges;   // (first, last, step)
-    std::vector<uint64_t> keys;
-};
-const AfterWanted& after_wanted() {
-    static const AfterWanted w = [] {
-        AfterWanted a;
-        const char* e = getenv("RX_D3D12_DUMP_AFTER");
-        for (const char* q = e ? e : ""; *q;) {
-            const char* end = q;
-            while (*end && *end != ',') end++;
-            const std::string item(q, end);
-            q = *end ? end + 1 : end;
-            if (item.size() == 16) {
-                a.keys.push_back(strtoull(item.c_str(), nullptr, 16));
-                continue;
-            }
-            const int64_t first = atoll(item.c_str());
-            const size_t dash = item.find('-'), slash = item.find('/');
-            const int64_t last = dash != std::string::npos ? atoll(item.c_str() + dash + 1) : first;
-            const int64_t step = slash != std::string::npos ? std::max<int64_t>(1, atoll(item.c_str() + slash + 1)) : 1;
-            if (!item.empty()) a.ranges.push_back({first, last, step});
-        }
-        return a;
-    }();
-    return w;
-}
-
-/// A readback buffer of `x`'s level `level`, all its layers (a volume's slices at that level), copied on the open list: null when
-/// it can't be (multisampled, too big, out of room)
-std::unique_ptr<Dumped> copy_level(Target* x, uint32_t level, uint64_t room) {
-    ID3D12GraphicsCommandList* c = cmd();
-    if (!c || !x || !x->res) return nullptr;
-    auto dp = std::make_unique<Dumped>();
-    Dumped& d = *dp;
-    const D3D12_RESOURCE_DESC rd = desc_of(x->res.get());
-    level = std::min<uint32_t>(level, std::max<uint32_t>(1, rd.MipLevels) - 1);
-    const UINT layers = res_layers(rd);
-    d.fp.resize(layers), d.rows.resize(layers), d.row_bytes.resize(layers);
-    UINT64 at = 0;
-    bool ok = rd.SampleDesc.Count == 1;
-    for (UINT a = 0; ok && a < layers; a++) {
-        UINT64 bytes = 0;
-        dev.dev->GetCopyableFootprints(&rd, level + a * rd.MipLevels, 1, at, &d.fp[a], &d.rows[a], &d.row_bytes[a], &bytes);
-        ok = bytes != ~0ull;
-        at = (at + bytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~(UINT64)(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
-    }
-    if (!ok || at > (64ull << 20) || at > room) return nullptr;
-    D3D12_RESOURCE_DESC bd{};
-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bd.Width = at;
-    bd.Height = 1;
-    bd.DepthOrArraySize = 1;
-    bd.MipLevels = 1;
-    bd.SampleDesc.Count = 1;
-    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_READBACK;
-    if (!device_ok(dev.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                    IID_PPV_ARGS(d.rb.put())),
-                   "CreateCommittedResource (RX_D3D12_DUMP_AFTER)"))
-        return nullptr;
-    target_state(x, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    for (UINT a = 0; a < layers; a++) {
-        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
-        to.pResource = d.rb.get();
-        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        to.PlacedFootprint = d.fp[a];
-        from.pResource = x->res.get();
-        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        from.SubresourceIndex = level + a * rd.MipLevels;
-        c->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-    }
-    d.rd = rd;   // (the file's header: the level's size)
-    d.rd.Width = std::max<UINT64>(1, rd.Width >> level);
-    d.rd.Height = std::max<UINT>(1, rd.Height >> level);
-    if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) d.rd.DepthOrArraySize = (UINT16)std::max(1, rd.DepthOrArraySize >> level);
-    d.format = dump_format(x->format);
-    d.size = at;
-    return dp;
-}
-}  // namespace
-
-void dump_after(int64_t number, uint64_t key, const Attachment color[8]) {
-    const AfterWanted& w = after_wanted();
-    if (!dump_dir() || (w.ranges.empty() && w.keys.empty())) return;
-    bool want = std::find(w.keys.begin(), w.keys.end(), key) != w.keys.end();
-    for (const auto& [first, last, step] : w.ranges)
-        want |= number >= first && number <= last && (number - first) % step == 0;
-    if (!want) return;
-    for (int i = 0; i < 8; i++) {
-        Target* x = color[i].t;
-        if (!x) continue;
-        std::unique_ptr<Dumped> d = copy_level(x, color[i].level, (512ull << 20) - std::min(after_total, 512ull << 20));
-        if (!d) {
-            static int told;
-            if (told++ < 8) logf("d3d12: RX_D3D12_DUMP_AFTER: draw %lld's c%d left out (too big, or out of room)", (long long)number, i);
-            continue;
-        }
-        char name[160];
-        snprintf(name, sizeof name, "after%05lld_c%d_%llx_%llux%ux%u_%d.dds", (long long)number, i, (unsigned long long)x->gpu,
-                 (unsigned long long)d->rd.Width, d->rd.Height, (unsigned)d->rd.DepthOrArraySize, (int)d->format);
-        d->path = name;
-        after_total += d->size;
-        after_out.push_back(std::move(d));
-    }
-}
-
 std::function<void()> targets_dump(int64_t present) {
     const char* dir = dump_dir();
-    if (!dir || (dump_set.empty() && after_out.empty())) return nullptr;
+    if (!dir || dump_set.empty()) return nullptr;
     ID3D12GraphicsCommandList* c = cmd();
     if (!c) return nullptr;
     auto out = std::make_shared<std::vector<std::unique_ptr<Dumped>>>();
@@ -2883,14 +2767,6 @@ std::function<void()> targets_dump(int64_t present) {
     dump_set.clear();
     logf("d3d12: RX_D3D12_DUMP_TARGETS: the frame's %zu targets are copied out (%llu MB), %llu left out", out->size(),
          (unsigned long long)(total >> 20), (unsigned long long)left);
-    if (!after_out.empty())
-        logf("d3d12: RX_D3D12_DUMP_AFTER: %zu copies after its draws (%llu MB)", after_out.size(),
-             (unsigned long long)(after_total >> 20));
-    for (auto& d : after_out) {   // (RX_D3D12_DUMP_AFTER's, copied as their draws left them)
-        d->path = std::string(dir) + "/" + std::to_string(present) + "_" + d->path;
-        out->push_back(std::move(d));
-    }
-    after_out.clear(), after_total = 0;
     return [out] {
         std::thread([out] {
             size_t written = 0;
